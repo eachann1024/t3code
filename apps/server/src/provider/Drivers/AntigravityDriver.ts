@@ -39,6 +39,7 @@ import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
+import { withAntigravityQuota } from "../../fork/antigravityQuota.ts";
 import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
@@ -778,7 +779,7 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
 
-    return {
+    const instance = {
       instanceId,
       driverKind: DRIVER,
       continuationIdentity,
@@ -808,5 +809,11 @@ export const AntigravityDriver: ProviderDriver<
       auth: authFlow.controller,
       refreshModels,
     } satisfies ProviderInstance;
+    return yield* withAntigravityQuota({
+      profileDirectory,
+      authMethod: auth.authMethod,
+      environment: processEnvironment,
+      instance,
+    });
   }),
 };

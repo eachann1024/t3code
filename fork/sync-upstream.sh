@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+MODE="rebase"
+PUSH_AFTER=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --merge) MODE="merge" ;;
+    --rebase) MODE="rebase" ;;
+    --push) PUSH_AFTER=1 ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: ./fork/sync-upstream.sh [--rebase|--merge] [--push]
+
+Fetch upstream (pingdotgg/t3code) and update local main on top of upstream/main.
+  --rebase   Rebase local main onto upstream/main (default)
+  --merge    Merge upstream/main into local main instead of rebasing
+  --push     Push updated main to origin after syncing
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [[ "$CURRENT_BRANCH" != "main" ]]; then
+  echo "Error: expected to be on branch 'main', currently on '$CURRENT_BRANCH'." >&2
+  exit 1
+fi
+
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "Error: working tree is not clean. Commit or stash changes before syncing." >&2
+  exit 1
+fi
+
+if ! git remote get-url upstream >/dev/null 2>&1; then
+  echo "Adding upstream remote https://github.com/pingdotgg/t3code.git..."
+  git remote add upstream https://github.com/pingdotgg/t3code.git
+fi
+
+echo "==> Fetching upstream/main..."
+git fetch upstream main
+
+BEFORE_HEAD="$(git rev-parse --short HEAD)"
+UPSTREAM_HEAD="$(git rev-parse --short upstream/main)"
+
+if [[ "$MODE" == "merge" ]]; then
+  echo "==> Merging upstream/main ($UPSTREAM_HEAD) into main ($BEFORE_HEAD)..."
+  git merge --no-edit upstream/main
+else
+  echo "==> Rebasing main ($BEFORE_HEAD) onto upstream/main ($UPSTREAM_HEAD)..."
+  git rebase upstream/main
+fi
+
+AFTER_HEAD="$(git rev-parse --short HEAD)"
+echo "==> Sync complete: $BEFORE_HEAD -> $AFTER_HEAD (upstream/main: $UPSTREAM_HEAD)"
+
+if [[ "$PUSH_AFTER" -eq 1 ]] && git remote get-url origin >/dev/null 2>&1; then
+  if [[ "$MODE" == "rebase" ]]; then
+    echo "==> Pushing rebased main to origin (--force-with-lease)..."
+    git push --force-with-lease origin main
+  else
+    echo "==> Pushing merged main to origin..."
+    git push origin main
+  fi
+fi
