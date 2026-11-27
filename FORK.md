@@ -38,17 +38,18 @@
 
 所有协议工具均通过 T3 Code 既有 MCP 服务暴露（含 `tool_search` / `tool_call` 与直接 MCP 调用）：
 
-- `bot_dispatch`：队长派单，支持 `dependsOn` 任务依赖、`gateId` 关卡绑定、跨 `providerInstanceId`/`driverKind`/`model`、自动为每个工人创建独立 git worktree 并唤醒执行。
+- `bot_dispatch`：队长派单，支持 `dependsOn` 任务依赖图校验、无环检查、`gateId` 关卡绑定、跨 `providerInstanceId`/`driverKind`/`model` 与选项保留、自动继承/限制模式与 `linkOrigin`、自动为每个工人创建独立 git worktree 并唤醒执行。
 - `bot_ask`：工人向队长/用户提问，仅将当前工人置为 `waiting_reply` 并暂停，通知队长线程与 Web 面板。
-- `bot_reply`：队长或用户回复提问，持久化回答并将工人切回 `running`、自动唤醒工人继续。
-- `bot_worker_done`：工人提交完工报告（结果、摘要、改动文件），每个 dispatch 仅可提交一次；提交后自动推进下游无阻塞依赖任务并通知队长。
-- `bot_gate`：创建或审批/驳回决策关卡；未批准前绑定该关卡的下游任务保持 `waiting_gate` 不执行。
-- `bot_status`：查看当前 run/task/question/gate 全量状态。
+- `bot_reply`：队长或用户回复提问（仅限所属队长或已鉴权用户），持久化回答，等该工人待回答提问全部清空并等待其提问回合落定后合并投递并唤醒继续。
+- `bot_worker_done`：工人提交完工报告（结果、摘要、改动文件），每个 dispatch 仅可提交一次且校验身份与状态；提交后自动推进下游无阻塞依赖任务并通知队长。
+- `bot_gate`：创建、列表或审批/驳回决策关卡（仅限所属队长或已鉴权用户）；未批准前绑定该关卡的下游任务保持 `waiting_gate` 不执行。
+- `bot_status`：查看当前队长线程所属 run/task/question/gate 状态（按调用方线程隔离）。
+- `bot_cleanup`：安全回收已完成/失败任务对应的独立 git worktree（保留有未提交改动的 worktree）。
 
-状态持久化保存在服务器现有的 `statev2.sqlite`（新增 `bot_collab_*` 独立表），重启后自动恢复；看门狗会在工人长时间无新事件时自动标为 `stuck` 并提醒队长（可通过环境变量 `T3_FORK_BOT_WATCHDOG_MS` 调整阈值，默认 5 分钟）。
+状态持久化与投递队列保存在服务器现有的 `statev2.sqlite`（`bot_collab_*` 独立表，含 `bot_collab_outbox` 与 `bot_collab_checkpoints`），崩溃/重启后可幂等恢复未完成派单、事件游标与待投递消息；看门狗按准备/等待审批/执行阶段区分阈值（默认 5 分钟，可通过环境变量 `T3_FORK_BOT_WATCHDOG_MS` 调整）并在二次核验后才标记 `stuck`；SSE 推送带单调版本去重并在会话失效时自动断开；Web 面板支持按所选环境路由（含 Bearer 与 DPoP 远端鉴权）。
 
 ## 5. Antigravity（`agy`）剩余额度恢复说明
 
 - 上游于 `96423cb5e2`（PR #43026）移除了读取 Google 内部接口 `cloudcode-pa.googleapis.com`（`retrieveUserQuotaSummary` / `fetchAvailableModels`）的逻辑，原因是 Google 告知外部客户端仅支持 ACP，直接调用内部接口可能导致账号被风控标记（而非接口不可用）。
-- 本 Fork 将该读取逻辑完整恢复并隔离在 `apps/server/src/fork/antigravityQuota.ts`，且去除了对 `@napi-rs/keyring` 的强依赖（优先读取 `acp_token.json` / `antigravity-oauth-token`，macOS 回退 `security find-generic-password`）。
-- 为降低风控风险，默认对成功读取做 60 秒内存缓存；如需关闭，可设置环境变量 `T3_FORK_AGY_QUOTA=0`。
+- 本 Fork 将该读取逻辑恢复并隔离在 `apps/server/src/fork/antigravityQuota.ts`，仅读取当前 profile 目录内隔离保存的 `acp_token.json` / `antigravity-oauth-token`（禁止回退全局 OS Keyring，避免跨账号串号），在登出或切换账号时递增代数使过期探测失效而不回写旧配额。
+- 为降低风控风险，默认对成功读取做 60 秒内存缓存、对并发请求做 single-flight 合并，并在探测失败后启用 30 秒退避（手动刷新可跳过退避）；如需关闭，可设置环境变量 `T3_FORK_AGY_QUOTA=0`。

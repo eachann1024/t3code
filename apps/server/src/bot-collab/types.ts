@@ -1,3 +1,9 @@
+import type {
+  OrchestrationV2LinkOrigin,
+  ProviderInteractionMode,
+  ProviderOptionSelection,
+  RuntimeMode,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 export const BotTaskStatus = Schema.Literals([
@@ -20,6 +26,9 @@ export type BotQuestionStatus = typeof BotQuestionStatus.Type;
 export const BotGateStatus = Schema.Literals(["pending", "approved", "rejected"]);
 export type BotGateStatus = typeof BotGateStatus.Type;
 
+export type BotOutboxKind = "worker_reply" | "coordinator_wake";
+export type BotOutboxStatus = "pending" | "delivered" | "dead";
+
 export interface BotRunRecord {
   readonly id: string;
   readonly projectId: string;
@@ -34,7 +43,9 @@ export interface BotTaskTarget {
   readonly providerInstanceId?: string | undefined;
   readonly driverKind?: string | undefined;
   readonly model?: string | undefined;
-  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string }> | undefined;
+  readonly options?: ReadonlyArray<ProviderOptionSelection> | undefined;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly interactionMode?: ProviderInteractionMode | undefined;
 }
 
 export interface BotTaskRecord {
@@ -45,6 +56,9 @@ export interface BotTaskRecord {
   readonly dependsOn: ReadonlyArray<string>;
   readonly gateId: string | null;
   readonly target: BotTaskTarget | null;
+  readonly runtimeMode: RuntimeMode | null;
+  readonly interactionMode: ProviderInteractionMode | null;
+  readonly linkOrigin: OrchestrationV2LinkOrigin | null;
   readonly status: BotTaskStatus;
   readonly dispatchId: string | null;
   readonly workerThreadId: string | null;
@@ -52,6 +66,7 @@ export interface BotTaskRecord {
   readonly model: string | null;
   readonly worktreePath: string | null;
   readonly branch: string | null;
+  readonly worktreeCleanedAt: string | null;
   readonly resultStatus: "completed" | "failed" | null;
   readonly summary: string | null;
   readonly result: string | null;
@@ -70,6 +85,7 @@ export interface BotQuestionRecord {
   readonly taskId: string;
   readonly dispatchId: string;
   readonly workerThreadId: string;
+  readonly originRunId: string | null;
   readonly question: string;
   readonly options: ReadonlyArray<string>;
   readonly status: BotQuestionStatus;
@@ -77,6 +93,7 @@ export interface BotQuestionRecord {
   readonly answeredBy: "coordinator" | "user" | null;
   readonly createdAt: string;
   readonly answeredAt: string | null;
+  readonly deliveredAt: string | null;
 }
 
 export interface BotGateRecord {
@@ -101,7 +118,30 @@ export interface BotCollabEventRecord {
   readonly createdAt: string;
 }
 
+export interface BotOutboxRecord {
+  readonly id: string;
+  readonly dedupeKey: string;
+  readonly kind: BotOutboxKind;
+  readonly runId: string;
+  readonly taskId: string | null;
+  readonly projectId: string;
+  readonly targetThreadId: string;
+  readonly senderThreadId: string | null;
+  readonly waitForRunId: string | null;
+  readonly text: string;
+  readonly commandId: string;
+  readonly messageId: string;
+  readonly mode: "auto" | "queue";
+  readonly status: BotOutboxStatus;
+  readonly attempts: number;
+  readonly lastError: string | null;
+  readonly nextAttemptAtMs: number;
+  readonly createdAt: string;
+  readonly deliveredAt: string | null;
+}
+
 export interface BotCollabSnapshot {
+  readonly version: number;
   readonly runs: ReadonlyArray<BotRunRecord>;
   readonly tasks: ReadonlyArray<BotTaskRecord>;
   readonly questions: ReadonlyArray<BotQuestionRecord>;

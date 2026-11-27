@@ -42,6 +42,7 @@ export interface BotTaskRecord {
   readonly model: string | null;
   readonly worktreePath: string | null;
   readonly branch: string | null;
+  readonly worktreeCleanedAt: string | null;
   readonly resultStatus: "completed" | "failed" | null;
   readonly summary: string | null;
   readonly result: string | null;
@@ -92,9 +93,18 @@ export interface BotCollabEventRecord {
 }
 
 export interface BotCollabSnapshot {
+  readonly version?: number;
   readonly runs: ReadonlyArray<BotRunRecord>;
   readonly tasks: ReadonlyArray<BotTaskRecord>;
   readonly questions: ReadonlyArray<BotQuestionRecord>;
   readonly gates: ReadonlyArray<BotGateRecord>;
   readonly events: ReadonlyArray<BotCollabEventRecord>;
+}
+
+export interface BotCleanupWorktreeResult {
+  readonly taskId: string;
+  readonly cleaned: boolean;
+  readonly removedPaths: ReadonlyArray<string>;
+  readonly kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
+  readonly reason: string | null;
 }

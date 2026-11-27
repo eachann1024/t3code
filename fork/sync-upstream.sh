@@ -49,6 +49,22 @@ fi
 echo "==> Fetching upstream/main..."
 git fetch upstream main
 
+ORIGIN_SHA=""
+if git remote get-url origin >/dev/null 2>&1; then
+  echo "==> Fetching origin/main..."
+  git fetch origin main
+  ORIGIN_SHA="$(git rev-parse --verify refs/remotes/origin/main 2>/dev/null || true)"
+  if [[ -n "$ORIGIN_SHA" ]]; then
+    REMOTE_ONLY="$(git cherry HEAD "$ORIGIN_SHA" | grep '^+' || true)"
+    if [[ -n "$REMOTE_ONLY" ]]; then
+      echo "Error: origin/main contains commits missing from local main:" >&2
+      echo "$REMOTE_ONLY" >&2
+      echo "Pull or integrate origin/main before syncing upstream." >&2
+      exit 1
+    fi
+  fi
+fi
+
 BEFORE_HEAD="$(git rev-parse --short HEAD)"
 UPSTREAM_HEAD="$(git rev-parse --short upstream/main)"
 
@@ -64,11 +80,14 @@ AFTER_HEAD="$(git rev-parse --short HEAD)"
 echo "==> Sync complete: $BEFORE_HEAD -> $AFTER_HEAD (upstream/main: $UPSTREAM_HEAD)"
 
 if [[ "$PUSH_AFTER" -eq 1 ]] && git remote get-url origin >/dev/null 2>&1; then
-  if [[ "$MODE" == "rebase" ]]; then
-    echo "==> Pushing rebased main to origin (--force-with-lease)..."
-    git push --force-with-lease origin main
-  else
-    echo "==> Pushing merged main to origin..."
+  if [[ -z "$ORIGIN_SHA" ]]; then
+    echo "==> Pushing main to origin and setting upstream..."
+    git push -u origin main
+  elif git merge-base --is-ancestor "$ORIGIN_SHA" HEAD; then
+    echo "==> Pushing fast-forward main to origin..."
     git push origin main
+  else
+    echo "==> Pushing rebased main to origin (--force-with-lease=refs/heads/main:${ORIGIN_SHA})..."
+    git push --force-with-lease="refs/heads/main:${ORIGIN_SHA}" origin main
   fi
 fi

@@ -4,11 +4,15 @@ import {
   EnvironmentAuthInvalidError,
   EnvironmentInternalError,
   EnvironmentScopeRequiredError,
+  OrchestratorMcpTargetOptions,
+  ProviderInteractionMode,
+  RuntimeMode,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import {
@@ -19,6 +23,7 @@ import {
 } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import {
   failEnvironmentAuthInvalid,
   failEnvironmentInternal,
@@ -40,7 +45,7 @@ const GateResolveBody = Schema.Struct({
   decision: Schema.Literals(["approved", "rejected"]),
   note: Schema.optional(Schema.String),
 });
-const CancelTaskBody = Schema.Struct({
+const TaskIdBody = Schema.Struct({
   taskId: TrimmedNonEmptyString,
 });
 const DispatchBody = Schema.Struct({
@@ -56,11 +61,14 @@ const DispatchBody = Schema.Struct({
   providerInstanceId: Schema.optional(TrimmedNonEmptyString),
   driverKind: Schema.optional(TrimmedNonEmptyString),
   model: Schema.optional(TrimmedNonEmptyString),
+  options: Schema.optional(OrchestratorMcpTargetOptions),
+  runtimeMode: Schema.optional(RuntimeMode),
+  interactionMode: Schema.optional(ProviderInteractionMode),
 });
 
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);
 const decodeGateResolveBody = Schema.decodeUnknownEffect(GateResolveBody);
-const decodeCancelTaskBody = Schema.decodeUnknownEffect(CancelTaskBody);
+const decodeTaskIdBody = Schema.decodeUnknownEffect(TaskIdBody);
 const decodeDispatchBody = Schema.decodeUnknownEffect(DispatchBody);
 const encodeSnapshotJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -106,6 +114,7 @@ const authenticate = Effect.fn("BotCollabServer.authenticate")(function* (
   if (!session.scopes.includes(scope)) {
     return yield* failEnvironmentScopeRequired(scope);
   }
+  return session;
 });
 
 const mapRouteError = <R>(
@@ -117,7 +126,10 @@ const mapRouteError = <R>(
         Effect.succeed(
           HttpServerResponse.jsonUnsafe(
             { error: error.code, message: error.detail },
-            { status: error.code.endsWith("_not_found") ? 404 : 400 },
+            {
+              status:
+                error.code === "unauthorized" ? 403 : error.code.endsWith("_not_found") ? 404 : 400,
+            },
           ),
         ),
       EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
@@ -152,13 +164,18 @@ const layerEventsRoute = HttpRouter.add(
   "/api/bot/events",
   mapRouteError(
     Effect.gen(function* () {
-      yield* authenticate(AuthOrchestrationReadScope);
+      const session = yield* authenticate(AuthOrchestrationReadScope);
+      const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
       const service = yield* BotCollabService;
-      const initial = yield* service.getSnapshot();
-      const eventsStream: Stream.Stream<BotCollabSnapshot> = Stream.concat(
-        Stream.make(initial),
-        service.subscribeChanges,
-      );
+      const eventsStream: Stream.Stream<BotCollabSnapshot> = Option.isSome(sessions)
+        ? service.subscribeWithSnapshot.pipe(
+            Stream.interruptWhen(
+              sessions.value
+                .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
+                .pipe(Effect.ignore),
+            ),
+          )
+        : service.subscribeWithSnapshot;
       return eventStreamResponse(eventsStream, encodeSnapshotJson);
     }),
   ),
@@ -210,11 +227,26 @@ const layerDispatchRoute = HttpRouter.add(
       const body = yield* readJsonBody(decodeDispatchBody);
       const service = yield* BotCollabService;
       const target =
-        body.providerInstanceId || body.driverKind || body.model
+        body.providerInstanceId ||
+        body.driverKind ||
+        body.model ||
+        body.options ||
+        body.runtimeMode ||
+        body.interactionMode
           ? {
               ...(body.providerInstanceId ? { providerInstanceId: body.providerInstanceId } : {}),
               ...(body.driverKind ? { driverKind: body.driverKind } : {}),
               ...(body.model ? { model: body.model } : {}),
+              ...(body.options
+                ? {
+                    options: body.options.map((opt) => ({
+                      id: opt.id,
+                      value: opt.value,
+                    })),
+                  }
+                : {}),
+              ...(body.runtimeMode ? { runtimeMode: body.runtimeMode } : {}),
+              ...(body.interactionMode ? { interactionMode: body.interactionMode } : {}),
             }
           : undefined;
       const result = yield* service.dispatch({
@@ -244,10 +276,24 @@ const layerCancelTaskRoute = HttpRouter.add(
   mapRouteError(
     Effect.gen(function* () {
       yield* authenticate(AuthOrchestrationOperateScope);
-      const body = yield* readJsonBody(decodeCancelTaskBody);
+      const body = yield* readJsonBody(decodeTaskIdBody);
       const service = yield* BotCollabService;
-      const task = yield* service.cancelTask(body.taskId);
+      const task = yield* service.cancelTask({ taskId: body.taskId });
       return HttpServerResponse.jsonUnsafe({ task });
+    }),
+  ),
+);
+
+const layerCleanupTaskRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/task/cleanup",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeTaskIdBody);
+      const service = yield* BotCollabService;
+      const result = yield* service.cleanupWorktree({ taskId: body.taskId });
+      return HttpServerResponse.jsonUnsafe(result);
     }),
   ),
 );
@@ -259,6 +305,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerGateResolveRoute,
   layerDispatchRoute,
   layerCancelTaskRoute,
+  layerCleanupTaskRoute,
 );
 
 export const layer = BotCollabServiceModule.layer.pipe(

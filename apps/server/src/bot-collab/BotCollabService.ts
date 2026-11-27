@@ -1,38 +1,58 @@
 import {
   CommandId,
   MessageId,
-  ProviderDriverKind,
   ProjectId,
+  ProviderDriverKind,
   ThreadId,
+  isProviderAvailable,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2LinkOrigin,
+  type ProviderInteractionMode,
+  type ProviderOptionDescriptor,
+  type ProviderOptionSelection,
+  type RuntimeMode,
   type ServerProvider,
-  isProviderAvailable,
 } from "@t3tools/contracts";
+import { withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
-import * as ProjectService from "../project/ProjectService.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  providerOptionDescriptors,
+  refuseAgentModePick,
+  resolveInteractionMode,
+  resolveRuntimeMode,
+  runtimeModeRank,
+  interactionModeRank,
+} from "../mcp/delegatedTaskModes.ts";
+import type { CallerLimits } from "../mcp/threadAccess.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
 import type {
   BotCollabSnapshot,
   BotGateRecord,
+  BotOutboxRecord,
   BotQuestionRecord,
   BotRunRecord,
   BotTaskRecord,
@@ -40,7 +60,9 @@ import type {
 } from "./types.ts";
 
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
+const EVENT_CHECKPOINT_NAME = "orchestration_event_sink";
 
 export class BotCollabError extends Schema.TaggedError<BotCollabError>()("BotCollabError", {
   code: Schema.String,
@@ -65,6 +87,9 @@ export interface BotDispatchTaskInput {
 
 export interface BotDispatchInput {
   readonly coordinatorThreadId: ThreadId;
+  readonly callerThreadId?: ThreadId | undefined;
+  readonly callerLimits?: CallerLimits | undefined;
+  readonly callerLinkOrigin?: OrchestrationV2LinkOrigin | undefined;
   readonly runId?: string | undefined;
   readonly objective?: string | undefined;
   readonly newRun?: boolean | undefined;
@@ -83,6 +108,7 @@ export interface BotReplyInput {
   readonly questionId: string;
   readonly answer: string;
   readonly answeredBy: "coordinator" | "user";
+  readonly callerThreadId?: ThreadId | undefined;
 }
 
 export interface BotWorkerDoneInput {
@@ -108,6 +134,25 @@ export interface BotGateResolveInput {
   readonly decision: "approved" | "rejected";
   readonly note?: string | undefined;
   readonly resolvedBy: "user" | "coordinator";
+  readonly callerThreadId?: ThreadId | undefined;
+}
+
+export interface BotCancelTaskInput {
+  readonly taskId: string;
+  readonly callerThreadId?: ThreadId | undefined;
+}
+
+export interface BotCleanupWorktreeInput {
+  readonly taskId: string;
+  readonly callerThreadId?: ThreadId | undefined;
+}
+
+export interface BotCleanupWorktreeResult {
+  readonly taskId: string;
+  readonly cleaned: boolean;
+  readonly removedPaths: ReadonlyArray<string>;
+  readonly kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
+  readonly reason: string | null;
 }
 
 function readWatchdogTimeoutMs(): number {
@@ -115,6 +160,10 @@ function readWatchdogTimeoutMs(): number {
   if (!raw) return DEFAULT_WATCHDOG_TIMEOUT_MS;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : DEFAULT_WATCHDOG_TIMEOUT_MS;
+}
+
+function readPrepWatchdogTimeoutMs(execTimeoutMs: number): number {
+  return Math.min(Math.max(execTimeoutMs * 2, DEFAULT_PREP_WATCHDOG_TIMEOUT_MS), 30 * 60_000);
 }
 
 function buildWorkerPreamble(input: {
@@ -148,11 +197,128 @@ function makeBotCollabError(code: string, detail: string) {
   return new BotCollabError({ code, detail });
 }
 
+function minRuntimeMode(a: RuntimeMode, b: RuntimeMode | undefined): RuntimeMode {
+  if (b === undefined) return a;
+  return runtimeModeRank(b) < runtimeModeRank(a) ? b : a;
+}
+
+function minInteractionMode(
+  a: ProviderInteractionMode,
+  b: ProviderInteractionMode | undefined,
+): ProviderInteractionMode {
+  if (b === undefined) return a;
+  return interactionModeRank(b) < interactionModeRank(a) ? b : a;
+}
+
+function invalidOptionSelections(
+  selections: ReadonlyArray<ProviderOptionSelection>,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+): ReadonlyArray<string> {
+  const problems: Array<string> = [];
+  const seen = new Set<string>();
+  for (const selection of selections) {
+    if (seen.has(selection.id)) {
+      problems.push(`Option ${selection.id} was specified more than once.`);
+      continue;
+    }
+    seen.add(selection.id);
+    if (descriptors === undefined) continue;
+    const descriptor = descriptors.find((candidate) => candidate.id === selection.id);
+    if (descriptor === undefined) {
+      const known = descriptors.map((candidate) => candidate.id).join(", ");
+      problems.push(`Unknown option ${selection.id}; supported options: ${known || "none"}.`);
+      continue;
+    }
+    if (descriptor.type === "boolean" && typeof selection.value !== "boolean") {
+      problems.push(`Option ${selection.id} expects a boolean value.`);
+      continue;
+    }
+    if (
+      descriptor.type === "select" &&
+      !descriptor.options.some((choice) => choice.id === selection.value)
+    ) {
+      const choices = descriptor.options.map((choice) => choice.id).join(", ");
+      problems.push(`Option ${selection.id} must be one of: ${choices}.`);
+    }
+  }
+  return problems;
+}
+
+function knownOptions(
+  options: ReadonlyArray<ProviderOptionSelection> | undefined,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+): ReadonlyArray<ProviderOptionSelection> | undefined {
+  if (options === undefined || descriptors === undefined) return options;
+  return options.filter((option) => descriptors.some((descriptor) => descriptor.id === option.id));
+}
+
+function detectCycleInDag(adjacency: ReadonlyMap<string, ReadonlyArray<string>>): string | null {
+  // 0 = unvisited, 1 = visiting, 2 = visited
+  const state = new Map<string, number>();
+  const stack: Array<string> = [];
+
+  const dfs = (node: string): string | null => {
+    state.set(node, 1);
+    stack.push(node);
+    const deps = adjacency.get(node) ?? [];
+    for (const dep of deps) {
+      const depState = state.get(dep) ?? 0;
+      if (depState === 1) {
+        const cycleStart = stack.indexOf(dep);
+        return [...stack.slice(cycleStart), dep].join(" -> ");
+      }
+      if (depState === 0) {
+        const nested = dfs(dep);
+        if (nested !== null) return nested;
+      }
+    }
+    stack.pop();
+    state.set(node, 2);
+    return null;
+  };
+
+  for (const node of adjacency.keys()) {
+    if ((state.get(node) ?? 0) === 0) {
+      const cycle = dfs(node);
+      if (cycle !== null) return cycle;
+    }
+  }
+  return null;
+}
+
+function buildCombinedReplyText(
+  answeredBy: "coordinator" | "user",
+  batch: ReadonlyArray<BotQuestionRecord>,
+): string {
+  const blocks = batch.map((q, index) => {
+    const header =
+      batch.length > 1
+        ? `Question ${index + 1} (${q.id}): ${q.question}`
+        : `Question ID: ${q.id}\nQuestion: ${q.question}`;
+    return `${header}\nAnswer: ${q.answer ?? ""}`;
+  });
+  return [
+    `[Reply from ${answeredBy}]`,
+    ...blocks,
+    ``,
+    `Continue your task and call \`bot_worker_done\` once finished.`,
+  ].join("\n");
+}
+
+function makeShortId(uuid: string, prefix: string): string {
+  return `${prefix}_${uuid.replaceAll("-", "").slice(0, 16)}`;
+}
+
 export class BotCollabService extends Context.Service<
   BotCollabService,
   {
     readonly getSnapshot: (runId?: string) => Effect.Effect<BotCollabSnapshot>;
+    readonly getSnapshotForCaller: (input: {
+      readonly callerThreadId: ThreadId;
+      readonly runId?: string | undefined;
+    }) => Effect.Effect<BotCollabSnapshot, BotCollabError>;
     readonly subscribeChanges: Stream.Stream<BotCollabSnapshot>;
+    readonly subscribeWithSnapshot: Stream.Stream<BotCollabSnapshot>;
     readonly dispatch: (
       input: BotDispatchInput,
     ) => Effect.Effect<
@@ -183,7 +349,12 @@ export class BotCollabService extends Context.Service<
     readonly gateResolve: (
       input: BotGateResolveInput,
     ) => Effect.Effect<BotGateRecord, BotCollabError>;
-    readonly cancelTask: (taskId: string) => Effect.Effect<BotTaskRecord, BotCollabError>;
+    readonly cancelTask: (
+      input: BotCancelTaskInput,
+    ) => Effect.Effect<BotTaskRecord, BotCollabError>;
+    readonly cleanupWorktree: (
+      input: BotCleanupWorktreeInput,
+    ) => Effect.Effect<BotCleanupWorktreeResult, BotCollabError>;
   }
 >()("t3/bot-collab/BotCollabService") {}
 
@@ -195,95 +366,211 @@ const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const taskFolders = yield* TaskFolders.TaskFolders;
+  const fs = yield* FileSystem.FileSystem;
   const eventSink = yield* EventSink.EventSinkV2;
   const random = yield* SecureRandom.SecureRandom;
 
   const updatesPubSub = yield* Effect.acquireRelease(
-    PubSub.sliding<BotCollabSnapshot>(32),
+    PubSub.sliding<BotCollabSnapshot>(64),
     PubSub.shutdown,
   );
+  const outboxSemaphore = Semaphore.makeUnsafe(1);
+  const runSemaphores = new Map<string, Semaphore.Semaphore>();
+  const withRunLock = <A, E, R>(runId: string, effect: Effect.Effect<A, E, R>) => {
+    let sem = runSemaphores.get(runId);
+    if (!sem) {
+      sem = Semaphore.makeUnsafe(1);
+      runSemaphores.set(runId, sem);
+    }
+    return sem.withPermits(1)(effect);
+  };
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const newId = (prefix: string) =>
-    random
-      .uuidV4()
-      .pipe(Effect.map((uuid) => `${prefix}_${uuid.replaceAll("-", "").slice(0, 16)}`));
+    random.uuidV4().pipe(Effect.map((uuid) => makeShortId(uuid, prefix)));
 
   const publishSnapshot = Effect.gen(function* () {
     const snapshot = yield* store.getSnapshot();
     yield* PubSub.publish(updatesPubSub, snapshot);
   }).pipe(Effect.ignoreCause({ log: true }));
 
-  const recordEvent = (input: {
+  const subscribeWithSnapshot: Stream.Stream<BotCollabSnapshot> = Stream.unwrap(
+    Effect.gen(function* () {
+      const subscription = yield* PubSub.subscribe(updatesPubSub);
+      const initial = yield* store.getSnapshot();
+      let lastVersion = initial.version;
+      const live = Stream.fromSubscription(subscription).pipe(
+        Stream.filter((snapshot) => {
+          if (snapshot.version <= lastVersion) return false;
+          lastVersion = snapshot.version;
+          return true;
+        }),
+      );
+      return Stream.concat(Stream.make(initial), live);
+    }),
+  );
+
+  const makeOutboxInput = Effect.fn("BotCollabService.makeOutboxInput")(function* (input: {
+    readonly dedupeKey: string;
+    readonly kind: BotOutboxRecord["kind"];
     readonly runId: string;
     readonly taskId?: string | null;
-    readonly eventType: string;
-    readonly payload: unknown;
-    readonly createdAt: string;
-  }) => store.appendEvent(input);
-
-  const sendMessageToThread = Effect.fn("BotCollabService.sendMessageToThread")(function* (input: {
-    readonly projectId: ProjectId;
-    readonly threadId: ThreadId;
-    readonly senderThreadId?: ThreadId;
+    readonly projectId: string;
+    readonly targetThreadId: string;
+    readonly senderThreadId?: string | null;
+    readonly waitForRunId?: string | null;
     readonly text: string;
     readonly mode: "auto" | "queue";
-    readonly keyPrefix: string;
+    readonly createdAt: string;
   }) {
     const uuid = yield* random.uuidV4();
-    const commandId = CommandId.make(`bot:${input.keyPrefix}:${uuid}`);
-    const messageId = MessageId.make(`bot-msg:${input.keyPrefix}:${uuid}`);
-    yield* threadManagement
-      .sendToThread({
-        projectId: input.projectId,
-        commandId,
-        threadId: input.threadId,
-        ...(input.senderThreadId ? { senderThreadId: input.senderThreadId } : {}),
-        messageId,
-        text: input.text,
-        attachments: [],
-        mode: input.mode,
-        createdBy: "agent",
-        creationSource: "mcp",
-      })
-      .pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("bot-collab failed to wake thread", {
-            threadId: input.threadId,
-            cause,
-          }),
-        ),
-      );
+    const nowMs = yield* Clock.currentTimeMillis;
+    const prefix = input.kind === "worker_reply" ? "reply" : "wake";
+    return {
+      id: makeShortId(uuid, "botout"),
+      dedupeKey: input.dedupeKey,
+      kind: input.kind,
+      runId: input.runId,
+      taskId: input.taskId ?? null,
+      projectId: input.projectId,
+      targetThreadId: input.targetThreadId,
+      senderThreadId: input.senderThreadId ?? null,
+      waitForRunId: input.waitForRunId ?? null,
+      text: input.text,
+      commandId: CommandId.make(`bot:${prefix}:${uuid}`),
+      messageId: MessageId.make(`bot-msg:${prefix}:${uuid}`),
+      mode: input.mode,
+      nextAttemptAtMs: nowMs,
+      createdAt: input.createdAt,
+    } satisfies BotCollabStore.NewOutboxInput;
   });
 
-  const wakeCoordinator = (
-    run: BotRunRecord,
-    text: string,
-    keyPrefix: string,
-    senderThreadId?: string | null,
-  ) =>
-    sendMessageToThread({
-      projectId: ProjectId.make(run.projectId),
-      threadId: ThreadId.make(run.coordinatorThreadId),
-      ...(senderThreadId ? { senderThreadId: ThreadId.make(senderThreadId) } : {}),
-      text,
-      mode: "queue",
-      keyPrefix,
-    });
+  const isPermanentDeliveryError = (detail: string): boolean => {
+    const lower = detail.toLowerCase();
+    return (
+      lower.includes("not found") ||
+      lower.includes("deleted") ||
+      lower.includes("archived") ||
+      lower.includes("missing")
+    );
+  };
 
-  const resolveModelSelection = Effect.fn("BotCollabService.resolveModelSelection")(
+  const flushOutbox = outboxSemaphore.withPermits(1)(
+    Effect.gen(function* () {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const pending = yield* store.listPendingOutbox(nowMs);
+      if (pending.length === 0) return;
+
+      const now = yield* nowIso;
+      for (const item of pending) {
+        if (item.kind === "worker_reply" && item.taskId !== null) {
+          const task = yield* store.getTask(item.taskId);
+          if (
+            !task ||
+            task.status === "completed" ||
+            task.status === "failed" ||
+            task.workerDoneSubmittedAt !== null
+          ) {
+            yield* store.markOutboxDead(item.id, "Worker task is already settled.");
+            continue;
+          }
+        }
+
+        const shell = yield* threadManagement
+          .getThreadShell(ThreadId.make(item.targetThreadId))
+          .pipe(Effect.orElseSucceed(() => null));
+        if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) {
+          yield* store.markOutboxDead(
+            item.id,
+            `Target thread ${item.targetThreadId} is no longer available.`,
+          );
+          continue;
+        }
+
+        if (
+          item.kind === "worker_reply" &&
+          item.waitForRunId !== null &&
+          shell.activeRunId === item.waitForRunId
+        ) {
+          // Wait until the worker's ask turn settles so reply triggers a clean turn without mid-turn injection.
+          continue;
+        }
+
+        const sendExit = yield* threadManagement
+          .sendToThread({
+            projectId: ProjectId.make(item.projectId),
+            commandId: CommandId.make(item.commandId),
+            threadId: ThreadId.make(item.targetThreadId),
+            ...(item.senderThreadId ? { senderThreadId: ThreadId.make(item.senderThreadId) } : {}),
+            messageId: MessageId.make(item.messageId),
+            text: item.text,
+            attachments: [],
+            mode: item.mode,
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.exit);
+
+        if (sendExit._tag === "Success") {
+          yield* store.markOutboxDelivered(item.id, now);
+        } else {
+          const errMsg = String(sendExit.cause);
+          if (isPermanentDeliveryError(errMsg) || item.attempts >= 12) {
+            yield* store.markOutboxDead(item.id, errMsg);
+          } else {
+            const backoffMs = Math.min(60_000, 1_500 * 2 ** Math.min(item.attempts, 5));
+            yield* store.markOutboxRetry(item.id, errMsg, nowMs + backoffMs);
+          }
+        }
+      }
+    }).pipe(Effect.ignoreCause({ log: true })),
+  );
+
+  const enqueueAndFlushWake = Effect.fn("BotCollabService.enqueueAndFlushWake")(function* (input: {
+    readonly run: BotRunRecord;
+    readonly taskId?: string | null;
+    readonly text: string;
+    readonly dedupeKey: string;
+    readonly senderThreadId?: string | null;
+  }) {
+    const outbox = yield* makeOutboxInput({
+      dedupeKey: input.dedupeKey,
+      kind: "coordinator_wake",
+      runId: input.run.id,
+      taskId: input.taskId ?? null,
+      projectId: input.run.projectId,
+      targetThreadId: input.run.coordinatorThreadId,
+      senderThreadId: input.senderThreadId ?? null,
+      text: input.text,
+      mode: "queue",
+      createdAt: yield* nowIso,
+    });
+    yield* store.enqueueOutbox(outbox);
+    yield* flushOutbox;
+  });
+
+  const resolveTargetConfiguration = Effect.fn("BotCollabService.resolveTargetConfiguration")(
     function* (input: {
       readonly projectId: ProjectId;
       readonly coordinatorSelection: ModelSelection;
+      readonly parentRuntimeMode: RuntimeMode;
+      readonly parentInteractionMode: ProviderInteractionMode;
       readonly target: BotTaskTarget | null;
-    }) {
-      if (!input.target?.providerInstanceId && !input.target?.driverKind && !input.target?.model) {
-        return input.coordinatorSelection;
-      }
+    }): Effect.fn.Return<
+      {
+        readonly modelSelection: ModelSelection;
+        readonly runtimeMode: RuntimeMode;
+        readonly interactionMode: ProviderInteractionMode;
+        readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+      },
+      BotCollabError
+    > {
       const providers = yield* providersRegistry.getProviders;
       const capableIds = yield* providerAdapters.list().pipe(Effect.map((ids) => new Set(ids)));
+
       let provider: ServerProvider | undefined;
-      if (input.target.providerInstanceId) {
+      if (input.target?.providerInstanceId) {
         provider = providers.find((entry) => entry.instanceId === input.target?.providerInstanceId);
         if (!provider) {
           return yield* makeBotCollabError(
@@ -291,21 +578,24 @@ const make = Effect.gen(function* () {
             `Provider instance ${input.target.providerInstanceId} was not found.`,
           );
         }
-      } else if (input.target.driverKind) {
+      } else if (input.target?.driverKind) {
         const driver = ProviderDriverKind.make(input.target.driverKind);
         const candidates = providers.filter(
           (entry) =>
             entry.driver === driver &&
             entry.enabled &&
             entry.installed &&
+            entry.auth.status !== "unauthenticated" &&
             isProviderAvailable(entry) &&
             capableIds.has(entry.instanceId),
         );
         for (const candidate of candidates) {
-          const enabledForProject = yield* threadManagement.isProviderInstanceEnabledForProject({
-            projectId: input.projectId,
-            instanceId: candidate.instanceId,
-          });
+          const enabledForProject = yield* threadManagement
+            .isProviderInstanceEnabledForProject({
+              projectId: input.projectId,
+              instanceId: candidate.instanceId,
+            })
+            .pipe(Effect.orElseSucceed(() => false));
           if (enabledForProject) {
             provider = candidate;
             break;
@@ -322,153 +612,322 @@ const make = Effect.gen(function* () {
           (entry) => entry.instanceId === input.coordinatorSelection.instanceId,
         );
       }
+
       if (
         !provider ||
         !provider.enabled ||
         !provider.installed ||
+        provider.auth.status === "unauthenticated" ||
+        !isProviderAvailable(provider) ||
         !capableIds.has(provider.instanceId)
       ) {
         return yield* makeBotCollabError(
           "provider_unavailable",
-          `Target provider ${provider?.instanceId ?? "unknown"} is unavailable.`,
+          `Target provider ${provider?.instanceId ?? input.coordinatorSelection.instanceId} is unavailable.`,
         );
       }
+
+      const enabledForProject = yield* threadManagement
+        .isProviderInstanceEnabledForProject({
+          projectId: input.projectId,
+          instanceId: provider.instanceId,
+        })
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!enabledForProject) {
+        return yield* makeBotCollabError(
+          "provider_unavailable",
+          `Provider instance ${provider.instanceId} is not enabled for this project.`,
+        );
+      }
+
       const model =
-        input.target.model ??
+        input.target?.model ??
         (provider.instanceId === input.coordinatorSelection.instanceId
           ? input.coordinatorSelection.model
           : provider.models[0]?.slug);
       if (!model) {
         return yield* makeBotCollabError(
           "model_unavailable",
-          `Provider ${provider.instanceId} has no model.`,
+          `Provider ${provider.instanceId} has no model available.`,
         );
       }
-      return {
+      if (
+        input.target?.model !== undefined &&
+        provider.models.length > 0 &&
+        !provider.models.some((m) => m.slug === model)
+      ) {
+        return yield* makeBotCollabError(
+          "model_unavailable",
+          `Model ${model} is not advertised by provider ${provider.instanceId}.`,
+        );
+      }
+
+      const advertised = provider.models.find((m) => m.slug === model);
+      const descriptors = advertised?.capabilities?.optionDescriptors;
+      const requestedOptions = withLegacyUltracodeEffort(descriptors, input.target?.options);
+      if (requestedOptions !== undefined) {
+        const problems = invalidOptionSelections(requestedOptions, descriptors);
+        if (problems.length > 0) {
+          return yield* makeBotCollabError(
+            "invalid_request",
+            `Model ${model} on provider ${provider.instanceId} rejected options: ${problems.join(" ")}`,
+          );
+        }
+        yield* refuseAgentModePick({
+          callerRuntimeMode: input.parentRuntimeMode,
+          picked: requestedOptions,
+          descriptors: descriptors ?? [],
+          held:
+            provider.instanceId === input.coordinatorSelection.instanceId
+              ? input.coordinatorSelection.options
+              : undefined,
+        }).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+      }
+
+      const sameModelAsParent =
+        provider.instanceId === input.coordinatorSelection.instanceId &&
+        model === input.coordinatorSelection.model;
+      let options = sameModelAsParent
+        ? knownOptions(
+            withLegacyUltracodeEffort(descriptors, input.coordinatorSelection.options),
+            descriptors,
+          )
+        : undefined;
+      if (requestedOptions !== undefined) {
+        const merged = new Map(
+          (requestedOptions.length === 0 ? [] : (options ?? [])).map((selection) => [
+            selection.id,
+            selection,
+          ]),
+        );
+        for (const selection of requestedOptions) {
+          merged.set(selection.id, selection);
+        }
+        options = [...merged.values()];
+      }
+
+      const modelSelection: ModelSelection = {
         instanceId: provider.instanceId,
         model,
-        ...(input.target.options
-          ? {
-              options: input.target.options.map((opt) => ({
-                id: opt.id,
-                value: opt.value,
-              })),
-            }
-          : provider.instanceId === input.coordinatorSelection.instanceId &&
-              model === input.coordinatorSelection.model &&
-              input.coordinatorSelection.options
-            ? { options: input.coordinatorSelection.options }
-            : {}),
-      } satisfies ModelSelection;
+        ...(options !== undefined && options.length > 0 ? { options } : {}),
+      };
+
+      const runtimeMode = yield* resolveRuntimeMode(
+        input.parentRuntimeMode,
+        input.target?.runtimeMode,
+        {
+          modelSelection,
+          supportedRuntimeModes: provider.supportedRuntimeModes,
+        },
+      ).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+
+      const interactionMode = yield* resolveInteractionMode(
+        input.parentInteractionMode,
+        input.target?.interactionMode,
+      ).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+
+      const allProviderDescriptors = providerOptionDescriptors(provider);
+      if (requestedOptions !== undefined && allProviderDescriptors.length > 0 && !descriptors) {
+        yield* refuseAgentModePick({
+          callerRuntimeMode: runtimeMode,
+          picked: requestedOptions,
+          descriptors: allProviderDescriptors,
+          held:
+            provider.instanceId === input.coordinatorSelection.instanceId
+              ? input.coordinatorSelection.options
+              : undefined,
+        }).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+      }
+
+      return {
+        modelSelection,
+        runtimeMode,
+        interactionMode,
+        supportedRuntimeModes: provider.supportedRuntimeModes,
+      };
     },
   );
 
   const launchWorkerTask = Effect.fn("BotCollabService.launchWorkerTask")(function* (
     run: BotRunRecord,
     task: BotTaskRecord,
-  ) {
-    const coordinatorThreadId = ThreadId.make(run.coordinatorThreadId);
-    const coordinatorShell = yield* threadManagement
-      .getThreadShell(coordinatorThreadId)
-      .pipe(Effect.mapError((error) => makeBotCollabError("orchestration_error", String(error))));
-    if (!coordinatorShell) {
-      return yield* makeBotCollabError(
-        "coordinator_not_found",
-        `Coordinator thread ${run.coordinatorThreadId} was not found.`,
-      );
-    }
-    const projectId = ProjectId.make(run.projectId);
-    const modelSelection = yield* resolveModelSelection({
-      projectId,
-      coordinatorSelection: coordinatorShell.modelSelection,
-      target: task.target,
-    });
-    const nonGit = yield* threadLaunch.isNonGitProject(projectId);
-    let workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy;
-    if (nonGit) {
-      workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
-    } else {
-      const projectOption = yield* projects
-        .getById(projectId)
-        .pipe(Effect.orElseSucceed(() => Option.none()));
-      const projectRoot = Option.isSome(projectOption) ? projectOption.value.workspaceRoot : null;
-      const baseCwd = coordinatorShell.worktreePath ?? projectRoot;
-      const baseRef =
-        baseCwd === null
-          ? "HEAD"
-          : yield* gitDriver.resolveCommit({ cwd: baseCwd, revision: "HEAD" }).pipe(
-              Effect.map((resolved) => resolved.commitSha),
-              Effect.orElseSucceed(() => "HEAD"),
-            );
-      workspaceStrategy = {
-        type: "worktree",
-        baseRef,
-        startFromOrigin: false,
-      };
-    }
-
-    const dispatchId = yield* newId("botdisp");
-    const commandId = CommandId.make(`bot:launch:${task.id}:${dispatchId}`);
+    resumeDispatchId?: string,
+  ): Effect.fn.Return<
+    { readonly kind: "launched" | "failed" | "skipped"; readonly task: BotTaskRecord | null },
+    never
+  > {
     const now = yield* nowIso;
-    const launchResult = yield* threadLaunch
-      .launch({
-        commandId,
-        projectId,
-        title: `[Bot] ${task.title}`,
-        titleRenamed: true,
-        modelSelection,
-        runtimeMode: coordinatorShell.runtimeMode,
-        interactionMode: coordinatorShell.interactionMode,
-        workspaceStrategy,
-        createdBy: "agent",
-        creationSource: "mcp",
-        initialMessage: {
-          senderThreadId: coordinatorThreadId,
-          text: buildWorkerPreamble({
-            runId: run.id,
-            taskId: task.id,
-            dispatchId,
-            coordinatorThreadId: run.coordinatorThreadId,
-            title: task.title,
-            spec: task.spec,
-          }),
-          attachments: [],
-        },
-      })
-      .pipe(
-        Effect.mapError((error) =>
-          makeBotCollabError(
-            "launch_failed",
-            `Failed to launch worker for ${task.id}: ${error.message}`,
-          ),
-        ),
+    let claimed: BotTaskRecord | null = task;
+    let dispatchId = resumeDispatchId;
+
+    if (dispatchId === undefined) {
+      dispatchId = yield* newId("botdisp");
+      claimed = yield* store.claimTaskForLaunch({
+        taskId: task.id,
+        runId: run.id,
+        dispatchId,
+        now,
+      });
+      if (claimed === null) {
+        return { kind: "skipped" as const, task: null };
+      }
+    }
+
+    const activeTask = claimed;
+    const activeDispatchId = dispatchId;
+
+    const executeLaunch = Effect.gen(function* () {
+      const coordinatorThreadId = ThreadId.make(run.coordinatorThreadId);
+      const coordinatorShell = yield* threadManagement
+        .getThreadShell(coordinatorThreadId)
+        .pipe(Effect.mapError((error) => makeBotCollabError("orchestration_error", String(error))));
+      if (!coordinatorShell || coordinatorShell.deletedAt !== null) {
+        return yield* makeBotCollabError(
+          "coordinator_not_found",
+          `Coordinator thread ${run.coordinatorThreadId} was not found.`,
+        );
+      }
+
+      const activeLimit = yield* DispatchModeLimit;
+      const effectiveParentRuntime = minRuntimeMode(
+        coordinatorShell.runtimeMode,
+        activeLimit?.runtimeMode,
+      );
+      const effectiveParentInteraction = minInteractionMode(
+        coordinatorShell.interactionMode,
+        activeLimit?.interactionMode,
       );
 
-    yield* store.updateTask(task.id, {
-      status: "running",
-      dispatchId,
-      workerThreadId: launchResult.threadId,
-      providerInstanceId: modelSelection.instanceId,
-      model: modelSelection.model,
-      worktreePath: launchResult.projection.thread.worktreePath,
-      branch: launchResult.projection.thread.branch,
-      lastActivityAt: now,
-      stuckNotifiedAt: null,
-      updatedAt: now,
-    });
-    yield* recordEvent({
-      runId: run.id,
-      taskId: task.id,
-      eventType: "task.dispatched",
-      payload: {
-        dispatchId,
+      const resolved = yield* resolveTargetConfiguration({
+        projectId: ProjectId.make(run.projectId),
+        coordinatorSelection: coordinatorShell.modelSelection,
+        parentRuntimeMode: effectiveParentRuntime,
+        parentInteractionMode: effectiveParentInteraction,
+        target: activeTask.target,
+      });
+
+      const taskRuntimeMode = yield* resolveRuntimeMode(
+        effectiveParentRuntime,
+        activeTask.runtimeMode ?? undefined,
+        {
+          modelSelection: resolved.modelSelection,
+          supportedRuntimeModes: resolved.supportedRuntimeModes,
+        },
+      ).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+
+      const taskInteractionMode = yield* resolveInteractionMode(
+        effectiveParentInteraction,
+        activeTask.interactionMode ?? undefined,
+      ).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+
+      if (
+        coordinatorShell.linkOrigin !== undefined &&
+        activeTask.linkOrigin !== null &&
+        coordinatorShell.linkOrigin.sessionId !== activeTask.linkOrigin.sessionId
+      ) {
+        return yield* makeBotCollabError(
+          "unauthorized",
+          `Task ${activeTask.id} link origin does not match coordinator thread link origin.`,
+        );
+      }
+      const effectiveLinkOrigin = activeTask.linkOrigin ?? coordinatorShell.linkOrigin ?? undefined;
+
+      const projectId = ProjectId.make(run.projectId);
+      const nonGit = yield* threadLaunch.isNonGitProject(projectId);
+      let workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy;
+      if (nonGit) {
+        workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
+      } else {
+        const projectOption = yield* projects
+          .getById(projectId)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        const projectRoot = Option.isSome(projectOption) ? projectOption.value.workspaceRoot : null;
+        const baseCwd = coordinatorShell.worktreePath ?? projectRoot;
+        const baseRef =
+          baseCwd === null
+            ? "HEAD"
+            : yield* gitDriver.resolveCommit({ cwd: baseCwd, revision: "HEAD" }).pipe(
+                Effect.map((r) => r.commitSha),
+                Effect.orElseSucceed(() => "HEAD"),
+              );
+        workspaceStrategy = {
+          type: "worktree",
+          baseRef,
+          startFromOrigin: false,
+        };
+      }
+
+      const commandId = CommandId.make(`bot:launch:${activeTask.id}:${activeDispatchId}`);
+      const launchResult = yield* threadLaunch
+        .launch({
+          commandId,
+          projectId,
+          title: `[Bot] ${activeTask.title}`,
+          titleRenamed: true,
+          modelSelection: resolved.modelSelection,
+          runtimeMode: taskRuntimeMode,
+          interactionMode: taskInteractionMode,
+          ...(effectiveLinkOrigin !== undefined ? { linkOrigin: effectiveLinkOrigin } : {}),
+          workspaceStrategy,
+          createdBy: "agent",
+          creationSource: "mcp",
+          initialMessage: {
+            senderThreadId: coordinatorThreadId,
+            text: buildWorkerPreamble({
+              runId: run.id,
+              taskId: activeTask.id,
+              dispatchId: activeDispatchId,
+              coordinatorThreadId: run.coordinatorThreadId,
+              title: activeTask.title,
+              spec: activeTask.spec,
+            }),
+            attachments: [],
+          },
+        })
+        .pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: taskRuntimeMode,
+            interactionMode: taskInteractionMode,
+          }),
+          Effect.mapError((error) =>
+            makeBotCollabError(
+              "launch_failed",
+              `Failed to launch worker for ${activeTask.id}: ${error.message}`,
+            ),
+          ),
+        );
+
+      const attachNow = yield* nowIso;
+      const attached = yield* store.attachWorkerThread({
+        taskId: activeTask.id,
+        dispatchId: activeDispatchId,
         workerThreadId: launchResult.threadId,
-        providerInstanceId: modelSelection.instanceId,
-        model: modelSelection.model,
-      },
-      createdAt: now,
+        providerInstanceId: resolved.modelSelection.instanceId,
+        model: resolved.modelSelection.model,
+        worktreePath: launchResult.projection.thread.worktreePath,
+        branch: launchResult.projection.thread.branch,
+        now: attachNow,
+      });
+      return attached;
     });
-    return yield* store.getTask(task.id);
+
+    const exit = yield* executeLaunch.pipe(Effect.exit);
+    if (exit._tag === "Success") {
+      return { kind: "launched" as const, task: exit.value };
+    }
+    const failNow = yield* nowIso;
+    const reason = String(exit.cause);
+    const failed = yield* store.failTaskFromNonTerminal({
+      taskId: activeTask.id,
+      expectedStatuses: ["queued", "running", "stuck"],
+      dispatchId: activeDispatchId,
+      summary: reason,
+      errorMessage: reason,
+      now: failNow,
+      eventType: "task.failed",
+      payload: { reason: "launch_failed", error: reason },
+    });
+    return { kind: "failed" as const, task: failed };
   });
 
   const recomputeRunStatus = Effect.fn("BotCollabService.recomputeRunStatus")(function* (
@@ -502,107 +961,113 @@ const make = Effect.gen(function* () {
   const scheduleReadyTasks = Effect.fn("BotCollabService.scheduleReadyTasks")(function* (
     runId: string,
   ) {
-    const run = yield* store.getRun(runId);
-    if (!run) return;
-    let progressed = true;
-    while (progressed) {
-      progressed = false;
-      const tasks = yield* store.listTasksByRun(runId);
-      const gates = yield* store.listGatesByRun(runId);
-      const taskById = new Map(tasks.map((task) => [task.id, task]));
-      const gateById = new Map(gates.map((gate) => [gate.id, gate]));
-      const now = yield* nowIso;
+    yield* withRunLock(
+      runId,
+      Effect.gen(function* () {
+        const run = yield* store.getRun(runId);
+        if (!run) return;
+        let progressed = true;
+        while (progressed) {
+          progressed = false;
+          const tasks = yield* store.listTasksByRun(runId);
+          const gates = yield* store.listGatesByRun(runId);
+          const taskById = new Map(tasks.map((task) => [task.id, task]));
+          const gateById = new Map(gates.map((gate) => [gate.id, gate]));
+          const now = yield* nowIso;
 
-      for (const task of tasks) {
-        if (task.status !== "queued" && task.status !== "waiting_gate") continue;
-        const failedDep = task.dependsOn.find((depId) => taskById.get(depId)?.status === "failed");
-        if (failedDep !== undefined) {
-          yield* store.updateTask(task.id, {
-            status: "failed",
-            resultStatus: "failed",
-            summary: `Blocked because upstream task ${failedDep} failed.`,
-            errorMessage: `Upstream task ${failedDep} failed.`,
-            updatedAt: now,
-          });
-          yield* recordEvent({
-            runId,
-            taskId: task.id,
-            eventType: "task.failed",
-            payload: { reason: "upstream_failed", failedDep },
-            createdAt: now,
-          });
-          progressed = true;
-          continue;
-        }
-        const depsCompleted = task.dependsOn.every(
-          (depId) => taskById.get(depId)?.status === "completed",
-        );
-        if (!depsCompleted) continue;
+          for (const task of tasks) {
+            if (task.status !== "queued" && task.status !== "waiting_gate") continue;
 
-        const gate = task.gateId ? gateById.get(task.gateId) : undefined;
-        if (gate) {
-          if (gate.status === "rejected") {
-            yield* store.updateTask(task.id, {
-              status: "failed",
-              resultStatus: "failed",
-              summary: `Gate "${gate.title}" was rejected.`,
-              errorMessage: gate.resolutionNote ?? `Gate ${gate.id} rejected.`,
-              updatedAt: now,
-            });
-            yield* recordEvent({
-              runId,
-              taskId: task.id,
-              eventType: "task.failed",
-              payload: { reason: "gate_rejected", gateId: gate.id },
-              createdAt: now,
-            });
-            progressed = true;
-            continue;
-          }
-          if (gate.status === "pending") {
-            if (task.status !== "waiting_gate") {
-              yield* store.updateTask(task.id, { status: "waiting_gate", updatedAt: now });
-              yield* recordEvent({
-                runId,
+            const missingDep = task.dependsOn.find((depId) => !taskById.has(depId));
+            if (missingDep !== undefined) {
+              const failed = yield* store.failTaskFromNonTerminal({
                 taskId: task.id,
-                eventType: "task.waiting_gate",
-                payload: { gateId: gate.id },
-                createdAt: now,
-              });
-            }
-            continue;
-          }
-        }
-
-        // Launch ready task; a launch failure marks only this task failed so siblings continue.
-        const launched = yield* launchWorkerTask(run, task).pipe(
-          Effect.catch((error) =>
-            Effect.gen(function* () {
-              yield* store.updateTask(task.id, {
-                status: "failed",
-                resultStatus: "failed",
-                summary: error.message,
-                errorMessage: error.message,
-                updatedAt: now,
-              });
-              yield* recordEvent({
-                runId,
-                taskId: task.id,
+                expectedStatuses: ["queued", "waiting_gate"],
+                summary: `Missing dependency ${missingDep} in run ${runId}.`,
+                errorMessage: `Missing dependency ${missingDep}.`,
+                now,
                 eventType: "task.failed",
-                payload: { reason: "launch_failed", error: error.message },
-                createdAt: now,
+                payload: { reason: "missing_dependency", missingDep },
               });
-              return null;
-            }),
-          ),
-        );
-        if (launched !== null) {
-          progressed = true;
+              if (failed) progressed = true;
+              continue;
+            }
+
+            const failedDep = task.dependsOn.find(
+              (depId) => taskById.get(depId)?.status === "failed",
+            );
+            if (failedDep !== undefined) {
+              const failed = yield* store.failTaskFromNonTerminal({
+                taskId: task.id,
+                expectedStatuses: ["queued", "waiting_gate"],
+                summary: `Blocked because upstream task ${failedDep} failed.`,
+                errorMessage: `Upstream task ${failedDep} failed.`,
+                now,
+                eventType: "task.failed",
+                payload: { reason: "upstream_failed", failedDep },
+              });
+              if (failed) progressed = true;
+              continue;
+            }
+
+            const depsCompleted = task.dependsOn.every(
+              (depId) => taskById.get(depId)?.status === "completed",
+            );
+            if (!depsCompleted) continue;
+
+            const gate = task.gateId ? gateById.get(task.gateId) : undefined;
+            if (task.gateId && (!gate || gate.runId !== runId)) {
+              const failed = yield* store.failTaskFromNonTerminal({
+                taskId: task.id,
+                expectedStatuses: ["queued", "waiting_gate"],
+                summary: `Gate ${task.gateId} not found in run ${runId}.`,
+                errorMessage: `Gate ${task.gateId} missing or cross-run.`,
+                now,
+                eventType: "task.failed",
+                payload: { reason: "invalid_gate", gateId: task.gateId },
+              });
+              if (failed) progressed = true;
+              continue;
+            }
+            if (gate) {
+              if (gate.status === "rejected") {
+                const failed = yield* store.failTaskFromNonTerminal({
+                  taskId: task.id,
+                  expectedStatuses: ["queued", "waiting_gate"],
+                  summary: `Gate "${gate.title}" was rejected.`,
+                  errorMessage: gate.resolutionNote ?? `Gate ${gate.id} rejected.`,
+                  now,
+                  eventType: "task.failed",
+                  payload: { reason: "gate_rejected", gateId: gate.id },
+                });
+                if (failed) progressed = true;
+                continue;
+              }
+              if (gate.status === "pending") {
+                if (task.status !== "waiting_gate") {
+                  const changed = yield* store.markTaskWaitingGate({
+                    taskId: task.id,
+                    runId,
+                    gateId: gate.id,
+                    now,
+                    payload: { gateId: gate.id },
+                  });
+                  if (changed) progressed = true;
+                }
+                continue;
+              }
+            }
+
+            const launchOutcome = yield* launchWorkerTask(run, task);
+            if (launchOutcome.kind === "launched" || launchOutcome.kind === "failed") {
+              progressed = true;
+            }
+          }
         }
-      }
-    }
-    yield* recomputeRunStatus(runId);
-    yield* publishSnapshot;
+        yield* recomputeRunStatus(runId);
+        yield* publishSnapshot;
+      }),
+    );
   });
 
   const dispatch: BotCollabService["Service"]["dispatch"] = Effect.fn("BotCollabService.dispatch")(
@@ -610,60 +1075,169 @@ const make = Effect.gen(function* () {
       if (input.tasks.length === 0) {
         return yield* makeBotCollabError("invalid_request", "At least one task is required.");
       }
-      const shell = yield* threadManagement
-        .getThreadShell(input.coordinatorThreadId)
-        .pipe(Effect.mapError((error) => makeBotCollabError("orchestration_error", String(error))));
-      if (!shell) {
+      if (
+        input.callerThreadId !== undefined &&
+        input.coordinatorThreadId !== input.callerThreadId
+      ) {
         return yield* makeBotCollabError(
-          "thread_not_found",
-          `Thread ${input.coordinatorThreadId} was not found.`,
+          "unauthorized",
+          "Caller thread does not match coordinatorThreadId.",
         );
       }
 
+      const shell = yield* threadManagement
+        .getThreadShell(input.coordinatorThreadId)
+        .pipe(Effect.mapError((error) => makeBotCollabError("orchestration_error", String(error))));
+      if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) {
+        return yield* makeBotCollabError(
+          "thread_not_found",
+          `Thread ${input.coordinatorThreadId} was not found or is archived.`,
+        );
+      }
+
+      const activeLimit = yield* DispatchModeLimit;
+      const effectiveParentRuntime = minRuntimeMode(
+        minRuntimeMode(shell.runtimeMode, input.callerLimits?.runtimeMode),
+        activeLimit?.runtimeMode,
+      );
+      const effectiveParentInteraction = minInteractionMode(
+        minInteractionMode(shell.interactionMode, input.callerLimits?.interactionMode),
+        activeLimit?.interactionMode,
+      );
+      const effectiveLinkOrigin = input.callerLinkOrigin ?? shell.linkOrigin ?? null;
+
+      let existingRun: BotRunRecord | null = null;
+      if (input.runId !== undefined) {
+        existingRun = yield* store.getRun(input.runId);
+        if (!existingRun) {
+          return yield* makeBotCollabError("run_not_found", `Run ${input.runId} was not found.`);
+        }
+        if (existingRun.coordinatorThreadId !== input.coordinatorThreadId) {
+          return yield* makeBotCollabError(
+            "unauthorized",
+            `Run ${input.runId} belongs to a different coordinator thread.`,
+          );
+        }
+      } else if (!input.newRun) {
+        existingRun = yield* store.getActiveRunByCoordinator(input.coordinatorThreadId);
+      }
+
       const now = yield* nowIso;
-      let run: BotRunRecord | null = input.runId ? yield* store.getRun(input.runId) : null;
-      if (!run && !input.newRun) {
-        run = yield* store.getActiveRunByCoordinator(input.coordinatorThreadId);
-      }
-      if (!run) {
-        const runId = yield* newId("botrun");
-        run = {
-          id: runId,
-          projectId: shell.projectId,
-          coordinatorThreadId: input.coordinatorThreadId,
-          objective: input.objective?.trim() || input.tasks[0]?.title || "Bot collaboration run",
-          status: "active",
-          createdAt: now,
-          updatedAt: now,
-        };
-        yield* store.createRun(run);
-        yield* recordEvent({
-          runId: run.id,
-          eventType: "run.created",
-          payload: { objective: run.objective, coordinatorThreadId: run.coordinatorThreadId },
-          createdAt: now,
-        });
-      } else {
-        yield* store.updateRunStatus(run.id, "active", now);
-      }
+      const runId = existingRun ? existingRun.id : yield* newId("botrun");
+      const createRunRecord: BotRunRecord | undefined = existingRun
+        ? undefined
+        : {
+            id: runId,
+            projectId: shell.projectId,
+            coordinatorThreadId: input.coordinatorThreadId,
+            objective: input.objective?.trim() || input.tasks[0]?.title || "Bot collaboration run",
+            status: "active",
+            createdAt: now,
+            updatedAt: now,
+          };
 
       const aliasMap = new Map<string, string>();
       const preparedIds: Array<string> = [];
       for (const taskInput of input.tasks) {
         const taskId = yield* newId("bottask");
         preparedIds.push(taskId);
-        if (taskInput.alias) aliasMap.set(taskInput.alias, taskId);
+        if (taskInput.alias) {
+          if (aliasMap.has(taskInput.alias)) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Duplicate task alias "${taskInput.alias}" in dispatch batch.`,
+            );
+          }
+          aliasMap.set(taskInput.alias, taskId);
+        }
       }
+      const preparedIdSet = new Set(preparedIds);
+      const existingTasks = existingRun ? yield* store.listTasksByRun(existingRun.id) : [];
+      const existingTaskById = new Map(existingTasks.map((t) => [t.id, t]));
+      const existingGates = existingRun ? yield* store.listGatesByRun(existingRun.id) : [];
+      const existingGateById = new Map(existingGates.map((g) => [g.id, g]));
+
+      // Validate targets, dependencies, gates, and DAG acyclicity BEFORE mutating DB.
+      const resolvedConfigs: Array<{
+        readonly runtimeMode: RuntimeMode;
+        readonly interactionMode: ProviderInteractionMode;
+      }> = [];
+      const resolvedDepsList: Array<ReadonlyArray<string>> = [];
+      const adjacency = new Map<string, ReadonlyArray<string>>();
+      for (const existing of existingTasks) {
+        adjacency.set(existing.id, existing.dependsOn);
+      }
+
+      const gatesToCreate: Array<BotGateRecord> = [];
+      const gateIdByIndex: Array<{
+        readonly gateId: string | null;
+        readonly initialPending: boolean;
+      }> = [];
 
       for (const [index, taskInput] of input.tasks.entries()) {
         const taskId = preparedIds[index]!;
+        const resolvedConfig = yield* resolveTargetConfiguration({
+          projectId: shell.projectId,
+          coordinatorSelection: shell.modelSelection,
+          parentRuntimeMode: effectiveParentRuntime,
+          parentInteractionMode: effectiveParentInteraction,
+          target: taskInput.target ?? null,
+        });
+        resolvedConfigs.push({
+          runtimeMode: resolvedConfig.runtimeMode,
+          interactionMode: resolvedConfig.interactionMode,
+        });
+
+        const deps = (taskInput.dependsOn ?? []).map((dep) => aliasMap.get(dep) ?? dep);
+        const dedupedDeps = [...new Set(deps)];
+        for (const depId of dedupedDeps) {
+          if (depId === taskId) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Task "${taskInput.title}" cannot depend on itself (${depId}).`,
+            );
+          }
+          const existingDep = existingTaskById.get(depId);
+          if (!preparedIdSet.has(depId) && existingDep === undefined) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Dependency "${depId}" for task "${taskInput.title}" was not found in run ${runId}.`,
+            );
+          }
+          if (existingDep?.status === "failed") {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Dependency "${depId}" is already failed and cannot satisfy "${taskInput.title}".`,
+            );
+          }
+        }
+        resolvedDepsList.push(dedupedDeps);
+        adjacency.set(taskId, dedupedDeps);
+
         let gateId = taskInput.gateId ?? null;
-        if (gateId === null && taskInput.requiresGate === true) {
+        let initialPending = false;
+        if (gateId !== null) {
+          const gate = existingGateById.get(gateId) ?? (yield* store.getGate(gateId));
+          if (!gate || gate.runId !== runId) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Gate ${gateId} does not exist in run ${runId}.`,
+            );
+          }
+          if (gate.status === "rejected") {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Gate ${gateId} is already rejected.`,
+            );
+          }
+          initialPending = gate.status === "pending";
+        } else if (taskInput.requiresGate === true) {
           const createdGateId = yield* newId("botgate");
           gateId = createdGateId;
-          yield* store.createGate({
+          initialPending = true;
+          gatesToCreate.push({
             id: createdGateId,
-            runId: run.id,
+            runId,
             title: taskInput.gateTitle?.trim() || `Approve: ${taskInput.title}`,
             question:
               taskInput.gateQuestion?.trim() ||
@@ -675,31 +1249,43 @@ const make = Effect.gen(function* () {
             createdAt: now,
             resolvedAt: null,
           });
-          yield* recordEvent({
-            runId: run.id,
-            taskId,
-            eventType: "gate.created",
-            payload: { gateId: createdGateId, title: taskInput.gateTitle ?? taskInput.title },
-            createdAt: now,
-          });
         }
+        gateIdByIndex.push({ gateId, initialPending });
+      }
 
-        const dependsOn = (taskInput.dependsOn ?? []).map((dep) => aliasMap.get(dep) ?? dep);
-        yield* store.createTask({
+      const cycle = detectCycleInDag(adjacency);
+      if (cycle !== null) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          `Cyclic dependency detected in task graph: ${cycle}`,
+        );
+      }
+
+      const tasksToCreate: Array<BotTaskRecord> = [];
+      for (const [index, taskInput] of input.tasks.entries()) {
+        const taskId = preparedIds[index]!;
+        const cfg = resolvedConfigs[index]!;
+        const deps = resolvedDepsList[index]!;
+        const { gateId, initialPending } = gateIdByIndex[index]!;
+        tasksToCreate.push({
           id: taskId,
-          runId: run.id,
+          runId,
           title: taskInput.title.trim(),
           spec: taskInput.spec.trim(),
-          dependsOn,
+          dependsOn: deps,
           gateId,
           target: taskInput.target ?? null,
-          status: "queued",
+          runtimeMode: cfg.runtimeMode,
+          interactionMode: cfg.interactionMode,
+          linkOrigin: effectiveLinkOrigin,
+          status: initialPending ? "waiting_gate" : "queued",
           dispatchId: null,
           workerThreadId: null,
           providerInstanceId: null,
           model: null,
           worktreePath: null,
           branch: null,
+          worktreeCleanedAt: null,
           resultStatus: null,
           summary: null,
           result: null,
@@ -711,19 +1297,19 @@ const make = Effect.gen(function* () {
           createdAt: now,
           updatedAt: now,
         });
-        yield* recordEvent({
-          runId: run.id,
-          taskId,
-          eventType: "task.queued",
-          payload: { title: taskInput.title, dependsOn, gateId },
-          createdAt: now,
-        });
       }
 
-      yield* scheduleReadyTasks(run.id);
-      const updatedRun = (yield* store.getRun(run.id)) ?? run;
-      const allTasks = yield* store.listTasksByRun(run.id);
-      const createdTasks = allTasks.filter((task) => preparedIds.includes(task.id));
+      yield* store.createDispatchBatch({
+        ...(createRunRecord ? { createRun: createRunRecord } : { reactivateRunId: runId }),
+        gates: gatesToCreate,
+        tasks: tasksToCreate,
+        now,
+      });
+
+      yield* scheduleReadyTasks(runId);
+      const updatedRun = (yield* store.getRun(runId)) ?? createRunRecord ?? existingRun!;
+      const allTasks = yield* store.listTasksByRun(runId);
+      const createdTasks = allTasks.filter((task) => preparedIdSet.has(task.id));
       return { run: updatedRun, tasks: createdTasks };
     },
   );
@@ -731,12 +1317,38 @@ const make = Effect.gen(function* () {
   const resolveWorkerTask = Effect.fn("BotCollabService.resolveWorkerTask")(function* (input: {
     readonly callerThreadId: ThreadId;
     readonly taskId?: string | undefined;
+    readonly dispatchId?: string | undefined;
+    readonly allowedStatuses: ReadonlyArray<BotTaskRecord["status"]>;
   }) {
     const task = input.taskId
       ? yield* store.getTask(input.taskId)
       : yield* store.getTaskByWorkerThread(input.callerThreadId);
     if (!task) {
       return yield* makeBotCollabError("task_not_found", "No matching bot worker task was found.");
+    }
+    if (task.workerThreadId !== input.callerThreadId) {
+      return yield* makeBotCollabError(
+        "unauthorized",
+        `Caller thread ${input.callerThreadId} is not the assigned worker for task ${task.id}.`,
+      );
+    }
+    if (task.dispatchId === null) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Task ${task.id} has no active dispatch yet.`,
+      );
+    }
+    if (input.dispatchId !== undefined && input.dispatchId !== task.dispatchId) {
+      return yield* makeBotCollabError(
+        "dispatch_mismatch",
+        "Dispatch ID does not match active worker dispatch.",
+      );
+    }
+    if (!input.allowedStatuses.includes(task.status)) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Task ${task.id} cannot perform this action while in status "${task.status}".`,
+      );
     }
     return task;
   });
@@ -746,14 +1358,9 @@ const make = Effect.gen(function* () {
       const task = yield* resolveWorkerTask({
         callerThreadId: input.callerThreadId,
         taskId: input.taskId,
+        dispatchId: input.dispatchId,
+        allowedStatuses: ["running", "waiting_reply"],
       });
-      const dispatchId = input.dispatchId ?? task.dispatchId;
-      if (!dispatchId || (task.dispatchId && dispatchId !== task.dispatchId)) {
-        return yield* makeBotCollabError(
-          "dispatch_mismatch",
-          "Dispatch ID does not match active worker dispatch.",
-        );
-      }
       if (task.workerDoneSubmittedAt !== null) {
         return yield* makeBotCollabError(
           "already_settled",
@@ -765,14 +1372,20 @@ const make = Effect.gen(function* () {
         return yield* makeBotCollabError("run_not_found", `Run ${task.runId} not found.`);
       }
 
+      const workerShell = yield* threadManagement
+        .getThreadShell(input.callerThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      const originRunId = workerShell?.activeRunId ?? null;
+
       const now = yield* nowIso;
       const questionId = yield* newId("botq");
       const question: BotQuestionRecord = {
         id: questionId,
         runId: task.runId,
         taskId: task.id,
-        dispatchId,
-        workerThreadId: task.workerThreadId ?? input.callerThreadId,
+        dispatchId: task.dispatchId!,
+        workerThreadId: input.callerThreadId,
+        originRunId,
         question: input.question.trim(),
         options: input.options ?? [],
         status: "pending",
@@ -780,25 +1393,17 @@ const make = Effect.gen(function* () {
         answeredBy: null,
         createdAt: now,
         answeredAt: null,
+        deliveredAt: null,
       };
-      yield* store.createQuestion(question);
-      yield* store.updateTask(task.id, {
-        status: "waiting_reply",
-        lastActivityAt: now,
-        stuckNotifiedAt: null,
-        updatedAt: now,
-      });
-      yield* recordEvent({
-        runId: task.runId,
+      const wakeOutbox = yield* makeOutboxInput({
+        dedupeKey: `ask:${questionId}`,
+        kind: "coordinator_wake",
+        runId: run.id,
         taskId: task.id,
-        eventType: "task.ask",
-        payload: { questionId, question: question.question },
-        createdAt: now,
-      });
-      yield* publishSnapshot;
-      yield* wakeCoordinator(
-        run,
-        [
+        projectId: run.projectId,
+        targetThreadId: run.coordinatorThreadId,
+        senderThreadId: task.workerThreadId,
+        text: [
           `[Bot Worker Question]`,
           `Task: ${task.id} (${task.title})`,
           `Question ID: ${questionId}`,
@@ -806,11 +1411,24 @@ const make = Effect.gen(function* () {
           ...(question.options.length > 0 ? [`Options: ${question.options.join(" | ")}`] : []),
           `Reply with \`bot_reply\` (questionId: "${questionId}") or answer directly in the Bot Panel.`,
         ].join("\n"),
-        `ask:${questionId}`,
-        task.workerThreadId,
-      );
-      const updatedTask = (yield* store.getTask(task.id)) ?? task;
-      return { question, task: updatedTask };
+        mode: "queue",
+        createdAt: now,
+      });
+
+      const res = yield* store.askQuestionAtomically({
+        question,
+        now,
+        outbox: wakeOutbox,
+      });
+      if (!res.ok || !res.task) {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${task.id} could not transition to waiting_reply.`,
+        );
+      }
+      yield* publishSnapshot;
+      yield* flushOutbox;
+      return { question: res.question, task: res.task };
     },
   );
 
@@ -823,70 +1441,71 @@ const make = Effect.gen(function* () {
           `Question ${input.questionId} was not found.`,
         );
       }
+      const run = yield* store.getRun(existing.runId);
+      if (!run) {
+        return yield* makeBotCollabError("run_not_found", `Run ${existing.runId} was not found.`);
+      }
+      if (input.callerThreadId !== undefined && run.coordinatorThreadId !== input.callerThreadId) {
+        return yield* makeBotCollabError(
+          "unauthorized",
+          `Only coordinator thread ${run.coordinatorThreadId} may reply via bot_reply.`,
+        );
+      }
       if (existing.status !== "pending") {
         return yield* makeBotCollabError(
           "already_answered",
           `Question ${input.questionId} was already answered.`,
         );
       }
-      const task = yield* store.getTask(existing.taskId);
-      const run = yield* store.getRun(existing.runId);
-      if (!task || !run) {
-        return yield* makeBotCollabError(
-          "task_not_found",
-          `Task ${existing.taskId} was not found.`,
-        );
-      }
+
       const now = yield* nowIso;
-      const updated = yield* store.answerQuestion({
+      const nowMs = yield* Clock.currentTimeMillis;
+      const replyUuid = yield* random.uuidV4();
+      const res = yield* store.answerQuestionAtomically({
         questionId: input.questionId,
         answer: input.answer.trim(),
         answeredBy: input.answeredBy,
         now,
+        makeReplyOutbox: (batch, resumedTask) => {
+          const batchKey = batch.map((q) => q.id).join(",");
+          let waitForRunId: string | null = null;
+          for (let i = batch.length - 1; i >= 0; i--) {
+            const candidate = batch[i]?.originRunId ?? null;
+            if (candidate !== null) {
+              waitForRunId = candidate;
+              break;
+            }
+          }
+          return {
+            id: makeShortId(replyUuid, "botout"),
+            dedupeKey: `reply-batch:${resumedTask.id}:${resumedTask.dispatchId ?? ""}:${batchKey}`,
+            kind: "worker_reply",
+            runId: run.id,
+            taskId: resumedTask.id,
+            projectId: run.projectId,
+            targetThreadId: resumedTask.workerThreadId ?? existing.workerThreadId,
+            senderThreadId: run.coordinatorThreadId,
+            waitForRunId,
+            text: buildCombinedReplyText(input.answeredBy, batch),
+            commandId: CommandId.make(`bot:reply:${replyUuid}`),
+            messageId: MessageId.make(`bot-msg:reply:${replyUuid}`),
+            mode: "auto",
+            nextAttemptAtMs: nowMs,
+            createdAt: now,
+          };
+        },
       });
-      if (!updated) {
+      if (!res.answered || !res.question || !res.task) {
         return yield* makeBotCollabError(
           "already_answered",
           `Question ${input.questionId} was already answered.`,
         );
       }
-      if (task.workerDoneSubmittedAt === null) {
-        yield* store.updateTask(task.id, {
-          status: "running",
-          lastActivityAt: now,
-          stuckNotifiedAt: null,
-          updatedAt: now,
-        });
-      }
-      yield* recordEvent({
-        runId: existing.runId,
-        taskId: existing.taskId,
-        eventType: "task.reply",
-        payload: { questionId: input.questionId, answeredBy: input.answeredBy },
-        createdAt: now,
-      });
       yield* publishSnapshot;
-
-      const workerThreadId = existing.workerThreadId;
-      yield* sendMessageToThread({
-        projectId: ProjectId.make(run.projectId),
-        threadId: ThreadId.make(workerThreadId),
-        senderThreadId: ThreadId.make(run.coordinatorThreadId),
-        text: [
-          `[Reply from ${input.answeredBy}]`,
-          `Question ID: ${input.questionId}`,
-          `Question: ${existing.question}`,
-          `Answer: ${input.answer.trim()}`,
-          ``,
-          `Continue your task and call \`bot_worker_done\` once finished.`,
-        ].join("\n"),
-        mode: "auto",
-        keyPrefix: `reply:${input.questionId}`,
-      });
-
-      const updatedQuestion = (yield* store.getQuestion(input.questionId)) ?? existing;
-      const updatedTask = (yield* store.getTask(existing.taskId)) ?? task;
-      return { question: updatedQuestion, task: updatedTask };
+      if (res.resumed) {
+        yield* flushOutbox;
+      }
+      return { question: res.question, task: res.task };
     },
   );
 
@@ -896,18 +1515,13 @@ const make = Effect.gen(function* () {
     const task = yield* resolveWorkerTask({
       callerThreadId: input.callerThreadId,
       taskId: input.taskId,
+      dispatchId: input.dispatchId,
+      allowedStatuses: ["running", "stuck"],
     });
-    const dispatchId = input.dispatchId ?? task.dispatchId;
-    if (!dispatchId || (task.dispatchId && dispatchId !== task.dispatchId)) {
-      return yield* makeBotCollabError(
-        "dispatch_mismatch",
-        "Dispatch ID does not match active worker dispatch.",
-      );
-    }
     if (task.workerDoneSubmittedAt !== null) {
       return yield* makeBotCollabError(
         "already_submitted",
-        `worker_done was already submitted for task ${task.id} at ${task.workerDoneSubmittedAt}. Each worker may report completion only once.`,
+        `worker_done was already submitted for task ${task.id} at ${task.workerDoneSubmittedAt}.`,
       );
     }
 
@@ -924,7 +1538,8 @@ const make = Effect.gen(function* () {
     const now = yield* nowIso;
     const accepted = yield* store.submitWorkerDoneOnce({
       taskId: task.id,
-      dispatchId,
+      workerThreadId: input.callerThreadId,
+      dispatchId: task.dispatchId!,
       resultStatus: input.status,
       summary: input.summary.trim(),
       result: input.result?.trim() ?? null,
@@ -938,28 +1553,15 @@ const make = Effect.gen(function* () {
       );
     }
 
-    yield* store.closePendingQuestionsForTask(task.id, now);
-    yield* recordEvent({
-      runId: task.runId,
-      taskId: task.id,
-      eventType: "task.worker_done",
-      payload: {
-        dispatchId,
-        status: input.status,
-        summary: input.summary.trim(),
-        changedFiles,
-      },
-      createdAt: now,
-    });
-
     yield* scheduleReadyTasks(task.runId);
     const runStatus = yield* recomputeRunStatus(task.runId);
     const run = yield* store.getRun(task.runId);
     const updatedTask = (yield* store.getTask(task.id)) ?? task;
     if (run) {
-      yield* wakeCoordinator(
+      yield* enqueueAndFlushWake({
         run,
-        [
+        taskId: task.id,
+        text: [
           `[Bot Worker Done]`,
           `Task: ${task.id} (${task.title})`,
           `Status: ${input.status}`,
@@ -971,9 +1573,9 @@ const make = Effect.gen(function* () {
           ...(input.result?.trim() ? [`Result:\n${input.result.trim()}`] : []),
           `Run Status: ${runStatus}`,
         ].join("\n"),
-        `done:${task.id}:${dispatchId}`,
-        task.workerThreadId,
-      );
+        dedupeKey: `done:${task.id}:${task.dispatchId!}`,
+        senderThreadId: task.workerThreadId,
+      });
     }
     yield* publishSnapshot;
     return { task: updatedTask, runStatus };
@@ -988,12 +1590,35 @@ const make = Effect.gen(function* () {
     if (!run) {
       return yield* makeBotCollabError(
         "run_not_found",
-        "No active bot collaboration run found for this thread.",
+        "No matching bot collaboration run found for this thread.",
       );
     }
+    if (run.coordinatorThreadId !== input.coordinatorThreadId) {
+      return yield* makeBotCollabError(
+        "unauthorized",
+        `Run ${run.id} belongs to coordinator thread ${run.coordinatorThreadId}.`,
+      );
+    }
+
+    const blockedTaskIds = [...new Set(input.blockedTaskIds ?? [])];
+    for (const taskId of blockedTaskIds) {
+      const task = yield* store.getTask(taskId);
+      if (!task || task.runId !== run.id) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          `Blocked task ${taskId} does not exist in run ${run.id}.`,
+        );
+      }
+      if (task.status !== "queued" && task.status !== "waiting_gate") {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${taskId} is "${task.status}" and can no longer be blocked by a new gate.`,
+        );
+      }
+    }
+
     const now = yield* nowIso;
     const gateId = yield* newId("botgate");
-    const blockedTaskIds = [...(input.blockedTaskIds ?? [])];
     const gate: BotGateRecord = {
       id: gateId,
       runId: run.id,
@@ -1006,27 +1631,7 @@ const make = Effect.gen(function* () {
       createdAt: now,
       resolvedAt: null,
     };
-    yield* store.createGate(gate);
-    for (const taskId of blockedTaskIds) {
-      const task = yield* store.getTask(taskId);
-      if (
-        task &&
-        task.runId === run.id &&
-        (task.status === "queued" || task.status === "waiting_gate")
-      ) {
-        yield* store.updateTask(taskId, {
-          gateId,
-          status: "waiting_gate",
-          updatedAt: now,
-        });
-      }
-    }
-    yield* recordEvent({
-      runId: run.id,
-      eventType: "gate.created",
-      payload: { gateId, title: gate.title, blockedTaskIds },
-      createdAt: now,
-    });
+    yield* store.createGateAndBlockTasks({ gate, now });
     yield* publishSnapshot;
     return gate;
   });
@@ -1038,6 +1643,16 @@ const make = Effect.gen(function* () {
     if (!existing) {
       return yield* makeBotCollabError("gate_not_found", `Gate ${input.gateId} not found.`);
     }
+    const run = yield* store.getRun(existing.runId);
+    if (!run) {
+      return yield* makeBotCollabError("run_not_found", `Run ${existing.runId} not found.`);
+    }
+    if (input.callerThreadId !== undefined && run.coordinatorThreadId !== input.callerThreadId) {
+      return yield* makeBotCollabError(
+        "unauthorized",
+        `Only coordinator thread ${run.coordinatorThreadId} or an authorized user may resolve gate ${existing.id}.`,
+      );
+    }
     if (existing.status !== "pending") {
       return yield* makeBotCollabError(
         "gate_already_resolved",
@@ -1045,12 +1660,30 @@ const make = Effect.gen(function* () {
       );
     }
     const now = yield* nowIso;
-    const resolved = yield* store.resolveGate({
+    const wakeOutbox = yield* makeOutboxInput({
+      dedupeKey: `gate:${existing.id}:${input.decision}`,
+      kind: "coordinator_wake",
+      runId: run.id,
+      projectId: run.projectId,
+      targetThreadId: run.coordinatorThreadId,
+      text: [
+        `[Decision Gate ${input.decision.toUpperCase()}]`,
+        `Gate: ${existing.id} (${existing.title})`,
+        `Decision: ${input.decision} by ${input.resolvedBy}`,
+        ...(input.note?.trim() ? [`Note: ${input.note.trim()}`] : []),
+      ].join("\n"),
+      mode: "queue",
+      createdAt: now,
+    });
+
+    const resolved = yield* store.resolveGateAndUpdateTasks({
       gateId: input.gateId,
-      status: input.decision,
+      runId: existing.runId,
+      decision: input.decision,
       resolutionNote: input.note?.trim() ?? null,
       resolvedBy: input.resolvedBy,
       now,
+      outbox: wakeOutbox,
     });
     if (!resolved) {
       return yield* makeBotCollabError(
@@ -1058,67 +1691,307 @@ const make = Effect.gen(function* () {
         `Gate ${input.gateId} was already resolved.`,
       );
     }
-    yield* recordEvent({
-      runId: existing.runId,
-      eventType: input.decision === "approved" ? "gate.approved" : "gate.rejected",
-      payload: { gateId: existing.id, note: input.note ?? null, resolvedBy: input.resolvedBy },
-      createdAt: now,
-    });
     yield* scheduleReadyTasks(existing.runId);
-    const run = yield* store.getRun(existing.runId);
-    if (run) {
-      yield* wakeCoordinator(
-        run,
-        [
-          `[Decision Gate ${input.decision.toUpperCase()}]`,
-          `Gate: ${existing.id} (${existing.title})`,
-          `Decision: ${input.decision} by ${input.resolvedBy}`,
-          ...(input.note?.trim() ? [`Note: ${input.note.trim()}`] : []),
-        ].join("\n"),
-        `gate:${existing.id}:${input.decision}`,
-      );
-    }
+    yield* flushOutbox;
     yield* publishSnapshot;
-    return (yield* store.getGate(input.gateId)) ?? existing;
+    return resolved;
   });
 
   const cancelTask: BotCollabService["Service"]["cancelTask"] = Effect.fn(
     "BotCollabService.cancelTask",
-  )(function* (taskId) {
-    const task = yield* store.getTask(taskId);
+  )(function* (input) {
+    const task = yield* store.getTask(input.taskId);
     if (!task) {
-      return yield* makeBotCollabError("task_not_found", `Task ${taskId} not found.`);
+      return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
+    }
+    const run = yield* store.getRun(task.runId);
+    if (
+      input.callerThreadId !== undefined &&
+      (!run || run.coordinatorThreadId !== input.callerThreadId)
+    ) {
+      return yield* makeBotCollabError(
+        "unauthorized",
+        `Only coordinator thread may cancel task ${input.taskId}.`,
+      );
     }
     const now = yield* nowIso;
-    if (task.workerThreadId) {
+    const cancelled = yield* store.cancelTaskAtomically({ taskId: input.taskId, now });
+    if (!cancelled.updated || !cancelled.task) {
+      return yield* makeBotCollabError(
+        "already_settled",
+        `Task ${input.taskId} is already in terminal status "${task.status}" and cannot be cancelled.`,
+      );
+    }
+    if (cancelled.task.workerThreadId) {
       yield* threadManagement
         .dispatch({
           type: "thread.stop",
-          commandId: CommandId.make(`bot:cancel:${taskId}:${now}`),
-          threadId: ThreadId.make(task.workerThreadId),
+          commandId: CommandId.make(`bot:cancel:${input.taskId}:${now}`),
+          threadId: ThreadId.make(cancelled.task.workerThreadId),
           reason: "Cancelled by user from Bot panel.",
         })
         .pipe(Effect.ignoreCause({ log: true }));
     }
-    yield* store.updateTask(taskId, {
-      status: "failed",
-      resultStatus: "failed",
-      summary: "Cancelled.",
-      errorMessage: "Cancelled.",
-      updatedAt: now,
-    });
-    yield* store.closePendingQuestionsForTask(taskId, now);
-    yield* recordEvent({
-      runId: task.runId,
-      taskId,
-      eventType: "task.failed",
-      payload: { reason: "cancelled" },
-      createdAt: now,
-    });
-    yield* scheduleReadyTasks(task.runId);
+    yield* scheduleReadyTasks(cancelled.task.runId);
     yield* publishSnapshot;
-    return (yield* store.getTask(taskId)) ?? task;
+    return (yield* store.getTask(input.taskId)) ?? cancelled.task;
   });
+
+  const cleanupWorktree: BotCollabService["Service"]["cleanupWorktree"] = Effect.fn(
+    "BotCollabService.cleanupWorktree",
+  )(function* (input) {
+    const task = yield* store.getTask(input.taskId);
+    if (!task) {
+      return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
+    }
+    const run = yield* store.getRun(task.runId);
+    if (!run) {
+      return yield* makeBotCollabError("run_not_found", `Run ${task.runId} not found.`);
+    }
+    if (input.callerThreadId !== undefined && run.coordinatorThreadId !== input.callerThreadId) {
+      return yield* makeBotCollabError(
+        "unauthorized",
+        `Only coordinator thread ${run.coordinatorThreadId} may clean up task ${task.id}.`,
+      );
+    }
+    if (task.status !== "completed" && task.status !== "failed") {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Task ${task.id} must be completed or failed before cleaning up its worktree.`,
+      );
+    }
+    if (!task.worktreePath) {
+      return {
+        taskId: task.id,
+        cleaned: false,
+        removedPaths: [],
+        kept: [],
+        reason: "Task does not use a worktree.",
+      };
+    }
+    if (task.worktreeCleanedAt !== null) {
+      return {
+        taskId: task.id,
+        cleaned: true,
+        removedPaths: [],
+        kept: [],
+        reason: "Worktree was already cleaned up.",
+      };
+    }
+
+    const projectId = ProjectId.make(run.projectId);
+    const projectOpt = yield* projects
+      .getById(projectId)
+      .pipe(Effect.orElseSucceed(() => Option.none()));
+    const projectRoot = Option.isSome(projectOpt) ? projectOpt.value.workspaceRoot : null;
+    const coordShell = yield* threadManagement
+      .getThreadShell(ThreadId.make(run.coordinatorThreadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const activeTasks = yield* store.listActiveTasks();
+
+    if (
+      projectRoot === task.worktreePath ||
+      coordShell?.worktreePath === task.worktreePath ||
+      activeTasks.some((t) => t.id !== task.id && t.worktreePath === task.worktreePath)
+    ) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Refusing to remove ${task.worktreePath} because it is shared with the project root, coordinator thread, or another active task.`,
+      );
+    }
+
+    const exists = yield* fs.exists(task.worktreePath).pipe(Effect.orElseSucceed(() => false));
+    const now = yield* nowIso;
+    if (!exists) {
+      yield* store.markTaskWorktreeCleaned({
+        taskId: task.id,
+        runId: task.runId,
+        now,
+        removedPaths: [],
+      });
+      yield* publishSnapshot;
+      return {
+        taskId: task.id,
+        cleaned: true,
+        removedPaths: [],
+        kept: [],
+        reason: "Worktree directory already absent on disk.",
+      };
+    }
+
+    const projectCommands: TaskFolders.ProjectCommands = task.linkOrigin
+      ? TaskFolders.projectCommandsForLink(task.linkOrigin)
+      : task.runtimeMode === "full-access"
+        ? "permitted"
+        : "agent-below-full-access";
+
+    const folder = yield* taskFolders
+      .find(task.worktreePath)
+      .pipe(Effect.orElseSucceed(() => null));
+
+    if (folder !== null) {
+      const removal = yield* taskFolders
+        .remove({
+          root: folder.root,
+          force: false,
+          forget: true,
+          projectCommands,
+          inspect: (checkout) =>
+            gitDriver.status({ cwd: checkout.worktreePath }).pipe(
+              Effect.map((status) =>
+                status.isRepo &&
+                (status.hasWorkingTreeChanges || status.workingTree.files.length > 0)
+                  ? { keep: "Worktree has uncommitted local changes.", force: false }
+                  : { keep: null, force: false },
+              ),
+              Effect.orElseSucceed(() => ({
+                keep: "Could not inspect git working tree status.",
+                force: false,
+              })),
+            ),
+        })
+        .pipe(
+          Effect.mapError((err) =>
+            makeBotCollabError(
+              "cleanup_failed",
+              `Failed to inspect/remove task folder: ${err.message}`,
+            ),
+          ),
+        );
+      if (removal.kept.length === 0) {
+        yield* store.markTaskWorktreeCleaned({
+          taskId: task.id,
+          runId: task.runId,
+          now,
+          removedPaths: removal.removed,
+        });
+        yield* publishSnapshot;
+        return {
+          taskId: task.id,
+          cleaned: true,
+          removedPaths: removal.removed,
+          kept: [],
+          reason: null,
+        };
+      }
+      return {
+        taskId: task.id,
+        cleaned: false,
+        removedPaths: removal.removed,
+        kept: removal.kept,
+        reason: removal.kept.map((k) => `${k.path}: ${k.reason}`).join("; "),
+      };
+    }
+
+    const statusOpt = yield* gitDriver.status({ cwd: task.worktreePath }).pipe(Effect.option);
+    if (Option.isSome(statusOpt)) {
+      const status = statusOpt.value;
+      if (status.isRepo && (status.hasWorkingTreeChanges || status.workingTree.files.length > 0)) {
+        const kept = [
+          { path: task.worktreePath, reason: "Worktree has uncommitted local changes." },
+        ];
+        return {
+          taskId: task.id,
+          cleaned: false,
+          removedPaths: [],
+          kept,
+          reason: kept[0]!.reason,
+        };
+      }
+      if (status.isRepo && projectRoot !== null) {
+        yield* gitDriver
+          .removeWorktree({
+            cwd: projectRoot,
+            path: task.worktreePath,
+            force: false,
+          })
+          .pipe(
+            Effect.mapError((err) =>
+              makeBotCollabError("cleanup_failed", `Failed to remove worktree: ${err.message}`),
+            ),
+          );
+        yield* store.markTaskWorktreeCleaned({
+          taskId: task.id,
+          runId: task.runId,
+          now,
+          removedPaths: [task.worktreePath],
+        });
+        yield* publishSnapshot;
+        return {
+          taskId: task.id,
+          cleaned: true,
+          removedPaths: [task.worktreePath],
+          kept: [],
+          reason: null,
+        };
+      }
+    }
+
+    return yield* makeBotCollabError(
+      "cleanup_failed",
+      `Path ${task.worktreePath} is neither a managed task folder nor a removable git worktree.`,
+    );
+  });
+
+  const handleTerminalWorkerRun = Effect.fn("BotCollabService.handleTerminalWorkerRun")(
+    function* (input: {
+      readonly task: BotTaskRecord;
+      readonly runId: string;
+      readonly runStatus: "failed" | "interrupted" | "completed";
+    }) {
+      const { task } = input;
+      if (task.workerDoneSubmittedAt !== null) return;
+      if (task.status !== "running" && task.status !== "stuck") return;
+
+      const now = yield* nowIso;
+      if (input.runStatus === "failed" || input.runStatus === "interrupted") {
+        const reason = `Worker run ended with status "${input.runStatus}".`;
+        const run = yield* store.getRun(task.runId);
+        const failOutbox = run
+          ? yield* makeOutboxInput({
+              dedupeKey: `fail:${task.id}:${input.runId}`,
+              kind: "coordinator_wake",
+              runId: run.id,
+              taskId: task.id,
+              projectId: run.projectId,
+              targetThreadId: run.coordinatorThreadId,
+              senderThreadId: task.workerThreadId,
+              text: `[Bot Worker Failed]\nTask: ${task.id} (${task.title})\nReason: ${reason}`,
+              mode: "queue",
+              createdAt: now,
+            })
+          : undefined;
+        const failed = yield* store.failTaskFromNonTerminal({
+          taskId: task.id,
+          expectedStatuses: ["running", "stuck"],
+          ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
+          summary: reason,
+          errorMessage: reason,
+          now,
+          eventType: "task.failed",
+          payload: { reason, workerRunId: input.runId },
+          outbox: failOutbox,
+        });
+        if (failed) {
+          yield* scheduleReadyTasks(task.runId);
+          yield* flushOutbox;
+          yield* publishSnapshot;
+        }
+        return;
+      }
+
+      const run = yield* store.getRun(task.runId);
+      if (run) {
+        yield* enqueueAndFlushWake({
+          run,
+          taskId: task.id,
+          text: `[Bot Worker Escalation]\nTask ${task.id} (${task.title}) ended its turn without calling \`bot_ask\` or \`bot_worker_done\`. Inspect thread ${task.workerThreadId} or ask it to report completion.`,
+          dedupeKey: `escalate:${task.id}:${input.runId}`,
+          senderThreadId: task.workerThreadId,
+        });
+      }
+    },
+  );
 
   const handleDomainEvent = Effect.fn("BotCollabService.handleDomainEvent")(function* (
     event: OrchestrationV2DomainEvent,
@@ -1131,177 +2004,346 @@ const make = Effect.gen(function* () {
       const worktreePath = event.payload.worktreePath ?? task.worktreePath;
       const branch = event.payload.branch ?? task.branch;
       if (worktreePath !== task.worktreePath || branch !== task.branch) {
-        yield* store.updateTask(task.id, { worktreePath, branch, updatedAt: now });
-        yield* publishSnapshot;
+        const updated = yield* store.updateTaskWorkspace({
+          taskId: task.id,
+          dispatchId: task.dispatchId,
+          workerThreadId: event.threadId,
+          worktreePath,
+          branch,
+          now,
+        });
+        if (updated) yield* publishSnapshot;
       }
       return;
     }
 
     if (event.type === "turn-item.updated" || event.type === "message.updated") {
-      if (task.status === "running" || task.status === "stuck") {
-        yield* store.updateTask(task.id, {
-          status: "running",
-          lastActivityAt: now,
-          stuckNotifiedAt: null,
-          updatedAt: now,
-        });
-        if (task.status === "stuck") yield* publishSnapshot;
-      }
+      const res = yield* store.touchTaskActivity({
+        taskId: task.id,
+        dispatchId: task.dispatchId,
+        allowResumeStuck: true,
+        now,
+      });
+      if (res.wasStuck) yield* publishSnapshot;
       return;
     }
 
     if (event.type === "run.updated") {
       if (event.payload.status === "running" || event.payload.status === "starting") {
-        if (task.status === "stuck") {
-          yield* store.updateTask(task.id, {
-            status: "running",
-            lastActivityAt: now,
-            stuckNotifiedAt: null,
-            updatedAt: now,
-          });
-          yield* publishSnapshot;
-        } else if (task.status === "running") {
-          yield* store.updateTask(task.id, { lastActivityAt: now, updatedAt: now });
-        }
-        return;
-      }
-
-      if (
-        (event.payload.status === "failed" || event.payload.status === "interrupted") &&
-        (task.status === "running" || task.status === "stuck") &&
-        task.workerDoneSubmittedAt === null
-      ) {
-        const reason = `Worker run ended with status "${event.payload.status}".`;
-        yield* store.updateTask(task.id, {
-          status: "failed",
-          resultStatus: "failed",
-          summary: reason,
-          errorMessage: reason,
-          updatedAt: now,
-        });
-        yield* recordEvent({
-          runId: task.runId,
+        const res = yield* store.touchTaskActivity({
           taskId: task.id,
-          eventType: "task.failed",
-          payload: { reason },
-          createdAt: now,
+          dispatchId: task.dispatchId,
+          allowResumeStuck: true,
+          now,
         });
-        yield* scheduleReadyTasks(task.runId);
-        const run = yield* store.getRun(task.runId);
-        if (run) {
-          yield* wakeCoordinator(
-            run,
-            `[Bot Worker Failed]\nTask: ${task.id} (${task.title})\nReason: ${reason}`,
-            `fail:${task.id}:${event.payload.id}`,
-            task.workerThreadId,
-          );
-        }
-        yield* publishSnapshot;
+        if (res.wasStuck) yield* publishSnapshot;
         return;
       }
 
       if (
-        event.payload.status === "completed" &&
-        (task.status === "running" || task.status === "stuck") &&
-        task.workerDoneSubmittedAt === null
+        event.payload.status === "failed" ||
+        event.payload.status === "interrupted" ||
+        event.payload.status === "completed"
       ) {
-        const run = yield* store.getRun(task.runId);
-        if (run) {
-          yield* wakeCoordinator(
-            run,
-            `[Bot Worker Escalation]\nTask ${task.id} (${task.title}) ended its turn without calling \`bot_ask\` or \`bot_worker_done\`. Inspect thread ${task.workerThreadId} or ask it to report completion.`,
-            `escalate:${task.id}:${event.payload.id}`,
-            task.workerThreadId,
-          );
-        }
+        // First deliver any deferred worker_reply waiting on this turn to settle!
+        yield* flushOutbox;
+        const refreshedTask = yield* store.getTask(task.id);
+        if (!refreshedTask) return;
+        yield* handleTerminalWorkerRun({
+          task: refreshedTask,
+          runId: event.payload.id,
+          runStatus: event.payload.status,
+        });
       }
     }
   });
 
   const runWatchdogPass = Effect.gen(function* () {
     const activeTasks = yield* store.listActiveTasks();
-    if (activeTasks.length === 0) return;
     const nowMs = yield* Clock.currentTimeMillis;
     const now = yield* nowIso;
-    const timeoutMs = readWatchdogTimeoutMs();
+    const execTimeoutMs = readWatchdogTimeoutMs();
+    const prepTimeoutMs = readPrepWatchdogTimeoutMs(execTimeoutMs);
 
     for (const task of activeTasks) {
-      if (task.status !== "running") continue;
-      const lastMs = Date.parse(task.lastActivityAt ?? task.updatedAt);
-      if (!Number.isFinite(lastMs) || nowMs - lastMs < timeoutMs) continue;
-      yield* store.updateTask(task.id, {
-        status: "stuck",
-        stuckNotifiedAt: now,
-        updatedAt: now,
-      });
-      yield* recordEvent({
-        runId: task.runId,
-        taskId: task.id,
-        eventType: "task.stuck",
-        payload: { idleMs: nowMs - lastMs },
-        createdAt: now,
-      });
-      const run = yield* store.getRun(task.runId);
-      if (run) {
-        yield* wakeCoordinator(
-          run,
-          `[Bot Watchdog Alert]\nWorker task ${task.id} (${task.title}) has had no activity for ${Math.round((nowMs - lastMs) / 1000)}s and is marked stuck.`,
-          `stuck:${task.id}:${nowMs}`,
-          task.workerThreadId,
-        );
+      if (task.status !== "running" || task.dispatchId === null) continue;
+      const anchorStr = task.lastActivityAt ?? task.updatedAt;
+      const lastMs = Date.parse(anchorStr);
+      if (!Number.isFinite(lastMs)) continue;
+
+      if (task.workerThreadId === null) {
+        // Prep / launch in flight before worker thread attaches.
+        if (nowMs - lastMs < prepTimeoutMs) continue;
+        const run = yield* store.getRun(task.runId);
+        const stuckOutbox = run
+          ? yield* makeOutboxInput({
+              dedupeKey: `stuck:${task.id}:${task.dispatchId}:${anchorStr}`,
+              kind: "coordinator_wake",
+              runId: run.id,
+              taskId: task.id,
+              projectId: run.projectId,
+              targetThreadId: run.coordinatorThreadId,
+              text: `[Bot Watchdog Alert]\nWorker task ${task.id} (${task.title}) has been stuck in workspace preparation for ${Math.round((nowMs - lastMs) / 1000)}s.`,
+              mode: "queue",
+              createdAt: now,
+            })
+          : null;
+        const stuck = yield* store.markTaskStuckIfIdle({
+          taskId: task.id,
+          dispatchId: task.dispatchId,
+          expectedActivityAt: anchorStr,
+          now,
+          idleMs: nowMs - lastMs,
+          outbox: stuckOutbox,
+        });
+        if (stuck) {
+          yield* flushOutbox;
+          yield* publishSnapshot;
+        }
+        continue;
       }
-      yield* publishSnapshot;
+
+      const workerThreadId = ThreadId.make(task.workerThreadId);
+      const shell = yield* threadManagement
+        .getThreadShell(workerThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (shell === null || shell.deletedAt !== null) {
+        const failed = yield* store.failTaskFromNonTerminal({
+          taskId: task.id,
+          expectedStatuses: ["running", "stuck", "waiting_reply"],
+          dispatchId: task.dispatchId,
+          summary: "Worker thread no longer exists.",
+          errorMessage: "Worker thread deleted.",
+          now,
+          eventType: "task.failed",
+          payload: { reason: "worker_thread_deleted" },
+        });
+        if (failed) {
+          yield* scheduleReadyTasks(task.runId);
+          yield* publishSnapshot;
+        }
+        continue;
+      }
+
+      const records = yield* threadManagement
+        .getThreadRecords(workerThreadId, ["runs", "runtimeRequests"], {
+          runtimeRequestStatuses: ["pending"],
+          latestRunLimit: 5,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+
+      const hasPendingApproval =
+        shell.pendingRuntimeRequest !== null ||
+        (records?.runtimeRequests.some((req) => req.status === "pending") ?? false);
+      if (hasPendingApproval) {
+        // Waiting on human/client permission approval is normal wait, not stuck.
+        yield* store.touchTaskActivity({
+          taskId: task.id,
+          dispatchId: task.dispatchId,
+          allowResumeStuck: false,
+          now,
+        });
+        continue;
+      }
+
+      const activeRun =
+        shell.activeRunId !== null
+          ? records?.runs.find((r) => r.id === shell.activeRunId)
+          : undefined;
+      if (shell.activeRunId === null && records?.runs[0]) {
+        const latestRun = records.runs[0];
+        if (
+          latestRun.status === "failed" ||
+          latestRun.status === "interrupted" ||
+          latestRun.status === "completed"
+        ) {
+          yield* handleTerminalWorkerRun({
+            task,
+            runId: latestRun.id,
+            runStatus: latestRun.status,
+          });
+          continue;
+        }
+      }
+
+      const inPrepOrQueue =
+        shell.activityRunStatus === "preparing" ||
+        shell.activityRunStatus === "starting" ||
+        shell.blockedOnThreadWait === true ||
+        activeRun?.status === "queued" ||
+        activeRun?.status === "starting";
+      const deadlineMs = inPrepOrQueue ? prepTimeoutMs : execTimeoutMs;
+      if (nowMs - lastMs < deadlineMs) continue;
+
+      const latestTask = yield* store.getTask(task.id);
+      if (
+        !latestTask ||
+        latestTask.status !== "running" ||
+        latestTask.dispatchId !== task.dispatchId
+      ) {
+        continue;
+      }
+      const latestAnchor = latestTask.lastActivityAt ?? latestTask.updatedAt;
+      const run = yield* store.getRun(latestTask.runId);
+      const stuckOutbox = run
+        ? yield* makeOutboxInput({
+            dedupeKey: `stuck:${latestTask.id}:${latestTask.dispatchId}:${latestAnchor}`,
+            kind: "coordinator_wake",
+            runId: run.id,
+            taskId: latestTask.id,
+            projectId: run.projectId,
+            targetThreadId: run.coordinatorThreadId,
+            senderThreadId: latestTask.workerThreadId,
+            text: `[Bot Watchdog Alert]\nWorker task ${latestTask.id} (${latestTask.title}) has had no activity for ${Math.round((nowMs - lastMs) / 1000)}s and is marked stuck.`,
+            mode: "queue",
+            createdAt: now,
+          })
+        : null;
+      const stuck = yield* store.markTaskStuckIfIdle({
+        taskId: latestTask.id,
+        dispatchId: latestTask.dispatchId,
+        expectedActivityAt: latestAnchor,
+        now,
+        idleMs: nowMs - lastMs,
+        outbox: stuckOutbox,
+      });
+      if (stuck) {
+        yield* flushOutbox;
+        yield* publishSnapshot;
+      }
     }
   }).pipe(Effect.ignoreCause({ log: true }));
 
   const reconcileOnStartup = Effect.gen(function* () {
-    const activeTasks = yield* store.listActiveTasks();
-    const runIds = new Set<string>();
     const now = yield* nowIso;
+    const interrupted = yield* store.listInterruptedLaunches();
+    const runIds = new Set<string>();
+    for (const task of interrupted) {
+      runIds.add(task.runId);
+      const run = yield* store.getRun(task.runId);
+      if (!run) {
+        yield* store.failTaskFromNonTerminal({
+          taskId: task.id,
+          expectedStatuses: ["running"],
+          ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
+          summary: `Run ${task.runId} was missing during startup recovery.`,
+          errorMessage: `Run ${task.runId} missing.`,
+          now,
+        });
+        continue;
+      }
+      if (task.dispatchId !== null) {
+        yield* launchWorkerTask(run, task, task.dispatchId);
+      }
+    }
+
+    const activeTasks = yield* store.listActiveTasks();
     for (const task of activeTasks) {
       runIds.add(task.runId);
       if ((task.status === "running" || task.status === "stuck") && task.workerThreadId) {
+        const workerThreadId = ThreadId.make(task.workerThreadId);
         const shell = yield* threadManagement
-          .getThreadShell(ThreadId.make(task.workerThreadId))
+          .getThreadShell(workerThreadId)
           .pipe(Effect.orElseSucceed(() => null));
         if (shell === null || shell.deletedAt !== null) {
-          yield* store.updateTask(task.id, {
-            status: "failed",
-            resultStatus: "failed",
+          yield* store.failTaskFromNonTerminal({
+            taskId: task.id,
+            expectedStatuses: ["running", "stuck", "waiting_reply"],
+            ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
             summary: "Worker thread no longer exists.",
             errorMessage: "Worker thread deleted.",
-            updatedAt: now,
+            now,
           });
+          continue;
+        }
+        if (shell.activeRunId === null && task.workerDoneSubmittedAt === null) {
+          const records = yield* threadManagement
+            .getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 3 })
+            .pipe(Effect.orElseSucceed(() => null));
+          const latestRun = records?.runs[0];
+          if (
+            latestRun &&
+            (latestRun.status === "failed" ||
+              latestRun.status === "interrupted" ||
+              latestRun.status === "completed")
+          ) {
+            yield* handleTerminalWorkerRun({
+              task,
+              runId: latestRun.id,
+              runStatus: latestRun.status,
+            });
+          }
         }
       }
     }
+
     for (const runId of runIds) {
       yield* scheduleReadyTasks(runId);
     }
+    yield* flushOutbox;
   }).pipe(Effect.ignoreCause({ log: true }));
 
   yield* forkParked(
     Effect.gen(function* () {
       yield* reconcileOnStartup;
-      const afterSequence = yield* eventSink.latestSequence().pipe(Effect.orElseSucceed(() => 0));
-      yield* eventSink.stream({ afterSequence, bounded: true }).pipe(
+      const savedCheckpoint = yield* store.getCheckpoint(EVENT_CHECKPOINT_NAME);
+      const afterSequence =
+        savedCheckpoint !== null
+          ? savedCheckpoint
+          : yield* eventSink.latestSequence().pipe(Effect.orElseSucceed(() => 0));
+      if (savedCheckpoint === null) {
+        yield* store.saveCheckpoint(EVENT_CHECKPOINT_NAME, afterSequence, yield* nowIso);
+      }
+
+      yield* eventSink.stream({ afterSequence, bounded: false }).pipe(
         Stream.runForEach((stored) =>
-          handleDomainEvent(stored.event).pipe(Effect.ignoreCause({ log: true })),
+          Effect.gen(function* () {
+            yield* handleDomainEvent(stored.event);
+            yield* store.saveCheckpoint(EVENT_CHECKPOINT_NAME, stored.sequence, yield* nowIso);
+          }).pipe(Effect.ignoreCause({ log: true })),
         ),
         Effect.ignoreCause({ log: true }),
         Effect.forkScoped,
       );
+
       return yield* Effect.forever(
         Effect.sleep(Duration.millis(WATCHDOG_CHECK_INTERVAL_MS)).pipe(
+          Effect.andThen(flushOutbox),
           Effect.andThen(runWatchdogPass),
         ),
       );
     }),
   );
 
+  const getSnapshot: BotCollabService["Service"]["getSnapshot"] = (runId) =>
+    store.getSnapshot({ runId });
+
+  const getSnapshotForCaller: BotCollabService["Service"]["getSnapshotForCaller"] = Effect.fn(
+    "BotCollabService.getSnapshotForCaller",
+  )(function* (input) {
+    if (input.runId !== undefined) {
+      const run = yield* store.getRun(input.runId);
+      if (!run) {
+        return yield* makeBotCollabError("run_not_found", `Run ${input.runId} was not found.`);
+      }
+      if (run.coordinatorThreadId !== input.callerThreadId) {
+        return yield* makeBotCollabError(
+          "unauthorized",
+          `Run ${input.runId} belongs to a different coordinator thread.`,
+        );
+      }
+    }
+    return yield* store.getSnapshot({
+      runId: input.runId,
+      coordinatorThreadId: input.callerThreadId,
+    });
+  });
+
   return BotCollabService.of({
-    getSnapshot: store.getSnapshot,
+    getSnapshot,
+    getSnapshotForCaller,
     subscribeChanges: Stream.fromPubSub(updatesPubSub),
+    subscribeWithSnapshot,
     dispatch,
     ask,
     reply,
@@ -1309,6 +2351,7 @@ const make = Effect.gen(function* () {
     gateCreate,
     gateResolve,
     cancelTask,
+    cleanupWorktree,
   });
 });
 

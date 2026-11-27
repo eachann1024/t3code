@@ -1,7 +1,11 @@
 import {
   OrchestratorMcpFailure,
+  OrchestratorMcpInteractionMode,
+  OrchestratorMcpRuntimeMode,
   OrchestratorMcpTarget,
   TrimmedNonEmptyString,
+  type ProviderInteractionMode,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -10,6 +14,8 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as LinkOrigin from "../mcp/linkOrigin.ts";
+import * as ThreadAccess from "../mcp/threadAccess.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
   type BotCollabError,
@@ -32,6 +38,8 @@ const BotTaskSpecInput = Schema.Struct({
   gateTitle: Schema.optional(TrimmedNonEmptyString),
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
+  runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
+  interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
 });
 
 const BotDispatchInputSchema = Schema.Struct({
@@ -47,6 +55,8 @@ const BotDispatchInputSchema = Schema.Struct({
   gateTitle: Schema.optional(TrimmedNonEmptyString),
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
+  runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
+  interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
 });
 
 const BotTaskSummarySchema = Schema.Struct({
@@ -60,6 +70,7 @@ const BotTaskSummarySchema = Schema.Struct({
   model: Schema.NullOr(Schema.String),
   worktreePath: Schema.NullOr(Schema.String),
   branch: Schema.NullOr(Schema.String),
+  worktreeCleanedAt: Schema.NullOr(Schema.String),
   dependsOn: Schema.Array(Schema.String),
   gateId: Schema.NullOr(Schema.String),
   summary: Schema.NullOr(Schema.String),
@@ -110,7 +121,7 @@ const BotAskTool = Tool.make("bot_ask", {
 
 const BotReplyTool = Tool.make("bot_reply", {
   description:
-    "Reply to a pending worker question (`questionId`). Unpauses the worker and wakes it automatically with the answer.",
+    "Reply to a pending worker question (`questionId`). Unpauses the worker once all pending questions are answered and wakes it automatically.",
   parameters: Schema.Struct({
     questionId: TrimmedNonEmptyString,
     answer: TrimmedNonEmptyString,
@@ -164,8 +175,7 @@ const BotGateSchema = Schema.Struct({
 });
 
 const BotGateTool = Tool.make("bot_gate", {
-  description:
-    "Create, approve, reject, or list decision gates that block downstream tasks until resolved.",
+  description: "Create, approve, reject, or list decision gates owned by this coordinator run.",
   parameters: Schema.Struct({
     action: Schema.Literals(["create", "approve", "reject", "list"]),
     runId: Schema.optional(TrimmedNonEmptyString),
@@ -189,7 +199,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect bot collaboration runs, worker statuses, pending questions, and decision gates.",
+    "Inspect bot collaboration runs, worker statuses, pending questions, and decision gates for this coordinator thread.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
   }),
@@ -223,6 +233,32 @@ const BotStatusTool = Tool.make("bot_status", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const BotCleanupTool = Tool.make("bot_cleanup", {
+  description:
+    "Safely reclaim the isolated worktree of a completed or failed bot worker task (preserves dirty worktrees with uncommitted changes).",
+  parameters: Schema.Struct({
+    taskId: TrimmedNonEmptyString,
+  }),
+  success: Schema.Struct({
+    taskId: Schema.String,
+    cleaned: Schema.Boolean,
+    removedPaths: Schema.Array(Schema.String),
+    kept: Schema.Array(
+      Schema.Struct({
+        path: Schema.String,
+        reason: Schema.String,
+      }),
+    ),
+    reason: Schema.NullOr(Schema.String),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Clean up finished bot worker worktree")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const BotCollabToolkit = Toolkit.make(
   BotDispatchTool,
   BotAskTool,
@@ -230,18 +266,23 @@ export const BotCollabToolkit = Toolkit.make(
   BotWorkerDoneTool,
   BotGateTool,
   BotStatusTool,
+  BotCleanupTool,
 );
 
 function mapCollabError(error: BotCollabError): OrchestratorMcpFailure {
   const code =
-    error.code === "provider_unavailable" ||
-    error.code === "model_unavailable" ||
-    error.code === "task_not_found" ||
-    error.code === "thread_not_found" ||
-    error.code === "run_not_found" ||
-    error.code === "invalid_request"
-      ? error.code
-      : "orchestration_error";
+    error.code === "unauthorized"
+      ? "capability_denied"
+      : error.code === "provider_unavailable" ||
+          error.code === "model_unavailable" ||
+          error.code === "runtime_mode_escalation_denied" ||
+          error.code === "interaction_mode_escalation_denied" ||
+          error.code === "task_not_found" ||
+          error.code === "thread_not_found" ||
+          error.code === "run_not_found" ||
+          error.code === "invalid_request"
+        ? error.code
+        : "orchestration_error";
   return new OrchestratorMcpFailure({ code, message: error.detail });
 }
 
@@ -256,6 +297,7 @@ function toTaskSummary(task: {
   readonly model: string | null;
   readonly worktreePath: string | null;
   readonly branch: string | null;
+  readonly worktreeCleanedAt: string | null;
   readonly dependsOn: ReadonlyArray<string>;
   readonly gateId: string | null;
   readonly summary: string | null;
@@ -272,6 +314,7 @@ function toTaskSummary(task: {
     model: task.model,
     worktreePath: task.worktreePath,
     branch: task.branch,
+    worktreeCleanedAt: task.worktreeCleanedAt,
     dependsOn: [...task.dependsOn],
     gateId: task.gateId,
     summary: task.summary,
@@ -279,22 +322,42 @@ function toTaskSummary(task: {
   };
 }
 
+function resolveConcreteRuntimeMode(
+  mode: OrchestratorMcpRuntimeMode | undefined,
+): RuntimeMode | undefined {
+  return mode === undefined || mode === "inherit" ? undefined : mode;
+}
+
+function resolveConcreteInteractionMode(
+  mode: OrchestratorMcpInteractionMode | undefined,
+): ProviderInteractionMode | undefined {
+  return mode === undefined || mode === "inherit" ? undefined : mode;
+}
+
 function normalizeTarget(
   target: OrchestratorMcpTarget | undefined,
+  runtimeMode?: OrchestratorMcpRuntimeMode,
+  interactionMode?: OrchestratorMcpInteractionMode,
 ): BotDispatchTaskInput["target"] {
-  if (!target) return undefined;
+  const concreteRuntimeMode = resolveConcreteRuntimeMode(runtimeMode);
+  const concreteInteractionMode = resolveConcreteInteractionMode(interactionMode);
+  if (!target && concreteRuntimeMode === undefined && concreteInteractionMode === undefined) {
+    return undefined;
+  }
   return {
-    ...(target.providerInstanceId ? { providerInstanceId: target.providerInstanceId } : {}),
-    ...(target.driverKind ? { driverKind: target.driverKind } : {}),
-    ...(target.model ? { model: target.model } : {}),
-    ...(target.options
+    ...(target?.providerInstanceId ? { providerInstanceId: target.providerInstanceId } : {}),
+    ...(target?.driverKind ? { driverKind: target.driverKind } : {}),
+    ...(target?.model ? { model: target.model } : {}),
+    ...(target?.options
       ? {
           options: target.options.map((opt) => ({
             id: opt.id,
-            value: String(opt.value),
+            value: opt.value,
           })),
         }
       : {}),
+    ...(concreteRuntimeMode !== undefined ? { runtimeMode: concreteRuntimeMode } : {}),
+    ...(concreteInteractionMode !== undefined ? { interactionMode: concreteInteractionMode } : {}),
   };
 }
 
@@ -317,6 +380,8 @@ export const handlersLayer = McpToolAccess.toLayer(
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_dispatch");
+          const caller = yield* ThreadAccess.readCaller();
+          const linkOrigin = LinkOrigin.fencingLinkOrigin(caller);
           const service = yield* requireService();
           const taskList: Array<BotDispatchTaskInput> = [];
           if (input.tasks && input.tasks.length > 0) {
@@ -330,7 +395,11 @@ export const handlersLayer = McpToolAccess.toLayer(
                 requiresGate: item.requiresGate,
                 gateTitle: item.gateTitle,
                 gateQuestion: item.gateQuestion,
-                target: normalizeTarget(item.target),
+                target: normalizeTarget(
+                  item.target,
+                  item.runtimeMode ?? input.runtimeMode,
+                  item.interactionMode ?? input.interactionMode,
+                ),
               });
             }
           } else if (input.title && input.spec) {
@@ -342,7 +411,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               requiresGate: input.requiresGate,
               gateTitle: input.gateTitle,
               gateQuestion: input.gateQuestion,
-              target: normalizeTarget(input.target),
+              target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
             });
           } else {
             return yield* new OrchestratorMcpFailure({
@@ -353,6 +422,9 @@ export const handlersLayer = McpToolAccess.toLayer(
           const result = yield* service
             .dispatch({
               coordinatorThreadId: threadScope.thread.threadId,
+              callerThreadId: threadScope.thread.threadId,
+              callerLimits: caller.limits,
+              ...(linkOrigin !== undefined ? { callerLinkOrigin: linkOrigin } : {}),
               runId: input.runId,
               objective: input.objective,
               newRun: input.newRun,
@@ -391,12 +463,15 @@ export const handlersLayer = McpToolAccess.toLayer(
       ),
       bot_reply: McpToolAccess.actsAsCaller((input) =>
         Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_reply");
           const service = yield* requireService();
           const result = yield* service
             .reply({
               questionId: input.questionId,
               answer: input.answer,
               answeredBy: "coordinator",
+              callerThreadId: threadScope.thread.threadId,
             })
             .pipe(Effect.mapError(mapCollabError));
           return {
@@ -439,7 +514,12 @@ export const handlersLayer = McpToolAccess.toLayer(
           const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_gate");
           const service = yield* requireService();
           if (input.action === "list") {
-            const snapshot = yield* service.getSnapshot(input.runId);
+            const snapshot = yield* service
+              .getSnapshotForCaller({
+                callerThreadId: threadScope.thread.threadId,
+                runId: input.runId,
+              })
+              .pipe(Effect.mapError(mapCollabError));
             return {
               gates: snapshot.gates.map((gate) => ({
                 id: gate.id,
@@ -492,6 +572,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               decision: input.action === "approve" ? "approved" : "rejected",
               note: input.note,
               resolvedBy: "coordinator",
+              callerThreadId: threadScope.thread.threadId,
             })
             .pipe(Effect.mapError(mapCollabError));
           return {
@@ -509,8 +590,15 @@ export const handlersLayer = McpToolAccess.toLayer(
       ),
       bot_status: McpToolAccess.readsAsCaller((input) =>
         Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_status");
           const service = yield* requireService();
-          const snapshot = yield* service.getSnapshot(input.runId);
+          const snapshot = yield* service
+            .getSnapshotForCaller({
+              callerThreadId: threadScope.thread.threadId,
+              runId: input.runId,
+            })
+            .pipe(Effect.mapError(mapCollabError));
           return {
             runs: snapshot.runs.map((run) => ({
               id: run.id,
@@ -535,6 +623,26 @@ export const handlersLayer = McpToolAccess.toLayer(
               status: gate.status,
               resolutionNote: gate.resolutionNote,
             })),
+          };
+        }),
+      ),
+      bot_cleanup: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_cleanup");
+          const service = yield* requireService();
+          const result = yield* service
+            .cleanupWorktree({
+              taskId: input.taskId,
+              callerThreadId: threadScope.thread.threadId,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+          return {
+            taskId: result.taskId,
+            cleaned: result.cleaned,
+            removedPaths: [...result.removedPaths],
+            kept: result.kept.map((item) => ({ path: item.path, reason: item.reason })),
+            reason: result.reason,
           };
         }),
       ),

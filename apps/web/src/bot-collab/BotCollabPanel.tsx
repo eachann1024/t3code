@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -11,6 +12,7 @@ import {
   PlusIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { useState } from "react";
@@ -30,9 +32,10 @@ import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "../components/ui/sidebar";
 import { toastManager } from "../components/ui/toast";
 import { useThreadShells } from "../state/entities";
-import { usePrimaryEnvironmentId } from "../state/environments";
+import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import {
   cancelBotTask,
+  cleanupBotTask,
   dispatchBotTask,
   refreshBotSnapshot,
   replyBotQuestion,
@@ -72,7 +75,7 @@ function TaskCard({
   readonly task: BotTaskRecord;
   readonly pendingQuestions: ReadonlyArray<BotQuestionRecord>;
   readonly gate: BotGateRecord | undefined;
-  readonly environmentId: string | null;
+  readonly environmentId: EnvironmentId | null;
   readonly onOpenThread: (threadId: string) => void;
 }) {
   const gt = useGT();
@@ -86,7 +89,7 @@ function TaskCard({
     if (!answer) return;
     setBusyId(questionId);
     try {
-      await replyBotQuestion(questionId, answer);
+      await replyBotQuestion(environmentId, questionId, answer);
       setReplyDrafts((prev) => ({ ...prev, [questionId]: "" }));
     } catch (error) {
       toastManager.add({
@@ -102,7 +105,7 @@ function TaskCard({
   const handleCancel = async () => {
     setBusyId(task.id);
     try {
-      await cancelBotTask(task.id);
+      await cancelBotTask(environmentId, task.id);
     } catch (error) {
       toastManager.add({
         type: "error",
@@ -113,6 +116,39 @@ function TaskCard({
       setBusyId(null);
     }
   };
+
+  const handleCleanupWorktree = async () => {
+    setBusyId(`cleanup:${task.id}`);
+    try {
+      const res = await cleanupBotTask(environmentId, task.id);
+      if (res.cleaned) {
+        toastManager.add({
+          type: "success",
+          title: gt("已回收 Worktree"),
+          description: res.reason ?? task.worktreePath ?? undefined,
+        });
+      } else {
+        toastManager.add({
+          type: "warning",
+          title: gt("Worktree 已保留"),
+          description: res.reason ?? gt("存在未提交改动，已安全保留。"),
+        });
+      }
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt("回收 Worktree 失败"),
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const isTerminalWithWorktree =
+    (task.status === "completed" || task.status === "failed") &&
+    task.worktreePath !== null &&
+    task.worktreeCleanedAt === null;
 
   return (
     <div className="rounded-lg border border-border bg-card/70 p-3 text-xs space-y-2">
@@ -128,6 +164,21 @@ function TaskCard({
               <ExternalLinkIcon className="size-3" />
               <T>打开线程</T>
             </Button>
+          ) : null}
+          {isTerminalWithWorktree ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busyId === `cleanup:${task.id}`}
+              onClick={() => void handleCleanupWorktree()}
+            >
+              <Trash2Icon className="size-3" />
+              <T>回收 Worktree</T>
+            </Button>
+          ) : task.worktreeCleanedAt ? (
+            <Badge variant="outline" size="sm">
+              <T>Worktree 已回收</T>
+            </Badge>
           ) : null}
           {task.status === "queued" ||
           task.status === "running" ||
@@ -258,7 +309,13 @@ function TaskCard({
   );
 }
 
-function GateCard({ gate }: { readonly gate: BotGateRecord }) {
+function GateCard({
+  gate,
+  environmentId,
+}: {
+  readonly gate: BotGateRecord;
+  readonly environmentId: EnvironmentId | null;
+}) {
   const gt = useGT();
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<"approved" | "rejected" | null>(null);
@@ -266,7 +323,7 @@ function GateCard({ gate }: { readonly gate: BotGateRecord }) {
   const handleResolve = async (decision: "approved" | "rejected") => {
     setBusy(decision);
     try {
-      await resolveBotGate(gate.id, decision, note);
+      await resolveBotGate(environmentId, gate.id, decision, note);
       setNote("");
     } catch (error) {
       toastManager.add({
@@ -340,6 +397,7 @@ export function BotCollabLauncher() {
   const gt = useGT();
   const m = useMessages();
   const [open, setOpen] = useState(false);
+  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<EnvironmentId | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [coordThreadId, setCoordThreadId] = useState("");
@@ -353,8 +411,17 @@ export function BotCollabLauncher() {
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebar();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const { environments } = useEnvironments();
+  const targetEnvironmentId =
+    selectedEnvironmentId ?? primaryEnvironmentId ?? environments[0]?.environmentId ?? null;
   const threads = useThreadShells();
-  const { snapshot, connected, loading, error } = useBotCollabState();
+  const envThreads = targetEnvironmentId
+    ? threads.filter(
+        (t) =>
+          t.environmentId === targetEnvironmentId && t.deletedAt === null && t.archivedAt === null,
+      )
+    : [];
+  const { snapshot, connected, loading, error } = useBotCollabState(targetEnvironmentId);
 
   const pendingQuestionsCount = snapshot.questions.filter((q) => q.status === "pending").length;
   const pendingGatesCount = snapshot.gates.filter((g) => g.status === "pending").length;
@@ -391,26 +458,29 @@ export function BotCollabLauncher() {
   }
 
   const openThread = (threadId: string) => {
-    if (!primaryEnvironmentId) return;
+    if (!targetEnvironmentId) return;
     setOpen(false);
     if (isMobile) setOpenMobile(false);
     void navigate({
       to: "/$environmentId/$threadId",
-      params: { environmentId: primaryEnvironmentId, threadId },
+      params: { environmentId: targetEnvironmentId, threadId },
     });
   };
 
   const defaultCoordinatorId =
-    coordThreadId ||
-    activeRun?.coordinatorThreadId ||
-    threads.find((t) => t.deletedAt === null && t.archivedAt === null)?.id ||
+    (coordThreadId && envThreads.some((t) => t.id === coordThreadId) ? coordThreadId : "") ||
+    (activeRun && envThreads.some((t) => t.id === activeRun.coordinatorThreadId)
+      ? activeRun.coordinatorThreadId
+      : "") ||
+    envThreads[0]?.id ||
     "";
 
   const handleDispatchSubmit = async () => {
-    if (!defaultCoordinatorId || !taskTitle.trim() || !taskSpec.trim()) return;
+    if (!targetEnvironmentId || !defaultCoordinatorId || !taskTitle.trim() || !taskSpec.trim())
+      return;
     setDispatching(true);
     try {
-      await dispatchBotTask({
+      await dispatchBotTask(targetEnvironmentId, {
         coordinatorThreadId: defaultCoordinatorId,
         ...(activeRun ? { runId: activeRun.id } : {}),
         title: taskTitle.trim(),
@@ -443,7 +513,7 @@ export function BotCollabLauncher() {
               onClick={() => {
                 if (isMobile) setOpenMobile(false);
                 setOpen(true);
-                void refreshBotSnapshot();
+                void refreshBotSnapshot(targetEnvironmentId);
               }}
               size="icon"
               className="relative"
@@ -475,6 +545,25 @@ export function BotCollabLauncher() {
               <Badge size="sm" variant={connected ? "success" : "secondary"}>
                 {connected ? gt("实时已连接") : gt("离线/重连中")}
               </Badge>
+              {environments.length > 1 ? (
+                <select
+                  aria-label={gt("选择环境")}
+                  className="h-6 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  value={targetEnvironmentId ?? ""}
+                  onChange={(event) => {
+                    const nextEnv = (event.target.value || null) as EnvironmentId | null;
+                    setSelectedEnvironmentId(nextEnv);
+                    setSelectedRunId(null);
+                    setCoordThreadId("");
+                  }}
+                >
+                  {environments.map((env) => (
+                    <option key={env.environmentId} value={env.environmentId}>
+                      {env.label}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
               <div className="ms-auto flex items-center gap-1.5">
                 <Button
                   size="xs"
@@ -492,7 +581,7 @@ export function BotCollabLauncher() {
                   size="xs"
                   variant="ghost"
                   disabled={loading}
-                  onClick={() => void refreshBotSnapshot()}
+                  onClick={() => void refreshBotSnapshot(targetEnvironmentId)}
                 >
                   <RefreshCwIcon className="size-3.5" />
                   <T>刷新</T>
@@ -524,14 +613,11 @@ export function BotCollabLauncher() {
                       onChange={(event) => setCoordThreadId(event.target.value)}
                     >
                       <option value="">{gt("选择队长线程...")}</option>
-                      {threads
-                        .filter((t) => t.deletedAt === null && t.archivedAt === null)
-                        .slice(0, 30)
-                        .map((thread) => (
-                          <option key={thread.id} value={thread.id}>
-                            {thread.title} ({shortThreadId(thread.id)})
-                          </option>
-                        ))}
+                      {envThreads.slice(0, 30).map((thread) => (
+                        <option key={thread.id} value={thread.id}>
+                          {thread.title} ({shortThreadId(thread.id)})
+                        </option>
+                      ))}
                     </select>
                     <Input
                       size="compact"
@@ -606,7 +692,7 @@ export function BotCollabLauncher() {
                       );
                     })}
                   </div>
-                  {activeRun && primaryEnvironmentId ? (
+                  {activeRun && targetEnvironmentId ? (
                     <Button
                       size="xs"
                       variant="ghost"
@@ -634,7 +720,7 @@ export function BotCollabLauncher() {
                     <T>决策关卡</T>
                   </div>
                   {runGates.map((gate) => (
-                    <GateCard key={gate.id} gate={gate} />
+                    <GateCard key={gate.id} gate={gate} environmentId={targetEnvironmentId} />
                   ))}
                 </div>
               ) : null}
@@ -659,7 +745,7 @@ export function BotCollabLauncher() {
                       task={task}
                       pendingQuestions={runQuestions.filter((q) => q.taskId === task.id)}
                       gate={task.gateId ? runGates.find((g) => g.id === task.gateId) : undefined}
-                      environmentId={primaryEnvironmentId}
+                      environmentId={targetEnvironmentId}
                       onOpenThread={openThread}
                     />
                   ))

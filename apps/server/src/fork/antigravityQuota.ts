@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Windows credential fallback loads ffi-rs lazily through createRequire
-import * as NodeModule from "node:module";
-
 import type {
   AntigravitySettings,
   ServerProvider,
@@ -16,17 +13,16 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
+import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import * as ChildProcess from "effect/process/ChildProcess";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 const DAILY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
@@ -229,100 +225,7 @@ function modelWindows(models: typeof Models.Type) {
   return sortAntigravityWindows([...windows.values()]);
 }
 
-function decodeGoKeyringSecret(secret: ArrayLike<number>): string {
-  const text = new TextDecoder().decode(Uint8Array.from(secret)).trim();
-  if (text.startsWith("go-keyring-base64:")) {
-    return Buffer.from(text.slice("go-keyring-base64:".length), "base64").toString("utf8");
-  }
-  if (text.startsWith("go-keyring-encoded:")) {
-    return Buffer.from(text.slice("go-keyring-encoded:".length), "hex").toString("utf8");
-  }
-  return text;
-}
-
-const requireExternal = NodeModule.createRequire(import.meta.url);
-
-function readWindowsCliCredential(architecture: NodeJS.Architecture): Uint8Array | undefined {
-  if (architecture !== "x64" && architecture !== "arm64") {
-    throw new Error(`no credential access on ${architecture}`);
-  }
-  const { DataType, load, open } = requireExternal("ffi-rs") as typeof import("ffi-rs");
-  open({ library: "t3-advapi32", path: "advapi32.dll" });
-  open({ library: "t3-kernel32", path: "kernel32.dll" });
-  const copy = (into: Buffer, from: bigint) =>
-    load({
-      library: "t3-kernel32",
-      funcName: "RtlMoveMemory",
-      retType: DataType.Void,
-      paramsType: [DataType.U8Array, DataType.BigInt, DataType.BigInt],
-      paramsValue: [into, from, BigInt(into.length)],
-    });
-  const out = Buffer.alloc(8);
-  const read = load({
-    library: "t3-advapi32",
-    funcName: "CredReadW",
-    retType: DataType.I32,
-    paramsType: [DataType.WString, DataType.U32, DataType.U32, DataType.U8Array],
-    paramsValue: ["gemini:antigravity", 1, 0, out],
-    errno: true as const,
-  });
-  if (read.value === 0) {
-    if (read.errnoCode === 1168) return undefined;
-    throw new Error(`CredReadW failed with Windows error ${read.errnoCode}`);
-  }
-  const credential = out.readBigUInt64LE();
-  try {
-    const header = Buffer.alloc(48);
-    copy(header, credential);
-    const size = header.readUInt32LE(32);
-    if (size === 0) return undefined;
-    const blob = Buffer.alloc(size);
-    copy(blob, header.readBigUInt64LE(40));
-    return blob;
-  } finally {
-    load({
-      library: "t3-advapi32",
-      funcName: "CredFree",
-      retType: DataType.Void,
-      paramsType: [DataType.BigInt],
-      paramsValue: [credential],
-    });
-  }
-}
-
-const readCliKeyringSecret = Effect.fn("AntigravityQuota.readCliKeyringSecret")(function* (
-  platform: NodeJS.Platform,
-  architecture: NodeJS.Architecture,
-) {
-  if (platform === "win32") {
-    return yield* Effect.try({
-      try: () => {
-        const blob = readWindowsCliCredential(architecture);
-        return blob ? decodeGoKeyringSecret(blob) : undefined;
-      },
-      catch: () => undefined,
-    }).pipe(Effect.orElseSucceed(() => undefined));
-  }
-  if (platform !== "darwin") return undefined;
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const output = yield* spawner
-    .string(
-      ChildProcess.make("security", [
-        "find-generic-password",
-        "-s",
-        "gemini",
-        "-a",
-        "antigravity",
-        "-w",
-      ]),
-    )
-    .pipe(
-      Effect.timeout("5 seconds"),
-      Effect.orElseSucceed(() => ""),
-    );
-  const trimmed = output.trim();
-  return trimmed.length > 0 ? decodeGoKeyringSecret(new TextEncoder().encode(trimmed)) : undefined;
-});
+const FAILURE_BACKOFF_MS = 30_000;
 
 const sha256 = Effect.fnUntraced(function* (text: string) {
   const digest = yield* (yield* Digest.Digest).digest(
@@ -336,12 +239,12 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
   readonly profileDirectory: string;
   readonly authMethod: AntigravitySettings["authMethod"];
 }) {
+  const scope = yield* Scope.Scope;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const crypto = yield* Digest.Digest;
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const existingHttpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
   const tokenPath = path.join(input.profileDirectory, "antigravity-acp", "acp_token.json");
   const cliTokenPath = path.join(
@@ -350,10 +253,50 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
     "antigravity-oauth-token",
   );
   let cachedAuth:
-    | { fingerprint: string; account: string; accessToken: string; expiresAt: number }
+    | {
+        localFingerprint: string;
+        fingerprint: string;
+        account: string;
+        accessToken: string;
+        expiresAt: number;
+      }
     | undefined;
-  let cachedLimits: { limits: ServerProviderUsageLimits; expiresAt: number } | undefined;
+  let cachedLimits:
+    | {
+        generation: number;
+        localFingerprint: string;
+        limits: ServerProviderUsageLimits;
+        expiresAt: number;
+      }
+    | undefined;
+  let lastFailure:
+    | {
+        generation: number;
+        localFingerprint: string | undefined;
+        limits: ServerProviderUsageLimits;
+        backoffUntil: number;
+      }
+    | undefined;
+  let inFlight:
+    | {
+        readonly generation: number;
+        readonly localFingerprint: string | undefined;
+        readonly deferred: Deferred.Deferred<ServerProviderUsageLimits>;
+      }
+    | undefined;
   let generation = 0;
+
+  const readLocalCredentialFingerprint = Effect.fnUntraced(function* () {
+    if (yield* fs.exists(tokenPath)) {
+      const raw = yield* fs.readFileString(tokenPath).pipe(Effect.orElseSucceed(() => ""));
+      return raw ? yield* sha256(`acp\0${raw}`) : undefined;
+    }
+    if (yield* fs.exists(cliTokenPath)) {
+      const raw = yield* fs.readFileString(cliTokenPath).pipe(Effect.orElseSucceed(() => ""));
+      return raw ? yield* sha256(`cli\0${raw}`) : undefined;
+    }
+    return undefined;
+  });
 
   const runWithHttp = <A, E>(
     effect: (client: HttpClient.HttpClient) => Effect.Effect<A, E>,
@@ -377,35 +320,57 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
         ),
     );
 
-  const read = Effect.fn("AntigravityQuota.read")(function* (force = false) {
-    const startedGeneration = generation;
+  const read = Effect.fn("AntigravityQuota.read")(function* (
+    force: boolean,
+    startedGeneration: number,
+    initialLocalFingerprint: string | undefined,
+  ) {
     const now = yield* Clock.currentTimeMillis;
-    if (!force && cachedLimits !== undefined && cachedLimits.expiresAt > now) {
-      return cachedLimits.limits;
-    }
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business") {
       return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
     }
+    if (initialLocalFingerprint === undefined) {
+      cachedAuth = undefined;
+      cachedLimits = undefined;
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Sign in with Google to see Antigravity limits.",
+      });
+    }
+    if (
+      !force &&
+      cachedLimits !== undefined &&
+      cachedLimits.generation === startedGeneration &&
+      cachedLimits.localFingerprint === initialLocalFingerprint &&
+      cachedLimits.expiresAt > now
+    ) {
+      return cachedLimits.limits;
+    }
+    if (
+      !force &&
+      lastFailure !== undefined &&
+      lastFailure.generation === startedGeneration &&
+      lastFailure.localFingerprint === initialLocalFingerprint &&
+      lastFailure.backoffUntil > now
+    ) {
+      return lastFailure.limits;
+    }
+
     let accessToken: string;
     let account: string;
     let projectId: string | undefined;
     if (!(yield* fs.exists(tokenPath))) {
       cachedAuth = undefined;
-      const stored = (yield* fs.exists(cliTokenPath))
-        ? yield* fs.readFileString(cliTokenPath)
-        : input.authMethod === "oauth-business"
-          ? yield* readCliKeyringSecret(platform, architecture).pipe(
-              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            )
-          : undefined;
-      if (stored === undefined) {
+      if (!(yield* fs.exists(cliTokenPath))) {
         return makeUnavailableUsageLimits({
           checkedAt,
           reason: "unsupported",
           message: "Sign in with Google to see Antigravity limits.",
         });
       }
+      const stored = yield* fs.readFileString(cliTokenPath);
       const { token } = yield* decodeCliToken(stored);
       if (!(Date.parse(token.expiry ?? "") > now + 60_000)) {
         return makeUnavailableUsageLimits({
@@ -431,7 +396,11 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
       const fingerprint = yield* sha256(
         `${token.client_id}\0${token.refresh_token}\0${token.project_id ?? ""}`,
       );
-      if (cachedAuth?.fingerprint !== fingerprint || cachedAuth.expiresAt <= now + 60_000) {
+      if (
+        cachedAuth?.localFingerprint !== initialLocalFingerprint ||
+        cachedAuth?.fingerprint !== fingerprint ||
+        cachedAuth.expiresAt <= now + 60_000
+      ) {
         cachedAuth = undefined;
         const refreshed = yield* request(
           HttpClientRequest.post("https://oauth2.googleapis.com/token").pipe(
@@ -453,8 +422,10 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
           Effect.flatMap((info) => sha256(`google-account\0${info.id}`)),
           Effect.orElseSucceed(() => fingerprint),
         );
-        if (generation === startedGeneration) {
+        const midFingerprint = yield* readLocalCredentialFingerprint();
+        if (generation === startedGeneration && midFingerprint === initialLocalFingerprint) {
           cachedAuth = {
+            localFingerprint: initialLocalFingerprint,
             fingerprint,
             account,
             accessToken,
@@ -465,6 +436,15 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
         accessToken = cachedAuth.accessToken;
         account = cachedAuth.account;
       }
+    }
+
+    const postAuthFingerprint = yield* readLocalCredentialFingerprint();
+    if (generation !== startedGeneration || postAuthFingerprint !== initialLocalFingerprint) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Antigravity account changed during quota check.",
+      });
     }
 
     const endpoints = ENDPOINTS[input.authMethod];
@@ -514,43 +494,135 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
       : yield* fetchWindows("fetchAvailableModels", (response) =>
           decodeModels(response).pipe(Effect.map(modelWindows)),
         );
+
+    const endFingerprint = yield* readLocalCredentialFingerprint();
+    if (generation !== startedGeneration || endFingerprint !== initialLocalFingerprint) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Antigravity account changed during quota check.",
+      });
+    }
+
     if (windows.length === 0) {
       const detail = lastHttpError
         ? `Antigravity quota endpoint failed (${lastHttpError}). Refresh provider status to retry.`
         : "Antigravity did not return usable quota information.";
-      return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed", message: detail });
+      const failedLimits = makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "probeFailed",
+        message: detail,
+      });
+      lastFailure = {
+        generation: startedGeneration,
+        localFingerprint: initialLocalFingerprint,
+        limits: failedLimits,
+        backoffUntil: now + FAILURE_BACKOFF_MS,
+      };
+      return failedLimits;
     }
+    lastFailure = undefined;
     const limits: ServerProviderUsageLimits = {
       ...makeUsageLimits({ checkedAt, windows }),
       credentialFingerprint: account,
     };
-    if (generation === startedGeneration) {
-      cachedLimits = { limits, expiresAt: now + CACHE_TTL_MS };
-    }
+    cachedLimits = {
+      generation: startedGeneration,
+      localFingerprint: initialLocalFingerprint,
+      limits,
+      expiresAt: now + CACHE_TTL_MS,
+    };
     return limits;
   });
 
-  const probe = (force = false) =>
-    read(force).pipe(
+  const probe = Effect.fn("AntigravityQuota.probe")(function* (force = false) {
+    const startedGeneration = generation;
+    const localFingerprint = yield* readLocalCredentialFingerprint().pipe(
+      Effect.provideService(Digest.Digest, crypto),
+    );
+    const now = yield* Clock.currentTimeMillis;
+
+    if (localFingerprint === undefined) {
+      cachedAuth = undefined;
+      cachedLimits = undefined;
+      return makeUnavailableUsageLimits({
+        checkedAt: DateTime.formatIso(yield* DateTime.now),
+        reason: "unsupported",
+        message: "Sign in with Google to see Antigravity limits.",
+      });
+    }
+    if (
+      !force &&
+      cachedLimits !== undefined &&
+      cachedLimits.generation === startedGeneration &&
+      cachedLimits.localFingerprint === localFingerprint &&
+      cachedLimits.expiresAt > now
+    ) {
+      return cachedLimits.limits;
+    }
+    if (
+      !force &&
+      lastFailure !== undefined &&
+      lastFailure.generation === startedGeneration &&
+      lastFailure.localFingerprint === localFingerprint &&
+      lastFailure.backoffUntil > now
+    ) {
+      return lastFailure.limits;
+    }
+    if (
+      inFlight !== undefined &&
+      inFlight.generation === startedGeneration &&
+      inFlight.localFingerprint === localFingerprint
+    ) {
+      return yield* Deferred.await(inFlight.deferred);
+    }
+
+    const deferred = yield* Deferred.make<ServerProviderUsageLimits>();
+    inFlight = { generation: startedGeneration, localFingerprint, deferred };
+
+    yield* read(force, startedGeneration, localFingerprint).pipe(
       Effect.provideService(Digest.Digest, crypto),
       Effect.timeout("30 seconds"),
       Effect.catch((cause) =>
         Effect.gen(function* () {
           const detail = cause instanceof Error ? cause.message : String(cause);
-          return makeUnavailableUsageLimits({
+          const failedAt = yield* Clock.currentTimeMillis;
+          const failedLimits = makeUnavailableUsageLimits({
             checkedAt: DateTime.formatIso(yield* DateTime.now),
             reason: "probeFailed",
             message: `Could not read Antigravity limits (${detail}). Refresh provider status to retry.`,
           });
+          if (generation === startedGeneration) {
+            lastFailure = {
+              generation: startedGeneration,
+              localFingerprint,
+              limits: failedLimits,
+              backoffUntil: failedAt + FAILURE_BACKOFF_MS,
+            };
+          }
+          return failedLimits;
         }),
       ),
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          if (inFlight?.deferred === deferred) {
+            inFlight = undefined;
+          }
+        }).pipe(Effect.andThen(Deferred.done(deferred, exit).pipe(Effect.ignore))),
+      ),
+      Effect.forkIn(scope),
     );
+
+    return yield* Deferred.await(deferred);
+  });
 
   return {
     probe,
     clear: Effect.sync(() => {
       cachedAuth = undefined;
       cachedLimits = undefined;
+      lastFailure = undefined;
+      inFlight = undefined;
       generation++;
     }),
   };
@@ -578,6 +650,10 @@ function isAntigravityQuotaEnabled(environment?: NodeJS.ProcessEnv): boolean {
   return flag !== "0" && flag !== "false";
 }
 
+function authKeyFor(snapshot: ServerProvider): string {
+  return `${snapshot.enabled}\0${snapshot.auth.status}\0${snapshot.auth.type ?? ""}\0${snapshot.auth.label ?? ""}`;
+}
+
 export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(function* (input: {
   readonly instance: ProviderInstance;
   readonly profileDirectory: string;
@@ -586,11 +662,7 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
 }): Effect.fn.Return<
   ProviderInstance,
   never,
-  | Scope.Scope
-  | FileSystem.FileSystem
-  | Path.Path
-  | Digest.Digest
-  | ChildProcessSpawner.ChildProcessSpawner
+  Scope.Scope | FileSystem.FileSystem | Path.Path | Digest.Digest
 > {
   if (!isAntigravityQuotaEnabled(input.environment) || !input.instance.enabled) {
     return input.instance;
@@ -600,11 +672,35 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
     authMethod: input.authMethod,
   });
   const usageRef = yield* SubscriptionRef.make<ServerProviderUsageLimits | undefined>(undefined);
+  const initialSnapshot = yield* input.instance.snapshot.getSnapshot;
+  let lastAuthKey: string = authKeyFor(initialSnapshot);
+  let authEpoch = 0;
 
   const probeAndStore = Effect.fn("AntigravityQuota.probeAndStore")(
     function* (force: boolean) {
+      const epochBefore = authEpoch;
       const current = yield* SubscriptionRef.get(usageRef);
       const next = yield* quota.probe(force);
+      const latestSnapshot = yield* input.instance.snapshot.getSnapshot;
+      if (
+        epochBefore !== authEpoch ||
+        !latestSnapshot.enabled ||
+        latestSnapshot.auth.status === "unauthenticated"
+      ) {
+        return;
+      }
+      if (next.unavailable?.reason === "unsupported") {
+        yield* SubscriptionRef.set(usageRef, next);
+        return;
+      }
+      if (
+        current?.credentialFingerprint !== undefined &&
+        next.credentialFingerprint !== undefined &&
+        current.credentialFingerprint !== next.credentialFingerprint
+      ) {
+        yield* SubscriptionRef.set(usageRef, next);
+        return;
+      }
       const resolved = resolveUsageLimitsAfterProbe({ published: current, probed: next });
       yield* SubscriptionRef.set(usageRef, resolved);
     },
@@ -613,10 +709,21 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
 
   yield* input.instance.snapshot.streamChanges.pipe(
     Stream.runForEach((snapshot) => {
-      if (snapshot.auth.status === "unauthenticated") {
+      const nextKey = authKeyFor(snapshot);
+      const authChanged = nextKey !== lastAuthKey;
+      lastAuthKey = nextKey;
+      if (!snapshot.enabled || snapshot.auth.status === "unauthenticated") {
+        authEpoch++;
         return quota.clear.pipe(Effect.andThen(SubscriptionRef.set(usageRef, undefined)));
       }
       if (snapshot.auth.status === "authenticated") {
+        if (authChanged) {
+          authEpoch++;
+          return quota.clear.pipe(
+            Effect.andThen(SubscriptionRef.set(usageRef, undefined)),
+            Effect.andThen(probeAndStore(true).pipe(Effect.forkScoped, Effect.asVoid)),
+          );
+        }
         return probeAndStore(false).pipe(Effect.forkScoped, Effect.asVoid);
       }
       return Effect.void;
@@ -625,7 +732,9 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
     Effect.forkScoped,
   );
 
-  yield* probeAndStore(false).pipe(Effect.forkScoped);
+  if (initialSnapshot.enabled && initialSnapshot.auth.status !== "unauthenticated") {
+    yield* probeAndStore(false).pipe(Effect.forkScoped);
+  }
 
   const getSnapshot = Effect.all([
     input.instance.snapshot.getSnapshot,
