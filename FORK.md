@@ -23,6 +23,8 @@
 - `packages/shared/src/fork/brand.json`：全仓唯一的品牌与隔离配置 JSON 单一事实来源（`appName`、`appShortName`、`appSuffixName`、`packageName`、`appId`、`devAppId`、`protocolScheme`、`devProtocolScheme`、`windowsNsisGuid`、`linuxWmClass`、`linuxDesktopEntryName`、`defaultBaseDirName`、`userDataDirNames` 等）。
 - `packages/shared/src/fork/brand.ts`：读取 `brand.json` 并导出所有品牌常数与协议映射助手（`getForkExternalProtocolScheme`、`isSupportedExternalAppProtocol`、`mapProtocolSchemeUrl`）、打包隔离识别、路径规范化与官方 `~/.t3` 防误用守卫，以及模板阶段品牌替换（跳过官方下载/移动端与对端前缀文案，并保护 inline code 与德/瑞典语变体）（`@t3tools/shared/forkBrand`）。
 - `packages/shared/src/fork/brandManifest.ts`：Web、桌面端与 CLI/Server 的构建期精确匹配品牌替换清单与共享插件构建器（`@t3tools/shared/forkBrandManifest`）。
+- `packages/shared/src/fork/features.json` / `packages/shared/src/fork/features.ts`：全仓集中精简与可见性开关配置（`@t3tools/shared/forkFeatures`）：控制自动更新开关、遥测/反馈禁用、允许语言清单（`en` / `zh`，回退 `en`）、可见 AI 提供方（`antigravity` / `pi`）、可见代码托管平台（`github`）、隐藏独立任务平台/1Password/SSH 远程/T3 Connect 账号/Linux 入口等，单文件修改重构建即可恢复任意项。
+- `fork/deleted-paths.txt`：本 Fork 整块删除目录/文件清单，配合 `fork/sync-upstream.sh` 在 rebase/merge 同步上游时自动解冲突并清理上游新增同名路径。
 - `apps/web/src/fork/ForkBrandWordmark.tsx`：`SidebarChrome` 与 `standalone-page` 共用的品牌字标组件。
 - `apps/web/src/fork/gtReactBrandShim.tsx`：对 `gt-react`（`useGT`、`useMessages`、`<T>`）做 `WeakMap` 稳定引用与 `_renderPreparedT` 管线包装，确保英文与非英文缺失 key 回退英文 JSX 时均仅在插值/回退前替换静态模板，绝不改写 `<Var>`、`<code>`、链接 `href` 与官方文案条目。
 - `apps/web/src/fork/forkBrandVitePlugin.ts`：单插件统一处理 HTML 标题与启动屏、`manifest.webmanifest`、构建期 Exact-Match 文案替换校验与 `gt-react` 代理。
@@ -32,7 +34,7 @@
 - `apps/server/src/bot-collab/`：Bot 协作核心引擎（SQLite 状态机与事件持久化、任务依赖图、git worktree 自动派生、跨 provider/model 派单、看门狗超时检测、MCP 工具注入、HTTP + SSE 接口）
 - `apps/web/src/bot-collab/`：Web 端 Bot 协作侧滑面板（实时任务列表、工人状态、提问回复、决策关卡批准/驳回）
 - `apps/server/src/fork/antigravityQuota.ts`：恢复的 Antigravity（`agy`）剩余额度读取与缓存包装器
-- `fork/sync-upstream.sh`：一键同步上游脚本
+- `fork/sync-upstream.sh`：一键同步上游脚本（读取 `fork/deleted-paths.txt` 自动清理已删路径并解冲突）
 
 ## 3. 上游原文件接入点
 
@@ -62,6 +64,22 @@
 - **桌面端打包、运行隔离与 Keychain 迁移（17 处）**： 15. `apps/desktop/package.json`：`productName` 设为 `"Cooool Agent"`。 16. `apps/desktop/vite.config.ts`：在主进程与 worker `vp pack` 入口接入 `desktopBrandPlugin()`。 17. `apps/desktop/scripts/electron-launcher.mjs`：从 `brand.json` 读取展示名、Bundle ID、权限描述与 `coooolagent` / `coooolagent-dev` URL scheme。 18. `apps/desktop/src/electron/ElectronApp.ts`：读取 `package.json.name === "cooool-agent"` / `.app` 路径识别 `isForkPackaged`。 19. `apps/desktop/src/app/DesktopApp.ts`：macOS / Windows Fork 包启动时注册 `coooolagent://` 为默认协议客户端。 20. `apps/desktop/src/app/DesktopClerk.ts` / `21. DesktopLifecycle.ts`：接收 `coooolagent://app/...` 后映射回内部 `t3code://app/...` 渲染器 origin，并在重启时过滤两种 scheme 参数。 22. `apps/desktop/src/app/DesktopEnvironment.ts` / `23. DesktopStatePaths.ts` / `24. DesktopUserData.ts`：隔离 `baseDir`（`~/.t3-cooool-agent`）、拒绝 `~/.t3`、独立 `userData`（`cooool-agent-v2` / `cooool-agent-dev`）、`appUserModelId` 与 `linuxDesktopEntryName`。 25. `apps/desktop/src/app/DesktopEarlyElectronStartup.ts` / `26. DesktopPreReadyPlatform.ts` / `27. DesktopLinuxUrlHandler.ts`：写独立 `.desktop` / 图标，并将系统 scheme 关联到 `coooolagent://`（不抢官方 `t3code://`）。 28. `apps/desktop/src/app/DesktopAppIdentity.ts`：保留上游 `app.setName("T3 Code <stage>")` 以维持 User-Agent 与现有安装身份不变。 29. `apps/desktop/src/app/DesktopLegacyLocalStorage.ts`：开发态、Fork 打包态或非 `~/.t3` 隔离目录时跳过官方 V1 Local Storage 首次导入。 30. `apps/desktop/src/app/DesktopConnectionCatalogStore.ts` / `31. apps/desktop/src/settings/DesktopSavedEnvironments.ts`：主 Keychain 解密失败时分别通过 `tryRecoverLegacyForkEncryptedCatalog` / `tryRecoverLegacyForkEncryptedSecret` 兼容恢复并重加密，彻底失效时降级跳过而不阻断启动。 32. `apps/desktop/src/i18n/messages.ts`：模板插值前替换与稀疏翻译目录替换。 33. `scripts/build-desktop-artifact.ts`：写入独立 `appId`、`package.json.name`（`cooool-agent` -> 独立 Keychain `"cooool-agent Safe Storage"`，并由 `electron-builder` 自动推导 `updaterCacheDirName = "cooool-agent-updater"`）与系统 `coooolagent://` scheme；构建阶段动态改写暂存 DMG SVG、`installer.nsh` 与 Linux metainfo；产出 `release/desktop-artifact.json`。
 - **既有单元测试预期适配（3 处，仅更新品牌展示预期，保留所有不变量）**：
   `DesktopAppIdentity.test.ts`、`DesktopPreReadyPlatform.test.ts`、`scripts/build-desktop-artifact.test.ts`。
+
+### 3.3 精简改造接入点（由 `packages/shared/src/fork/features.json` 集中驱动）
+
+- **版本更新禁用与入口隐藏**：`DesktopUpdatePolicy.ts`、`DesktopUpdates.ts`、`DesktopApplicationMenu.ts`、`appInit.tsx`、`SidebarChrome.tsx`、`SidebarProviderUpdatePill.tsx`、`SettingsPanels.tsx`、`ConnectionsSettings.tsx`、`settingsSearch.ts`。
+- **遥测 / OTLP / 中继追踪 / Feedback 彻底关闭与清零**：移除 `AnalyticsService.ts` 默认官方 key 与 `ingest.t3.codes`，并通过 `otelEnvironment.ts`、`apps/server/src/cloud/publicConfig.ts`、`apps/web/src/cloud/publicConfig.ts`、`scripts/lib/public-config.ts`、`clientTracing.ts`、`ServerEnvironment.ts`、`server.ts`、`McpHttpServer.ts` 在构建期与运行期关死；UI 隐藏见 `DiagnosticsSettings.tsx`、`LabsSettingsPanel.tsx`、`WelcomePage.tsx`、`SettingsPanels.tsx`。
+- **多语言精简**：`apps/web/src/i18n/locales.ts` 与 `apps/desktop/src/i18n/messages.ts` 仅保留 `en`/`zh` 并回落到 `en`，保留其余语言 `.json` 源文件不动以保持 `i18n:check` 与上游翻译合并零冲突。
+- **能力 / 提供方 / 托管平台可见性隐藏**：`providerInstances.ts`、`modelSelection.ts`、`ProviderSettingsPanel.tsx`、`AddProviderInstanceDialog.tsx`、`WelcomePage.tsx`、`packages/client-runtime/src/operations/projects.ts`、`SourceControlSettings.tsx`、`IssueTrackerSettings.tsx`、`GitActionsControl.tsx`、`CommandPalette.tsx`、`ConnectionsSettings.tsx`、`AddEnvironmentDialog.tsx`、`DeviceSourcesSettings.tsx`、`LabsSettingsPanel.tsx`、`SettingsSidebarNav.tsx`、`SecretSourceInput.tsx`、`SecretRequestCard.tsx`、`CloudVoiceConfiguration.tsx`、`useAvailableSettingsSearchItems.ts`、`settingsSearch.ts`。
+- **手机端（`apps/mobile`）兼容策略**：官方手机 App 通过局域网直连或 Tailscale Serve HTTPS 与本 Fork 桌面端配对及 WebSocket 通信均正常（仅官方中继 T3 Connect 不可用），因此完整保留 `apps/mobile` 及桌面端局域网配对、已授权客户端与 Tailscale HTTPS 入口。
+
+### 3.4 已整块删除的独立上游模块（配合 `fork/deleted-paths.txt`）
+
+- `.repos/`（参考资料库）
+- `apps/marketing/`（官网/营销站，已同步清理 `package.json`、`knip.jsonc`）
+- `infra/`（`infra/relay`、`infra/task-cache` 中继与缓存服务，已同步清理 `pnpm-workspace.yaml`、`knip.jsonc`）
+- `evals/`（评测集，已同步清理 `pnpm-workspace.yaml`、`knip.jsonc`）
+- `.github/` 下的上游 CI 流水线、Actions、Issue/PR 模板与分诊机器人脚本（仅保留 `scripts/check-changed.ts` 依赖的 `.github/scripts/ci-changes.cjs` / `.d.cts`）
 
 ## 4. Bot 协作协议工具（MCP）
 

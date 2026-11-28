@@ -67,13 +67,93 @@ fi
 
 BEFORE_HEAD="$(git rev-parse --short HEAD)"
 UPSTREAM_HEAD="$(git rev-parse --short upstream/main)"
+DELETED_PATHS_FILE="$ROOT_DIR/fork/deleted-paths.txt"
+
+load_deleted_paths() {
+  DELETED_PATHS=()
+  if [[ -f "$DELETED_PATHS_FILE" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      [[ -n "$line" ]] && DELETED_PATHS+=("$line")
+    done < "$DELETED_PATHS_FILE"
+  fi
+}
+
+prune_deleted_paths() {
+  if [[ "${#DELETED_PATHS[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  local existing=()
+  local tracked=()
+  for p in "${DELETED_PATHS[@]}"; do
+    if [[ -e "$p" || -L "$p" ]]; then
+      existing+=("$p")
+    fi
+    if git ls-files --error-unmatch -- "$p" >/dev/null 2>&1 || git ls-files -u -- "$p" | grep -q .; then
+      tracked+=("$p")
+    fi
+  done
+  if [[ "${#tracked[@]}" -gt 0 ]]; then
+    git rm -rf --ignore-unmatch -q -- "${tracked[@]}"
+  fi
+  for p in "${existing[@]}"; do
+    rm -rf -- "$p"
+  done
+}
+
+load_deleted_paths
 
 if [[ "$MODE" == "merge" ]]; then
   echo "==> Merging upstream/main ($UPSTREAM_HEAD) into main ($BEFORE_HEAD)..."
+  set +e
   git merge --no-edit upstream/main
+  MERGE_STATUS=$?
+  set -e
+  if [[ "$MERGE_STATUS" -ne 0 ]]; then
+    prune_deleted_paths
+    REMAINING_CONFLICTS="$(git diff --name-only --diff-filter=U)"
+    if [[ -n "$REMAINING_CONFLICTS" ]]; then
+      echo "Error: merge conflicts remain outside fork/deleted-paths.txt:" >&2
+      echo "$REMAINING_CONFLICTS" >&2
+      exit 1
+    fi
+    git commit --no-edit
+  fi
+  prune_deleted_paths
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git commit -m "chore(fork): prune upstream files matching deleted-paths"
+  fi
 else
   echo "==> Rebasing main ($BEFORE_HEAD) onto upstream/main ($UPSTREAM_HEAD)..."
+  set +e
   git rebase upstream/main
+  REBASE_STATUS=$?
+  set -e
+  while [[ "$REBASE_STATUS" -ne 0 ]]; do
+    if [[ ! -d "$(git rev-parse --git-dir)/rebase-merge" && ! -d "$(git rev-parse --git-dir)/rebase-apply" ]]; then
+      exit "$REBASE_STATUS"
+    fi
+    prune_deleted_paths
+    REMAINING_CONFLICTS="$(git diff --name-only --diff-filter=U)"
+    if [[ -n "$REMAINING_CONFLICTS" ]]; then
+      echo "Error: rebase conflicts remain outside fork/deleted-paths.txt:" >&2
+      echo "$REMAINING_CONFLICTS" >&2
+      exit 1
+    fi
+    set +e
+    if git diff --cached --quiet; then
+      GIT_EDITOR=true git rebase --skip
+    else
+      GIT_EDITOR=true git rebase --continue
+    fi
+    REBASE_STATUS=$?
+    set -e
+  done
+  prune_deleted_paths
+  if [[ -n "$(git status --porcelain)" ]]; then
+    git commit -m "chore(fork): prune upstream files matching deleted-paths"
+  fi
 fi
 
 AFTER_HEAD="$(git rev-parse --short HEAD)"
