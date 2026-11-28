@@ -1621,7 +1621,6 @@
   "d5f80f2124576099": "Drop it",
   "1a6d01a618875c7e": "Done · {count} this week",
   "75b5b4cdc43fcba1": "Dropped",
-  "ec27ced26f490a2d": "{origin} · {when}",
   "86d287aa1993a091": "Stäng",
   "181a2406d8c46900": "Bot settings",
   "e08072ac1c829762": "Patrol now",
@@ -13481,5 +13480,38 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
+  "dcea40c07451704b": "{name} · {done} klara, {dropped} släppta",
+  "b4815c76cd2e4273": "{name} · {done} klara",
+  "4cb32d72e73024a2": "Filtrera ärenden",
+  "04a5403b61b0fcd6": "Alla · {count}",
+  "5f8dd527f7629237": "Klara · {count}",
+  "7d03e3e6e35f4fa1": "Släppta · {count}",
+  "5598e7bc5cf50265": "Sök ärenden",
+  "c0f6f973124e7895": "Sök i titlar och anteckningar",
+  "ee9dde611747a797": "Inga ärenden matchar.",
+  "a3aba2685c853fe4": "Kopiera anteckning",
+  "23b9211673b42955": "Öppna arbetarens tråd",
+  "c19b2111a03f99af": "Kopiera anteckning",
+  "caaed07120c30068": "Öppna arbetarens tråd",
+  "af05fe31fea123a4": "Kontextanvändning som startar en avslutning, i procent",
+  "e18f4d34b2e8e41f": "Avsluta och vik ihop kontext vid vila",
+  "fde6fb51b0483745": "Aktivera avslutning vid vila",
+  "e9fe30595b64ab3b": [
+    "Vik ihop klara ärenden när kontexten passerar ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "% och inget körs"
+  ],
+  "58b62a218e5d0a3f": "~{tokens} tokens avslutat arbete",
+  "7d446701d44aff80": "Commits",
+  "4f2819931ba7d38c": "Kvarstående",
+  "044ea9eeae02f5de": "De ursprungliga turerna {from}–{to} finns kvar längre upp i tråden",
+  "7bd429c81adba2b9": "kontext {before} → {after}",
+  "7bbed693887bed28": "Avslutat · {commits, plural, one {{commits} commit} other {{commits} commits}} · {count, plural, one {{count} ärende} other {{count} ärenden}} hopvikta",
+  "dbdb63133ad87659": "Dölj sammanfattning",
+  "18fb85a44e8e6970": "Visa sammanfattning"
 }

@@ -1621,7 +1621,6 @@
   "d5f80f2124576099": "Drop it",
   "1a6d01a618875c7e": "Done · {count} this week",
   "75b5b4cdc43fcba1": "Dropped",
-  "ec27ced26f490a2d": "{origin} · {when}",
   "86d287aa1993a091": "Fermer",
   "181a2406d8c46900": "Bot settings",
   "e08072ac1c829762": "Patrol now",
@@ -13474,5 +13473,38 @@
   "27d76249d09eb69f": "Guide de revue prêt",
   "faa3bb26abb39c93": "Échec du guide de revue",
   "b7df38b7d8792d78": "Ouvrir le guide",
-  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue"
+  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
+  "dcea40c07451704b": "{name} · {done} terminés, {dropped} abandonnés",
+  "b4815c76cd2e4273": "{name} · {done} terminés",
+  "4cb32d72e73024a2": "Filtrer les éléments",
+  "04a5403b61b0fcd6": "Tous · {count}",
+  "5f8dd527f7629237": "Terminés · {count}",
+  "7d03e3e6e35f4fa1": "Abandonnés · {count}",
+  "5598e7bc5cf50265": "Rechercher des éléments",
+  "c0f6f973124e7895": "Rechercher dans les titres et notes",
+  "ee9dde611747a797": "Aucun élément ne correspond.",
+  "a3aba2685c853fe4": "Copier la note",
+  "23b9211673b42955": "Ouvrir le fil du worker",
+  "c19b2111a03f99af": "Copier la note",
+  "caaed07120c30068": "Ouvrir le fil du worker",
+  "af05fe31fea123a4": "Utilisation du contexte qui déclenche la clôture, en pourcentage",
+  "e18f4d34b2e8e41f": "Clôturer et replier le contexte au repos",
+  "fde6fb51b0483745": "Activer la clôture au repos",
+  "e9fe30595b64ab3b": [
+    "Replier les éléments terminés dès que le contexte dépasse ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "% et que rien ne tourne"
+  ],
+  "58b62a218e5d0a3f": "~{tokens} tokens de travail terminé",
+  "7d446701d44aff80": "Commits",
+  "4f2819931ba7d38c": "Reste à faire",
+  "044ea9eeae02f5de": "Les tours d'origine {from}–{to} restent plus haut dans ce fil",
+  "7bd429c81adba2b9": "contexte {before} → {after}",
+  "7bbed693887bed28": "Clôture faite · {commits, plural, one {{commits} commit} other {{commits} commits}} · {count, plural, one {{count} élément replié} other {{count} éléments repliés}}",
+  "dbdb63133ad87659": "Masquer le résumé",
+  "18fb85a44e8e6970": "Voir le résumé"
 }

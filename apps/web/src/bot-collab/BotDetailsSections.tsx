@@ -1,6 +1,16 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
-import { HistoryIcon, PlayIcon, Settings2Icon } from "lucide-react";
+import {
+  ArrowUpRightIcon,
+  CheckIcon,
+  CircleCheckIcon,
+  CircleSlashIcon,
+  CopyIcon,
+  HistoryIcon,
+  PlayIcon,
+  SearchIcon,
+  Settings2Icon,
+} from "lucide-react";
 import { useState } from "react";
 import { ThreadDetailsControl } from "../components/chat/ThreadDetailsControl";
 import { ThreadDetailsSection } from "../components/chat/ThreadDetailsSection";
@@ -9,12 +19,14 @@ import { Button } from "../components/ui/button";
 import {
   Dialog,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../components/ui/dialog";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../components/ui/input-group";
+import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
+import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { toastManager } from "../components/ui/toast";
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -481,50 +493,261 @@ export function BotItemsSection({
         </div>
       </ThreadDetailsSection>
 
-      <Dialog open={allClosedOpen} onOpenChange={setAllClosedOpen}>
-        <DialogPopup className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{gt("Completed and dropped items")}</DialogTitle>
-            <DialogDescription>{bot.name}</DialogDescription>
-          </DialogHeader>
-          <DialogPanel>
-            <ul className="m-0 flex list-none flex-col overflow-hidden rounded-xl border border-border p-0 text-xs">
-              {closed.map((item) => (
-                <li
-                  key={item.id}
-                  className="flex flex-col gap-1 border-b border-border px-3 py-2.5 last:border-b-0"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="shrink-0 text-muted-foreground tabular-nums">
-                        #{item.number}
-                      </span>
-                      <span className="truncate font-semibold text-foreground">{item.title}</span>
-                    </div>
-                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-                      {item.state === "dropped" ? gt("Dropped") : gt("Done")}
-                    </span>
-                  </div>
-                  <div className="text-muted-foreground">
-                    {gt("{origin} · {when}", {
-                      origin: originLabel(gt, item),
-                      when: time.past(item.closedAt ?? item.updatedAt),
-                    })}
-                  </div>
-                  {item.closeNote ? (
-                    <div className="text-foreground/85">{item.closeNote}</div>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          </DialogPanel>
-          <DialogFooter>
-            <Button type="button" size="sm" onClick={() => setAllClosedOpen(false)}>
-              {gt("Close")}
-            </Button>
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
+      <ClosedItemsDialog
+        open={allClosedOpen}
+        onOpenChange={setAllClosedOpen}
+        environmentId={environmentId}
+        botName={bot.name}
+        items={closed}
+        workerThreadOf={workerThreadOf}
+        onOpenWorkerThread={onOpenWorkerThread}
+      />
     </>
+  );
+}
+
+type ClosedFilter = "all" | "done" | "dropped";
+
+const closedAtMs = (item: BotItemRecord) => {
+  const ms = Date.parse(item.closedAt ?? item.updatedAt);
+  return Number.isFinite(ms) ? ms : 0;
+};
+
+function ClosedItemsDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  botName,
+  items,
+  workerThreadOf,
+  onOpenWorkerThread,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId: EnvironmentId;
+  readonly botName: string;
+  readonly items: ReadonlyArray<BotItemRecord>;
+  readonly workerThreadOf: (item: BotItemRecord) => string | null;
+  readonly onOpenWorkerThread?: ((threadId: string) => void) | undefined;
+}) {
+  const gt = useGT();
+  const time = useTimeFormatting(environmentId);
+  const [filter, setFilter] = useState<ClosedFilter>("all");
+  const [query, setQuery] = useState("");
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set());
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copyToClipboard, isCopied } = useCopyToClipboard<string>({
+    onCopy: (id) => setCopiedId(id),
+  });
+
+  const doneCount = items.filter((item) => item.state === "done").length;
+  const droppedCount = items.length - doneCount;
+  const needle = query.trim().toLowerCase();
+  const visible = items
+    .filter((item) => filter === "all" || item.state === filter)
+    .filter(
+      (item) =>
+        needle.length === 0 ||
+        `#${item.number} ${item.title} ${item.closeNote ?? ""}`.toLowerCase().includes(needle),
+    )
+    .toSorted((a, b) => closedAtMs(b) - closedAtMs(a));
+
+  const summary =
+    droppedCount > 0
+      ? gt("{name} · {done} done, {dropped} dropped", {
+          name: botName,
+          done: doneCount,
+          dropped: droppedCount,
+        })
+      : gt("{name} · {done} done", { name: botName, done: doneCount });
+
+  const toggleExpanded = (id: string) =>
+    setExpandedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const handleOpenChange = (next: boolean) => {
+    onOpenChange(next);
+    if (!next) {
+      setQuery("");
+      setFilter("all");
+      setExpandedIds(new Set());
+    }
+  };
+
+  const showFilter = doneCount > 0 && droppedCount > 0;
+  const showSearch = items.length > 4;
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogPopup className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>{gt("Completed and dropped items")}</DialogTitle>
+          <DialogDescription>{summary}</DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="flex flex-col gap-3">
+            {showFilter || showSearch ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {showFilter ? (
+                  <ToggleGroup
+                    aria-label={gt("Filter items")}
+                    variant="segmented"
+                    value={[filter]}
+                    onValueChange={(next) => {
+                      const value = next[0];
+                      if (value === "all" || value === "done" || value === "dropped")
+                        setFilter(value);
+                    }}
+                  >
+                    <Toggle value="all">{gt("All · {count}", { count: items.length })}</Toggle>
+                    <Toggle value="done">{gt("Done · {count}", { count: doneCount })}</Toggle>
+                    <Toggle value="dropped">
+                      {gt("Dropped · {count}", { count: droppedCount })}
+                    </Toggle>
+                  </ToggleGroup>
+                ) : null}
+                {showSearch ? (
+                  <InputGroup className="min-w-40 flex-1">
+                    <InputGroupAddon>
+                      <SearchIcon aria-hidden className="size-3" />
+                    </InputGroupAddon>
+                    <InputGroupInput
+                      aria-label={gt("Search items")}
+                      placeholder={gt("Search titles and notes")}
+                      size="sm"
+                      type="search"
+                      value={query}
+                      onChange={(event) => setQuery(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Escape" || query.length === 0) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setQuery("");
+                      }}
+                    />
+                  </InputGroup>
+                ) : null}
+              </div>
+            ) : null}
+
+            {visible.length === 0 ? (
+              <p className="py-8 text-center text-xs text-muted-foreground">
+                {gt("No items match.")}
+              </p>
+            ) : (
+              <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                {visible.map((item) => {
+                  const expanded = expandedIds.has(item.id);
+                  const dropped = item.state === "dropped";
+                  const workerThreadId = onOpenWorkerThread ? workerThreadOf(item) : null;
+                  const note = item.closeNote?.trim() ?? "";
+                  const copied = isCopied && copiedId === item.id;
+                  const meta = [
+                    `#${item.number}`,
+                    originLabel(gt, item),
+                    time.past(item.closedAt ?? item.updatedAt),
+                    item.assigneeType === "worker" ? item.assigneeLabel : null,
+                  ].filter((part): part is string => typeof part === "string" && part.length > 0);
+                  return (
+                    <li
+                      key={item.id}
+                      className="group relative rounded-lg transition-colors hover:bg-accent/40"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={expanded}
+                        onClick={() => toggleExpanded(item.id)}
+                        className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 pe-16 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      >
+                        {dropped ? (
+                          <CircleSlashIcon
+                            aria-label={gt("Dropped")}
+                            className="mt-0.5 size-4 shrink-0 text-muted-foreground/70"
+                          />
+                        ) : (
+                          <CircleCheckIcon
+                            aria-label={gt("Done")}
+                            className="mt-0.5 size-4 shrink-0 text-success-foreground"
+                          />
+                        )}
+                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span
+                            className={cn(
+                              "text-sm font-medium leading-snug",
+                              dropped ? "text-muted-foreground" : "text-foreground",
+                              !expanded && "line-clamp-2",
+                            )}
+                          >
+                            {item.title}
+                          </span>
+                          <span className="truncate text-2xs text-muted-foreground tabular-nums">
+                            {meta.join(" · ")}
+                          </span>
+                          {note ? (
+                            <span
+                              className={cn(
+                                "pt-1 text-xs leading-relaxed whitespace-pre-wrap text-foreground/75 [overflow-wrap:anywhere]",
+                                !expanded && "line-clamp-3",
+                              )}
+                            >
+                              {note}
+                            </span>
+                          ) : null}
+                        </span>
+                      </button>
+                      <div className="absolute top-1.5 right-1.5 flex gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+                        {note ? (
+                          <SharedTooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                size="icon-xs"
+                                variant="ghost"
+                                aria-label={gt("Copy note")}
+                                onClick={() => copyToClipboard(note, item.id)}
+                              >
+                                {copied ? (
+                                  <CheckIcon className="size-3.5 text-success-foreground" />
+                                ) : (
+                                  <CopyIcon className="size-3.5" />
+                                )}
+                              </Button>
+                            }
+                            label={<T>Copy note</T>}
+                          />
+                        ) : null}
+                        {workerThreadId && onOpenWorkerThread ? (
+                          <SharedTooltipTrigger
+                            render={
+                              <Button
+                                type="button"
+                                size="icon-xs"
+                                variant="ghost"
+                                aria-label={gt("Open worker thread")}
+                                onClick={() => {
+                                  handleOpenChange(false);
+                                  onOpenWorkerThread(workerThreadId);
+                                }}
+                              >
+                                <ArrowUpRightIcon className="size-3.5" />
+                              </Button>
+                            }
+                            label={<T>Open worker thread</T>}
+                          />
+                        ) : null}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </DialogPanel>
+      </DialogPopup>
+    </Dialog>
   );
 }

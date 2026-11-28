@@ -1621,7 +1621,6 @@
   "d5f80f2124576099": "Drop it",
   "1a6d01a618875c7e": "Done · {count} this week",
   "75b5b4cdc43fcba1": "Dropped",
-  "ec27ced26f490a2d": "{origin} · {when}",
   "86d287aa1993a091": "Schließen",
   "181a2406d8c46900": "Bot settings",
   "e08072ac1c829762": "Patrol now",
@@ -13474,5 +13473,38 @@
   "27d76249d09eb69f": "Review-Leitfaden bereit",
   "faa3bb26abb39c93": "Review-Leitfaden fehlgeschlagen",
   "b7df38b7d8792d78": "Leitfaden öffnen",
-  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden"
+  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
+  "dcea40c07451704b": "{name} · {done} erledigt, {dropped} verworfen",
+  "b4815c76cd2e4273": "{name} · {done} erledigt",
+  "4cb32d72e73024a2": "Einträge filtern",
+  "04a5403b61b0fcd6": "Alle · {count}",
+  "5f8dd527f7629237": "Erledigt · {count}",
+  "7d03e3e6e35f4fa1": "Verworfen · {count}",
+  "5598e7bc5cf50265": "Einträge durchsuchen",
+  "c0f6f973124e7895": "Titel und Notizen durchsuchen",
+  "ee9dde611747a797": "Keine passenden Einträge.",
+  "a3aba2685c853fe4": "Notiz kopieren",
+  "23b9211673b42955": "Worker-Thread öffnen",
+  "c19b2111a03f99af": "Notiz kopieren",
+  "caaed07120c30068": "Worker-Thread öffnen",
+  "af05fe31fea123a4": "Kontextauslastung, ab der aufgeräumt wird, in Prozent",
+  "e18f4d34b2e8e41f": "Im Leerlauf aufräumen und Kontext falten",
+  "fde6fb51b0483745": "Aufräumen im Leerlauf aktivieren",
+  "e9fe30595b64ab3b": [
+    "Erledigte Einträge falten, sobald der Kontext ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "% übersteigt und nichts läuft"
+  ],
+  "58b62a218e5d0a3f": "~{tokens} Tokens erledigter Arbeit",
+  "7d446701d44aff80": "Commits",
+  "4f2819931ba7d38c": "Offene Reste",
+  "044ea9eeae02f5de": "Die ursprünglichen Runden {from}–{to} stehen weiter oben in diesem Thread",
+  "7bd429c81adba2b9": "Kontext {before} → {after}",
+  "7bbed693887bed28": "Aufgeräumt · {commits, plural, one {{commits} Commit} other {{commits} Commits}} · {count, plural, one {{count} Eintrag} other {{count} Einträge}} gefaltet",
+  "dbdb63133ad87659": "Zusammenfassung ausblenden",
+  "18fb85a44e8e6970": "Zusammenfassung ansehen"
 }

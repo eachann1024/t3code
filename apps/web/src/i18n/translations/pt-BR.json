@@ -1621,7 +1621,6 @@
   "d5f80f2124576099": "Drop it",
   "1a6d01a618875c7e": "Done · {count} this week",
   "75b5b4cdc43fcba1": "Dropped",
-  "ec27ced26f490a2d": "{origin} · {when}",
   "86d287aa1993a091": "Fechar",
   "181a2406d8c46900": "Bot settings",
   "e08072ac1c829762": "Patrol now",
@@ -13474,5 +13473,38 @@
   "27d76249d09eb69f": "Guia de revisão pronto",
   "faa3bb26abb39c93": "O guia de revisão falhou",
   "b7df38b7d8792d78": "Abrir guia",
-  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão"
+  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão",
+  "dcea40c07451704b": "{name} · {done} concluídos, {dropped} descartados",
+  "b4815c76cd2e4273": "{name} · {done} concluídos",
+  "4cb32d72e73024a2": "Filtrar itens",
+  "04a5403b61b0fcd6": "Todos · {count}",
+  "5f8dd527f7629237": "Concluídos · {count}",
+  "7d03e3e6e35f4fa1": "Descartados · {count}",
+  "5598e7bc5cf50265": "Buscar itens",
+  "c0f6f973124e7895": "Buscar títulos e notas",
+  "ee9dde611747a797": "Nenhum item corresponde.",
+  "a3aba2685c853fe4": "Copiar nota",
+  "23b9211673b42955": "Abrir thread do worker",
+  "c19b2111a03f99af": "Copiar nota",
+  "caaed07120c30068": "Abrir thread do worker",
+  "af05fe31fea123a4": "Uso de contexto que inicia o fechamento, em porcentagem",
+  "e18f4d34b2e8e41f": "Fechar e recolher o contexto quando ocioso",
+  "fde6fb51b0483745": "Ativar fechamento quando ocioso",
+  "e9fe30595b64ab3b": [
+    "Recolher itens concluídos quando o contexto passar de ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "% e nada estiver em execução"
+  ],
+  "58b62a218e5d0a3f": "~{tokens} tokens de trabalho concluído",
+  "7d446701d44aff80": "Commits",
+  "4f2819931ba7d38c": "Pendências",
+  "044ea9eeae02f5de": "Os turnos originais {from}–{to} continuam acima nesta thread",
+  "7bd429c81adba2b9": "contexto {before} → {after}",
+  "7bbed693887bed28": "Fechamento feito · {commits, plural, one {{commits} commit} other {{commits} commits}} · {count, plural, one {{count} item recolhido} other {{count} itens recolhidos}}",
+  "dbdb63133ad87659": "Ocultar resumo",
+  "18fb85a44e8e6970": "Ver resumo"
 }

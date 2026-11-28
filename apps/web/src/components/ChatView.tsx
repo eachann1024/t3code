@@ -1198,6 +1198,40 @@ export default function ChatView(props: ChatViewProps) {
   const activeRightPanelSurface = useRightPanelStore((state) =>
     selectActiveRightPanelSurface(state.byThreadKey, activeThreadRef),
   );
+  // The side pane's open child thread lives in `?child=`, so a link opens the pane on it.
+  const childThreadParam = useLocation({
+    select: (location) => {
+      const value = (location.search as Record<string, unknown>)["child"];
+      return typeof value === "string" && value.length > 0 ? value : null;
+    },
+  });
+  const sidePaneThreadId =
+    rightPanelState.isOpen && activeRightPanelSurface?.kind === "thread"
+      ? String(activeRightPanelSurface.threadId)
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the side pane the router's `?child=` names
+  useEffect(() => {
+    if (embedded || activeThreadRef === null || childThreadParam === null) return;
+    useRightPanelStore.getState().openThread(activeThreadRef, ThreadId.make(childThreadParam));
+    // Closing the pane clears `?child=` below, so this never reopens a pane the owner closed.
+  }, [embedded, activeThreadRef, childThreadParam]);
+  const lastSidePaneThreadIdRef = useRef<string | null | undefined>(undefined);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes the pane's child thread back to the router URL
+  useEffect(() => {
+    const previous = lastSidePaneThreadIdRef.current;
+    lastSidePaneThreadIdRef.current = sidePaneThreadId;
+    if (embedded || activeThreadRef === null || previous === undefined) return;
+    if (previous === sidePaneThreadId || childThreadParam === sidePaneThreadId) return;
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(activeThreadRef),
+      search: (prev: Record<string, unknown>) => {
+        const { child: _child, ...rest } = prev;
+        return sidePaneThreadId === null ? rest : { ...rest, child: sidePaneThreadId };
+      },
+      replace: true,
+    } as never);
+  }, [embedded, activeThreadRef, childThreadParam, navigate, sidePaneThreadId]);
   const activePreviewState = useThreadPreviewState(activeThreadRef);
   const activePreviewServerEpoch = activePreviewState.serverEpoch;
   const resolvePreviewRuntimeTabId = activeThreadRef

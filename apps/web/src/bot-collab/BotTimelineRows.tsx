@@ -1,4 +1,4 @@
-import { AlignLeftIcon, LockIcon } from "lucide-react";
+import { AlignLeftIcon, ChevronRightIcon, FoldVerticalIcon, LockIcon } from "lucide-react";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { cn } from "~/lib/utils";
@@ -695,5 +695,171 @@ export function BotMemoryDiffDialog({
         </DialogFooter>
       </DialogPopup>
     </Dialog>
+  );
+}
+
+interface WrapUpCardView {
+  readonly itemId: string;
+  readonly number: number;
+  readonly title: string;
+  readonly state: "done" | "dropped";
+  readonly conclusion: string;
+  readonly commits: ReadonlyArray<string>;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly leftovers: string | null;
+  readonly keyResults: ReadonlyArray<string>;
+  readonly fromOrdinal: number | null;
+  readonly toOrdinal: number | null;
+  readonly foldedTokens: number;
+}
+
+interface WrapUpView {
+  readonly cards: ReadonlyArray<WrapUpCardView>;
+  readonly commits: number;
+  readonly beforeTokens: number | null;
+  readonly afterTokens: number | null;
+}
+
+function parseWrapUp(detail: string | null): WrapUpView {
+  const empty = { cards: [], commits: 0, beforeTokens: null, afterTokens: null };
+  if (!detail) return empty;
+  try {
+    const parsed = JSON.parse(detail) as {
+      readonly cards?: unknown;
+      readonly commits?: unknown;
+      readonly beforeTokens?: unknown;
+      readonly afterTokens?: unknown;
+    };
+    return {
+      cards: Array.isArray(parsed.cards) ? (parsed.cards as ReadonlyArray<WrapUpCardView>) : [],
+      commits: Array.isArray(parsed.commits) ? parsed.commits.length : 0,
+      beforeTokens: typeof parsed.beforeTokens === "number" ? parsed.beforeTokens : null,
+      afterTokens: typeof parsed.afterTokens === "number" ? parsed.afterTokens : null,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function formatTokens(tokens: number): string {
+  return tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens);
+}
+
+/**
+ * Where the Bot folded finished Items into result cards. Each card opens to its conclusion, commits,
+ * files and leftovers; the folded turns stay in this thread above, so the card points at them.
+ */
+export function BotWrapUpRow({ record }: { readonly record: BotTimelineRecord }) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const [openCardId, setOpenCardId] = useState<string | null>(null);
+  const { cards, commits, beforeTokens, afterTokens } = parseWrapUp(record.detail);
+  if (cards.length === 0) return null;
+  const folded = cards.reduce((sum, card) => sum + (card.foldedTokens ?? 0), 0);
+  const contextText =
+    beforeTokens !== null && afterTokens !== null
+      ? gt("context {before} → {after}", {
+          before: formatTokens(beforeTokens),
+          after: formatTokens(afterTokens),
+        })
+      : gt("~{tokens} tokens of finished work", { tokens: formatTokens(folded) });
+
+  return (
+    <div className="my-1.5 rounded-xl border border-border bg-muted/40 text-xs">
+      <button
+        type="button"
+        className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <FoldVerticalIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 leading-relaxed">
+          <span className="font-semibold text-foreground">
+            {gt(
+              "Wrapped up · {commits, plural, one {{commits} commit} other {{commits} commits}} · folded {count, plural, one {{count} item} other {{count} items}}",
+              { commits, count: cards.length },
+            )}
+          </span>
+          <span className="ml-2 text-muted-foreground">
+            {contextText} · {open ? gt("Hide summary") : gt("View summary")}
+          </span>
+        </span>
+        <ChevronRightIcon
+          aria-hidden="true"
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground transition-transform",
+            open && "rotate-90",
+          )}
+        />
+      </button>
+      {open ? (
+        <ul className="flex flex-col gap-1 border-t border-border px-3 py-2">
+          {cards.map((card) => {
+            const cardOpen = openCardId === card.itemId;
+            return (
+              <li key={card.itemId} className="rounded-lg bg-background/60">
+                <button
+                  type="button"
+                  className="flex w-full items-start gap-2 px-2 py-1.5 text-left"
+                  aria-expanded={cardOpen}
+                  onClick={() => setOpenCardId(cardOpen ? null : card.itemId)}
+                >
+                  <span className="shrink-0 font-mono text-muted-foreground">#{card.number}</span>
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className={cn(
+                        "font-medium text-foreground",
+                        card.state === "dropped" && "text-muted-foreground line-through",
+                      )}
+                    >
+                      {card.title}
+                    </span>
+                    {card.conclusion ? (
+                      <span className="block text-muted-foreground">{card.conclusion}</span>
+                    ) : null}
+                  </span>
+                </button>
+                {cardOpen ? (
+                  <div className="flex flex-col gap-1 px-2 pb-2 pl-8 text-muted-foreground">
+                    {card.commits.length > 0 ? (
+                      <div>
+                        <span className="text-foreground">{gt("Commits")}</span>{" "}
+                        <span className="font-mono">{card.commits.join(" · ")}</span>
+                      </div>
+                    ) : null}
+                    {card.changedFiles.length > 0 ? (
+                      <div>
+                        <span className="text-foreground">{gt("Files")}</span>{" "}
+                        <span className="font-mono break-all">{card.changedFiles.join(", ")}</span>
+                      </div>
+                    ) : null}
+                    {card.keyResults.length > 0 ? (
+                      <ul className="list-disc pl-4">
+                        {card.keyResults.map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                    {card.leftovers ? (
+                      <div>
+                        <span className="text-foreground">{gt("Leftovers")}</span> {card.leftovers}
+                      </div>
+                    ) : null}
+                    {card.fromOrdinal !== null ? (
+                      <div>
+                        {gt("Original turns {from}–{to} stay above in this thread", {
+                          from: card.fromOrdinal,
+                          to: card.toOrdinal ?? card.fromOrdinal,
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
   );
 }

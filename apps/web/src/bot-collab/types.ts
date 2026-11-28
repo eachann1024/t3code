@@ -3,6 +3,7 @@ import type {
   BotStaleAfterDays,
   BotStaleItemsSettings,
   BotTidySettings,
+  BotWrapUpSettings,
   ModelSelection,
 } from "@t3tools/contracts";
 export type {
@@ -15,6 +16,8 @@ export type {
   BotTidySettings,
   BotTidyUpdatePatch,
   BotWeekday,
+  BotWrapUpSettings,
+  BotWrapUpUpdatePatch,
   ModelSelection,
 } from "@t3tools/contracts";
 
@@ -54,6 +57,7 @@ export interface BotRecord {
   readonly workerModelSelection: ModelSelection | null;
   readonly staleAfterDays: BotStaleAfterDays;
   readonly staleItems?: BotStaleItemsSettings | undefined;
+  readonly wrapUp?: BotWrapUpSettings | undefined;
   readonly nextItemNumber: number;
   readonly paused: boolean;
   readonly createdAt: string;
@@ -162,7 +166,8 @@ export type BotTimelineRecordKind =
   | "vault_secret"
   | "peer_request"
   | "upkeep_summary"
-  | "upkeep_run";
+  | "upkeep_run"
+  | "wrap_up";
 
 export interface BotTimelineRecord {
   readonly id: string;

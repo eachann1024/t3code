@@ -154,6 +154,7 @@ import {
   BotPeerRequestRow,
   BotQuietGroupRow,
   BotUpkeepSummaryRow,
+  BotWrapUpRow,
 } from "../../bot-collab/BotTimelineRows";
 import { BotChildThreadCard } from "../../bot-collab/BotChildThreads";
 import type {
@@ -1797,6 +1798,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
                     row.kind === "bot-quiet-group" ||
                     row.kind === "bot-peer-request" ||
                     row.kind === "bot-upkeep-summary" ||
+                    row.kind === "bot-wrap-up" ||
                     row.kind === "bot-child-thread"
                   ? "pb-2"
                   : "pb-4",
@@ -1856,6 +1858,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "bot-quiet-group" ? <BotQuietGroupTimelineRow row={row} /> : null}
       {row.kind === "bot-peer-request" ? <BotPeerRequestTimelineRow row={row} /> : null}
       {row.kind === "bot-upkeep-summary" ? <BotUpkeepSummaryTimelineRow row={row} /> : null}
+      {row.kind === "bot-wrap-up" ? <BotWrapUpRow record={row.record} /> : null}
       {row.kind === "bot-memory-note" ? <BotMemoryNoteTimelineRow row={row} /> : null}
       {row.kind === "bot-child-thread" ? <BotChildThreadTimelineRow row={row} /> : null}
     </div>

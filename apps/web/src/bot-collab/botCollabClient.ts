@@ -3,6 +3,7 @@ import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import {
   decodeBotPatrolSettings,
   decodeBotStaleItemsSettings,
+  decodeBotWrapUpSettings,
   decodeBotTidySettings,
   hasModernBotRoutineShape,
   type EnvironmentId,
@@ -27,6 +28,7 @@ import type {
   BotRecord,
   BotStaleAfterDays,
   BotStaleItemsUpdatePatch,
+  BotWrapUpUpdatePatch,
   BotTidyUpdatePatch,
 } from "./types";
 
@@ -80,6 +82,7 @@ function normalizeBotRecord(raw: BotRecord): BotRecord {
     patrol: decodeBotPatrolSettings(raw.patrol),
     staleItems,
     staleAfterDays: staleItems.on ? staleItems.days : null,
+    wrapUp: decodeBotWrapUpSettings(raw.wrapUp),
   };
 }
 
@@ -338,6 +341,7 @@ export async function updateBot(
     readonly workerModelSelection?: ModelSelection | null;
     readonly staleAfterDays?: BotStaleAfterDays;
     readonly staleItems?: BotStaleItemsUpdatePatch;
+    readonly wrapUp?: BotWrapUpUpdatePatch;
   },
 ): Promise<BotRecord> {
   const result = await requestJson<{ readonly bot: BotRecord }>(

@@ -741,6 +741,12 @@ type MessagesTimelineRowContent =
       batch: BotMemoryBatchRecord | null;
     }
   | {
+      kind: "bot-wrap-up";
+      id: string;
+      createdAt: string;
+      record: BotTimelineRecord;
+    }
+  | {
       kind: "bot-memory-note";
       id: string;
       createdAt: string;
@@ -2887,6 +2893,23 @@ function attachBotTimelineRows(
           batch: (record.relatedBatchId ? batchById.get(record.relatedBatchId) : null) ?? null,
         },
       });
+    } else if (record.kind === "wrap_up") {
+      // Only a fold that happened earns a card; a pending or failed one stays quiet.
+      if (record.status === "completed") {
+        pending.push({
+          slot,
+          priority: 1,
+          createdAt: record.createdAt,
+          order: order++,
+          kind: "row",
+          row: {
+            kind: "bot-wrap-up",
+            id: `bot-wrap-up:${record.id}`,
+            createdAt: record.createdAt,
+            record,
+          },
+        });
+      }
     } else if (record.kind === "upkeep_summary") {
       const batch = (record.relatedBatchId ? batchById.get(record.relatedBatchId) : null) ?? null;
       pending.push({
@@ -3295,6 +3318,10 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         shallow(a.record, bu.record) &&
         botMemoryBatchEqual(a.batch, bu.batch)
       );
+    }
+    case "bot-wrap-up": {
+      const bw = b as typeof a;
+      return a.createdAt === bw.createdAt && shallow(a.record, bw.record);
     }
     case "bot-memory-note": {
       const bm = b as typeof a;
