@@ -1598,6 +1598,8 @@
   "ab06073d4a78a262": "Full access, always",
   "528f6530910decb4": "Last patrol {last}",
   "47d7bd60fd8e00b1": "Patrol now",
+  "27dcae60ba950bd2": "Source",
+  "9cab106ca94818a4": "{reason} · en attente depuis {days, plural, one {{days} jour} other {{days} jours}}",
   "c56a6b0a19385e2b": "Started",
   "7af3cfa3a0792401": "Fin",
   "e795b3db84073927": "In progress",
@@ -13509,8 +13511,6 @@
   "faa3bb26abb39c93": "Échec du guide de revue",
   "b7df38b7d8792d78": "Ouvrir le guide",
   "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
-  "5cf88232b3914a63": "{origin} · started {time}",
-  "47eb45c36a40dd4f": "{reason} · waited {days, plural, one {{days} day} other {{days} days}} · checked each patrol",
-  "950a86eb2a8935e9": "{reason} · checked each patrol",
-  "1a6d01a618875c7e": "Done · {count} this week"
+  "3d91c4bff92dcd00": "Plus {count}",
+  "2a54abb1b8420eac": "Terminés {count}"
 }

@@ -73,9 +73,16 @@ function taskScheduleLine(
   );
 }
 
+function stripBotTitlePrefix(title: string, botName: string | undefined): string {
+  if (!botName) return title;
+  const prefix = `${botName} · `;
+  return title.startsWith(prefix) ? title.slice(prefix.length) : title;
+}
+
 export function ThreadAutomationsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly botName?: string | undefined;
 }) {
   const canOperate = useAtomValue(
     serverEnvironment.runScheduledTaskNow.permissionAtom(props.environmentId),
@@ -182,6 +189,7 @@ export function ThreadAutomationsPanel(props: {
       <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
         {boundTasks.map((task) => {
           const isBotManaged = task.id.startsWith("bot-patrol:") || task.id.startsWith("bot-tidy:");
+          const displayTitle = stripBotTitlePrefix(task.title, props.botName);
           return (
             <li
               key={task.id}
@@ -204,7 +212,7 @@ export function ThreadAutomationsPanel(props: {
                 render={<div className="min-w-0 flex-1" />}
                 label={
                   <>
-                    <p className="font-medium">{task.title}</p>
+                    <p className="font-medium">{displayTitle}</p>
                     <p className="text-muted-foreground">
                       {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
                     </p>
@@ -213,7 +221,7 @@ export function ThreadAutomationsPanel(props: {
                 side="left"
               >
                 <span className="block truncate text-sm font-medium text-foreground/80">
-                  {task.title}
+                  {displayTitle}
                 </span>
                 <p className="truncate text-2xs text-muted-foreground">
                   {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
@@ -226,7 +234,7 @@ export function ThreadAutomationsPanel(props: {
                       size="icon-xs"
                       variant="ghost"
                       part="icon"
-                      aria-label={gt("Edit {title}", { title: task.title })}
+                      aria-label={gt("Edit {title}", { title: displayTitle })}
                       onClick={() =>
                         void navigate({
                           to: "/settings/scheduled-tasks",
@@ -252,7 +260,7 @@ export function ThreadAutomationsPanel(props: {
                       size="icon-xs"
                       variant="ghost"
                       part="icon"
-                      aria-label={gt("Run {title} now", { title: task.title })}
+                      aria-label={gt("Run {title} now", { title: displayTitle })}
                       disabled={
                         !canOperate || busyTaskId !== null || task.lastRunStatus === "running"
                       }
@@ -273,8 +281,8 @@ export function ThreadAutomationsPanel(props: {
                 disabled={!canOperate || busyTaskId !== null || isBotManaged}
                 aria-label={
                   task.enabled
-                    ? gt("Pause {title}", { title: task.title })
-                    : gt("Resume {title}", { title: task.title })
+                    ? gt("Pause {title}", { title: displayTitle })
+                    : gt("Resume {title}", { title: displayTitle })
                 }
                 onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
               />
