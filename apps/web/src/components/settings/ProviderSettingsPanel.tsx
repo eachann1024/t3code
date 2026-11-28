@@ -109,6 +109,7 @@ import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSectio
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import { getProviderReinstallCommand } from "./providerStatus";
 import { providerClients } from "./providerDriverMeta";
+import { isForkProviderVisible } from "@t3tools/shared/forkFeatures";
 import { useSearchableSetting } from "./settingsSearch";
 import { CompactIdleThreadsRow } from "./SettingsPanels";
 import {
@@ -170,10 +171,12 @@ function providerConfigString(config: unknown, key: string): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-const PROVIDER_SETTINGS = providerClients.definitions.map((definition) => ({
-  provider: definition.driverKind,
-  hasDefaultInstance: definition.hasDefaultInstance !== false,
-}));
+const PROVIDER_SETTINGS = providerClients.definitions
+  .filter((definition) => isForkProviderVisible(definition.driverKind))
+  .map((definition) => ({
+    provider: definition.driverKind,
+    hasDefaultInstance: definition.hasDefaultInstance !== false,
+  }));
 
 function configuredBinaryPath(config: unknown): string {
   if (config === null || typeof config !== "object" || !("binaryPath" in config)) return "";
@@ -800,7 +803,7 @@ export function EnvironmentProviderSettings({
     }
   }
   for (const [driver, list] of instancesByDriver) {
-    if (visibleDriverKinds.has(driver)) continue;
+    if (!isForkProviderVisible(driver) || visibleDriverKinds.has(driver)) continue;
     for (const [id, instance] of list) {
       rows.push({
         instanceId: id,

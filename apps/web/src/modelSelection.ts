@@ -39,6 +39,7 @@ import {
 } from "./providerInstances";
 import { sortModelsForProviderInstance } from "./modelOrdering";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
+import { isForkProviderVisible } from "@t3tools/shared/forkFeatures";
 
 export const MAX_CUSTOM_MODEL_LENGTH = 256;
 const DEFAULT_TEXT_GENERATION_INSTANCE_ID = ProviderInstanceId.make("codex");
@@ -413,7 +414,8 @@ export function resolveAppModelSelectionState(
     model: DEFAULT_TEXT_GENERATION_MODEL,
   };
   const supportedProviders = providers.filter(
-    (provider) => provider.supportsTextGeneration !== false,
+    (provider) =>
+      provider.supportsTextGeneration !== false && isForkProviderVisible(provider.driver),
   );
   const entries = deriveProviderInstanceEntries(supportedProviders);
   const selectedEntry = entries.find(

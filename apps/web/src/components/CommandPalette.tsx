@@ -33,6 +33,10 @@ import {
   type AddProjectRemoteSourceReadiness,
 } from "@t3tools/client-runtime/operations/projects";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import {
+  isForkLinuxEntriesHidden,
+  isForkSourceControlProviderVisible,
+} from "@t3tools/shared/forkFeatures";
 import { connectionStatusText } from "@t3tools/client-runtime/connection";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import {
@@ -1735,12 +1739,14 @@ function OpenCommandPaletteDialog(props: {
       "repository",
       "repo",
       "git",
-      ...sourceControlClients.definitions.flatMap((definition) =>
-        definition.pickerLabel
-          .toLowerCase()
-          .split(/[^a-z0-9]+/u)
-          .filter(Boolean),
-      ),
+      ...sourceControlClients.definitions
+        .filter((definition) => isForkSourceControlProviderVisible(definition.kind))
+        .flatMap((definition) =>
+          definition.pickerLabel
+            .toLowerCase()
+            .split(/[^a-z0-9]+/u)
+            .filter(Boolean),
+        ),
       "url",
       "environment",
     ],
@@ -1753,7 +1759,7 @@ function OpenCommandPaletteDialog(props: {
   };
   actionItems.push(addProjectAction);
 
-  if (wslAddProjectEnvironmentOption) {
+  if (wslAddProjectEnvironmentOption && !isForkLinuxEntriesHidden()) {
     actionItems.push({
       kind: "action",
       value: "action:add-project:wsl-folder",
@@ -1779,15 +1785,17 @@ function OpenCommandPaletteDialog(props: {
       value: "action:pull-requests",
       searchTerms: [
         ...new Set(
-          sourceControlClients.definitions.flatMap((definition) => {
-            const shortLabel = definition.changeRequest.shortLabel.toLowerCase();
-            return [
-              definition.changeRequest.plural,
-              `${shortLabel}s`,
-              shortLabel,
-              ...definition.label.toLowerCase().split(/[^a-z0-9]+/u),
-            ].filter(Boolean);
-          }),
+          sourceControlClients.definitions
+            .filter((definition) => isForkSourceControlProviderVisible(definition.kind))
+            .flatMap((definition) => {
+              const shortLabel = definition.changeRequest.shortLabel.toLowerCase();
+              return [
+                definition.changeRequest.plural,
+                `${shortLabel}s`,
+                shortLabel,
+                ...definition.label.toLowerCase().split(/[^a-z0-9]+/u),
+              ].filter(Boolean);
+            }),
         ),
         "review",
         "merge",

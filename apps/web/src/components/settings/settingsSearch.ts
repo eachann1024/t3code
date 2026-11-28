@@ -9,6 +9,17 @@ import {
   type SourceControlDefinition,
 } from "@t3tools/client-runtime/source-control-clients";
 import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import {
+  areForkStandaloneIssueTrackersHidden,
+  isForkAccountAndConnectHidden,
+  isForkAutoUpdateEnabled,
+  isForkLinuxEntriesHidden,
+  isForkSecretProvidersHidden,
+  isForkSimlockHidden,
+  isForkSourceControlProviderVisible,
+  isForkTailscaleHidden,
+  isForkTelemetryEnabled,
+} from "@t3tools/shared/forkFeatures";
 import * as Schema from "effect/Schema";
 import { decodeMsg, msg, useMessages } from "gt-react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
@@ -222,7 +233,7 @@ export function sourceControlHostSearchItems(
   SettingsSearchItem & { readonly id: ReturnType<typeof sourceControlHostSettingsSearchId> }
 > {
   return definitions.flatMap((definition) => {
-    if (!definition.settings) return [];
+    if (!definition.settings || !isForkSourceControlProviderVisible(definition.kind)) return [];
     const names = [definition.label, ...(definition.searchKeywords ?? [])].join(" ");
     const { credentials } = definition;
     return [
@@ -245,12 +256,16 @@ export function sourceControlHostSearchItems(
 }
 
 /** For settings that apply to every host. */
-const SOURCE_CONTROL_HOST_LABELS = sourceControlClients.definitions
-  .map((definition) => definition.label)
-  .join(" ");
-const SOURCE_CONTROL_HOST_TERMS = sourceControlClients.definitions
-  .flatMap((definition) => [definition.label, ...(definition.searchKeywords ?? [])])
-  .join(" ");
+const VISIBLE_SOURCE_CONTROL_DEFINITIONS = sourceControlClients.definitions.filter((definition) =>
+  isForkSourceControlProviderVisible(definition.kind),
+);
+const SOURCE_CONTROL_HOST_LABELS = VISIBLE_SOURCE_CONTROL_DEFINITIONS.map(
+  (definition) => definition.label,
+).join(" ");
+const SOURCE_CONTROL_HOST_TERMS = VISIBLE_SOURCE_CONTROL_DEFINITIONS.flatMap((definition) => [
+  definition.label,
+  ...(definition.searchKeywords ?? []),
+]).join(" ");
 
 export const SETTINGS_SEARCH_ITEMS = [
   {
@@ -1699,12 +1714,34 @@ export function useSearchableSetting() {
   };
 }
 
+function isForkSettingsSearchItemVisible(item: SettingsSearchItem): boolean {
+  if (!isForkAutoUpdateEnabled() && item.id === "update-track") return false;
+  if (
+    !isForkTelemetryEnabled() &&
+    (item.id === "telemetry-export" || item.id === "agent-feedback")
+  ) {
+    return false;
+  }
+  if (isForkAccountAndConnectHidden() && item.cloudOnly) return false;
+  if (isForkTailscaleHidden() && item.id === "tailscale-https") return false;
+  if (isForkSecretProvidersHidden() && item.secretProvidersOnly) return false;
+  if (isForkSimlockHidden() && item.id === "simlock-hosts") return false;
+  if (areForkStandaloneIssueTrackersHidden() && item.id === "issue-trackers") return false;
+  if (isForkLinuxEntriesHidden() && item.id === "wsl-backend") return false;
+  if (item.id.startsWith("source-control-host-")) {
+    const kind = item.id.slice("source-control-host-".length);
+    if (!isForkSourceControlProviderVisible(kind)) return false;
+  }
+  return true;
+}
+
 export function filterAvailableSettingsSearchItems(
   availability: SettingsSearchAvailability,
 ): ReadonlyArray<SettingsSearchItem> {
   const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
   return items.filter(
     (item) =>
+      isForkSettingsSearchItemVisible(item) &&
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
@@ -1730,6 +1767,7 @@ export function settingsForThisPlatform(
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   return items.filter(
     (item) =>
+      isForkSettingsSearchItemVisible(item) &&
       (isElectron || item.desktopOnly !== true) &&
       (!item.releaseChannelOnly || isElectron || HOSTED_APP_CHANNEL !== null) &&
       (!item.macOnly || isMacPlatform(platform)) &&

@@ -17,6 +17,7 @@ import {
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
+import { isForkProviderVisible } from "@t3tools/shared/forkFeatures";
 
 export { normalizeProviderAccentColor, shouldShowInstanceBadge };
 
@@ -82,7 +83,7 @@ export function isProviderInstancePickerReady(entry: ProviderInstanceEntry): boo
 }
 
 export function isProviderInstancePickerVisible(entry: ProviderInstanceEntry): boolean {
-  return entry.enabled;
+  return entry.enabled && isForkProviderVisible(entry.driverKind);
 }
 
 export function deriveProviderInstanceEntries(

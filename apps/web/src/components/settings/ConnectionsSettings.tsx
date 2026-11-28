@@ -96,6 +96,11 @@ import {
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import {
+  isForkAccountAndConnectHidden,
+  isForkAutoUpdateEnabled,
+  isForkTailscaleHidden,
+} from "@t3tools/shared/forkFeatures";
 import { RemoveT3ConnectEnvironmentDialog } from "../clerk/RemoveT3ConnectEnvironmentDialog";
 import { authEnvironment } from "~/state/auth";
 import { environmentCatalog } from "~/connection/catalog";
@@ -1382,7 +1387,9 @@ function ConnectionsSettingsContent({
                             })
                       }
                     />
-                  ) : primaryServerUpdateState.status === "idle" && primaryServerConfig ? (
+                  ) : isForkAutoUpdateEnabled() &&
+                    primaryServerUpdateState.status === "idle" &&
+                    primaryServerConfig ? (
                     <LocalVersionStatusLabel />
                   ) : undefined
                 }
@@ -1392,13 +1399,13 @@ function ConnectionsSettingsContent({
               <>
                 {renderNetworkAccessRow()}
                 {renderEndpointRows()}
-                {renderTailscaleRow()}
+                {!isForkTailscaleHidden() ? renderTailscaleRow() : null}
                 {renderWslRow()}
               </>
             ) : canManageLocalBackend ? (
               renderDisabledNetworkAccessRow()
             ) : null}
-            {canReadRelay || canManageRelay ? (
+            {!isForkAccountAndConnectHidden() && (canReadRelay || canManageRelay) ? (
               <CloudLinkRow
                 environmentId={accessEnvironmentId}
                 canReadRelay={canReadRelay}
@@ -1897,13 +1904,15 @@ function ConnectionsSettingsContent({
                 />
               ) : null
             }
-            renderConnectMachine={(environmentId) => (
-              <CloudRemoteEnvironmentRows
-                only={environmentId}
-                primaryEnvironmentId={primaryEnvironmentId}
-                savedEnvironments={savedEnvironments}
-              />
-            )}
+            renderConnectMachine={(environmentId) =>
+              !isForkAccountAndConnectHidden() ? (
+                <CloudRemoteEnvironmentRows
+                  only={environmentId}
+                  primaryEnvironmentId={primaryEnvironmentId}
+                  savedEnvironments={savedEnvironments}
+                />
+              ) : null
+            }
           />
         ) : (
           <>
@@ -1917,14 +1926,16 @@ function ConnectionsSettingsContent({
                 onAddRoute={openAddRoute}
               />
             ))}
-            <CloudRemoteEnvironmentRows
-              primaryEnvironmentId={primaryEnvironmentId}
-              savedEnvironments={savedEnvironments}
-            />
+            {!isForkAccountAndConnectHidden() ? (
+              <CloudRemoteEnvironmentRows
+                primaryEnvironmentId={primaryEnvironmentId}
+                savedEnvironments={savedEnvironments}
+              />
+            ) : null}
           </>
         )}
       </SettingsSection>
-      {hasCloudPublicConfig() ? (
+      {!isForkAccountAndConnectHidden() && hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog
           environmentLabel={pendingT3ConnectRemoval?.label ?? null}
           environmentId={pendingT3ConnectRemoval?.environmentId ?? null}

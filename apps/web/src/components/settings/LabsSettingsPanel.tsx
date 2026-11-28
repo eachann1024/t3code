@@ -10,6 +10,11 @@ import {
 import { T, useGT, useMessages } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import {
+  isForkAccountAndConnectHidden,
+  isForkSimlockHidden,
+  isForkTelemetryEnabled,
+} from "@t3tools/shared/forkFeatures";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { Button } from "../ui/button";
 import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-field";
@@ -40,14 +45,20 @@ export function LabsSettingsPanel() {
       <SettingsSection id="beta" title={gt("Beta")}>
         <BoringSidebarRow />
         {/* Clerk is only mounted when this build has T3 Connect. */}
-        {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
+        {!isForkAccountAndConnectHidden() ? (
+          hasCloudPublicConfig() ? (
+            <GuestLinksRowWithSignIn />
+          ) : (
+            <GuestLinksRow />
+          )
+        ) : null}
         <LinkedEnvironmentsRow />
         <WorkflowsRow />
         <WorkflowSkippedRunsRow />
         <PromptSuggestionsRow />
-        <SimlockHostsRow />
+        {!isForkSimlockHidden() ? <SimlockHostsRow /> : null}
         <FastWorktreeCheckoutRow />
-        <AgentFeedbackRow />
+        {isForkTelemetryEnabled() ? <AgentFeedbackRow /> : null}
       </SettingsSection>
     </SettingsPageContainer>
   );

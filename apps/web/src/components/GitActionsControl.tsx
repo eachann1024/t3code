@@ -133,6 +133,7 @@ import {
   type OfferedSourceControlProviders,
 } from "@t3tools/client-runtime/operations/projects";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { isForkSourceControlProviderVisible } from "@t3tools/shared/forkFeatures";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { ChangeBreakdownGrid } from "./pullRequest/ChangeBreakdownGrid";
@@ -226,14 +227,16 @@ function requestVcsStatusRefresh(
 }
 const RUNNING_SOURCE_CONTROL_ACTIONS = ["runStackedAction", "pull", "publishRepository"] as const;
 
-const PUBLISH_PROVIDER_OPTIONS = sourceControlClients.definitions.map((definition) => ({
-  value: definition.kind,
-  label: definition.pickerLabel,
-  description: definition.publishDescription,
-  pathPlaceholder: definition.repositoryPathHint,
-  definition,
-  Icon: sourceControlIcon(definition),
-}));
+const PUBLISH_PROVIDER_OPTIONS = sourceControlClients.definitions
+  .filter((definition) => isForkSourceControlProviderVisible(definition.kind))
+  .map((definition) => ({
+    value: definition.kind,
+    label: definition.pickerLabel,
+    description: definition.publishDescription,
+    pathPlaceholder: definition.repositoryPathHint,
+    definition,
+    Icon: sourceControlIcon(definition),
+  }));
 
 function publishProviderOption(provider: SourceControlProviderKind) {
   return (

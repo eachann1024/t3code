@@ -26,6 +26,7 @@ import { Spinner } from "../ui/spinner";
 import { SecretInput } from "./SecretInput";
 import { classifySecretProvider } from "./SecretProviderDialog.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { isForkSecretProvidersHidden } from "@t3tools/shared/forkFeatures";
 
 export interface SecretSource {
   readonly id: SecretProviderId;
@@ -44,7 +45,7 @@ export function useSecretSources(environmentId: EnvironmentId): ReadonlyArray<Se
     serverEnvironment.configValueAtom(environmentId),
     (config) => hasFeatureFlag(config, "secretProviders") && config?.secretReferences === true,
   );
-  if (!supported) return NO_SECRET_SOURCES;
+  if (isForkSecretProvidersHidden() || !supported) return NO_SECRET_SOURCES;
   return (Object.entries(providers) as Array<[SecretProviderId, SecretProviderConfig]>)
     .filter(([, config]) => classifySecretProvider(config).kind !== "unsupported")
     .map(([id, config]) => ({ id, kind: config.kind, label: config.label }));

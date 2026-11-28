@@ -56,6 +56,11 @@ import {
   type SimlockTokenEntry,
 } from "./simlockDeviceHostsSettings.logic";
 import { useHostConnectionChecks } from "./useHostConnectionChecks";
+import {
+  isForkEasDeviceHostsHidden,
+  isForkSimlockHidden,
+  isForkSshRemoteHidden,
+} from "@t3tools/shared/forkFeatures";
 
 const deviceHostStatesAtom = environmentAtomList("web-device-host-states", (environmentId) =>
   deviceEnvironment.state({ environmentId, input: {} }),
@@ -423,22 +428,29 @@ export function DeviceSourcesSettings(props: {
     }),
   });
 
-  const grouped = groupDeviceHosts(
-    members.map((member) => ({
-      environmentId: member.environmentId,
-      label: member.label,
-      hosts: member.settings?.deviceHosts ?? [],
-    })),
-  );
-  const sshGroups =
-    grouped ??
-    // Hosts that cannot be matched across environments stay one row per environment.
-    members.flatMap((member) =>
-      (member.settings?.deviceHosts ?? []).map((host) => ({
-        host,
-        members: [{ environmentId: member.environmentId, label: member.label, host }],
-      })),
-    );
+  const showSshHosts = !isForkSshRemoteHidden();
+  const showEasHosts = props.supportsEas && !isForkEasDeviceHostsHidden();
+  const showSimlockHosts = props.supportsSimlock && simlockEnabled && !isForkSimlockHidden();
+
+  const grouped = showSshHosts
+    ? groupDeviceHosts(
+        members.map((member) => ({
+          environmentId: member.environmentId,
+          label: member.label,
+          hosts: member.settings?.deviceHosts ?? [],
+        })),
+      )
+    : null;
+  const sshGroups = showSshHosts
+    ? (grouped ??
+      // Hosts that cannot be matched across environments stay one row per environment.
+      members.flatMap((member) =>
+        (member.settings?.deviceHosts ?? []).map((host) => ({
+          host,
+          members: [{ environmentId: member.environmentId, label: member.label, host }],
+        })),
+      ))
+    : [];
   for (const group of sshGroups) {
     const host = group.host;
     const holders = new Set(group.members.map((member) => member.environmentId));
@@ -487,7 +499,7 @@ export function DeviceSourcesSettings(props: {
     });
   }
 
-  if (props.supportsEas) {
+  if (showEasHosts) {
     const easHosts = new Map<string, EasDeviceHostConfig>();
     for (const member of members)
       for (const host of member.settings?.easDeviceHosts ?? [])
@@ -531,7 +543,7 @@ export function DeviceSourcesSettings(props: {
     }
   }
 
-  if (props.supportsSimlock && simlockEnabled) {
+  if (showSimlockHosts) {
     const simlockHosts = new Map<string, SimlockDeviceHostConfig>();
     for (const environment of simlockEnvironments)
       for (const host of environment.hosts)
@@ -564,7 +576,8 @@ export function DeviceSourcesSettings(props: {
     }
   }
 
-  const addMenu = (
+  const hasAddSourceOptions = showSshHosts || showEasHosts || showSimlockHosts;
+  const addMenu = hasAddSourceOptions ? (
     <Menu>
       <MenuTrigger
         render={<Button size="sm" variant="outline" disabled={disabled || editing !== null} />}
@@ -573,18 +586,20 @@ export function DeviceSourcesSettings(props: {
         <ChevronDownIcon className="size-3.5" />
       </MenuTrigger>
       <MenuPopup align="end">
-        <MenuItem
-          onClick={() =>
-            setEditing({
-              kind: "ssh",
-              host: { kind: "ssh", id: randomUUID(), label: "", target: "" },
-              original: null,
-            })
-          }
-        >
-          <T>Machine over SSH</T>
-        </MenuItem>
-        {props.supportsEas ? (
+        {showSshHosts ? (
+          <MenuItem
+            onClick={() =>
+              setEditing({
+                kind: "ssh",
+                host: { kind: "ssh", id: randomUUID(), label: "", target: "" },
+                original: null,
+              })
+            }
+          >
+            <T>Machine over SSH</T>
+          </MenuItem>
+        ) : null}
+        {showEasHosts ? (
           <MenuItem
             onClick={() =>
               primary &&
@@ -599,7 +614,7 @@ export function DeviceSourcesSettings(props: {
             <T>Expo Simulators</T>
           </MenuItem>
         ) : null}
-        {props.supportsSimlock && simlockEnabled ? (
+        {showSimlockHosts ? (
           <MenuItem
             onClick={() =>
               setEditing({ kind: "simlock", host: newSimlockDeviceHost(randomUUID()), isNew: true })
@@ -610,7 +625,7 @@ export function DeviceSourcesSettings(props: {
         ) : null}
       </MenuPopup>
     </Menu>
-  );
+  ) : undefined;
 
   return (
     <SettingsSection id="device-sources" title={gt("Device sources")} headerAction={addMenu}>

@@ -55,6 +55,7 @@ import { isSourceControlProviderOffered } from "@t3tools/client-runtime/operatio
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { sourceControlIcon } from "~/sourceControlPresentation";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { isForkSourceControlProviderVisible } from "@t3tools/shared/forkFeatures";
 
 const EMPTY_DISCOVERY_RESULT: SourceControlDiscoveryResult = {
   versionControlSystems: [],
@@ -476,7 +477,13 @@ export function SourceControlSettingsPanel() {
         }),
     useMessages(),
   );
-  const result = discovery.data ?? EMPTY_DISCOVERY_RESULT;
+  const rawResult = discovery.data ?? EMPTY_DISCOVERY_RESULT;
+  const result: SourceControlDiscoveryResult = {
+    ...rawResult,
+    sourceControlProviders: rawResult.sourceControlProviders.filter((item) =>
+      isForkSourceControlProviderVisible(item.kind),
+    ),
+  };
   const hasVersionControlSystems = result.versionControlSystems.length > 0;
   const hasDiscoveryItems = hasVersionControlSystems || result.sourceControlProviders.length > 0;
   const isInitialScanPending = discovery.isPending && discovery.data === null;

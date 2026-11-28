@@ -26,6 +26,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
+import { isForkSecretProvidersHidden } from "@t3tools/shared/forkFeatures";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   CheckIcon,
@@ -85,7 +86,9 @@ function useSecretRequestSources(environmentId: EnvironmentId) {
   const messages = useMessages();
   // The server accepts a reference answer only with this scope; without it the card is typed.
   const canUseReferences = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  return canUseReferences && hasFeatureFlag(config, "secretProviders")
+  return !isForkSecretProvidersHidden() &&
+    canUseReferences &&
+    hasFeatureFlag(config, "secretProviders")
     ? secretRequestSources(config, config?.settings.secretProviders ?? {}, messages)
     : NO_SOURCES;
 }

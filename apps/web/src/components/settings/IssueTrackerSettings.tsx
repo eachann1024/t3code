@@ -19,6 +19,7 @@ import type {
   IssueTrackerConnectionList,
   ProjectId,
 } from "@t3tools/contracts";
+import { areForkStandaloneIssueTrackersHidden } from "@t3tools/shared/forkFeatures";
 
 import { useEnvironmentQuery } from "../../state/query";
 import { issueTrackerEnvironment } from "../../state/issueTrackers";
@@ -55,11 +56,13 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const title = gt("Issue trackers");
+  const hidden = areForkStandaloneIssueTrackersHidden();
   const query = useEnvironmentQuery(
-    issueTrackerEnvironment.connections({ environmentId, input: {} }),
+    hidden ? null : issueTrackerEnvironment.connections({ environmentId, input: {} }),
   );
   const canAddAccounts =
     useServerConfigs().get(environmentId)?.environment.capabilities.issueTrackerAccounts === true;
+  if (hidden) return null;
   const trackers = query.data?.trackers ?? [];
   const accounts = query.data?.accounts ?? [];
   if (query.data === null && query.isPending) {

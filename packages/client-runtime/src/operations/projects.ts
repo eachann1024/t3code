@@ -11,6 +11,7 @@ import type {
   SourceControlRepositoryInfo,
 } from "@t3tools/contracts";
 import { SourceControlProviderKind } from "@t3tools/contracts";
+import { isForkSourceControlProviderVisible } from "@t3tools/shared/forkFeatures";
 import { cloneUrlRepositoryPath, isScpLikeCloneUrl } from "@t3tools/shared/cloneUrl";
 import {
   isAbsolutePath,
@@ -81,7 +82,9 @@ export type AddProjectCloneFlow =
     };
 
 const ADD_PROJECT_REMOTE_PROVIDER_SOURCES: ReadonlyArray<SourceControlProviderKind> =
-  sourceControlClients.definitions.map((definition) => definition.kind);
+  sourceControlClients.definitions
+    .map((definition) => definition.kind)
+    .filter((kind) => isForkSourceControlProviderVisible(kind));
 
 export function addProjectRemoteSourceLabel(
   source: AddProjectRemoteSource,
@@ -165,6 +168,7 @@ export function isSourceControlProviderOffered(
   offered: OfferedSourceControlProviders | undefined,
   kind: SourceControlProviderKind,
 ): boolean {
+  if (!isForkSourceControlProviderVisible(kind)) return false;
   return offered?.[kind] ?? kind === sourceControlClients.get(undefined).kind;
 }
 

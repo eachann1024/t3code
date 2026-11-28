@@ -2,6 +2,7 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { cloudSpeechDisclosure } from "@t3tools/shared/speechCopy";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
+import { isForkSecretProvidersHidden } from "@t3tools/shared/forkFeatures";
 import {
   configuredSecretSources,
   secretRequestReference,
@@ -196,6 +197,7 @@ export function CloudVoiceConfiguration({
   const saved = AsyncResult.isSuccess(presence) ? presence.value?.[provider] : undefined;
   const existing = environment.serverConfig?.settings?.cloudSpeechCredentials?.[provider];
   const sources =
+    !isForkSecretProvidersHidden() &&
     canUseReferences &&
     hasFeatureFlag(environment.serverConfig, "secretProviders") &&
     environment.serverConfig?.secretReferences
