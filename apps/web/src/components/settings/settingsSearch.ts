@@ -1715,7 +1715,12 @@ export function useSearchableSetting() {
 }
 
 function isForkSettingsSearchItemVisible(item: SettingsSearchItem): boolean {
-  if (!isForkAutoUpdateEnabled() && item.id === "update-track") return false;
+  if (
+    !isForkAutoUpdateEnabled() &&
+    (item.id === "update-track" || item.id === "provider-update-checks")
+  ) {
+    return false;
+  }
   if (
     !isForkTelemetryEnabled() &&
     (item.id === "telemetry-export" || item.id === "agent-feedback")

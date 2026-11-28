@@ -1362,6 +1362,7 @@ function ConnectionsSettingsContent({
                   )
                 }
                 control={
+                  isForkAutoUpdateEnabled() &&
                   primaryVersionMismatch &&
                   primaryEnvironmentId !== null &&
                   primaryServerUpdateState.status !== "running" ? (

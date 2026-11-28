@@ -37,6 +37,9 @@
         "prepare-server-compile-cache.cjs",
         "smoke-desktop-app.ts",
         "verify-windows-desktop-artifact.ts",
+        // Fork: only the deleted upstream CI workflows ran these.
+        "resolve-nightly-release.ts",
+        "smoke-cli-archive.ts",
       ],
       "ignoreDependencies": ["esbuild"],
       // The `t3` npm package's files: copied into the package, never imported.
@@ -59,7 +62,11 @@
         "graphql.config.ts",
       ],
       // The generated operations export every selection's class.
-      "ignoreIssues": { "**/*.graphql.ts": ["exports", "types", "namespaceMembers"] },
+      // Fork: the deleted evals module was the other consumer of the reactor's helper.
+      "ignoreIssues": {
+        "**/*.graphql.ts": ["exports", "types", "namespaceMembers"],
+        "src/orchestration-v2/PullRequestSyncReactor.ts": ["exports"],
+      },
       // Keep the transitive Effect runtime pinned for standalone npm installs.
       // The Vite+ web build prerequisite.
       // Native and disk-loaded provider packages stay external to the bundle; the
@@ -101,6 +108,8 @@
         "src/epubPreviewMain.tsx!",
         "src/fork/gtReactBrandShim.tsx!",
         "scripts/warm-dep-cache.ts",
+        // Fork: only the deleted upstream CI workflows ran this.
+        "scripts/verify-built-boot.ts",
         "test/fixtures/**/*.mjs",
       ],
       // UI component modules are copied and adapted as cohesive sets. Keep their
@@ -136,6 +145,15 @@
     "packages/*": {
       // These workspace packages are private to this monorepo.
       "includeEntryExports": true,
+    },
+    "packages/shared": {
+      "includeEntryExports": true,
+      // Fork: the deleted relay and marketing modules were the consumers of these exports.
+      "ignoreIssues": {
+        "src/dpop.ts": ["exports"],
+        "src/relayJwt.ts": ["exports"],
+        "src/t3ProjectFile.ts": ["exports"],
+      },
     },
     "packages/effect-acp": {
       "includeEntryExports": true,
