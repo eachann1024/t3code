@@ -1,0 +1,27 @@
+{
+  "autoUpdate": false,
+  "telemetry": false,
+  "i18n": {
+    "allowedLocales": ["en", "zh"],
+    "fallbackLocale": "en"
+  },
+  "providers": {
+    "allowed": ["antigravity", "pi"],
+    "showAcpRegistry": false
+  },
+  "sourceControl": {
+    "allowed": ["github"]
+  },
+  "issueTrackers": {
+    "hideStandalone": true
+  },
+  "integrations": {
+    "hideAccountAndConnect": true,
+    "hideSshRemote": true,
+    "hideTailscale": false,
+    "hideSecretProviders": true,
+    "hideLinuxEntries": true,
+    "hideSimlock": true,
+    "hideEasDeviceHosts": true
+  }
+}

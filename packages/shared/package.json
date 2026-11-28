@@ -702,6 +702,10 @@
     "./forkBrandManifest": {
       "types": "./src/fork/brandManifest.ts",
       "import": "./src/fork/brandManifest.ts"
+    },
+    "./forkFeatures": {
+      "types": "./src/fork/features.ts",
+      "import": "./src/fork/features.ts"
     }
   },
   "scripts": {
