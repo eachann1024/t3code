@@ -104,8 +104,8 @@ function shouldTransformTemplate(
   });
 }
 
-export function useGT(...idArgs: Parameters<typeof useRealGT>): RealGtFn {
-  const gt = useRealGT(...idArgs);
+export function useGT(): RealGtFn {
+  const gt = useRealGT();
   const locale = useRealLocale();
   const cached = gtWrapperCache.get(gt);
   if (cached && cached.locale === locale) {
@@ -125,9 +125,9 @@ export function useGT(...idArgs: Parameters<typeof useRealGT>): RealGtFn {
   return wrapped;
 }
 
-export function useMessages(...idArgs: Parameters<typeof useRealMessages>): RealMessagesFn {
-  const m = useRealMessages(...idArgs);
-  const wrappedGt = useGT(...(idArgs as Parameters<typeof useRealGT>));
+export function useMessages(): RealMessagesFn {
+  const m = useRealMessages();
+  const wrappedGt = useGT();
   const cached = messagesWrapperCache.get(m);
   if (cached && cached.gt === wrappedGt) {
     return cached.wrapped;
