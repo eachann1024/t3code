@@ -81,3 +81,55 @@ export const RESET_THREAD_DETAILS_ITEMS = {
   threadDetailsItems: {},
   threadDetailsUsageEnabled: false,
 } satisfies Partial<ClientSettings>;
+
+// A Bot's home thread shows its own set, stored under "bot." keys so it never follows regular threads.
+export const BOT_DETAILS_ITEMS = [
+  { id: "botStatus", label: msg("Status and patrol"), defaultVisible: true },
+  {
+    id: "botItems",
+    label: msg("Items", { $context: "bot details item: work the Bot is tracking" }),
+    defaultVisible: true,
+  },
+  { id: "automations", label: msg("Automations"), defaultVisible: true },
+  { id: "usage", label: msg("Usage limits"), defaultVisible: false },
+  { id: "context", label: msg("Context window"), defaultVisible: false },
+] as const;
+
+type BotDetailsItem = (typeof BOT_DETAILS_ITEMS)[number];
+export type BotDetailsItemId = BotDetailsItem["id"];
+export type BotDetailsVisibility = Readonly<Record<BotDetailsItemId, boolean>>;
+
+const botDetailsKey = (id: BotDetailsItemId) => `bot.${id}`;
+
+export function resolveBotDetailsVisibility(
+  settings: Pick<ClientSettings, "threadDetailsItems">,
+): BotDetailsVisibility {
+  return Object.fromEntries(
+    BOT_DETAILS_ITEMS.map((item) => [
+      item.id,
+      settings.threadDetailsItems[botDetailsKey(item.id)] ?? item.defaultVisible,
+    ]),
+  ) as Record<BotDetailsItemId, boolean>;
+}
+
+export function setBotDetailsItem(
+  settings: Pick<ClientSettings, "threadDetailsItems">,
+  item: BotDetailsItem,
+  visible: boolean,
+): ClientSettings["threadDetailsItems"] {
+  const key = botDetailsKey(item.id);
+  const { [key]: _previous, ...rest } = settings.threadDetailsItems;
+  return visible === item.defaultVisible ? rest : { ...rest, [key]: visible };
+}
+
+export function isDefaultBotDetailsVisibility(visibility: BotDetailsVisibility) {
+  return BOT_DETAILS_ITEMS.every((item) => visibility[item.id] === item.defaultVisible);
+}
+
+export function resetBotDetailsItems(
+  settings: Pick<ClientSettings, "threadDetailsItems">,
+): ClientSettings["threadDetailsItems"] {
+  return Object.fromEntries(
+    Object.entries(settings.threadDetailsItems).filter(([key]) => !key.startsWith("bot.")),
+  );
+}

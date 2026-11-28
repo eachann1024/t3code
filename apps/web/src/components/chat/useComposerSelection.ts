@@ -50,6 +50,7 @@ interface ComposerSelectionInput {
   readonly supportsProviderSwitchingViaHandoff: boolean;
   readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
   readonly runtimeMode: RuntimeMode;
+  readonly lockRuntimeMode?: boolean;
   readonly isLocalDraftThread: boolean;
   readonly canOverrideServerThreadEnvMode: boolean;
   readonly setPendingServerThreadEnvModeEntry: Dispatch<
@@ -80,6 +81,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     multipleModelSelections,
     runtimeMode,
     isLocalDraftThread,
+    lockRuntimeMode = false,
     canOverrideServerThreadEnvMode,
     setPendingServerThreadEnvModeEntry,
     setPendingServerThreadStartFromOriginByThreadId,
@@ -96,7 +98,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const applyThreadModelPick = useApplyThreadModelPick();
 
   const handleRuntimeModeChange = (mode: RuntimeMode) => {
-    if (mode === runtimeMode) return;
+    if (lockRuntimeMode || mode === runtimeMode) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
     setComposerDraftRuntimeMode(composerDraftTarget, mode);
     if (isLocalDraftThread) {

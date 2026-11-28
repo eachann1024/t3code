@@ -34,7 +34,15 @@ import {
 import { ThreadDetailsTasks } from "./ThreadDetailsTasks";
 import type { TaskListPlan } from "../../session-logic";
 import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
-import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
+import {
+  BOT_DETAILS_ITEMS,
+  resolveBotDetailsVisibility,
+  resolveThreadDetailsVisibility,
+  THREAD_DETAILS_ITEMS,
+  type ThreadDetailsVisibility,
+} from "./threadDetailsItems";
+import { BotItemsSection, BotStatusSection } from "../../bot-collab/BotDetailsSections";
+import type { BotItemRecord, BotRecord } from "../../bot-collab/types";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useProject, useServerConfigs } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
@@ -93,10 +101,45 @@ interface ThreadDetailsPanelProps extends Pick<
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
   usage: ThreadDetailsUsageInput;
   taskList: TaskListPlan | null;
+  /** Set on a Bot's home thread, which shows the Bot's own set of details. */
+  bot?: {
+    record: BotRecord;
+    items: ReadonlyArray<BotItemRecord>;
+    patrolNextRunAt: string | null;
+    isWorking: boolean;
+    onOpenSettings: () => void;
+    workerThreadIdByTaskId: ReadonlyMap<string, string>;
+    onOpenWorkerThread: (threadId: string) => void;
+  };
 }
 
+// A Bot's home thread is its desk, not a code task: no machine or folder, scripts, git, servers or lineage.
+const BOT_HIDDEN_THREAD_ITEMS = {
+  environment: false,
+  openIn: false,
+  scripts: false,
+  branch: false,
+  gitActions: false,
+  changes: false,
+  servers: false,
+  lineage: false,
+  sideChats: false,
+  tasks: false,
+  machineLoad: false,
+} as const;
+
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
-  const visible = useClientSettings(resolveThreadDetailsVisibility);
+  const threadVisible = useClientSettings(resolveThreadDetailsVisibility);
+  const botVisible = useClientSettings(resolveBotDetailsVisibility);
+  const bot = props.bot;
+  const visible: ThreadDetailsVisibility = bot
+    ? {
+        ...BOT_HIDDEN_THREAD_ITEMS,
+        automations: botVisible.automations,
+        usage: botVisible.usage,
+        context: botVisible.context,
+      }
+    : threadVisible;
   const gt = useGT();
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const t3File = useT3ProjectFileState(
@@ -158,9 +201,15 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       threadRef={{ environmentId: props.environmentId, threadId: props.threadId }}
       anchor={props.anchor}
       handle={props.handle}
-      contentKey={THREAD_DETAILS_ITEMS.filter((item) => visible[item.id])
-        .map((item) => item.id)
-        .join(",")}
+      contentKey={
+        bot
+          ? `bot:${BOT_DETAILS_ITEMS.filter((item) => botVisible[item.id])
+              .map((item) => item.id)
+              .join(",")}`
+          : THREAD_DETAILS_ITEMS.filter((item) => visible[item.id])
+              .map((item) => item.id)
+              .join(",")
+      }
       onContextMenu={(event) => {
         // Popups the card opens bubble here through React; they, fields, links, and selected text
         // keep their own menus.
@@ -201,11 +250,31 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
+              {bot && botVisible.botStatus ? (
+                <BotStatusSection
+                  environmentId={props.environmentId}
+                  bot={bot.record}
+                  patrolNextRunAt={bot.patrolNextRunAt}
+                  isWorking={bot.isWorking}
+                  onOpenSettings={bot.onOpenSettings}
+                />
+              ) : null}
+
+              {bot && botVisible.botItems && density !== "essential" ? (
+                <BotItemsSection
+                  environmentId={props.environmentId}
+                  bot={bot.record}
+                  items={bot.items}
+                  workerThreadIdByTaskId={bot.workerThreadIdByTaskId}
+                  onOpenWorkerThread={bot.onOpenWorkerThread}
+                />
+              ) : null}
+
               {show.environment || show.openIn || show.scripts ? (
                 <ThreadDetailsSection
                   headingId="thread-details-workspace-heading"
                   title={gt("Workspace")}
-                  separated={false}
+                  separated={bot !== undefined}
                   showHeading={false}
                 >
                   <div className="flex flex-col">
@@ -377,7 +446,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 align="start"
                 side="bottom"
               >
-                <ThreadDetailsItemsMenuItems />
+                <ThreadDetailsItemsMenuItems bot={bot !== undefined} />
               </MenuPopup>
             </Menu>
           </>

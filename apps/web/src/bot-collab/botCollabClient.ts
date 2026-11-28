@@ -1,6 +1,13 @@
 import { environmentEndpointUrl } from "@t3tools/client-runtime/environment";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
-import type { EnvironmentId } from "@t3tools/contracts";
+import {
+  decodeBotPatrolSettings,
+  decodeBotStaleItemsSettings,
+  decodeBotTidySettings,
+  hasModernBotRoutineShape,
+  type EnvironmentId,
+  type ModelSelection,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type { HttpMethod } from "effect/http";
 import { useSyncExternalStore } from "react";
@@ -10,15 +17,34 @@ import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAu
 import * as Runtime from "../lib/runtime";
 import { readPrimaryEnvironmentId } from "../state/environments";
 import { readPreparedConnection } from "../state/session";
-import type { BotCleanupWorktreeResult, BotCollabSnapshot } from "./types";
+import type {
+  BotCollabSnapshot,
+  BotFiles,
+  BotItemRecord,
+  BotMemoryBatchRecord,
+  BotMemoryLineRecord,
+  BotPatrolUpdatePatch,
+  BotRecord,
+  BotStaleAfterDays,
+  BotStaleItemsUpdatePatch,
+  BotTidyUpdatePatch,
+} from "./types";
 
 const EMPTY_SNAPSHOT: BotCollabSnapshot = {
   version: 0,
+  bots: [],
   runs: [],
   tasks: [],
   questions: [],
   gates: [],
   events: [],
+  items: [],
+  memoryLines: [],
+  memoryBatches: [],
+  peerRequests: [],
+  timelineRecords: [],
+  patrolNextRunByBotId: {},
+  tidyNextRunByBotId: {},
 };
 
 interface StoreState {
@@ -40,9 +66,51 @@ interface EnvEntry {
 }
 
 const entries = new Map<string, EnvEntry>();
+const customRoutineSupportByEnv = new Map<string, boolean>();
 
 function keyFor(environmentId: EnvironmentId | null): string {
   return environmentId ?? "__none__";
+}
+
+function normalizeBotRecord(raw: BotRecord): BotRecord {
+  const staleItems = decodeBotStaleItemsSettings(raw.staleItems, raw.staleAfterDays);
+  return {
+    ...raw,
+    tidy: decodeBotTidySettings(raw.tidy),
+    patrol: decodeBotPatrolSettings(raw.patrol),
+    staleItems,
+    staleAfterDays: staleItems.on ? staleItems.days : null,
+  };
+}
+
+function normalizeBotCollabSnapshot(
+  environmentId: EnvironmentId | null,
+  raw: BotCollabSnapshot,
+): BotCollabSnapshot {
+  if (Array.isArray(raw.bots) && raw.bots.length > 0) {
+    customRoutineSupportByEnv.set(
+      keyFor(environmentId),
+      raw.bots.every((bot) => hasModernBotRoutineShape(bot)),
+    );
+  }
+  return {
+    ...raw,
+    ...(Array.isArray(raw.bots) ? { bots: raw.bots.map(normalizeBotRecord) } : {}),
+  };
+}
+
+function normalizeBotResponse(environmentId: EnvironmentId | null, raw: BotRecord): BotRecord {
+  customRoutineSupportByEnv.set(keyFor(environmentId), hasModernBotRoutineShape(raw));
+  return normalizeBotRecord(raw);
+}
+
+export function readBotSupportsCustomRoutine(
+  environmentId: EnvironmentId | null,
+  rawBot?: unknown,
+): boolean | null {
+  const recorded = customRoutineSupportByEnv.get(keyFor(environmentId));
+  if (recorded !== undefined) return recorded;
+  return rawBot === undefined ? null : hasModernBotRoutineShape(rawBot);
 }
 
 function getEntry(environmentId: EnvironmentId | null): EnvEntry {
@@ -134,7 +202,7 @@ async function resolveTargetAndAuthInit(
 
   const primaryId = readPrimaryEnvironmentId();
   if (environmentId !== null && environmentId !== primaryId) {
-    throw new Error("所选环境尚未就绪或未建立连接。");
+    throw new Error("The selected environment is not ready or connected.");
   }
 
   const url = resolvePrimaryEnvironmentHttpUrl(path);
@@ -185,10 +253,21 @@ async function requestJson<T>(
   return (text ? JSON.parse(text) : {}) as T;
 }
 
-export async function refreshBotSnapshot(environmentId: EnvironmentId | null): Promise<void> {
+async function refreshBotSnapshot(environmentId: EnvironmentId | null): Promise<void> {
   setEntryState(environmentId, { loading: true, error: null });
   try {
-    const snapshot = await requestJson<BotCollabSnapshot>(environmentId, "/api/bot/state");
+    const rawSnapshot = await requestJson<BotCollabSnapshot>(environmentId, "/api/bot/state");
+    const snapshot = normalizeBotCollabSnapshot(environmentId, rawSnapshot);
+    // A live push may have landed a newer version while this request was in flight.
+    const currentVersion = getEntry(environmentId).state.snapshot.version;
+    if (
+      snapshot.version !== undefined &&
+      currentVersion !== undefined &&
+      snapshot.version < currentVersion
+    ) {
+      setEntryState(environmentId, { loading: false, error: null });
+      return;
+    }
     setEntryState(environmentId, { snapshot, loading: false, error: null });
   } catch (error) {
     setEntryState(environmentId, {
@@ -221,47 +300,279 @@ export async function resolveBotGate(
   });
 }
 
-export async function cancelBotTask(
-  environmentId: EnvironmentId | null,
-  taskId: string,
-): Promise<void> {
-  await requestJson(environmentId, "/api/bot/task/cancel", {
-    method: "POST",
-    body: JSON.stringify({ taskId }),
-  });
-}
-
-export async function cleanupBotTask(
-  environmentId: EnvironmentId | null,
-  taskId: string,
-): Promise<BotCleanupWorktreeResult> {
-  return await requestJson<BotCleanupWorktreeResult>(environmentId, "/api/bot/task/cleanup", {
-    method: "POST",
-    body: JSON.stringify({ taskId }),
-  });
-}
-
-export async function dispatchBotTask(
+export async function createBot(
   environmentId: EnvironmentId | null,
   input: {
-    readonly coordinatorThreadId: string;
-    readonly runId?: string;
-    readonly objective?: string;
-    readonly title: string;
-    readonly spec: string;
-    readonly dependsOn?: ReadonlyArray<string>;
-    readonly requiresGate?: boolean;
-    readonly gateTitle?: string;
-    readonly gateQuestion?: string;
-    readonly providerInstanceId?: string;
-    readonly driverKind?: string;
-    readonly model?: string;
+    readonly name: string;
+    readonly avatar?: BotRecord["avatar"];
+    readonly description?: string;
+    readonly instructions?: string;
+    readonly projectId?: string;
+    readonly modelSelection?: { readonly instanceId: string; readonly model: string };
+    readonly locale?: string;
   },
-): Promise<void> {
-  await requestJson(environmentId, "/api/bot/dispatch", {
+): Promise<BotRecord> {
+  const result = await requestJson<{ readonly bot: BotRecord }>(
+    environmentId,
+    "/api/bot/bots/create",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  void refreshBotSnapshot(environmentId);
+  return normalizeBotResponse(environmentId, result.bot);
+}
+
+export async function updateBot(
+  environmentId: EnvironmentId | null,
+  input: {
+    readonly botId: string;
+    readonly name?: string;
+    readonly avatar?: BotRecord["avatar"];
+    readonly description?: string;
+    readonly instructions?: string;
+    readonly paused?: boolean;
+    readonly tidy?: BotTidyUpdatePatch | Record<string, unknown>;
+    readonly patrol?: BotPatrolUpdatePatch | Record<string, unknown>;
+    readonly workerModelSelection?: ModelSelection | null;
+    readonly staleAfterDays?: BotStaleAfterDays;
+    readonly staleItems?: BotStaleItemsUpdatePatch;
+  },
+): Promise<BotRecord> {
+  const result = await requestJson<{ readonly bot: BotRecord }>(
+    environmentId,
+    "/api/bot/bots/update",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  void refreshBotSnapshot(environmentId);
+  return normalizeBotResponse(environmentId, result.bot);
+}
+
+export async function readBotFiles(
+  environmentId: EnvironmentId | null,
+  botId: string,
+): Promise<BotFiles> {
+  return await requestJson<BotFiles>(environmentId, "/api/bot/bots/files/read", {
+    method: "POST",
+    body: JSON.stringify({ botId }),
+  });
+}
+
+export async function writeBotFiles(
+  environmentId: EnvironmentId | null,
+  input: {
+    readonly botId: string;
+    readonly soul?: string;
+    readonly memory?: string;
+    readonly soulChangedAt?: number;
+    readonly memoryChangedAt?: number;
+  },
+): Promise<BotFiles> {
+  return await requestJson<BotFiles>(environmentId, "/api/bot/bots/files/write", {
     method: "POST",
     body: JSON.stringify(input),
   });
+}
+
+export async function tidyBotNow(
+  environmentId: EnvironmentId | null,
+  botId: string,
+): Promise<BotRecord> {
+  const result = await requestJson<{ readonly bot: BotRecord }>(
+    environmentId,
+    "/api/bot/bots/tidy",
+    {
+      method: "POST",
+      body: JSON.stringify({ botId }),
+    },
+  );
+  void refreshBotSnapshot(environmentId);
+  return normalizeBotResponse(environmentId, result.bot);
+}
+
+export async function patrolBotNow(
+  environmentId: EnvironmentId | null,
+  botId: string,
+): Promise<BotRecord> {
+  const result = await requestJson<{ readonly bot: BotRecord }>(
+    environmentId,
+    "/api/bot/bots/patrol",
+    {
+      method: "POST",
+      body: JSON.stringify({ botId }),
+    },
+  );
+  void refreshBotSnapshot(environmentId);
+  return normalizeBotResponse(environmentId, result.bot);
+}
+
+export async function continueBotItem(
+  environmentId: EnvironmentId | null,
+  itemId: string,
+): Promise<BotItemRecord> {
+  const result = await requestJson<{ readonly item: BotItemRecord }>(
+    environmentId,
+    "/api/bot/items/continue",
+    {
+      method: "POST",
+      body: JSON.stringify({ itemId }),
+    },
+  );
+  void refreshBotSnapshot(environmentId);
+  return result.item;
+}
+
+export async function dropBotItem(
+  environmentId: EnvironmentId | null,
+  itemId: string,
+  note?: string,
+): Promise<BotItemRecord> {
+  const result = await requestJson<{ readonly item: BotItemRecord }>(
+    environmentId,
+    "/api/bot/items/drop",
+    {
+      method: "POST",
+      body: JSON.stringify({ itemId, ...(note?.trim() ? { note: note.trim() } : {}) }),
+    },
+  );
+  void refreshBotSnapshot(environmentId);
+  return result.item;
+}
+
+export async function addBotMemoryLine(
+  environmentId: EnvironmentId | null,
+  input: {
+    readonly botId: string;
+    readonly text: string;
+    readonly topic?: string | null;
+    readonly topicTitle?: string | null;
+  },
+): Promise<{
+  readonly batch: BotMemoryBatchRecord;
+  readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+}> {
+  const result = await requestJson<{
+    readonly batch: BotMemoryBatchRecord;
+    readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+  }>(environmentId, "/api/bot/memory/add", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  void refreshBotSnapshot(environmentId);
+  return result;
+}
+
+export async function editBotMemoryLine(
+  environmentId: EnvironmentId | null,
+  input: {
+    readonly botId: string;
+    readonly lineId: string;
+    readonly text: string;
+    readonly topic?: string | null;
+    readonly topicTitle?: string | null;
+  },
+): Promise<{
+  readonly batch: BotMemoryBatchRecord;
+  readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+}> {
+  const result = await requestJson<{
+    readonly batch: BotMemoryBatchRecord;
+    readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+  }>(environmentId, "/api/bot/memory/edit", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  void refreshBotSnapshot(environmentId);
+  return result;
+}
+
+export async function forgetBotMemoryLine(
+  environmentId: EnvironmentId | null,
+  input: { readonly botId: string; readonly lineId: string },
+): Promise<{
+  readonly batch: BotMemoryBatchRecord;
+  readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+}> {
+  const result = await requestJson<{
+    readonly batch: BotMemoryBatchRecord;
+    readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+  }>(environmentId, "/api/bot/memory/forget", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  void refreshBotSnapshot(environmentId);
+  return result;
+}
+
+export async function restoreBotMemoryLine(
+  environmentId: EnvironmentId | null,
+  input: { readonly botId: string; readonly lineId: string },
+): Promise<{
+  readonly batch: BotMemoryBatchRecord;
+  readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+}> {
+  const result = await requestJson<{
+    readonly batch: BotMemoryBatchRecord;
+    readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+  }>(environmentId, "/api/bot/memory/restore", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  void refreshBotSnapshot(environmentId);
+  return result;
+}
+
+export async function undoBotMemoryBatch(
+  environmentId: EnvironmentId | null,
+  input: { readonly botId: string; readonly batchId: string },
+): Promise<{
+  readonly undoneBatchId: string;
+  readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+}> {
+  const result = await requestJson<{
+    readonly undoneBatchId: string;
+    readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+  }>(environmentId, "/api/bot/memory/undo", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  void refreshBotSnapshot(environmentId);
+  return result;
+}
+
+export async function resetBotHomeChat(
+  environmentId: EnvironmentId | null,
+  botId: string,
+): Promise<BotRecord> {
+  const result = await requestJson<{ readonly bot: BotRecord }>(
+    environmentId,
+    "/api/bot/bots/reset-chat",
+    {
+      method: "POST",
+      body: JSON.stringify({ botId }),
+    },
+  );
+  void refreshBotSnapshot(environmentId);
+  return normalizeBotResponse(environmentId, result.bot);
+}
+
+export async function deleteBot(
+  environmentId: EnvironmentId | null,
+  botId: string,
+  options?: { readonly deleteHomeThread?: boolean },
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/bots/delete", {
+    method: "POST",
+    body: JSON.stringify({
+      botId,
+      ...(options?.deleteHomeThread === false ? { deleteHomeThread: false } : {}),
+    }),
+  });
+  void refreshBotSnapshot(environmentId);
 }
 
 async function connectSseLoop(environmentId: EnvironmentId | null, signal: AbortSignal) {
@@ -293,7 +604,8 @@ async function connectSseLoop(environmentId: EnvironmentId | null, signal: Abort
           for (const line of chunk.split("\n")) {
             if (line.startsWith("data: ")) {
               try {
-                const snapshot = JSON.parse(line.slice(6)) as BotCollabSnapshot;
+                const rawSnapshot = JSON.parse(line.slice(6)) as BotCollabSnapshot;
+                const snapshot = normalizeBotCollabSnapshot(environmentId, rawSnapshot);
                 if (snapshot.version !== undefined) {
                   if (snapshot.version <= streamLastVersion) continue;
                   streamLastVersion = snapshot.version;
@@ -356,6 +668,17 @@ function subscribe(environmentId: EnvironmentId | null, listener: () => void): (
     entry.subscriberCount = Math.max(0, entry.subscriberCount - 1);
     maybeStop(environmentId);
   };
+}
+
+export function readBotCollabSnapshot(environmentId: EnvironmentId | null): BotCollabSnapshot {
+  return getEntry(environmentId).state.snapshot;
+}
+
+export function subscribeBotCollab(
+  environmentId: EnvironmentId | null,
+  listener: () => void,
+): () => void {
+  return subscribe(environmentId, listener);
 }
 
 export function useBotCollabState(environmentId: EnvironmentId | null): StoreState {

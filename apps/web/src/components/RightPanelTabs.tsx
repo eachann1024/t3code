@@ -10,9 +10,12 @@ import {
 import {
   useProjects,
   useQuietThreadShell,
+  useQuietThreadShells,
   useServerConfigs,
   useThreadShells,
 } from "~/state/entities";
+import { useBotCollabState } from "~/bot-collab/botCollabClient";
+import { isBotOwnedThreadId } from "~/bot-collab/botSelectors";
 import {
   threadPullRequestKeysEqual,
   visibleThreadPullRequests,
@@ -755,13 +758,15 @@ const SIDE_CHAT_STATE_LABELS = {
 } as const;
 
 /** What a side chat tab's dot shows and its title's accessible name says. */
-function sideChatTabState(shell: EnvironmentThreadShell | null) {
+function sideChatTabState(shell: EnvironmentThreadShell | null, isBotOwned = false) {
   if (shell === null) return null;
-  if (shell.hasPendingApprovals || shell.pendingSubagentRequest === "approval") {
-    return "needs approval";
-  }
-  if (shell.hasPendingUserInput || shell.pendingSubagentRequest === "user_input") {
-    return "needs input";
+  if (!isBotOwned) {
+    if (shell.hasPendingApprovals || shell.pendingSubagentRequest === "approval") {
+      return "needs approval";
+    }
+    if (shell.hasPendingUserInput || shell.pendingSubagentRequest === "user_input") {
+      return "needs input";
+    }
   }
   return threadRuntimeIsActive(shell.runtime) ? "running" : null;
 }
@@ -771,7 +776,10 @@ function SideChatTabIcon(props: { environmentId: EnvironmentId | null; threadId:
   const shell = useQuietThreadShell(
     props.environmentId === null ? null : scopeThreadRef(props.environmentId, props.threadId),
   );
-  const state = sideChatTabState(shell);
+  const botCollab = useBotCollabState(props.environmentId);
+  const allThreadShells = useQuietThreadShells();
+  const isBotOwned = isBotOwnedThreadId(botCollab.snapshot, allThreadShells, props.threadId);
+  const state = sideChatTabState(shell, isBotOwned);
   const Icon = shell !== null && shell.lineage.sideChat !== true ? Bot : MessagesSquare;
   return (
     <>
@@ -1047,13 +1055,19 @@ function RightPanelTab(
       ? scopeThreadRef(props.environmentId, surface.threadId)
       : null,
   );
+  const botCollab = useBotCollabState(props.environmentId);
+  const allThreadShells = useQuietThreadShells();
+  const isBotOwned =
+    surface.kind === "thread"
+      ? isBotOwnedThreadId(botCollab.snapshot, allThreadShells, surface.threadId)
+      : false;
   const title =
     sideChatShell === null
       ? props.title
       : sideChatShell.lineage.sideChat === true
         ? sideChatShell.title
         : formatSubagentDisplayTitle(sideChatShell.title);
-  const sideChatState = sideChatTabState(sideChatShell);
+  const sideChatState = sideChatTabState(sideChatShell, isBotOwned);
   const content = (
     <>
       <PanelTabCloseButton label={gt("Close {title}", { title })} onClick={() => onClose(surface)}>

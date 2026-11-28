@@ -6,15 +6,24 @@ import {
 } from "../../hooks/useSettings";
 import { MenuCheckboxItem, MenuGroup, MenuGroupLabel, MenuItem, MenuSeparator } from "../ui/menu";
 import {
+  BOT_DETAILS_ITEMS,
+  isDefaultBotDetailsVisibility,
   isDefaultThreadDetailsVisibility,
+  resetBotDetailsItems,
+  resolveBotDetailsVisibility,
   resolveThreadDetailsVisibility,
   RESET_THREAD_DETAILS_ITEMS,
+  setBotDetailsItem,
   setThreadDetailsItem,
   THREAD_DETAILS_ITEMS,
 } from "./threadDetailsItems";
 
 /** Menu body that shows and hides thread details items. The card's context menu and Settings share it. */
-export function ThreadDetailsItemsMenuItems() {
+export function ThreadDetailsItemsMenuItems({ bot = false }: { bot?: boolean }) {
+  return bot ? <BotDetailsItemsMenuItems /> : <RegularThreadDetailsItemsMenuItems />;
+}
+
+function RegularThreadDetailsItemsMenuItems() {
   const visibility = useClientSettings(resolveThreadDetailsVisibility);
   const m = useMessages();
   return (
@@ -41,6 +50,42 @@ export function ThreadDetailsItemsMenuItems() {
       <MenuItem
         disabled={isDefaultThreadDetailsVisibility(visibility)}
         onClick={() => updateClientSettings(RESET_THREAD_DETAILS_ITEMS)}
+      >
+        <T>Reset to default</T>
+      </MenuItem>
+    </>
+  );
+}
+
+function BotDetailsItemsMenuItems() {
+  const visibility = useClientSettings(resolveBotDetailsVisibility);
+  const m = useMessages();
+  return (
+    <>
+      <MenuGroup>
+        <MenuGroupLabel>
+          <T>Show in Bot details</T>
+        </MenuGroupLabel>
+        {BOT_DETAILS_ITEMS.map((item) => (
+          <MenuCheckboxItem
+            key={item.id}
+            checked={visibility[item.id]}
+            onCheckedChange={(checked) =>
+              updateClientSettings({
+                threadDetailsItems: setBotDetailsItem(getClientSettings(), item, checked),
+              })
+            }
+          >
+            {m(item.label)}
+          </MenuCheckboxItem>
+        ))}
+      </MenuGroup>
+      <MenuSeparator />
+      <MenuItem
+        disabled={isDefaultBotDetailsVisibility(visibility)}
+        onClick={() =>
+          updateClientSettings({ threadDetailsItems: resetBotDetailsItems(getClientSettings()) })
+        }
       >
         <T>Reset to default</T>
       </MenuItem>

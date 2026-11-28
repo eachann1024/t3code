@@ -9,7 +9,18 @@ export function resolveComposerControlsOwnership(input: {
   readonly collapsed: boolean;
   /** How many trailing blocks the width measurement moved into the overflow menu. */
   readonly measuredHiddenBlockCount: number;
+  readonly hidePermissions?: boolean;
 }) {
+  if (input.hidePermissions) {
+    return {
+      accessDisplay: "hidden" as const,
+      showModeBlock: false,
+      hiddenBlockCount: 0,
+      hiddenBlockIds: [] as const,
+      overflowShowsPermissions: false,
+      pickerOwnsModeShortcut: false,
+    };
+  }
   const accessDisplay = input.matchesDefault
     ? ("hidden" as const)
     : input.collapsed

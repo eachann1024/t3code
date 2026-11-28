@@ -1,0 +1,530 @@
+import type { EnvironmentId } from "@t3tools/contracts";
+import { T, useGT, useMessages } from "gt-react";
+import { HistoryIcon, PlayIcon, Settings2Icon } from "lucide-react";
+import { useState } from "react";
+import { ThreadDetailsControl } from "../components/chat/ThreadDetailsControl";
+import { ThreadDetailsSection } from "../components/chat/ThreadDetailsSection";
+import { THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS } from "../components/chat/threadDetailsPanelStyles";
+import { Button } from "../components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../components/ui/dialog";
+import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
+import { toastManager } from "../components/ui/toast";
+import { useNowMinute } from "../hooks/useNowMinute";
+import { useEnvironmentSettings } from "../hooks/useSettings";
+import { cn } from "../lib/utils";
+import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFormat";
+import { continueBotItem, dropBotItem, patrolBotNow } from "./botCollabClient";
+import { BotMiniTag } from "./BotChildThreads";
+import type { BotItemRecord, BotRecord } from "./types";
+
+const DAY_MS = 86_400_000;
+const WEEK_MS = 7 * DAY_MS;
+
+function originLabel(gt: ReturnType<typeof useGT>, item: BotItemRecord): string {
+  switch (item.origin) {
+    case "owner":
+      return gt("You asked");
+    case "patrol":
+      return gt("Found on patrol");
+    case "handover":
+      return item.originDetail
+        ? gt("Handed over by {name}", { name: item.originDetail })
+        : gt("Handed over");
+  }
+}
+
+function useTimeFormatting(environmentId: EnvironmentId) {
+  const messages = useMessages();
+  const nowMs = Date.parse(useNowMinute());
+  const { timestampFormat } = useEnvironmentSettings(environmentId);
+  return {
+    nowMs,
+    past: (iso: string) =>
+      formatDayAwareTimestamp(iso, timestampFormat, nowMs, undefined, messages),
+    upcoming: (iso: string) =>
+      formatUpcomingTimestamp(iso, timestampFormat, nowMs, undefined, messages),
+  };
+}
+
+const STATE_DOT_CLASS = {
+  working: "bg-sky-500",
+  idle: "bg-emerald-500",
+  paused: "bg-muted-foreground/40",
+} as const;
+
+/** The Bot's state, access level and patrol rhythm, with its patrol and settings actions. */
+export function BotStatusSection({
+  environmentId,
+  bot,
+  patrolNextRunAt,
+  isWorking,
+  onOpenSettings,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly bot: BotRecord;
+  readonly patrolNextRunAt: string | null;
+  readonly isWorking: boolean;
+  readonly onOpenSettings: () => void;
+}) {
+  const gt = useGT();
+  const time = useTimeFormatting(environmentId);
+  const [patrolling, setPatrolling] = useState(false);
+  const state = bot.paused ? "paused" : isWorking ? "working" : "idle";
+  const stateLabel =
+    state === "paused" ? gt("Paused") : state === "working" ? gt("Working") : gt("Idle");
+
+  const lastPatrol = bot.patrol.lastPatrolAt ? time.past(bot.patrol.lastPatrolAt) : null;
+  const nextPatrol =
+    !bot.paused && bot.patrol.on && patrolNextRunAt ? time.upcoming(patrolNextRunAt) : null;
+  const patrolLine = !bot.patrol.on
+    ? gt("Patrol off")
+    : nextPatrol
+      ? gt("Next patrol {next}", { next: nextPatrol })
+      : null;
+
+  const handlePatrolNow = async () => {
+    if (patrolling || bot.paused) return;
+    setPatrolling(true);
+    try {
+      await patrolBotNow(environmentId, bot.id);
+      setPatrolling(false);
+      toastManager.add({ type: "success", title: gt("Patrol started") });
+    } catch (error) {
+      setPatrolling(false);
+      toastManager.add({
+        type: "error",
+        title: gt("Patrol did not start"),
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  return (
+    <ThreadDetailsSection
+      headingId="bot-details-status-heading"
+      title={gt("Status")}
+      actions={
+        <SharedTooltipTrigger
+          render={
+            <ThreadDetailsControl
+              size="icon-xs"
+              variant="ghost"
+              part="icon"
+              aria-label={gt("Bot settings")}
+              onClick={onOpenSettings}
+            >
+              <Settings2Icon className="size-3.5" />
+            </ThreadDetailsControl>
+          }
+          label={<T>Bot settings</T>}
+        />
+      }
+    >
+      <div className="flex flex-col">
+        <div
+          className={cn(
+            "flex min-h-8 items-center rounded-lg py-1",
+            THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+          )}
+        >
+          <span className="inline-flex size-4 shrink-0 items-center justify-center" aria-hidden>
+            <span className={cn("size-2 rounded-full", STATE_DOT_CLASS[state])} />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/80">
+            {stateLabel}
+          </span>
+          <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
+            {gt("Full access, always")}
+          </span>
+        </div>
+        <div
+          className={cn(
+            "flex min-h-8 items-center rounded-lg py-1",
+            THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+          )}
+        >
+          <span className="inline-flex size-4 shrink-0" aria-hidden />
+          <div className="min-w-0 flex-1">
+            {patrolLine ? (
+              <p className="truncate text-sm font-medium text-foreground/80 tabular-nums">
+                {patrolLine}
+              </p>
+            ) : null}
+            {lastPatrol ? (
+              <p className="truncate text-2xs text-muted-foreground tabular-nums">
+                {gt("Last patrol {last}", { last: lastPatrol })}
+              </p>
+            ) : null}
+          </div>
+          <SharedTooltipTrigger
+            render={
+              <ThreadDetailsControl
+                size="icon-xs"
+                variant="ghost"
+                part="icon"
+                aria-label={gt("Patrol now")}
+                disabled={patrolling || bot.paused}
+                onClick={() => void handlePatrolNow()}
+              >
+                <PlayIcon className="size-3.5" />
+              </ThreadDetailsControl>
+            }
+            label={<T>Patrol now</T>}
+          />
+        </div>
+      </div>
+    </ThreadDetailsSection>
+  );
+}
+
+function ItemRow({
+  item,
+  detail,
+  detailClassName,
+  workerThreadId,
+  onOpenWorkerThread,
+  children,
+}: {
+  readonly item: BotItemRecord;
+  readonly detail: string;
+  readonly detailClassName?: string;
+  /** The worker thread doing this Item, when a dispatched worker has it. */
+  readonly workerThreadId?: string | null | undefined;
+  readonly onOpenWorkerThread?: ((threadId: string) => void) | undefined;
+  readonly children?: React.ReactNode;
+}) {
+  const gt = useGT();
+  const [expanded, setExpanded] = useState(false);
+  const opensWorker = workerThreadId != null && onOpenWorkerThread !== undefined;
+  const extra = [
+    item.originDetail && item.origin !== "handover" ? item.originDetail : null,
+    item.state === "waiting" ? item.waitingReason : null,
+    item.closeNote,
+  ].filter((text): text is string => typeof text === "string" && text.trim().length > 0);
+  return (
+    <li className="flex flex-col">
+      <button
+        type="button"
+        aria-expanded={opensWorker ? undefined : expanded}
+        onClick={() => {
+          if (opensWorker) onOpenWorkerThread(workerThreadId);
+          else setExpanded((value) => !value);
+        }}
+        className={cn(
+          "flex cursor-pointer flex-col gap-0.5 rounded-lg py-1.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-2 text-sm">
+          <span className="shrink-0 text-muted-foreground tabular-nums">#{item.number}</span>
+          <span
+            className={cn(
+              "min-w-0 flex-1 font-medium text-foreground/80",
+              expanded ? "whitespace-normal" : "truncate",
+            )}
+          >
+            {item.title}
+          </span>
+          {item.state === "done" || item.state === "dropped" ? null : (
+            <BotMiniTag kind={item.assigneeType === "worker" ? "worker" : "self"} />
+          )}
+        </span>
+        <span className={cn("truncate text-2xs text-muted-foreground", detailClassName)}>
+          {item.assigneeType === "worker" && item.assigneeLabel
+            ? `${detail} · ${item.assigneeLabel}`
+            : detail}
+        </span>
+        {expanded ? (
+          <span className="flex flex-col gap-0.5 pt-0.5 text-2xs leading-relaxed text-foreground/80">
+            {extra.length > 0 ? (
+              extra.map((text) => <span key={text}>{text}</span>)
+            ) : (
+              <span className="text-muted-foreground">{gt("No more details on this item.")}</span>
+            )}
+          </span>
+        ) : null}
+      </button>
+      {children ? <div className={THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS}>{children}</div> : null}
+    </li>
+  );
+}
+
+/** What the Bot is tracking: open work first, then a short tail of what it finished. */
+export function BotItemsSection({
+  environmentId,
+  bot,
+  items,
+  workerThreadIdByTaskId,
+  onOpenWorkerThread,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly bot: BotRecord;
+  readonly items: ReadonlyArray<BotItemRecord>;
+  readonly workerThreadIdByTaskId?: ReadonlyMap<string, string> | undefined;
+  readonly onOpenWorkerThread?: ((threadId: string) => void) | undefined;
+}) {
+  const gt = useGT();
+  const time = useTimeFormatting(environmentId);
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const [allClosedOpen, setAllClosedOpen] = useState(false);
+
+  const inProgress = items.filter((item) => item.state === "in_progress");
+  const waiting = items.filter((item) => item.state === "waiting");
+  const stale = items.filter((item) => item.state === "stale");
+  const done = items.filter((item) => item.state === "done");
+  const closed = items.filter((item) => item.state === "done" || item.state === "dropped");
+  const openCount = inProgress.length + waiting.length + stale.length;
+  const doneThisWeek = done.filter((item) => {
+    const closedMs = Date.parse(item.closedAt ?? item.updatedAt);
+    return Number.isFinite(closedMs) && time.nowMs - closedMs <= WEEK_MS;
+  });
+
+  const workerThreadOf = (item: BotItemRecord) =>
+    item.workerTaskId ? (workerThreadIdByTaskId?.get(item.workerTaskId) ?? null) : null;
+
+  const runItemAction = async (
+    itemId: string,
+    action: typeof continueBotItem,
+    failureTitle: string,
+  ) => {
+    if (busyItemId !== null) return;
+    setBusyItemId(itemId);
+    try {
+      await action(environmentId, itemId);
+      setBusyItemId(null);
+    } catch (error) {
+      setBusyItemId(null);
+      toastManager.add({
+        type: "error",
+        title: failureTitle,
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const groupHeading = (label: string, className: string) => (
+    <li
+      className={cn(
+        "pt-1.5 pb-0.5 text-2xs font-semibold",
+        THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+        className,
+      )}
+    >
+      {label}
+    </li>
+  );
+
+  return (
+    <>
+      <ThreadDetailsSection
+        headingId="bot-details-items-heading"
+        title={openCount > 0 ? gt("Items · {count}", { count: openCount }) : gt("Items")}
+        actions={
+          closed.length > 0 ? (
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  aria-label={gt("Completed and dropped items")}
+                  onClick={() => setAllClosedOpen(true)}
+                >
+                  <HistoryIcon className="size-3.5" />
+                </ThreadDetailsControl>
+              }
+              label={<T>Completed and dropped items</T>}
+            />
+          ) : null
+        }
+      >
+        <div>
+          {items.length === 0 ? (
+            <p
+              className={cn(
+                "py-1.5 text-2xs leading-relaxed text-muted-foreground",
+                THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+              )}
+            >
+              {gt(
+                "No items yet. Ask this Bot to handle something or run a patrol to track work here.",
+              )}
+            </p>
+          ) : (
+            <ul className="m-0 max-h-[20rem] list-none overflow-y-auto p-0">
+              {inProgress.length > 0
+                ? groupHeading(
+                    gt("In progress · {count}", { count: inProgress.length }),
+                    "text-info-foreground",
+                  )
+                : null}
+              {inProgress.map((item) => (
+                <ItemRow
+                  key={item.id}
+                  item={item}
+                  workerThreadId={workerThreadOf(item)}
+                  onOpenWorkerThread={onOpenWorkerThread}
+                  detail={gt("{origin} · started {time}", {
+                    origin: originLabel(gt, item),
+                    time: time.past(item.createdAt),
+                  })}
+                />
+              ))}
+
+              {waiting.length > 0
+                ? groupHeading(
+                    gt("Waiting · {count}", { count: waiting.length }),
+                    "text-foreground/70",
+                  )
+                : null}
+              {waiting.map((item) => {
+                const movedMs = Date.parse(item.lastMovedAt);
+                const waitDays = Number.isFinite(movedMs)
+                  ? Math.max(0, Math.floor((time.nowMs - movedMs) / DAY_MS))
+                  : 0;
+                const reason = item.waitingReason ?? gt("Waiting on external reply");
+                return (
+                  <ItemRow
+                    key={item.id}
+                    item={item}
+                    workerThreadId={workerThreadOf(item)}
+                    onOpenWorkerThread={onOpenWorkerThread}
+                    detail={
+                      waitDays >= 1
+                        ? gt(
+                            "{reason} · waited {days, plural, one {{days} day} other {{days} days}} · checked each patrol",
+                            { reason, days: waitDays },
+                          )
+                        : gt("{reason} · checked each patrol", { reason })
+                    }
+                  />
+                );
+              })}
+
+              {stale.length > 0
+                ? groupHeading(
+                    gt("Stale · {count}", { count: stale.length }),
+                    "text-warning-foreground",
+                  )
+                : null}
+              {stale.map((item) => {
+                const movedMs = Date.parse(item.lastMovedAt);
+                const idleDays = Number.isFinite(movedMs)
+                  ? Math.max(1, Math.floor((time.nowMs - movedMs) / DAY_MS))
+                  : 1;
+                return (
+                  <ItemRow
+                    key={item.id}
+                    item={item}
+                    workerThreadId={workerThreadOf(item)}
+                    onOpenWorkerThread={onOpenWorkerThread}
+                    detail={gt(
+                      "{count, plural, one {{count} day idle} other {{count} days idle}}",
+                      {
+                        count: idleDays,
+                      },
+                    )}
+                  >
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="compact"
+                        disabled={busyItemId === item.id || bot.paused}
+                        onClick={() =>
+                          void runItemAction(item.id, continueBotItem, gt("Could not resume item"))
+                        }
+                      >
+                        {gt("Let it continue")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="compact"
+                        disabled={busyItemId === item.id}
+                        onClick={() =>
+                          void runItemAction(item.id, dropBotItem, gt("Could not drop item"))
+                        }
+                      >
+                        {gt("Drop it")}
+                      </Button>
+                    </div>
+                  </ItemRow>
+                );
+              })}
+
+              {doneThisWeek.length > 0
+                ? groupHeading(
+                    gt("Done · {count} this week", { count: doneThisWeek.length }),
+                    "text-success-foreground",
+                  )
+                : null}
+              {doneThisWeek.slice(0, 2).map((item) => (
+                <ItemRow
+                  key={item.id}
+                  item={item}
+                  workerThreadId={workerThreadOf(item)}
+                  onOpenWorkerThread={onOpenWorkerThread}
+                  detail={time.past(item.closedAt ?? item.updatedAt)}
+                />
+              ))}
+            </ul>
+          )}
+        </div>
+      </ThreadDetailsSection>
+
+      <Dialog open={allClosedOpen} onOpenChange={setAllClosedOpen}>
+        <DialogPopup className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{gt("Completed and dropped items")}</DialogTitle>
+            <DialogDescription>{bot.name}</DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <ul className="m-0 flex list-none flex-col overflow-hidden rounded-xl border border-border p-0 text-xs">
+              {closed.map((item) => (
+                <li
+                  key={item.id}
+                  className="flex flex-col gap-1 border-b border-border px-3 py-2.5 last:border-b-0"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="shrink-0 text-muted-foreground tabular-nums">
+                        #{item.number}
+                      </span>
+                      <span className="truncate font-semibold text-foreground">{item.title}</span>
+                    </div>
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                      {item.state === "dropped" ? gt("Dropped") : gt("Done")}
+                    </span>
+                  </div>
+                  <div className="text-muted-foreground">
+                    {gt("{origin} · {when}", {
+                      origin: originLabel(gt, item),
+                      when: time.past(item.closedAt ?? item.updatedAt),
+                    })}
+                  </div>
+                  {item.closeNote ? (
+                    <div className="text-foreground/85">{item.closeNote}</div>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </DialogPanel>
+          <DialogFooter>
+            <Button type="button" size="sm" onClick={() => setAllClosedOpen(false)}>
+              {gt("Close")}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+    </>
+  );
+}

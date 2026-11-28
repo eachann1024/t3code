@@ -20,6 +20,8 @@ import {
   ShieldQuestionIcon,
 } from "lucide-react";
 
+import { readBotCollabSnapshot, subscribeBotCollab } from "../bot-collab/botCollabClient";
+import { isBotOwnedThreadId } from "../bot-collab/botSelectors";
 import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
 import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
@@ -107,6 +109,22 @@ export function startThreadNotifications(
     const opened = threadKey({ environmentId, threadId });
     closeToasts((key) => key === opened);
   };
+  const isBotOwned = (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    threads?: ReadonlyArray<OrchestrationV2ThreadShell>,
+  ) => {
+    let resolvedThreads = threads;
+    if (!resolvedThreads) {
+      const shell = registry.get(environmentShell.stateValueAtom(environmentId));
+      resolvedThreads =
+        shell.status === "live" && Option.isSome(shell.snapshot)
+          ? shell.snapshot.value.threads
+          : undefined;
+    }
+    return isBotOwnedThreadId(readBotCollabSnapshot(environmentId), resolvedThreads, threadId);
+  };
+
   // A notification shown before the tag filter turned on must not stay on screen. While hiding,
   // one whose thread left the live list (archived) cannot be judged, so it closes too.
   const closeHiddenPending = () => {
@@ -114,7 +132,11 @@ export function startThreadNotifications(
     const live = registry.get(environmentThreadShells.anyEnvironmentHidingAtom)
       ? new Set(registry.get(environmentThreadShells.threadRefsAtom).map(threadKey))
       : null;
-    const shouldClose = (key: string) => hidden.has(key) || (live !== null && !live.has(key));
+    const shouldClose = (key: string) => {
+      if (hidden.has(key) || (live !== null && !live.has(key))) return true;
+      const parsed = parseThreadKey(key);
+      return isBotOwned(parsed.environmentId, parsed.threadId);
+    };
     closeToasts(shouldClose);
     const count = pending.size;
     for (const [tag, entry] of pending) {
@@ -136,6 +158,7 @@ export function startThreadNotifications(
     kind: ThreadNotificationKind,
   ) => {
     const { thread, status } = state;
+    if (isBotOwned(environmentId, thread.id)) return;
     if (
       registry
         .get(environmentThreadShells.hiddenThreadKeysAtom)
@@ -246,6 +269,9 @@ export function startThreadNotifications(
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
     for (const rawThread of threads) {
+      if (isBotOwned(environmentId, rawThread.id, threads)) {
+        continue;
+      }
       if (
         isShownUnderParent(
           { environmentId, threadId: rawThread.id },
@@ -351,10 +377,15 @@ export function startThreadNotifications(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
     );
+    const unsubscribeBots = subscribeBotCollab(environmentId, () => {
+      reobserve();
+      closeHiddenPending();
+    });
     entry.unsubscribe = () => {
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeDelegated();
+      unsubscribeBots();
       entry.gate.clear();
     };
     return entry;

@@ -45,6 +45,7 @@ import {
   type ShownOrder,
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
+import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
   threadRuntimeCanArchive,
@@ -61,7 +62,7 @@ import {
   type ContextMenuSource,
   ProjectId,
   type ScopedThreadRef,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import {
   resolveListedAncestorThreadRef,
@@ -167,6 +168,9 @@ import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
+import { SidebarBotsSection } from "../bot-collab/SidebarBotsSection";
+import { getBotManagedThreadKeys } from "../bot-collab/botSelectors";
+import { useBotCollabState } from "../bot-collab/botCollabClient";
 import {
   buildThreadRouteParams,
   resolveActiveThreadRouteRef,
@@ -441,6 +445,7 @@ function useSidebarThreads(input: {
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
+  readonly hiddenThreadKeys?: ReadonlySet<string> | undefined;
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
   readonly departingThreadKey: string | null;
@@ -456,6 +461,7 @@ function useSidebarThreads(input: {
     connectedEnvironmentIds,
     optimisticDrop,
     threads,
+    hiddenThreadKeys,
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
@@ -502,8 +508,17 @@ function useSidebarThreads(input: {
   const settledVisibleCount =
     settledTail.scopeKey === projectScopeKey ? settledTail.count : SETTLED_TAIL_INITIAL_COUNT;
 
+  const visibleInputThreads =
+    hiddenThreadKeys && hiddenThreadKeys.size > 0
+      ? threads.filter((thread) => !hiddenThreadKeys.has(threadShellKey(thread)))
+      : threads;
+  const hiddenThreads =
+    hiddenThreadKeys && hiddenThreadKeys.size > 0
+      ? threads.filter((thread) => hiddenThreadKeys.has(threadShellKey(thread)))
+      : EMPTY_THREADS;
+
   const partition = partitionSidebarThreads({
-    threads,
+    threads: visibleInputThreads,
     scopedProjectKeys,
     delegatedUnderParent,
     serverConfigs,
@@ -604,6 +619,7 @@ function useSidebarThreads(input: {
       ...workingThreads,
       ...snoozedThreads,
       ...settledThreads,
+      ...hiddenThreads,
     ],
     settledVisibleCount,
     settledCount,
@@ -635,7 +651,11 @@ function useSidebarThreads(input: {
     visibleSnoozedThreads,
     visibleWorkingThreads,
     orderedThreadKeys: orderedThreads.map(threadShellKey),
-    threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
+    threadByKey: new Map(
+      [...orderedThreads, ...hiddenThreads].map(
+        (thread) => [threadShellKey(thread), thread] as const,
+      ),
+    ),
     settledThreadKeys: new Set(settledThreads.map(threadShellKey)),
     snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
     sectionByThreadKey,
@@ -1033,6 +1053,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const botCollabState = useBotCollabState(primaryEnvironmentId);
+  const activeBots = botCollabState.snapshot.bots ?? [];
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
@@ -1233,7 +1255,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threadSearchQuery,
     scopedProjectGroups.length === 0
       ? {}
-      : { projectIds: scopedProjectRefs.map((projectRef) => projectRef.projectId) },
+      : {
+          // Bot conversations stay searchable whatever project the list is scoped to.
+          projectIds: [
+            ...new Set([
+              ...scopedProjectRefs.map((projectRef) => projectRef.projectId),
+              ...activeBots.map((bot) => ProjectId.make(bot.projectId)),
+            ]),
+          ],
+        },
   );
   const routeDraftIdForRows = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
   const draftTerminalLabels = useDraftTerminalLabels();
@@ -1354,6 +1384,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  const botManagedThreadKeys = getBotManagedThreadKeys(
+    primaryEnvironmentId,
+    botCollabState.snapshot,
+    listedThreads,
+  );
+
   const {
     workingShelfEnabled,
     pinnedThreads,
@@ -1398,6 +1434,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     connectedEnvironmentIds,
     optimisticDrop,
     threads: listedThreads,
+    hiddenThreadKeys: botManagedThreadKeys,
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
@@ -1451,7 +1488,36 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   if (messageOrder !== shownMessageOrder) setShownMessageOrder(messageOrder);
   const { titleMatches: threadTitleResults, contentMatches: threadContentResults } =
     searchSidebarThreads(searchableThreads, threadSearchQuery, new Set(messageOrder.keys));
-  const threadSearchResults = [...threadTitleResults, ...threadContentResults];
+  const botQuery = threadSearchQuery.trim().toLowerCase();
+  const listedSearchThreads = new Set([...threadTitleResults, ...threadContentResults]);
+  const botInfoResults =
+    botQuery.length === 0 || primaryEnvironmentId === null
+      ? []
+      : activeBots.flatMap((bot) => {
+          const runIds = new Set(
+            botCollabState.snapshot.runs
+              .filter((run) => run.coordinatorThreadId === bot.homeThreadId)
+              .map((run) => run.id),
+          );
+          const haystack = [
+            bot.name,
+            bot.description,
+            ...(botCollabState.snapshot.items ?? [])
+              .filter((item) => item.botId === bot.id)
+              .map((item) => item.title),
+            ...botCollabState.snapshot.tasks
+              .filter((task) => runIds.has(task.runId))
+              .flatMap((task) => [task.title, task.summary ?? ""]),
+          ]
+            .join("\n")
+            .toLowerCase();
+          if (!haystack.includes(botQuery)) return [];
+          const home = threadByKey.get(
+            scopedThreadKey(scopeThreadRef(primaryEnvironmentId, ThreadId.make(bot.homeThreadId))),
+          );
+          return home && !listedSearchThreads.has(home) ? [home] : [];
+        });
+  const threadSearchResults = [...threadTitleResults, ...botInfoResults, ...threadContentResults];
   // Only rows listed for their messages show one, and open find on it.
   const threadSearchMatchByKey = new Map(
     threadContentResults.flatMap((thread) => {
@@ -1499,7 +1565,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Search hides them, so they drop out while it is open.
   const listedDraftIds = isSearchingThreads ? EMPTY_DRAFT_IDS : draftIds;
   const draftIdByRowKey = new Map<string, DraftId>(listedDraftIds.map((id) => [`draft:${id}`, id]));
-  const orderedRowKeys = [...draftIdByRowKey.keys(), ...orderedThreadKeys];
+  const orderedBotRowKeys =
+    isSearchingThreads || primaryEnvironmentId === null
+      ? []
+      : [...activeBots]
+          .toSorted((a, b) => {
+            const keyA = scopedThreadKey(
+              scopeThreadRef(primaryEnvironmentId, ThreadId.make(a.homeThreadId)),
+            );
+            const keyB = scopedThreadKey(
+              scopeThreadRef(primaryEnvironmentId, ThreadId.make(b.homeThreadId)),
+            );
+            const pinnedA = threadByKey.get(keyA)?.pinnedAt ? 1 : 0;
+            const pinnedB = threadByKey.get(keyB)?.pinnedAt ? 1 : 0;
+            if (pinnedA !== pinnedB) return pinnedB - pinnedA;
+            return a.createdAt.localeCompare(b.createdAt);
+          })
+          .map((bot) =>
+            scopedThreadKey(scopeThreadRef(primaryEnvironmentId, ThreadId.make(bot.homeThreadId))),
+          );
+  const orderedRowKeys = [...orderedBotRowKeys, ...draftIdByRowKey.keys(), ...orderedThreadKeys];
   const routeDraftRowKey = `draft:${routeDraftIdForRows}`;
   const routeRowKey = draftIdByRowKey.has(routeDraftRowKey) ? routeDraftRowKey : routeRowThreadKey;
 
@@ -2785,6 +2870,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               ),
               canTurnIntoProject: canTurnThreadIntoProject(threadRef),
               canRename: !fromSearch,
+              canNewThreadWithReference: true,
               supports: {
                 settlement: configLoaded,
                 autoSettleOptOut: supportsAutoSettleOptOut,
@@ -2834,6 +2920,31 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 projectId: thread.projectId,
               });
             return;
+          case "new-thread-with-reference": {
+            if (isMobile) setOpenMobile(false);
+            copyThreadIdToClipboard(thread.id, { threadId: thread.id });
+            const result = await settlePromise(() =>
+              handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId)),
+            );
+            if (result._tag === "Failure") {
+              const error = squashAtomCommandFailure(result);
+              toastManager.add(
+                stackedThreadToast({
+                  type: "error",
+                  title: gt("Could not create thread"),
+                  description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
+                }),
+              );
+              return;
+            }
+            if (!result.value) return;
+            useComposerDraftStore
+              .getState()
+              .addThreadContexts(result.value.draftId, [
+                threadContextRecord(threadRef, thread.title),
+              ]);
+            return;
+          }
           case "new-thread-on-branch": {
             if (isMobile) setOpenMobile(false);
             const result = await settlePromise(() =>
@@ -3476,9 +3587,39 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               </p>
             )
           ) : null}
+          {!isSearchingThreads ? (
+            <SidebarBotsSection
+              environmentId={primaryEnvironmentId}
+              threadsByKey={threadByKey}
+              projects={projects}
+              defaultProjectId={
+                scopedProjectGroups[0]?.memberProjectRefs[0]?.projectId ??
+                newThreadContext.defaultProjectRef?.projectId ??
+                null
+              }
+              routeRowThreadKey={routeRowThreadKey}
+              revealActiveRow={revealActiveRow}
+              onThreadClick={handleThreadClick}
+              onThreadActivate={navigateToThread}
+              onContextMenu={handleThreadContextMenu}
+              onPinThread={(threadRef) => {
+                const key = scopedThreadKey(threadRef);
+                if (threadByKeyRef.current.get(key)?.pinnedAt != null) {
+                  attemptUnpin(threadRef);
+                } else {
+                  attemptPin(threadRef);
+                }
+              }}
+              onBotDeleted={(homeThreadKey) => {
+                const navigateAfterDelete = planForwardNavigation(homeThreadKey);
+                navigateAfterDelete?.();
+              }}
+            />
+          ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {!isSearchingThreads &&
           !hasProjectFolders &&
+          activeBots.length === 0 &&
           visibleDraftSessionCount === 0 &&
           pinnedThreads.length +
             activeThreads.length +
