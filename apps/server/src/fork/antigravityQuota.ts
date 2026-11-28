@@ -659,12 +659,17 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
   readonly profileDirectory: string;
   readonly authMethod: AntigravitySettings["authMethod"];
   readonly environment?: NodeJS.ProcessEnv;
+  readonly showQuota?: boolean;
 }): Effect.fn.Return<
   ProviderInstance,
   never,
   Scope.Scope | FileSystem.FileSystem | Path.Path | Digest.Digest
 > {
-  if (!isAntigravityQuotaEnabled(input.environment) || !input.instance.enabled) {
+  if (
+    input.showQuota === false ||
+    !isAntigravityQuotaEnabled(input.environment) ||
+    !input.instance.enabled
+  ) {
     return input.instance;
   }
   const quota = yield* makeAntigravityQuotaProbe({

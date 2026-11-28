@@ -813,6 +813,7 @@ export const AntigravityDriver: ProviderDriver<
       profileDirectory,
       authMethod: auth.authMethod,
       environment: processEnvironment,
+      showQuota: settings.showQuota,
       instance,
     });
   }),
