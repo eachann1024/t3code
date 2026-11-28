@@ -230,6 +230,7 @@ interface ActiveTurn {
   readonly settledRequests: Set<string>;
   readonly retries: Array<MuseRetryRow>;
   readonly done: Deferred.Deferred<void>;
+  offeredAppContext: Map<string, string>;
   todoPlanId?: PlanId;
   nextOrdinal: number;
   flushScheduled: boolean;
@@ -361,6 +362,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let active: ActiveTurn | undefined;
       let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
       let latestSubscriptionUsage: MuseSubscriptionUsage | undefined;
+      let deliveredAppContext = new Map<string, string>();
       const agentEndedAt = new Map<string, DateTime.Utc>();
       const resolveModel = Effect.fnUntraced(function* (selection: ModelSelection) {
         if (selection.model !== MUSE_DEFAULT_MODEL) return selection.model;
@@ -1079,6 +1081,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             : {}),
         });
         yield* updateSession(disposition === "broken" ? "error" : "ready", detail ?? null);
+        if (turn.compact && status === "completed") {
+          deliveredAppContext = new Map();
+        } else if (!turn.compact && status === "completed") {
+          deliveredAppContext = new Map(turn.offeredAppContext);
+        }
         active = undefined;
         if (status === "failed") {
           const usageLimited =
@@ -1792,6 +1799,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         Effect.forkIn(scope),
       );
       const launchHost = Effect.fnUntraced(function* () {
+        deliveredAppContext = new Map();
         const epoch = ++hostEpoch;
         const mcpSession = yield* mcpSessions.read(input.threadId);
         const environment = McpProviderSession.withAgentDeviceEnvironment(
@@ -2116,6 +2124,17 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         const adopted = continuation ? wake : undefined;
         const effort = continuation ? undefined : yield* selectionEffort(turnInput.modelSelection);
         const parts = compact || continuation ? [] : yield* prompt(turnInput.message);
+        const unseenAppContext =
+          compact || continuation
+            ? []
+            : ProviderAdapter.unseenAppContextEntries(
+                turnInput.appContext,
+                deliveredAppContext,
+                turnInput.message.text.trimStart().startsWith("/"),
+              );
+        const offeredAppContext = new Map(
+          ProviderAdapter.mergeAppContextMap(deliveredAppContext, unseenAppContext),
+        );
         const targetModel = continuation
           ? undefined
           : yield* resolveModel(turnInput.modelSelection);
@@ -2155,6 +2174,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           settledRequests: new Set(),
           retries: [],
           done: yield* Deferred.make<void>(),
+          offeredAppContext,
           nextOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
           flushScheduled: false,
           interruptRequested: false,
@@ -2219,6 +2239,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       runtimePolicy: turnInput.runtimePolicy,
                     }),
                   },
+                  ...unseenAppContext.map((entry) => ({
+                    type: "text" as const,
+                    text: ProviderAdapter.formatAppContextEntry(entry),
+                  })),
                   ...parts,
                 ],
                 displayText: turnInput.message.text || "Image attachment",
@@ -2360,12 +2384,26 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             )
               return yield* protocolError("This Muse turn cannot be steered");
             const parts = yield* prompt(args.message);
+            const unseenAppContext = ProviderAdapter.unseenAppContextEntries(
+              args.appContext,
+              turn.offeredAppContext,
+              args.message.text.trimStart().startsWith("/"),
+            );
             const result = yield* request("turn/steer", {
               expectedTurnId: turn.nativeId,
-              input: parts,
+              input: [
+                ...unseenAppContext.map((entry) => ({
+                  type: "text" as const,
+                  text: ProviderAdapter.formatAppContextEntry(entry),
+                })),
+                ...parts,
+              ],
             }).pipe(Effect.flatMap((value) => decode(MuseTurnStartResult, value)));
             if (result.turnId !== turn.nativeId)
               return yield* protocolError("Muse steering targeted a different turn");
+            for (const entry of unseenAppContext) {
+              turn.offeredAppContext.set(entry.key, entry.text);
+            }
           },
           (effect, args) =>
             effect.pipe(

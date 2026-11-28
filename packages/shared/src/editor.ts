@@ -227,6 +227,16 @@ export const resolveEditorCommand = Effect.fn("editor.resolveEditorCommand")(fun
         : [yield* resolveCommandPath(candidate, { env })];
     for (const resolved of matches) {
       if (resolved === null || rejected.has(resolved)) continue;
+      // A PATH entry like Cursor.app/Contents/MacOS resolves `cursor` to the GUI binary on
+      // case-insensitive APFS; probing it with `--version` launches the whole IDE.
+      if (
+        probeCursor &&
+        platform === "darwin" &&
+        /\.app\/Contents\/MacOS\/[^/]+$/i.test(resolved)
+      ) {
+        rejected.add(resolved);
+        continue;
+      }
       const probed = probeCursor || (probeZed && path.basename(candidate) === "zed");
       if (probed && !(yield* isEditorCommand(resolved, probeZed))) {
         rejected.add(resolved);

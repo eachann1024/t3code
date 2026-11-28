@@ -439,6 +439,7 @@ interface OpenCodeThreadState {
   permission: PermissionRuleset;
   /** Parent rules last written into this child's `permission`; empty for root sessions. */
   inheritedPermission: PermissionRuleset;
+  readonly sentAppContext: Map<string, string>;
 }
 
 interface OpenCodeRequestOwner {
@@ -1600,6 +1601,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               lifecyclePermit: Semaphore.makeUnsafe(1),
               permission: childPermission,
               inheritedPermission: openCodePermissionRules(turn.runtimePolicy),
+              sentAppContext: new Map(),
             });
             yield* emitProviderEvent({
               type: "app_thread.created",
@@ -2681,6 +2683,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           if (state.providerThread.contextUsage !== null) {
             yield* updateProviderThread(state, { contextUsage: null });
           }
+          state.sentAppContext.clear();
         });
 
         const handleMessageUpdated = Effect.fnUntraced(function* (
@@ -3386,6 +3389,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             lifecyclePermit: Semaphore.makeUnsafe(1),
             permission: nativeSession.permission ?? [],
             inheritedPermission: parentSubagent?.parentState.permission ?? [],
+            sentAppContext: new Map(),
           };
           threads.set(nativeSession.id, state);
           return state;
@@ -3423,14 +3427,28 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
 
         const resolvePromptParts = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+          state: OpenCodeThreadState,
         ) {
-          if (turnInput.resume) return [];
-          const text = (yield* providerMessageTextWithAttachmentPaths({
+          if (turnInput.resume)
+            return {
+              parts: [],
+              unseenAppContext: [] as ReadonlyArray<ProviderAdapter.ProviderAdapterAppContextEntry>,
+            };
+          const baseText = (yield* providerMessageTextWithAttachmentPaths({
             text: turnInput.message.text,
             attachments: turnInput.message.attachments,
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           })).trim();
+          const unseenAppContext = ProviderAdapter.unseenAppContextEntries(
+            turnInput.appContext,
+            state.sentAppContext,
+            turnInput.message.text.trimStart().startsWith("/"),
+          );
+          const text =
+            unseenAppContext.length === 0
+              ? baseText
+              : `${unseenAppContext.map(ProviderAdapter.formatAppContextEntry).join("\n\n")}${baseText.length > 0 ? `\n\n${baseText}` : ""}`;
           const files = yield* OpenCodeRuntime.toOpenCodeFileParts({
             attachments: turnInput.message.attachments,
             resolveAttachmentPath: host.resolveAttachmentPath,
@@ -3439,7 +3457,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           if (text.length === 0 && files.length === 0) {
             throw protocolError("OpenCode turns require text or at least one valid attachment");
           }
-          return [...(text.length === 0 ? [] : [{ type: "text" as const, text }]), ...files];
+          return {
+            parts: [...(text.length === 0 ? [] : [{ type: "text" as const, text }]), ...files],
+            unseenAppContext,
+          };
         });
 
         const readSnapshot = Effect.fnUntraced(function* (
@@ -3797,8 +3818,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 !continuation &&
                 turnInput.message.text.trim() === "/compact" &&
                 turnInput.message.attachments.length === 0;
-              const parts =
-                isCompaction || continuation ? [] : yield* resolvePromptParts(turnInput);
+              const { parts, unseenAppContext } =
+                isCompaction || continuation
+                  ? {
+                      parts: [],
+                      unseenAppContext:
+                        [] as ReadonlyArray<ProviderAdapter.ProviderAdapterAppContextEntry>,
+                    }
+                  : yield* resolvePromptParts(turnInput, state);
               const startedAt = yield* DateTime.now;
               const syntheticNativeTurnId = `${sessionId}:attempt:${turnInput.attemptId}`;
               const providerTurnId = idAllocator.derive.providerTurn({
@@ -4004,6 +4031,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 admissionAbortController!,
                 turnInput.message.text,
               ).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    for (const entry of unseenAppContext) {
+                      state.sentAppContext.set(entry.key, entry.text);
+                    }
+                  }),
+                ),
                 Effect.tapError((cause) =>
                   admissionAbortController!.signal.aborted
                     ? Effect.void
@@ -4079,7 +4113,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   `OpenCode model '${turn.modelSelection.model}' must use provider/model format`,
                 );
               }
-              const text = (yield* providerMessageTextWithAttachmentPaths({
+              const baseText = (yield* providerMessageTextWithAttachmentPaths({
                 text: steerInput.message.text,
                 attachments: steerInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,
@@ -4095,6 +4129,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 resolveAttachmentPath: host.resolveAttachmentPath,
                 fileSystem,
               });
+              const unseenAppContext = ProviderAdapter.unseenAppContextEntries(
+                steerInput.appContext,
+                state.sentAppContext,
+                steerInput.message.text.trimStart().startsWith("/"),
+              );
+              const text =
+                unseenAppContext.length === 0
+                  ? baseText
+                  : `${unseenAppContext.map(ProviderAdapter.formatAppContextEntry).join("\n\n")}${baseText.length > 0 ? `\n\n${baseText}` : ""}`;
               if (text.length === 0 && files.length === 0) {
                 return yield* protocolError("OpenCode steering requires text or an attachment");
               }
@@ -4151,6 +4194,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 admissionAbortController!,
                 steerInput.message.text,
               ).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    for (const entry of unseenAppContext) {
+                      state.sentAppContext.set(entry.key, entry.text);
+                    }
+                  }),
+                ),
                 Effect.tapError((error) => {
                   if (!promptAdmissionIsCurrent(state, turn, generation)) return Effect.void;
                   if (isOpenCodePromptRejected(error) && !turn.admissionUncertain) {

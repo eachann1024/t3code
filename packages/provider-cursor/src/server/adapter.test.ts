@@ -3974,6 +3974,138 @@ describe("CursorAdapterV2", () => {
       },
     );
   });
+
+  it.effect("delivers unseen appContext on startTurn and resends only when updated", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-v2-appctx-" });
+      const instanceId = ProviderInstanceId.make("cursor");
+      const threadId = ThreadId.make("cursor-appctx-thread");
+      const modelSelection = { instanceId, model: "composer-2.5" };
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: workspace,
+      });
+      const sentMessages: Array<string> = [];
+      let runCounter = 0;
+      const adapter = yield* makeCursorAdapterV2({
+        instanceId,
+        environment: { HOME: workspace },
+      }).pipe(
+        Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+          assertComplete: Effect.void,
+          open: () =>
+            Effect.succeed({
+              agentId: "native-cursor-appctx",
+              listMessages: Effect.succeed([]),
+              close: Effect.void,
+              send: (input) =>
+                Effect.sync(() => {
+                  sentMessages.push(
+                    typeof input.message === "string" ? input.message : input.message.text,
+                  );
+                  runCounter += 1;
+                  return {
+                    agentId: "native-cursor-appctx",
+                    runId: `native-cursor-run-${runCounter}`,
+                    wait: Effect.succeed({
+                      id: `native-cursor-run-${runCounter}`,
+                      requestId: `native-request-${runCounter}`,
+                      status: "finished" as const,
+                      model: { id: "composer-2.5" },
+                      durationMs: 1,
+                    }),
+                    cancel: Effect.void,
+                  };
+                }),
+            }),
+        }),
+        Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+      );
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("cursor-appctx-session"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      const baseAppThread = {
+        id: threadId,
+        projectId: ProjectId.make("cursor-appctx-project"),
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        title: "Cursor appContext",
+        providerInstanceId: instanceId,
+        modelSelection,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: providerThread.id,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      };
+      const sendAndAwait = (ordinal: number, text: string, identityText: string) =>
+        Effect.gen(function* () {
+          yield* runtime.startTurn({
+            threadId,
+            providerThread,
+            modelSelection,
+            runtimePolicy,
+            runId: RunId.make(`cursor-appctx-run-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`cursor-appctx-attempt-${ordinal}`),
+            rootNodeId: NodeId.make(`cursor-appctx-root-${ordinal}`),
+            appThread: baseAppThread,
+            message: {
+              messageId: MessageId.make(`cursor-appctx-msg-${ordinal}`),
+              createdBy: "user",
+              creationSource: "web",
+              text,
+              attachments: [],
+            },
+            appContext: [
+              {
+                key: "bot_coordinator_bot_1",
+                text: identityText,
+                updatedAt: "2026-01-01T00:00:00.000Z",
+              },
+            ],
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+        });
+
+      yield* sendAndAwait(1, "First turn", 'You are "Alpha"');
+      yield* sendAndAwait(2, "Second turn", 'You are "Alpha"');
+      yield* sendAndAwait(3, "Third turn", 'You are "Beta"');
+
+      assert.include(sentMessages[0]!, 'You are "Alpha"');
+      assert.isFalse(sentMessages[1]!.includes('You are "Alpha"'));
+      assert.include(sentMessages[2]!, 'You are "Beta"');
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
 });
 
 type CursorTaskUpdate = Extract<

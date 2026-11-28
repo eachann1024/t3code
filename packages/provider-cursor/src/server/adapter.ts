@@ -1013,6 +1013,7 @@ interface ActiveCursorTurn {
   readonly prompt: string | undefined;
   readonly message: string | SDKUserMessage;
   readonly runtimeInstructions: string | undefined;
+  offeredAppContext: ReadonlyMap<string, string> | undefined;
   compacted: boolean;
   interrupted: boolean;
   finalized: boolean;
@@ -1120,6 +1121,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly device: boolean;
           readonly backgroundWait: boolean;
           readonly runtime: string | undefined;
+          readonly appContext: ReadonlyMap<string, string>;
         } | null>(null);
         // Servers the team MCP policy rejected, left out of later turns so they skip the failed start.
         const blockedMcpServers = yield* Ref.make<ReadonlySet<string>>(new Set());
@@ -1130,6 +1132,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly text: string;
           readonly message: string | SDKUserMessage;
           readonly runtimeInstructions: string | undefined;
+          readonly offeredAppContext: ReadonlyMap<string, string> | undefined;
         } | null>(null);
         // A native resume's own run may stop before it checkpoints; the request is still in history.
         const resumedAgent = yield* Ref.make<string | null>(null);
@@ -2551,10 +2554,11 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   device: false,
                   backgroundWait: false,
                   runtime: undefined,
+                  appContext: new Map(),
                 });
                 yield* Ref.update(interruptedPrompt, (current) =>
                   current?.agent === context.run.agentId
-                    ? { ...current, runtimeInstructions: undefined }
+                    ? { ...current, runtimeInstructions: undefined, offeredAppContext: undefined }
                     : current,
                 );
               }
@@ -2756,14 +2760,22 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   ...(promptDropped ? { promptDropped: true as const } : {}),
                 },
           );
-          if (input.context.runtimeInstructions !== undefined) {
-            const deliveredRuntime =
-              input.status === "completed" && !input.context.compacted
-                ? input.context.runtimeInstructions
-                : undefined;
+          if (
+            input.context.runtimeInstructions !== undefined ||
+            input.context.offeredAppContext !== undefined
+          ) {
+            const completed = input.status === "completed" && !input.context.compacted;
             yield* Ref.update(told, (current) =>
               current?.agent === input.context.run.agentId
-                ? { ...current, runtime: deliveredRuntime }
+                ? {
+                    ...current,
+                    ...(input.context.runtimeInstructions !== undefined
+                      ? { runtime: completed ? input.context.runtimeInstructions : undefined }
+                      : {}),
+                    ...(completed && input.context.offeredAppContext !== undefined
+                      ? { appContext: input.context.offeredAppContext }
+                      : {}),
+                  }
                 : current,
             );
           }
@@ -2776,6 +2788,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               runtimeInstructions: input.context.compacted
                 ? undefined
                 : input.context.runtimeInstructions,
+              offeredAppContext: input.context.compacted
+                ? undefined
+                : input.context.offeredAppContext,
             });
           }
           yield* Ref.update(activeTurn, (current) =>
@@ -2955,12 +2970,18 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             readonly device: boolean;
             readonly backgroundWait: boolean;
             readonly runtime: string | undefined;
+            readonly appContext: ReadonlyMap<string, string>;
           },
           interrupted: string | undefined,
         ) {
           const rawText = turnInput.message.text;
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
-            return { message: "/compress", prompt: undefined, runtimeInstructions: undefined };
+            return {
+              message: "/compress",
+              prompt: undefined,
+              runtimeInstructions: undefined,
+              offeredAppContext: undefined,
+            };
           }
           const newText = t3OrchestrationPrompt({
             prompt: yield* providerMessageTextWithAttachmentPaths({
@@ -2979,10 +3000,28 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
             providerInstructionsDelivered: delivered.backgroundWait,
           });
-          const userText =
+          const baseUserText =
             interrupted === undefined
               ? newText
               : `Your previous turn was interrupted and is missing from your history. Some of its work may already be done. Its request was:\n\n${interrupted}\n\nThe new message, which may continue or change that request:\n\n${newText}`;
+          const unseenAppContext = ProviderAdapter.unseenAppContextEntries(
+            turnInput.appContext,
+            delivered.appContext,
+            rawText.trimStart().startsWith("/"),
+          );
+          const offeredAppContext =
+            unseenAppContext.length > 0
+              ? ProviderAdapter.mergeAppContextMap(delivered.appContext, unseenAppContext)
+              : undefined;
+          const appContextText = unseenAppContext
+            .map(ProviderAdapter.formatAppContextEntry)
+            .join("\n\n");
+          const userText =
+            appContextText.length === 0
+              ? baseUserText
+              : baseUserText.length === 0
+                ? appContextText
+                : `${appContextText}\n\n${baseUserText}`;
           const images = yield* Effect.forEach(
             turnInput.message.attachments.filter(isProviderNativeImageAttachment),
             (attachment: ChatAttachment) =>
@@ -3035,6 +3074,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             message: images.length === 0 ? text : ({ text, images } satisfies SDKUserMessage),
             prompt: userText,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
+            offeredAppContext,
           };
         });
 
@@ -3069,6 +3109,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                     device: false,
                     backgroundWait: false,
                     runtime: undefined,
+                    appContext: new Map<string, string>(),
                   };
             const interrupted = yield* Ref.get(interruptedPrompt);
             const runCheckpointed = (runId?: string) =>
@@ -3107,7 +3148,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               const hasDeviceTools =
                 mcpServers !== undefined && mcpSession?.capabilities?.has("device") === true;
               // A replay resends the stopped request as written, T3 instructions included.
-              const { message, prompt, runtimeInstructions } =
+              const { message, prompt, runtimeInstructions, offeredAppContext } =
                 resume === "native"
                   ? {
                       message: "",
@@ -3116,12 +3157,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                         interrupted?.agent === agent.nativeThreadId
                           ? interrupted.runtimeInstructions
                           : undefined,
+                      offeredAppContext: undefined,
                     }
                   : resume === "replay"
                     ? {
                         message: dropped!.message,
                         prompt: dropped!.text,
                         runtimeInstructions: dropped!.runtimeInstructions,
+                        offeredAppContext: dropped!.offeredAppContext,
                       }
                     : yield* resolveUserMessage(
                         turnInput,
@@ -3173,6 +3216,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 message,
                 prompt,
                 runtimeInstructions,
+                offeredAppContext,
                 compacted,
               };
             });
@@ -3186,6 +3230,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               message,
               prompt,
               runtimeInstructions,
+              offeredAppContext,
               compacted,
             } = yield* sendWithout(skipped).pipe(
               Effect.catch((error) => {
@@ -3225,6 +3270,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 backgroundWait:
                   !compacted && (delivered.backgroundWait || mcpServers !== undefined),
                 runtime: compacted ? undefined : delivered.runtime,
+                appContext: compacted ? new Map() : delivered.appContext,
               });
             }
             if (!compacted && resume !== "native") {
@@ -3260,6 +3306,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               prompt,
               message,
               runtimeInstructions,
+              offeredAppContext,
               compacted,
               interrupted: false,
               finalized: false,
@@ -3564,7 +3611,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 });
               }
               // The live run already has the runtime instructions from startTurn.
-              const text = yield* providerMessageTextWithAttachmentPaths({
+              const baseText = yield* providerMessageTextWithAttachmentPaths({
                 text: yield* resolveCursorSkillText(
                   turnInput.message.text,
                   context.input.runtimePolicy.cwd ?? undefined,
@@ -3573,17 +3620,36 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 resolveAttachmentPath: host.resolveAttachmentPath,
                 resolveExtractedTextPath: host.resolveExtractedTextPath,
               });
-              if (text.trim().length === 0) {
+              if (baseText.trim().length === 0) {
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: CursorAgentSdk.CURSOR_PROVIDER,
                   detail: "Cursor steer requires non-empty text.",
                 });
               }
+              const known = yield* Ref.get(told);
+              const baseline =
+                context.offeredAppContext ??
+                (known?.agent === context.run.agentId ? known.appContext : undefined);
+              const unseenAppContext = ProviderAdapter.unseenAppContextEntries(
+                turnInput.appContext,
+                baseline,
+                turnInput.message.text.trimStart().startsWith("/"),
+              );
+              const text =
+                unseenAppContext.length === 0
+                  ? baseText
+                  : `${unseenAppContext.map(ProviderAdapter.formatAppContextEntry).join("\n\n")}\n\n${baseText}`;
               const outcome =
                 context.run.steer === undefined
                   ? "revert_to_followup"
                   : yield* context.run.steer(text);
               if (outcome === "complete_delivered") {
+                if (unseenAppContext.length > 0) {
+                  context.offeredAppContext = ProviderAdapter.mergeAppContextMap(
+                    baseline,
+                    unseenAppContext,
+                  );
+                }
                 return;
               }
               if (context.interrupted) {
@@ -3778,6 +3844,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                     device: false,
                     backgroundWait: false,
                     runtime: undefined,
+                    appContext: new Map(),
                   }),
                   Ref.set(interruptedPrompt, null),
                   Ref.set(resumedAgent, null),

@@ -696,6 +696,27 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // is resent every turn; Standard sends a clear only when an earlier tier may still be set.
       let serviceTierMayBeSet = false;
       let appliedSessionName: string | null = null;
+      // App context (such as a Bot's soul and memory) already sent, per native thread, by entry key.
+      const sentAppContext = new Map<string, Map<string, string>>();
+      const withAppContext = (
+        state: PiThreadState,
+        message: string,
+        appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
+      ) => {
+        const unsent = ProviderAdapter.unseenAppContextEntries(
+          appContext,
+          sentAppContext.get(state.providerThread.id),
+          message.trimStart().startsWith("/"),
+        );
+        if (unsent.length === 0) return message;
+        sentAppContext.set(
+          state.providerThread.id,
+          new Map(
+            ProviderAdapter.mergeAppContextMap(sentAppContext.get(state.providerThread.id), unsent),
+          ),
+        );
+        return `${unsent.map(ProviderAdapter.formatAppContextEntry).join("\n\n")}\n\n${message}`;
+      };
       const outOfTurnExtensionErrors: Array<PiRpcRecord> = [];
       let lastKnownLeaf: string | null = null;
       // Failed get_entries leaves an untrustworthy turn boundary; re-sync the cursor on next capture.
@@ -3635,7 +3656,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     kind: "turn_start",
                     record: {
                       type: "prompt",
-                      message: payload.message,
+                      message: withAppContext(state, payload.message, turnInput.appContext),
                       streamingBehavior: "steer",
                       ...(payload.images.length === 0 ? {} : { images: payload.images }),
                     },
@@ -3727,14 +3748,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     providerTurnId: turn.providerTurn.id,
                     kind: "steer",
                   });
-                } else if (payload !== null) {
+                } else if (payload !== null && threadState !== null) {
                   yield* sendPrompt({
                     providerTurnId: turn.providerTurn.id,
                     kind: "steer",
                     messageId: steerInput.message.messageId,
                     record: {
                       type: "prompt",
-                      message: payload.message,
+                      message: withAppContext(threadState, payload.message, steerInput.appContext),
                       streamingBehavior: "steer",
                       ...(payload.images.length === 0 ? {} : { images: payload.images }),
                     },

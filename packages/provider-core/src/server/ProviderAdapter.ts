@@ -642,6 +642,35 @@ export interface ProviderAdapterV2SteerInput {
   readonly appContext?: ProviderAdapterV2TurnInput["appContext"];
 }
 
+export type ProviderAdapterAppContextEntry = NonNullable<
+  ProviderAdapterV2TurnInput["appContext"]
+>[number];
+
+export function formatAppContextEntry(entry: ProviderAdapterAppContextEntry): string {
+  const updatedAt = entry.updatedAt === undefined ? "" : ` updated_at="${entry.updatedAt}"`;
+  return `<external_${entry.key}${updatedAt}>${entry.text}</external_${entry.key}>`;
+}
+
+export function unseenAppContextEntries(
+  appContext: ProviderAdapterV2TurnInput["appContext"],
+  seen: ReadonlyMap<string, string> | undefined,
+  skip = false,
+): ReadonlyArray<ProviderAdapterAppContextEntry> {
+  if (skip || appContext === undefined || appContext.length === 0) return [];
+  return appContext.filter((entry) => seen?.get(entry.key) !== entry.text);
+}
+
+export function mergeAppContextMap(
+  base: ReadonlyMap<string, string> | undefined,
+  entries: ReadonlyArray<ProviderAdapterAppContextEntry>,
+): ReadonlyMap<string, string> {
+  const merged = new Map(base);
+  for (const entry of entries) {
+    merged.set(entry.key, entry.text);
+  }
+  return merged;
+}
+
 export interface ProviderAdapterV2InterruptInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly providerTurnId: ProviderTurnId;

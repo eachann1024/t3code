@@ -399,6 +399,7 @@ interface ThreadState {
     | { readonly name: string; readonly directory: string; readonly credential: string }
     | undefined;
   instructions: string | undefined;
+  readonly sentAppContext: Map<string, string>;
 }
 
 type TurnTerminal =
@@ -942,6 +943,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       externalPrompts: new Map(),
       mcp: undefined,
       instructions: undefined,
+      sentAppContext: new Map(),
     });
 
     const rootOf = (state: ThreadState): ThreadState => {
@@ -3032,6 +3034,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           };
           return yield* emitCompaction(state, turn, "running");
         case "session.compaction.ended":
+          state.sentAppContext.clear();
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
           return yield* emitCompaction(state, turn, "failed");
@@ -4905,9 +4908,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       const skills = yield* skillsMentioned(location, text);
       const files = yield* promptFiles(turnInput.message.attachments);
-      const messageText = turnInput.resume ? "" : yield* promptText(turnInput);
+      const baseText = turnInput.resume ? "" : yield* promptText(turnInput);
+      const unseenAppContext = ProviderAdapter.unseenAppContextEntries(
+        turnInput.appContext,
+        state.sentAppContext,
+        turnInput.resume === true || turnInput.message.text.trimStart().startsWith("/"),
+      );
+      const messageText =
+        unseenAppContext.length === 0
+          ? baseText
+          : `${unseenAppContext.map(ProviderAdapter.formatAppContextEntry).join("\n\n")}${baseText.length > 0 ? `\n\n${baseText}` : ""}`;
       if (!sending()) return;
-      return yield* client.session
+      yield* client.session
         .prompt({
           sessionID,
           id,
@@ -4918,6 +4930,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             : { skills: skills.map((id) => ({ id: Skill.ID.make(id) })) }),
         })
         .pipe(Effect.asVoid);
+      for (const entry of unseenAppContext) state.sentAppContext.set(entry.key, entry.text);
+      return;
     });
 
     const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
@@ -5247,9 +5261,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           if (turn.settledInbox.has(inboxID)) return;
           turn.steers.add(inboxID);
           state.strandedSteers.delete(inboxID);
-          const { files, messageText, skills } = yield* Effect.gen(function* () {
+          const { files, baseMessageText, skills } = yield* Effect.gen(function* () {
             const files = yield* promptFiles(steerInput.message.attachments);
-            const messageText = (yield* providerMessageTextWithAttachmentPaths({
+            const baseMessageText = (yield* providerMessageTextWithAttachmentPaths({
               text: steerInput.message.text,
               attachments: steerInput.message.attachments,
               resolveAttachmentPath: host.resolveAttachmentPath,
@@ -5259,7 +5273,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               { directory: directoryOf(turn.input.runtimePolicy.cwd) },
               steerInput.message.text,
             );
-            return { files, messageText, skills };
+            return { files, baseMessageText, skills };
           }).pipe(
             Effect.onInterrupt(() =>
               lock.withPermit(
@@ -5290,6 +5304,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               detail: `OpenCode turn ${steerInput.providerTurnId} is not active`,
             });
           }
+          const unseenAppContext = ProviderAdapter.unseenAppContextEntries(
+            steerInput.appContext,
+            state.sentAppContext,
+            steerInput.message.text.trimStart().startsWith("/"),
+          );
+          const messageText =
+            unseenAppContext.length === 0
+              ? baseMessageText
+              : `${unseenAppContext.map(ProviderAdapter.formatAppContextEntry).join("\n\n")}${baseMessageText.length > 0 ? `\n\n${baseMessageText}` : ""}`;
           yield* client.session
             .prompt({
               sessionID: Session.ID.make(sessionId),
@@ -5302,6 +5325,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               delivery: "steer",
             })
             .pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  for (const entry of unseenAppContext) {
+                    state.sentAppContext.set(entry.key, entry.text);
+                  }
+                }),
+              ),
               Effect.tapError((cause) =>
                 lock.withPermit(
                   Effect.gen(function* () {

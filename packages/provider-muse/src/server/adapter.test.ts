@@ -2182,4 +2182,40 @@ describe("MuseAdapterV2", () => {
       assert.strictEqual(child.subagent.result, "budget_exhausted");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect("delivers unseen appContext on startTurn and resends only when updated", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+
+      const runTurnWithContext = (ordinal: number, identityText: string) =>
+        Effect.gen(function* () {
+          const base = yield* turnInput(harness.providerThread, ordinal, harness.policy);
+          yield* harness.runtime.startTurn({
+            ...base,
+            appContext: [
+              {
+                key: "bot_coordinator_bot_1",
+                text: identityText,
+                updatedAt: "2026-01-01T00:00:00.000Z",
+              },
+            ],
+          });
+          const call = yield* fake.takeCall("turn/start");
+          yield* fake.emit("turn/completed", { turnId: call.commandId!, terminal: "completed" });
+          yield* harness.takeEvent("turn.terminal");
+          return call;
+        });
+
+      const call1 = yield* runTurnWithContext(1, 'You are "Alpha"');
+      const call2 = yield* runTurnWithContext(2, 'You are "Alpha"');
+      const call3 = yield* runTurnWithContext(3, 'You are "Beta"');
+
+      const textsOf = (call: NativeCall) =>
+        ((call.params.input as Array<{ readonly text?: string }>) ?? []).map((p) => p.text ?? "");
+      assert.isTrue(textsOf(call1).some((text) => text.includes('You are "Alpha"')));
+      assert.isFalse(textsOf(call2).some((text) => text.includes('You are "Alpha"')));
+      assert.isTrue(textsOf(call3).some((text) => text.includes('You are "Beta"')));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });
