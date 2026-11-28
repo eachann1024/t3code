@@ -398,6 +398,42 @@ const BotProfileTool = Tool.make("bot_profile", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const BotWrapUpTool = Tool.make("bot_wrap_up", {
+  description:
+    "After you finished the wrap-up steps (acceptance, memory), re-check the rest in code and fold your conversation by Item once this turn ends: closed Items become result cards, open Items and the latest turns stay word for word. Nothing is deleted from the thread.",
+  parameters: Schema.Struct({
+    mode: Schema.Literals(["full", "soft"]),
+    accepted: Schema.optional(Schema.Boolean),
+    memorySaved: Schema.Boolean,
+    repos: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    cards: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          itemId: TrimmedNonEmptyString,
+          conclusion: Schema.optional(Schema.String),
+          leftovers: Schema.optional(Schema.String),
+          keyResults: Schema.optional(Schema.Array(Schema.String)),
+        }),
+      ),
+    ),
+    next: Schema.optional(Schema.String),
+  }),
+  success: Schema.Struct({
+    ok: Schema.Boolean,
+    steps: Schema.Array(
+      Schema.Struct({ step: Schema.String, ok: Schema.Boolean, detail: Schema.String }),
+    ),
+    willFold: Schema.Boolean,
+    message: Schema.String,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Wrap up and fold Bot context")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const BotCollabToolkit = Toolkit.make(
   BotDispatchTool,
   BotAskTool,
@@ -411,6 +447,7 @@ export const BotCollabToolkit = Toolkit.make(
   BotMemoryTool,
   BotPeerTool,
   BotProfileTool,
+  BotWrapUpTool,
 );
 
 function mapCollabError(error: BotCollabError): OrchestratorMcpFailure {
@@ -794,6 +831,30 @@ export const handlersLayer = McpToolAccess.toLayer(
             removedPaths: [...result.removedPaths],
             kept: result.kept.map((item) => ({ path: item.path, reason: item.reason })),
             reason: result.reason,
+          };
+        }),
+      ),
+      bot_wrap_up: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_wrap_up");
+          const service = yield* requireService();
+          const result = yield* service
+            .wrapUp({
+              callerThreadId: threadScope.thread.threadId,
+              mode: input.mode,
+              accepted: input.accepted ?? false,
+              memorySaved: input.memorySaved,
+              repos: input.repos ?? [],
+              cards: input.cards ?? [],
+              next: input.next ?? null,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+          return {
+            ok: result.ok,
+            steps: result.steps.map((step) => ({ ...step })),
+            willFold: result.willFold,
+            message: result.message,
           };
         }),
       ),

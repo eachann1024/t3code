@@ -5,6 +5,7 @@ import {
   BotStaleAfterDays,
   BotStaleItemsUpdatePatch,
   BotTidyUpdatePatch,
+  BotWrapUpUpdatePatch,
   EnvironmentAuthInvalidError,
   EnvironmentInternalError,
   EnvironmentScopeRequiredError,
@@ -111,6 +112,7 @@ const UpdateBotBody = Schema.Struct({
   workerModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   staleAfterDays: Schema.optional(BotStaleAfterDays),
   staleItems: Schema.optional(BotStaleItemsUpdatePatch),
+  wrapUp: Schema.optional(BotWrapUpUpdatePatch),
 });
 const WriteBotFilesBody = Schema.Struct({
   botId: TrimmedNonEmptyString,

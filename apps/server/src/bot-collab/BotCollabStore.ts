@@ -5,7 +5,9 @@ import {
   decodeBotStaleAfterDays,
   decodeBotStaleItemsSettings,
   decodeBotTidySettings,
+  decodeBotWrapUpSettings,
   type BotStaleItemsSettings,
+  type BotWrapUpSettings,
   type ModelSelection,
   type OrchestrationV2LinkOrigin,
   type ProviderInteractionMode,
@@ -68,6 +70,7 @@ interface RawBotRow {
   readonly worker_model_json: string | null;
   readonly stale_after_days: number | null;
   readonly stale_items_on?: number | null | undefined;
+  readonly wrap_up_json?: string | null | undefined;
   readonly next_item_number: number;
   readonly paused: number;
   readonly created_at: string;
@@ -341,6 +344,7 @@ function decodeBot(row: RawBotRow): BotRecord {
     workerModelSelection: parseJson<ModelSelection | null>(row.worker_model_json, null),
     staleAfterDays: staleItems.on ? staleItems.days : null,
     staleItems,
+    wrapUp: decodeBotWrapUpSettings(parseJson<unknown>(row.wrap_up_json, {})),
     nextItemNumber: row.next_item_number ?? 1,
     paused: row.paused === 1,
     createdAt: row.created_at,
@@ -592,6 +596,7 @@ export class BotCollabStore extends Context.Service<
       readonly workerModelSelection?: ModelSelection | null | undefined;
       readonly staleAfterDays?: BotStaleAfterDays | undefined;
       readonly staleItems?: BotStaleItemsSettings | undefined;
+      readonly wrapUp?: BotWrapUpSettings | undefined;
       readonly paused?: boolean | undefined;
       readonly updatedAt: string;
     }) => Effect.Effect<BotRecord | null>;
@@ -722,6 +727,11 @@ export class BotCollabStore extends Context.Service<
     readonly getLatestRunningPatrolTimeline: (
       botId: string,
     ) => Effect.Effect<BotTimelineRecord | null>;
+    readonly getLatestTimelineOfKind: (input: {
+      readonly botId: string;
+      readonly kind: BotTimelineRecordKind;
+      readonly status?: string | undefined;
+    }) => Effect.Effect<BotTimelineRecord | null>;
 
     // Runs, Tasks, Questions, Gates, Events, Outbox, Checkpoints
     readonly getRun: (runId: string) => Effect.Effect<BotRunRecord | null>;
@@ -737,6 +747,10 @@ export class BotCollabStore extends Context.Service<
     readonly getTaskByWorkerThread: (threadId: string) => Effect.Effect<BotTaskRecord | null>;
     readonly listTasksByRun: (runId: string) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly listActiveTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
+    /** Every task of every run this thread coordinates, newest first. */
+    readonly listTasksByCoordinator: (
+      coordinatorThreadId: string,
+    ) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly listInterruptedLaunches: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly createDispatchBatch: (input: {
       readonly createRun?: BotRunRecord | undefined;
@@ -1127,6 +1141,7 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_bots", "worker_model_json", "TEXT");
     yield* ensureColumn("bot_collab_bots", "stale_after_days", "INTEGER DEFAULT 5");
     yield* ensureColumn("bot_collab_bots", "stale_items_on", "INTEGER");
+    yield* ensureColumn("bot_collab_bots", "wrap_up_json", "TEXT");
     yield* ensureColumn("bot_collab_bots", "next_item_number", "INTEGER NOT NULL DEFAULT 1");
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_bots_active
@@ -1326,13 +1341,14 @@ const make = Effect.gen(function* () {
       INSERT INTO bot_collab_bots (
         id, name, avatar_json, description, instructions, project_id, home_thread_id,
         home_dir, tidy_json, patrol_json, worker_model_json, stale_after_days, stale_items_on,
-        next_item_number, paused, created_at, updated_at, deleted_at
+        wrap_up_json, next_item_number, paused, created_at, updated_at, deleted_at
       ) VALUES (
         ${stored.id}, ${stored.name}, ${encodeJson(stored.avatar)}, ${stored.description},
         ${stored.instructions}, ${stored.projectId}, ${stored.homeThreadId},
         ${stored.homeDir}, ${encodeJson(stored.tidy)}, ${encodeJson(stored.patrol)},
         ${stored.workerModelSelection ? encodeJson(stored.workerModelSelection) : null},
-        ${staleItems.days}, ${staleItems.on ? 1 : 0}, ${stored.nextItemNumber},
+        ${staleItems.days}, ${staleItems.on ? 1 : 0},
+        ${stored.wrapUp ? encodeJson(stored.wrapUp) : null}, ${stored.nextItemNumber},
         ${stored.paused ? 1 : 0}, ${stored.createdAt}, ${stored.updatedAt}, ${stored.deletedAt}
       )
     `.pipe(
@@ -1383,6 +1399,7 @@ const make = Effect.gen(function* () {
                   : input.workerModelSelection,
               staleAfterDays: nextStaleItems.on ? nextStaleItems.days : null,
               staleItems: nextStaleItems,
+              wrapUp: input.wrapUp ?? existing.wrapUp,
               paused: input.paused ?? existing.paused,
               updatedAt: input.updatedAt,
             };
@@ -1400,6 +1417,7 @@ const make = Effect.gen(function* () {
                   worker_model_json = ${updated.workerModelSelection ? encodeJson(updated.workerModelSelection) : null},
                   stale_after_days = ${nextStaleItems.days},
                   stale_items_on = ${nextStaleItems.on ? 1 : 0},
+                  wrap_up_json = ${updated.wrapUp ? encodeJson(updated.wrapUp) : null},
                   paused = ${updated.paused ? 1 : 0},
                   updated_at = ${updated.updatedAt}
               WHERE id = ${updated.id} AND deleted_at IS NULL
@@ -2231,6 +2249,36 @@ const make = Effect.gen(function* () {
         Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
         Effect.orDie,
       );
+
+  const getLatestTimelineOfKind: BotCollabStore["Service"]["getLatestTimelineOfKind"] = (input) =>
+    (input.status === undefined
+      ? sql<RawTimelineRow>`
+          SELECT * FROM bot_collab_timeline
+          WHERE bot_id = ${input.botId} AND kind = ${input.kind}
+          ORDER BY created_at DESC LIMIT 1
+        `
+      : sql<RawTimelineRow>`
+          SELECT * FROM bot_collab_timeline
+          WHERE bot_id = ${input.botId} AND kind = ${input.kind} AND status = ${input.status}
+          ORDER BY created_at DESC LIMIT 1
+        `
+    ).pipe(
+      Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const listTasksByCoordinator: BotCollabStore["Service"]["listTasksByCoordinator"] = (
+    coordinatorThreadId,
+  ) =>
+    sql<RawTaskRow>`
+      SELECT t.* FROM bot_collab_tasks t
+      JOIN bot_collab_runs r ON r.id = t.run_id
+      WHERE r.coordinator_thread_id = ${coordinatorThreadId}
+      ORDER BY t.created_at DESC, t.id DESC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
 
   const getRun: BotCollabStore["Service"]["getRun"] = (runId) =>
     sql<RawRunRow>`SELECT * FROM bot_collab_runs WHERE id = ${runId} LIMIT 1`.pipe(
@@ -3413,6 +3461,8 @@ const make = Effect.gen(function* () {
     getLatestRunningPatrolTimeline,
     getRun,
     getActiveRunByCoordinator,
+    getLatestTimelineOfKind,
+    listTasksByCoordinator,
     updateRunStatus,
     getTask,
     getTaskByWorkerThread,
