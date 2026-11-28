@@ -53,6 +53,7 @@ import { formatCpuTime } from "./ResourceTelemetryDiagnostics.logic";
 import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSettingsScope } from "./SettingsScopeContext";
+import { isForkTelemetryEnabled } from "@t3tools/shared/forkFeatures";
 import { TelemetryExportSettings } from "./TelemetryExportSettings";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -1409,7 +1410,9 @@ function DiagnosticsSettingsBody() {
           />
         )}
       </SettingsSection>
-      {exportFormEnvironmentId === environmentId && <TelemetryExportSettings />}
+      {isForkTelemetryEnabled() && exportFormEnvironmentId === environmentId && (
+        <TelemetryExportSettings />
+      )}
     </SettingsPageContainer>
   );
 }

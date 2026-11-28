@@ -3,6 +3,10 @@ import {
   relayClerkTokenOptions,
 } from "@t3tools/shared/relayAuth";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import {
+  isForkAccountAndConnectHidden,
+  isForkTelemetryEnabled,
+} from "@t3tools/shared/forkFeatures";
 import * as Schema from "effect/Schema";
 
 import { isHostedStaticApp } from "../hostedPairing";
@@ -71,6 +75,7 @@ export function setServerRelayTelemetry(allowed: boolean | null): void {
 }
 
 export function relayTelemetryEnabled(): boolean | null {
+  if (!isForkTelemetryEnabled()) return false;
   if (typeof window === "undefined") return true;
   if (window.desktopBridge) {
     desktopRelayTelemetry ??= window.desktopBridge.getRelayTelemetryEnabled();
@@ -81,7 +86,7 @@ export function relayTelemetryEnabled(): boolean | null {
 
 export function resolveRelayTracingConfig() {
   // The relay exporter is created during module initialization, so this must be synchronous.
-  if (relayTelemetryEnabled() === false) {
+  if (!isForkTelemetryEnabled() || relayTelemetryEnabled() === false) {
     return null;
   }
   const { relayTracing } = resolveCloudPublicConfig();
@@ -95,6 +100,9 @@ export function resolveRelayTracingConfig() {
 }
 
 export function hasCloudPublicConfig(): boolean {
+  if (isForkAccountAndConnectHidden()) {
+    return false;
+  }
   const config = resolveCloudPublicConfig();
   if (!config.clerkPublishableKey || !config.clerkJwtTemplate || !config.relayUrl) {
     return false;

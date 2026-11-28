@@ -21,6 +21,29 @@ type Environment = Readonly<Record<string, string | undefined>>;
 
 const REPO_ROOT = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
 
+function readForkFeatures(repoRoot: string): {
+  readonly telemetry: boolean;
+  readonly hideAccountAndConnect: boolean;
+} {
+  try {
+    const raw = JSON.parse(
+      NodeFS.readFileSync(
+        NodePath.join(repoRoot, "packages/shared/src/fork/features.json"),
+        "utf8",
+      ),
+    ) as {
+      readonly telemetry?: unknown;
+      readonly integrations?: { readonly hideAccountAndConnect?: unknown };
+    };
+    return {
+      telemetry: raw.telemetry !== false,
+      hideAccountAndConnect: raw.integrations?.hideAccountAndConnect === true,
+    };
+  } catch {
+    return { telemetry: false, hideAccountAndConnect: true };
+  }
+}
+
 export function loadRepoEnv({
   baseEnv = process.env,
   repoRoot = REPO_ROOT,
@@ -28,77 +51,118 @@ export function loadRepoEnv({
   readonly baseEnv?: Environment;
   readonly repoRoot?: string;
 } = {}): Record<string, string | undefined> {
+  const forkFeatures = readForkFeatures(repoRoot);
   const rootEnv = readEnvFile(NodePath.join(repoRoot, ".env"));
   const localEnv = readEnvFile(NodePath.join(repoRoot, ".env.local"));
   const config = resolvePublicConfig(baseEnv, localEnv, rootEnv);
 
-  return {
+  const resolved: Record<string, string | undefined> = {
     ...rootEnv,
     ...localEnv,
     ...baseEnv,
-    ...(config.clerkPublishableKey
+    ...(config.clerkPublishableKey && !forkFeatures.hideAccountAndConnect
       ? {
           T3CODE_CLERK_PUBLISHABLE_KEY: config.clerkPublishableKey,
           VITE_CLERK_PUBLISHABLE_KEY: config.clerkPublishableKey,
           EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY: config.clerkPublishableKey,
         }
       : {}),
-    ...(config.clerkJwtTemplate
+    ...(config.clerkJwtTemplate && !forkFeatures.hideAccountAndConnect
       ? {
           T3CODE_CLERK_JWT_TEMPLATE: config.clerkJwtTemplate,
           VITE_CLERK_JWT_TEMPLATE: config.clerkJwtTemplate,
           EXPO_PUBLIC_CLERK_JWT_TEMPLATE: config.clerkJwtTemplate,
         }
       : {}),
-    ...(config.clerkCliOAuthClientId
+    ...(config.clerkCliOAuthClientId && !forkFeatures.hideAccountAndConnect
       ? {
           T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: config.clerkCliOAuthClientId,
           VITE_CLERK_CLI_OAUTH_CLIENT_ID: config.clerkCliOAuthClientId,
         }
       : {}),
-    ...(config.relayUrl
+    ...(config.relayUrl && !forkFeatures.hideAccountAndConnect
       ? {
           T3CODE_RELAY_URL: config.relayUrl,
           VITE_T3CODE_RELAY_URL: config.relayUrl,
         }
       : {}),
-    ...(config.mobileOtlpTracesUrl
+    ...(config.mobileOtlpTracesUrl && forkFeatures.telemetry
       ? {
           T3CODE_MOBILE_OTLP_TRACES_URL: config.mobileOtlpTracesUrl,
           EXPO_PUBLIC_OTLP_TRACES_URL: config.mobileOtlpTracesUrl,
         }
       : {}),
-    ...(config.mobileOtlpTracesDataset
+    ...(config.mobileOtlpTracesDataset && forkFeatures.telemetry
       ? {
           T3CODE_MOBILE_OTLP_TRACES_DATASET: config.mobileOtlpTracesDataset,
           EXPO_PUBLIC_OTLP_TRACES_DATASET: config.mobileOtlpTracesDataset,
         }
       : {}),
-    ...(config.mobileOtlpTracesToken
+    ...(config.mobileOtlpTracesToken && forkFeatures.telemetry
       ? {
           T3CODE_MOBILE_OTLP_TRACES_TOKEN: config.mobileOtlpTracesToken,
           EXPO_PUBLIC_OTLP_TRACES_TOKEN: config.mobileOtlpTracesToken,
         }
       : {}),
-    ...(config.relayClientOtlpTracesUrl
+    ...(config.relayClientOtlpTracesUrl && forkFeatures.telemetry
       ? {
           T3CODE_RELAY_CLIENT_OTLP_TRACES_URL: config.relayClientOtlpTracesUrl,
           VITE_RELAY_OTLP_TRACES_URL: config.relayClientOtlpTracesUrl,
         }
       : {}),
-    ...(config.relayClientOtlpTracesDataset
+    ...(config.relayClientOtlpTracesDataset && forkFeatures.telemetry
       ? {
           T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: config.relayClientOtlpTracesDataset,
           VITE_RELAY_OTLP_TRACES_DATASET: config.relayClientOtlpTracesDataset,
         }
       : {}),
-    ...(config.relayClientOtlpTracesToken
+    ...(config.relayClientOtlpTracesToken && forkFeatures.telemetry
       ? {
           T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN: config.relayClientOtlpTracesToken,
           VITE_RELAY_OTLP_TRACES_TOKEN: config.relayClientOtlpTracesToken,
         }
       : {}),
   };
+
+  if (!forkFeatures.telemetry) {
+    for (const key of [
+      "T3CODE_TELEMETRY_KEY",
+      "T3CODE_TELEMETRY_HOST",
+      "T3CODE_TELEMETRY_ENABLED",
+      "T3CODE_MOBILE_OTLP_TRACES_URL",
+      "T3CODE_MOBILE_OTLP_TRACES_DATASET",
+      "T3CODE_MOBILE_OTLP_TRACES_TOKEN",
+      "EXPO_PUBLIC_OTLP_TRACES_URL",
+      "EXPO_PUBLIC_OTLP_TRACES_DATASET",
+      "EXPO_PUBLIC_OTLP_TRACES_TOKEN",
+      "T3CODE_RELAY_CLIENT_OTLP_TRACES_URL",
+      "T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET",
+      "T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN",
+      "VITE_RELAY_OTLP_TRACES_URL",
+      "VITE_RELAY_OTLP_TRACES_DATASET",
+      "VITE_RELAY_OTLP_TRACES_TOKEN",
+    ]) {
+      delete resolved[key];
+    }
+  }
+  if (forkFeatures.hideAccountAndConnect) {
+    for (const key of [
+      "T3CODE_CLERK_PUBLISHABLE_KEY",
+      "VITE_CLERK_PUBLISHABLE_KEY",
+      "EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY",
+      "T3CODE_CLERK_JWT_TEMPLATE",
+      "VITE_CLERK_JWT_TEMPLATE",
+      "EXPO_PUBLIC_CLERK_JWT_TEMPLATE",
+      "T3CODE_CLERK_CLI_OAUTH_CLIENT_ID",
+      "VITE_CLERK_CLI_OAUTH_CLIENT_ID",
+      "T3CODE_RELAY_URL",
+      "VITE_T3CODE_RELAY_URL",
+    ]) {
+      delete resolved[key];
+    }
+  }
+
+  return resolved;
 }
 
 function resolvePublicConfig(...sources: readonly Environment[]): T3CodePublicConfig {

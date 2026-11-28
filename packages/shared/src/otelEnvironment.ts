@@ -9,6 +9,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import type { OtlpEndpointSource } from "@t3tools/contracts";
 
 import { OtlpHeadersFromString, OtlpProtocol, type SignalExport } from "./observability.ts";
+import { isForkTelemetryEnabled } from "./fork/features.ts";
 
 type OtlpSignalName = "TRACES" | "METRICS" | "LOGS";
 
@@ -282,6 +283,16 @@ export const load: Effect.Effect<OtelEnvironment> = Config.all({
   }),
 }).pipe(
   Effect.map(({ t3, spec, resource, generic, exporters, ...own }) => {
+    if (!isForkTelemetryEnabled()) {
+      return {
+        disabled: true,
+        warnings: [],
+        resourceAttributes: {},
+        traces: OtelSignal.Off(),
+        metrics: OtelSignal.Off(),
+        logs: OtelSignal.Off(),
+      };
+    }
     const disabled = t3.value ?? spec.value ?? false;
     const signals = disabled
       ? undefined
@@ -347,20 +358,22 @@ export const isDoNotTrackSet = (env: Readonly<Record<string, string | undefined>
   T3CODE_TRUE.includes(env.DO_NOT_TRACK?.trim().toLowerCase() ?? "");
 
 export const isRelayTracingEnabled = (env: Readonly<Record<string, string | undefined>>) =>
-  Config.all({
-    ...sdkFlags,
-    telemetry: flag("T3CODE_TELEMETRY_ENABLED", T3CODE_TRUE, T3CODE_FALSE, String),
-  }).pipe(
-    Effect.map(
-      ({ telemetry, t3, spec }) =>
-        (telemetry.value ?? !isCiEnvironment(env)) &&
-        !isDoNotTrackSet(env) &&
-        !(t3.value ?? spec.value ?? false),
-    ),
-    Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
-    Effect.orDie,
-    Effect.runSync,
-  );
+  !isForkTelemetryEnabled()
+    ? false
+    : Config.all({
+        ...sdkFlags,
+        telemetry: flag("T3CODE_TELEMETRY_ENABLED", T3CODE_TRUE, T3CODE_FALSE, String),
+      }).pipe(
+        Effect.map(
+          ({ telemetry, t3, spec }) =>
+            (telemetry.value ?? !isCiEnvironment(env)) &&
+            !isDoNotTrackSet(env) &&
+            !(t3.value ?? spec.value ?? false),
+        ),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
+        Effect.orDie,
+        Effect.runSync,
+      );
 
 export type SignalName = "traces" | "metrics" | "logs";
 
@@ -378,7 +391,7 @@ export const resolveSignalEndpoint = (
   t3: { readonly url: string | undefined; readonly export: SignalExport },
   fallback: { readonly bootstrapUrl: string | undefined; readonly settingsUrl: string | undefined },
 ): SignalEndpoint | undefined => {
-  if (otel.disabled) {
+  if (!isForkTelemetryEnabled() || otel.disabled) {
     return undefined;
   }
   const t3Url = blankAsUnset(t3.url);

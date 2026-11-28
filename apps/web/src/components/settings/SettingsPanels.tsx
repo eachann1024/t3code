@@ -81,6 +81,7 @@ import {
 import { useTextGenerationTargets } from "../../textGenerators";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
 import { isMacPlatform } from "../../lib/utils";
+import { isForkAutoUpdateEnabled, isForkTelemetryEnabled } from "@t3tools/shared/forkFeatures";
 import {
   useEnvironmentProviders,
   useEnvironments,
@@ -2530,7 +2531,9 @@ export function AboutSettingsPanel() {
   const primaryPolicy = usePrimaryManagedPolicy();
   // The Welcome page sets up this computer, so it needs one.
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const telemetryOff = managedTelemetryOffMessage(primaryPolicy, messages);
+  const telemetryOff = isForkTelemetryEnabled()
+    ? managedTelemetryOffMessage(primaryPolicy, messages)
+    : "";
   return (
     <SettingsPageContainer>
       <SettingsSection id="about" title={gt("App")}>
@@ -2556,7 +2559,7 @@ export function AboutSettingsPanel() {
             }
           />
         ) : null}
-        {isElectron || HOSTED_APP_CHANNEL ? (
+        {isForkAutoUpdateEnabled() && (isElectron || HOSTED_APP_CHANNEL) ? (
           <AboutVersionSection />
         ) : (
           <>
