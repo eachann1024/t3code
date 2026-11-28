@@ -1,3 +1,15 @@
+执行前请学习全局提示词 `~/AGENTS.md`。
+
+## Fork 规则（优先于下文的上游说明）
+
+- 本仓是 `eachann1024/t3code` 自用 fork，下文是上游原文，冲突时以本节和全局提示词为准。
+- 不写测试、不跑 evals、不做场景证明或真实客户端整体走查，也不逐项汇报"Hit every surface"；上游涉及 fork 已删除目录（见 `fork/deleted-paths.txt`）或 CI 的步骤跳过。
+- 改代码后只跑 `vp run check:changed`（PATH 里没有 `vp` 就用 `./node_modules/.bin/vp`），它会顺带跑相关的现有测试。
+- 翻译：英文写在源码里，只手改 `zh.json`；改文案后在受影响的 `apps/web`、`apps/mobile`、`apps/desktop` 各跑 `vp run i18n:generate`，生成器会给其他语言的新 key 填英文。
+- 改了代码的任务结束前，在仓库根目录跑一次 `node fork/fast-build.mjs --target desktop-install`：不会退出正在运行的 App，运行中会先暂存、等 App 退出后替换。只汇报结果（已安装 / 已是最新 / 已暂存 / 失败）。
+- 同步上游：在干净的 `main` 上跑 `./fork/sync-upstream.sh`（默认 rebase，要合并加 `--merge`），用户明确要求推送才加 `--push`。
+- 只在用户明确要求时开 PR。
+
 # T3 Code
 
 T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity, Kiro, Pi, Muse Code, fx) and serves web, desktop, and mobile clients.

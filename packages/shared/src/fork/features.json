@@ -6,7 +6,7 @@
     "fallbackLocale": "en"
   },
   "providers": {
-    "allowed": ["antigravity", "pi"],
+    "allowed": [],
     "showAcpRegistry": false
   },
   "sourceControl": {
