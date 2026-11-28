@@ -1,9 +1,5 @@
 import type { ReactNode } from "react";
-import {
-  FORK_APP_NAME,
-  FORK_APP_SHORT_NAME,
-  FORK_APP_SUFFIX_NAME,
-} from "@t3tools/shared/forkBrand";
+import { ForkBrandWordmark } from "~/fork/ForkBrandWordmark";
 
 export function StandalonePage({ children }: { readonly children: ReactNode }) {
   return (
@@ -26,14 +22,7 @@ export function StandalonePageHeader({
   return (
     <>
       <div className="flex items-baseline justify-between gap-3 text-muted-foreground">
-        <span
-          className="flex items-baseline gap-1.5 text-lg tracking-tight"
-          role="img"
-          aria-label={FORK_APP_NAME}
-        >
-          <span className="font-semibold text-foreground">{FORK_APP_SHORT_NAME}</span>
-          <span className="font-medium">{FORK_APP_SUFFIX_NAME}</span>
-        </span>
+        <ForkBrandWordmark size="lg" />
         {context ? <span className="text-sm">{context}</span> : null}
       </div>
       <h1 className="mt-6 text-xl leading-tight font-semibold">{title}</h1>

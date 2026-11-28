@@ -1,4 +1,7 @@
-import { replaceUpstreamBrandName } from "@t3tools/shared/forkBrand";
+import {
+  replaceUpstreamBrandInCatalog,
+  replaceUpstreamBrandInTemplate,
+} from "@t3tools/shared/forkBrand";
 import { resolveLocale } from "@t3tools/client-runtime/locales";
 import * as Effect from "effect/Effect";
 import { decodeOptions, gtFallback } from "gt-i18n";
@@ -43,12 +46,12 @@ export function m(message: string, variables: Readonly<Record<string, string>> =
     activeLocale === DEFAULT_LOCALE
       ? undefined
       : activeCatalog[hashMessage(source, { ...options, $format: "ICU" })];
+  const resolvedSource = replaceUpstreamBrandInTemplate(source);
+  const resolvedTarget = target === undefined ? undefined : replaceUpstreamBrandInTemplate(target);
   // Untranslated text is English, so it takes English plural rules.
-  const resolved =
-    target === undefined
-      ? gtFallback(source, { ...options, $locale: DEFAULT_LOCALE })
-      : gtFallback(target, { ...options, $locale: activeLocale, $_fallback: source });
-  return replaceUpstreamBrandName(resolved);
+  return resolvedTarget === undefined
+    ? gtFallback(resolvedSource, { ...options, $locale: DEFAULT_LOCALE })
+    : gtFallback(resolvedTarget, { ...options, $locale: activeLocale, $_fallback: resolvedSource });
 }
 
 /** Runs `listener` after each switch to a different UI language. */
@@ -62,7 +65,8 @@ export function onLocaleChange(listener: () => void): () => void {
 const loadCatalog = async (locale: string): Promise<Catalog> => {
   const loaded = loadedCatalogs.get(locale);
   if (loaded) return loaded;
-  const catalog = (await CATALOGS[locale]!()).default;
+  const raw = (await CATALOGS[locale]!()).default;
+  const catalog = replaceUpstreamBrandInCatalog(raw) as Catalog;
   loadedCatalogs.set(locale, catalog);
   return catalog;
 };

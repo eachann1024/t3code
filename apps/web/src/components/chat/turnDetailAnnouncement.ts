@@ -1,4 +1,3 @@
-import { FORK_APP_NAME } from "@t3tools/shared/forkBrand";
 import type { RunId, ScreenReaderAnnouncements } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { searchToolLabelParts } from "@t3tools/shared/toolActivity";
@@ -187,7 +186,7 @@ export interface TurnDetailMemory {
 }
 
 /** The heading every agent message has in the timeline. */
-const MESSAGE_AUTHOR = FORK_APP_NAME;
+const MESSAGE_AUTHOR = "T3 Code";
 
 /**
  * Decides which of the turn's messages and steps a screen reader hears next.

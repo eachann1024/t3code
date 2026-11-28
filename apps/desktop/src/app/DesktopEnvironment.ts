@@ -16,7 +16,13 @@ import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
-import { FORK_APP_NAME, resolveForkAppDisplayName } from "@t3tools/shared/forkBrand";
+import {
+  FORK_APP_ID,
+  FORK_APP_NAME,
+  FORK_DEV_APP_ID,
+  isForkPackagedApp,
+  resolveForkAppDisplayName,
+} from "@t3tools/shared/forkBrand";
 import type { OtlpProtocol } from "@t3tools/shared/observability";
 
 export interface MakeDesktopEnvironmentInput {
@@ -27,6 +33,7 @@ export interface MakeDesktopEnvironmentInput {
   readonly appVersion: string;
   readonly appPath: string;
   readonly isPackaged: boolean;
+  readonly isForkPackaged?: boolean;
   readonly resourcesPath: string;
   readonly runningUnderArm64Translation: boolean;
 }
@@ -39,6 +46,7 @@ export class DesktopEnvironment extends Context.Service<
     readonly platform: NodeJS.Platform;
     readonly processArch: string;
     readonly isPackaged: boolean;
+    readonly isForkPackaged?: boolean;
     readonly isDevelopment: boolean;
     readonly appVersion: string;
     readonly appPath: string;
@@ -150,6 +158,12 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const homeDirectory = input.homeDirectory;
   const devServerUrl = config.devServerUrl;
   const isDevelopment = Option.isSome(devServerUrl);
+  const isForkPackaged =
+    input.isForkPackaged ??
+    isForkPackagedApp({
+      isPackaged: input.isPackaged,
+      appPath: input.appPath,
+    });
   const appDataDirectory =
     input.platform === "win32"
       ? Option.getOrElse(config.appDataDirectory, () =>
@@ -161,7 +175,9 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const baseDir = resolveDesktopBaseDir({
     homeDirectory,
     joinPath: path.join,
+    resolvePath: path.resolve,
     t3Home: config.t3Home,
+    isForkPackaged,
   });
   const rootDir = path.resolve(input.dirname, "../../..");
   const appRoot = input.isPackaged ? input.appPath : rootDir;
@@ -178,6 +194,8 @@ const make = Effect.fn("desktop.environment.make")(function* (
     baseDir,
     isDevelopment,
     joinPath: path.join,
+    resolvePath: path.resolve,
+    homeDirectory,
     t3Home: config.t3Home,
   });
   const linuxApplicationsDir = path.join(
@@ -192,6 +210,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     platform: input.platform,
     processArch: input.processArch,
     isPackaged: input.isPackaged,
+    isForkPackaged,
     isDevelopment,
     appVersion: input.appVersion,
     appPath: input.appPath,
@@ -231,9 +250,15 @@ const make = Effect.fn("desktop.environment.make")(function* (
     branding,
     displayName,
     appUserModelId: Option.getOrElse(config.appUserModelIdOverride, () =>
-      isDevelopment ? "com.t3tools.t3code.dev" : "com.t3tools.t3code",
+      isForkPackaged
+        ? isDevelopment
+          ? FORK_DEV_APP_ID
+          : FORK_APP_ID
+        : isDevelopment
+          ? "com.t3tools.t3code.dev"
+          : "com.t3tools.t3code",
     ),
-    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
+    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment, isForkPackaged),
     linuxApplicationsDir,
     desktopLauncherPath: config.desktopLauncherPath,
     appImagePath: config.appImagePath,

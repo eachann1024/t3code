@@ -1,4 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - reads bundled package metadata synchronously before DesktopEnvironment mounts
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isForkPackagedApp } from "@t3tools/shared/forkBrand";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -11,6 +15,7 @@ export interface ElectronAppMetadata {
   readonly appVersion: string;
   readonly appPath: string;
   readonly isPackaged: boolean;
+  readonly isForkPackaged?: boolean;
   readonly resourcesPath: string;
   readonly runningUnderArm64Translation: boolean;
 }
@@ -110,6 +115,19 @@ export function toSystemLocaleTag(identifier: string, hourCycle?: "h12" | "h23")
   }
 }
 
+function readPackagedAppNameSync(appPath: string): string | undefined {
+  if (!Electron.app.isPackaged) {
+    return undefined;
+  }
+  try {
+    const raw = NodeFS.readFileSync(NodePath.join(appPath, "package.json"), "utf8");
+    const parsed = JSON.parse(raw) as { readonly name?: unknown };
+    return typeof parsed.name === "string" ? parsed.name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** @public */
 export const make = ElectronApp.of({
   metadata: Effect.gen(function* () {
@@ -130,10 +148,17 @@ export const make = ElectronApp.of({
         }),
     });
 
+    const packageName = readPackagedAppNameSync(appPath);
+
     return {
       appVersion,
       appPath,
       isPackaged: Electron.app.isPackaged,
+      isForkPackaged: isForkPackagedApp({
+        isPackaged: Electron.app.isPackaged,
+        appPath,
+        packageName,
+      }),
       resourcesPath: process.resourcesPath,
       runningUnderArm64Translation: Electron.app.runningUnderARM64Translation === true,
     };

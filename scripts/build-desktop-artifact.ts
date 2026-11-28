@@ -16,7 +16,13 @@ import {
 } from "@electron/asar";
 
 import { fromYaml } from "@t3tools/shared/schemaYaml";
-import { FORK_APP_NAME } from "@t3tools/shared/forkBrand";
+import {
+  FORK_APP_ID,
+  FORK_APP_NAME,
+  FORK_LINUX_WM_CLASS,
+  FORK_PACKAGE_NAME,
+  FORK_WINDOWS_NSIS_GUID,
+} from "@t3tools/shared/forkBrand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -64,7 +70,7 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
-const DESKTOP_APP_ID = "com.t3tools.t3code";
+const DESKTOP_APP_ID = FORK_APP_ID;
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
@@ -2819,12 +2825,13 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     | undefined,
   wslRuntimeBundled = false,
   arch?: typeof BuildArch.Type,
+  linuxMetainfoPath?: string,
 ) {
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
-    artifactName: "Cooool-Agent-${version}-${arch}.${ext}",
+    artifactName: "T3-Code-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
     // binary as Node, and that mode still accepts inspector flags.
@@ -2906,10 +2913,6 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       },
       protocols: [
         {
-          name: FORK_APP_NAME,
-          schemes: ["t3code", "t3code-dev"],
-        },
-        {
           name: "Web site URL",
           schemes: ["http", "https"],
           role: "Viewer",
@@ -2957,16 +2960,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       category: "Development",
       synopsis: "Desktop GUI for coding agents",
       maintainer: "T3 Tools <hello@t3.codes>",
-      protocols: [
-        {
-          name: "T3 Code",
-          schemes: ["t3code", "t3code-dev"],
-        },
-      ],
       desktop: {
         entry: {
           // Match Electron's WM_CLASS from setDesktopName so docks use this launcher.
-          StartupWMClass: "com.t3tools.T3Code",
+          StartupWMClass: FORK_LINUX_WM_CLASS,
         },
       },
     };
@@ -2980,8 +2977,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.deb = {
       // FPM runs outside the staged app directory, so source paths must be absolute.
       fpm: [
-        `${path.join(repoRoot, "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml")}=/usr/share/metainfo/com.t3tools.t3code.metainfo.xml`,
-        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/t3code/copyright`,
+        `${linuxMetainfoPath ?? path.join(repoRoot, "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml")}=/usr/share/metainfo/${FORK_APP_ID}.metainfo.xml`,
+        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/${FORK_PACKAGE_NAME}/copyright`,
       ],
       // Debian 13 and Ubuntu 24.04 use 64-bit-time names; retain old-name fallbacks.
       depends: [
@@ -3005,6 +3002,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.nsis = {
       differentialPackage: true,
       include: "apps/desktop/resources/installer.nsh",
+      guid: FORK_WINDOWS_NSIS_GUID,
+      shortcutName: resolveDesktopProductName(version),
+      uninstallDisplayName: resolveDesktopProductName(version),
     };
     const winConfig: Record<string, unknown> = {
       target: [target],
@@ -3956,8 +3956,24 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     options.platform === "win"
       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
       : undefined;
+  let stagedLinuxMetainfoPath: string | undefined;
+  if (options.platform === "linux") {
+    const rawMetainfo = yield* fs.readFileString(
+      path.join(repoRoot, "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml"),
+    );
+    const patchedMetainfo = rawMetainfo
+      .replace("<id>com.t3tools.t3code</id>", `<id>${FORK_APP_ID}</id>`)
+      .replace("<name>T3 Code</name>", `<name>${FORK_APP_NAME}</name>`)
+      .replace(
+        '<launchable type="desktop-id">t3code.desktop</launchable>',
+        `<launchable type="desktop-id">${FORK_LINUX_WM_CLASS}.desktop</launchable>`,
+      )
+      .replaceAll("T3 Code", FORK_APP_NAME);
+    stagedLinuxMetainfoPath = path.join(stageAppDir, `${FORK_APP_ID}.metainfo.xml`);
+    yield* fs.writeFileString(stagedLinuxMetainfoPath, patchedMetainfo);
+  }
   const stagePackageJson: StagePackageJson = {
-    name: "t3code",
+    name: FORK_PACKAGE_NAME,
     version: appVersion,
     buildVersion: appVersion,
     t3codeCommitHash: commitHash,
@@ -3965,8 +3981,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     ...(macWebAuthn ? { t3codeWebAuthn: macWebAuthn } : {}),
     private: true,
     packageManager: rootPackageJson.packageManager,
-    description:
-      "T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
+    description: `${FORK_APP_NAME} is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.`,
     license: "MIT",
     homepage: "https://t3.codes",
     author: "T3 Tools",
@@ -3986,6 +4001,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         : undefined,
       bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
       options.arch,
+      stagedLinuxMetainfoPath,
     ),
     dependencies: stageDependencies,
     devDependencies: {
@@ -4184,8 +4200,35 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
 
+  const productName = resolveDesktopProductName(appVersion);
+  let macAppBundlePath: string | null = null;
+  if (options.platform === "mac" && options.target === "dir") {
+    for (const artifact of copiedArtifacts) {
+      const candidate = path.join(artifact, `${productName}.app`);
+      const stat = yield* fs.stat(candidate).pipe(Effect.orElseSucceed(() => null));
+      if (stat?.type === "Directory") {
+        macAppBundlePath = candidate;
+        break;
+      }
+    }
+  }
+  const artifactManifestPath = path.join(options.outputDir, "desktop-artifact.json");
+  const artifactManifest = yield* encodeJsonString({
+    platform: options.platform,
+    target: options.target,
+    arch: options.arch,
+    version: appVersion,
+    channel: resolveDesktopUpdateChannel(appVersion),
+    productName,
+    packageName: FORK_PACKAGE_NAME,
+    appId: DESKTOP_APP_ID,
+    artifacts: copiedArtifacts,
+    ...(macAppBundlePath ? { appBundlePath: macAppBundlePath } : {}),
+  });
+  yield* fs.writeFileString(artifactManifestPath, `${artifactManifest}\n`);
+
   yield* Effect.log("[desktop-artifact] Done. Artifacts:").pipe(
-    Effect.annotateLogs({ artifacts: copiedArtifacts }),
+    Effect.annotateLogs({ artifacts: copiedArtifacts, manifest: artifactManifestPath }),
   );
 });
 

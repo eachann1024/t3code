@@ -1,3 +1,10 @@
+import {
+  FORK_DEFAULT_BASE_DIR_NAME,
+  FORK_OFFICIAL_HOME_DIR_NAME,
+  FORK_USER_DATA_DIR_NAMES,
+  assertSafeForkBaseDir,
+  normalizeForkConfiguredPath,
+} from "@t3tools/shared/forkBrand";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -38,15 +45,53 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
     readonly platform: NodeJS.Platform;
     readonly baseDir?: string;
     readonly homeDirectory?: string;
+    readonly isForkPackaged?: boolean;
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    if (
-      input.baseDir !== undefined &&
-      input.homeDirectory !== undefined &&
-      input.baseDir !== path.join(input.homeDirectory, ".t3")
-    ) {
-      return path.join(input.baseDir, input.isDevelopment ? "electron-dev" : "electron-userdata");
+    if (input.isForkPackaged) {
+      if (input.baseDir !== undefined && input.homeDirectory !== undefined) {
+        const pathHelpers = {
+          homeDirectory: input.homeDirectory,
+          joinPath: path.join,
+          resolvePath: path.resolve,
+        };
+        const normalizedBaseDir = assertSafeForkBaseDir(input.baseDir, pathHelpers);
+        const forkDefaultBaseDir = normalizeForkConfiguredPath(
+          path.join(input.homeDirectory, FORK_DEFAULT_BASE_DIR_NAME),
+          pathHelpers,
+        );
+        if (forkDefaultBaseDir !== null && normalizedBaseDir !== forkDefaultBaseDir) {
+          return path.join(
+            normalizedBaseDir,
+            input.isDevelopment ? "electron-dev" : "electron-userdata",
+          );
+        }
+      }
+      return path.join(
+        input.appDataDirectory,
+        input.isDevelopment
+          ? FORK_USER_DATA_DIR_NAMES.development
+          : FORK_USER_DATA_DIR_NAMES.production,
+      );
+    }
+    if (input.baseDir !== undefined && input.homeDirectory !== undefined) {
+      const pathHelpers = {
+        homeDirectory: input.homeDirectory,
+        joinPath: path.join,
+        resolvePath: path.resolve,
+      };
+      const normalizedBaseDir = normalizeForkConfiguredPath(input.baseDir, pathHelpers);
+      const officialBaseDir = normalizeForkConfiguredPath(
+        path.join(input.homeDirectory, FORK_OFFICIAL_HOME_DIR_NAME),
+        pathHelpers,
+      );
+      if (normalizedBaseDir !== null && normalizedBaseDir !== officialBaseDir) {
+        return path.join(
+          normalizedBaseDir,
+          input.isDevelopment ? "electron-dev" : "electron-userdata",
+        );
+      }
     }
     const names = input.isDevelopment
       ? { current: "t3code-dev", legacy: "T3 Code (Dev)" }

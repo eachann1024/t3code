@@ -1,3 +1,7 @@
+import {
+  FORK_LINUX_DESKTOP_ENTRY_NAME,
+  FORK_LINUX_DEV_DESKTOP_ENTRY_NAME,
+} from "@t3tools/shared/forkBrand";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -13,12 +17,15 @@ import {
   resolveDesktopBaseDir,
   resolveDesktopStateDir,
   type JoinPath,
+  type ResolvePath,
 } from "./DesktopStatePaths.ts";
 
 interface EarlyDesktopSettingsInput {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
+  readonly resolvePath?: ResolvePath;
+  readonly isForkPackaged?: boolean;
   readonly readFileString: (path: string) => string;
 }
 
@@ -30,8 +37,17 @@ export interface EarlyLinuxElectronOptions {
   readonly passwordStore: LinuxPasswordStoreSwitch | null;
 }
 
-export const resolveLinuxDesktopEntryName = (isDevelopment: boolean): string =>
-  isDevelopment ? "com.t3tools.T3Code.Development.desktop" : "com.t3tools.T3Code.desktop";
+export const resolveLinuxDesktopEntryName = (
+  isDevelopment: boolean,
+  isForkPackaged = false,
+): string =>
+  isForkPackaged
+    ? isDevelopment
+      ? FORK_LINUX_DEV_DESKTOP_ENTRY_NAME
+      : FORK_LINUX_DESKTOP_ENTRY_NAME
+    : isDevelopment
+      ? "com.t3tools.T3Code.Development.desktop"
+      : "com.t3tools.T3Code.desktop";
 
 const trimNonEmpty = (value: string | undefined): string | null => {
   const trimmed = value?.trim();
@@ -52,17 +68,23 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
+  readonly resolvePath?: ResolvePath;
+  readonly isForkPackaged?: boolean;
 }): string {
   const t3Home = Option.fromUndefinedOr(input.env.T3CODE_HOME);
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     joinPath: input.joinPath,
+    ...(input.resolvePath ? { resolvePath: input.resolvePath } : {}),
     t3Home,
+    ...(input.isForkPackaged !== undefined ? { isForkPackaged: input.isForkPackaged } : {}),
   });
   const stateDir = resolveDesktopStateDir({
     baseDir,
     isDevelopment: isDevelopmentEnvironment(input.env),
     joinPath: input.joinPath,
+    ...(input.resolvePath ? { resolvePath: input.resolvePath } : {}),
+    homeDirectory: input.homeDirectory,
     t3Home,
   });
   return input.joinPath(stateDir, "desktop-settings.json");
@@ -145,7 +167,10 @@ export function resolveEarlyLinuxElectronOptions(
   const isDevelopment = isDevelopmentEnvironment(input.env);
   return {
     isDevelopment,
-    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
+    linuxDesktopEntryName: resolveLinuxDesktopEntryName(
+      isDevelopment,
+      input.isForkPackaged ?? false,
+    ),
     passwordStore: resolveLinuxPasswordStoreSwitch({
       preference,
       env: input.env,

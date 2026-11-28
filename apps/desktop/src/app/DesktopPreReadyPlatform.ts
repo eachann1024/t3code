@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isForkPackagedApp } from "@t3tools/shared/forkBrand";
 
 import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import { trimmedString } from "./DesktopConfig.ts";
@@ -37,13 +38,37 @@ function readCommandLineSwitchValue(
   return value.length > 0 ? value : null;
 }
 
+function resolveIsForkPackagedFromProcess(): boolean {
+  let packageName: string | undefined;
+  if (Electron.app.isPackaged) {
+    try {
+      const raw = NodeFS.readFileSync(
+        NodePath.posix.join(Electron.app.getAppPath(), "package.json"),
+        "utf8",
+      );
+      const parsed = JSON.parse(raw) as { readonly name?: unknown };
+      if (typeof parsed.name === "string") {
+        packageName = parsed.name;
+      }
+    } catch {}
+  }
+  return isForkPackagedApp({
+    isPackaged: Electron.app.isPackaged,
+    appPath: Electron.app.getAppPath(),
+    packageName,
+  });
+}
+
 export const resolveEarlyLinuxElectronOptionsFromProcess = (
   homeDirectory: string,
+  isForkPackaged = resolveIsForkPackagedFromProcess(),
 ): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
   DesktopEarlyElectronStartup.resolveEarlyLinuxElectronOptions({
     env: process.env,
     homeDirectory,
     joinPath: NodePath.posix.join,
+    resolvePath: NodePath.posix.resolve,
+    isForkPackaged,
     readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
   });
 
@@ -73,14 +98,19 @@ export const make = Effect.gen(function* () {
       platform === "linux"
         ? readCommandLineSwitchValue(Electron.app.commandLine, "password-store")
         : null;
+    const isForkPackaged = resolveIsForkPackagedFromProcess();
     const linux =
-      platform === "linux" ? resolveEarlyLinuxElectronOptionsFromProcess(homeDirectory) : null;
+      platform === "linux"
+        ? resolveEarlyLinuxElectronOptionsFromProcess(homeDirectory, isForkPackaged)
+        : null;
 
     if (linux !== null) {
       DesktopEarlyElectronStartup.restoreEarlyLinuxDeviceScaleFactor({
         env: process.env,
         homeDirectory,
         joinPath: NodePath.posix.join,
+        resolvePath: NodePath.posix.resolve,
+        isForkPackaged,
         commandLine: Electron.app.commandLine,
         readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
         writeFileString: (path, value) => {
@@ -153,7 +183,9 @@ export const make = Effect.gen(function* () {
                   () => linuxDesktopEntryConfig.appImagePath,
                 ),
               ) ?? process.execPath,
-            scheme: ElectronProtocol.getDesktopScheme(linux.isDevelopment),
+            ...(isForkPackaged
+              ? {}
+              : { scheme: ElectronProtocol.getDesktopScheme(linux.isDevelopment) }),
             ...(iconPath === undefined ? {} : { iconPath }),
           }),
           "utf8",

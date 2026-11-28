@@ -27,6 +27,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
+import { tryRecoverLegacyForkEncryptedCatalog } from "../fork/keychainMigration.ts";
 import * as DesktopSavedEnvironments from "../settings/DesktopSavedEnvironments.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
@@ -50,6 +51,9 @@ const encodeRuntimeConnectionCatalogDocumentJson = Schema.encodeEffect(
   RuntimeConnectionCatalogDocumentJson,
 );
 const decodeRuntimeConnectionCatalogDocumentJson = Schema.decodeEffect(
+  RuntimeConnectionCatalogDocumentJson,
+);
+const decodeRuntimeConnectionCatalogDocumentJsonSync = Schema.decodeSync(
   RuntimeConnectionCatalogDocumentJson,
 );
 
@@ -478,6 +482,45 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  const recoverLegacyOrPreserveCatalog = Effect.fn(
+    "desktop.connectionCatalogStore.recoverLegacyOrPreserve",
+  )(function* (
+    rawDocument: string,
+    encryptedCatalog: Uint8Array,
+    decryptError: ElectronSafeStorage.ElectronSafeStorageDecryptError,
+  ) {
+    const recovered = tryRecoverLegacyForkEncryptedCatalog({
+      encryptedCatalog,
+      platform: environment.platform,
+      isValidCatalogJson: (candidate) => {
+        try {
+          decodeRuntimeConnectionCatalogDocumentJsonSync(candidate);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    });
+    if (recovered !== null) {
+      yield* writeCatalog(recovered.plaintext).pipe(
+        Effect.catch((writeError) =>
+          Effect.logWarning("Recovered legacy connection catalog, but could not re-encrypt it.", {
+            catalogPath,
+            reason: writeError._tag,
+          }),
+        ),
+      );
+      yield* Effect.logInfo("Migrated legacy connection catalog encryption to current keychain.", {
+        catalogPath,
+        source: recovered.source,
+      });
+      return Option.some(recovered.plaintext);
+    }
+    return yield* preserveUndecryptableCatalog(rawDocument, encryptedCatalog, decryptError).pipe(
+      Effect.as(Option.none<string>()),
+    );
+  });
+
   const decryptDocument = Effect.fn("desktop.connectionCatalogStore.decryptDocument")(
     function* (snapshot: {
       readonly document: EncryptedConnectionCatalogDocument;
@@ -491,9 +534,7 @@ export const make = Effect.gen(function* () {
         Effect.asSome,
         Effect.catchTags({
           ElectronSafeStorageDecryptError: (error) =>
-            preserveUndecryptableCatalog(snapshot.raw, encryptedCatalog, error).pipe(
-              Effect.as(Option.none<string>()),
-            ),
+            recoverLegacyOrPreserveCatalog(snapshot.raw, encryptedCatalog, error),
         }),
       );
     },

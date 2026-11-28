@@ -20,9 +20,14 @@
 
 ## 2. 新增独立模块目录与脚本
 
-- `packages/shared/src/fork/brand.ts`：集中定义品牌常量（`FORK_APP_NAME = "Cooool Agent"` 等）、显示名/Electron 名称解析以及运行时英文/多语言文案品牌替换辅助函数（`@t3tools/shared/forkBrand`）。
-- `apps/web/src/fork/gtReactBrandShim.tsx`：对 `gt-react`（`useGT`、`useMessages`、`<T>`）做轻薄包装，在运行时将界面展示文案中的 `T3 Code` 替换为 `Cooool Agent`，避免改动上游 50+ 个 UI 组件与 20 个国际化 JSON 文案文件。
-- `fork/launch-desktop.sh`：使用独立的 `T3CODE_HOME`（默认 `~/.t3-cooool-agent`）和独立端口（默认从 `14773` 起自动探测空闲端口）启动打包后的 `release/mac-arm64/Cooool Agent.app`，可与官方 T3 Code 并存运行而不冲突。
+- `packages/shared/src/fork/brand.ts`：集中定义品牌常量（`FORK_APP_NAME = "Cooool Agent"`、`FORK_PACKAGE_NAME = "cooool-agent"`、`FORK_APP_ID = "com.cooool.agent"`、`FORK_DEFAULT_BASE_DIR_NAME = ".t3-cooool-agent"` 等）、打包隔离识别、路径规范化与官方 `~/.t3` 防误用守卫，以及模板阶段品牌替换（跳过官方下载/移动端链接并保护 inline code 与德/瑞典语变体）（`@t3tools/shared/forkBrand`）。
+- `packages/shared/src/fork/brandManifest.ts`：Web 与桌面端的构建期精确匹配品牌替换清单与校验器（`@t3tools/shared/forkBrandManifest`）。
+- `apps/web/src/fork/ForkBrandWordmark.tsx`：`SidebarChrome` 与 `standalone-page` 共用的品牌字标组件。
+- `apps/web/src/fork/gtReactBrandShim.tsx`：对 `gt-react`（`useGT`、`useMessages`、`<T>`）做 `WeakMap` 稳定引用包装，仅在插值前修改静态英文/回退模板，绝不改写 `<Var>`、`<code>`、链接 `href` 与用户输入/变量值。
+- `apps/web/src/fork/forkBrandVitePlugin.ts`：单插件统一处理 HTML 标题与启动屏、`manifest.webmanifest`、构建期 Exact-Match 文案替换校验与 `gt-react` 代理。
+- `apps/desktop/src/fork/desktopBrandPlugin.ts`：Rolldown 构建期桌面端直出文案替换与校验插件。
+- `apps/desktop/src/fork/keychainMigration.ts`：旧 mock-keychain（`peanuts`）及历史 Fork Keychain 加密目录迁移恢复逻辑（不碰官方 `t3code Safe Storage`）。
+- `fork/launch-desktop.sh`：读取 `release/desktop-artifact.json`（自动适配渠道包名），规范化并校验 `T3CODE_HOME`（拒绝 `~/.t3`）、不传 `--use-mock-keychain`，使用独立持久化 Keychain 与端口并存启动打包后的 `Cooool Agent`。
 - `apps/server/src/bot-collab/`：Bot 协作核心引擎（SQLite 状态机与事件持久化、任务依赖图、git worktree 自动派生、跨 provider/model 派单、看门狗超时检测、MCP 工具注入、HTTP + SSE 接口）
 - `apps/web/src/bot-collab/`：Web 端 Bot 协作侧滑面板（实时任务列表、工人状态、提问回复、决策关卡批准/驳回）
 - `apps/server/src/fork/antigravityQuota.ts`：恢复的 Antigravity（`agy`）剩余额度读取与缓存包装器
@@ -38,25 +43,35 @@
 4. `apps/server/src/provider/Drivers/AntigravityDriver.ts`：在 `AntigravityDriver.create` 返回前通过 `withAntigravityQuota(...)` 挂载 `agy` 额度探测。
 5. `packages/contracts/src/settings.ts`：新增 Antigravity 额度展示开关字段。
 
-### 3.2 「Cooool Agent」品牌展示接入点（共 33 个上游文件，均为最小改动）
+### 3.2 「Cooool Agent」品牌展示、打包隔离与 Keychain 兼容接入点（23 个上游源码文件 + 3 个既有单测适配）
 
-同步上游如遇冲突，均只需保留或合并以下最小接入点（未修改任何翻译 JSON 文件与绝大多数文案组件）：
+通过构建期插件收敛了原先分散在 18 个 Web / Desktop 文件中的展示文案硬编码改动（已全部还原为干净上游版本），同步上游如遇冲突仅需关注以下接入点（未修改任何翻译 JSON 文件、`index.html`、`manifest.webmanifest` 与直出展示组件）：
 
-- **集中配置与构建入口（11 处）**：
-  1. `packages/shared/package.json`（+4/-0 行）：导出 `./forkBrand`。
-  2. `apps/desktop/package.json`（+1/-1 行）：`productName` 设为 `"Cooool Agent"`。
-  3. `apps/desktop/src/app/DesktopEnvironment.ts`（+3/-2 行）：`APP_BASE_NAME` 与 `displayName` 接入 `@t3tools/shared/forkBrand`。
-  4. `apps/desktop/src/app/DesktopAppIdentity.ts`（+2/-1 行）：Electron `setName` 接入 `resolveForkElectronAppName`。
-  5. `apps/desktop/src/app/DesktopUserData.ts`（+9/-0 行）：**仅在显式传入独立 `T3CODE_HOME`（不等于 `~/.t3`）时**，将 Electron `userData`（Chromium 配置与单实例锁）隔离到 `$T3CODE_HOME/electron-userdata`（或 `electron-dev`）；未传时完全保留上游默认目录 `t3code-v2` / `t3code-dev` 不变。保留此改动的唯一原因是：本机同时运行官方 T3 Code 桌面版时，若不随 `T3CODE_HOME` 隔离 `userData`，Fork 版会复用并覆盖官方版的 `~/Library/Application Support/t3code-v2` 目录并触发 Chromium 单实例锁冲突（导致无法并存启动）。
-  6. `apps/desktop/scripts/electron-launcher.mjs`（+4/-3 行）：dev/prod macOS launcher 展示名称与权限说明文案。
-  7. `scripts/build-desktop-artifact.ts`（+14/-22 行）：打包产品名、安装包产物名、macOS `Info.plist` 权限说明与协议展示名接入 `FORK_APP_NAME`。
-  8. `apps/web/vite.config.ts`（+27/-2 行）：HTML 标题插件接入 `resolveForkAppDisplayName`，并加入 `forkGtReactBrandPlugin` 将 `gt-react` 重定向到 `src/fork/gtReactBrandShim.tsx`。
-  9. `apps/web/src/branding.ts`（+4/-7 行）：Web 端 `APP_BASE_NAME` 与 `APP_DISPLAY_NAME` 接入 `@t3tools/shared/forkBrand`。
-  10. `apps/web/src/branding.logic.ts`（+1/-1 行）：移除现仅内部使用的 `formatAppDisplayName` 外部导出以通过 `knip` 静态检查。
-  11. `knip.jsonc`（+6/-1 行）：将 Vite 插件按路径加载的 `src/fork/gtReactBrandShim.tsx!` 加入 `apps/web` 入口白名单。
-- **i18n 运行时总拦截点（3 处，免改 20 个翻译 JSON 与 50+ 组件）**： 12. `apps/desktop/src/i18n/messages.ts`（+6/-3 行）：`m()` 返回文本经过 `replaceUpstreamBrandName`。 13. `apps/web/src/i18n/messages.ts`（+6/-3 行）：Web `m()` 返回文本经过 `replaceUpstreamBrandName`。 14. `apps/web/src/i18n/initializeI18n.ts`（+2/-1 行）：非英语语言包加载时经过 `replaceUpstreamBrandInCatalog`。
-- **HTML / PWA 清单与品牌字标组件（4 处）**： 15. `apps/web/index.html`（+3/-3 行）：页面默认 `<title>` 与启动屏无障碍标签。 16. `apps/web/public/manifest.webmanifest`（+2/-2 行）：`name` 与 `short_name`。 17. `apps/web/src/components/sidebar/SidebarChrome.tsx`（+7/-6 行）：侧边栏左上角字标从 T3 Code 改为 `Cooool Agent`。 18. `apps/web/src/components/ui/standalone-page.tsx`（+12/-6 行）：独立页页头字标改为 `Cooool Agent`。
-- **未经过 `gt-react` / `m()` 的直出展示文案（15 处，每处仅 3–14 行变更）**： 19. `apps/desktop/src/permissions/MacPermissionHelper.ts`（+2/-1 行） 20. `apps/desktop/src/snapShot/SnapShotTransition.ts`（+2/-1 行） 21. `apps/desktop/src/backend/DesktopLocalEnvironmentAuth.ts`（+2/-1 行） 22. `apps/web/src/components/chat/TimelineAssistantRows.tsx`（+3/-2 行） 23. `apps/web/src/components/chat/turnDetailAnnouncement.ts`（+2/-1 行） 24. `apps/web/src/components/sidebar/UpdateEverythingDialog.tsx`（+3/-2 行） 25. `apps/web/src/components/settings/ThemePreviewCircles.tsx`（+2/-1 行） 26. `apps/web/src/components/settings/IntegrationsSettings.tsx`（+2/-1 行） 27. `apps/web/src/components/mcp/UseInAnotherAppDialog.tsx`（+2/-1 行） 28. `apps/web/src/connection/clientMetadata.ts`（+3/-2 行） 29. `apps/web/src/components/clerk/MobileClientsUserProfilePage.logic.ts`（+2/-1 行） 30. `apps/web/src/desktopAppActivation.ts`（+4/-3 行） 31. `apps/web/src/lib/bootError.ts`（+7/-7 行） 32. `packages/client-runtime/src/connection/diagnosis.ts`（+2/-1 行） 33. `packages/client-runtime/src/state/peerPairingCode.ts`（+2/-1 行）
+- **构建期收敛与公共出口（10 处）**：
+  1. `packages/shared/package.json`：导出 `./forkBrand` 与 `./forkBrandManifest`。
+  2. `packages/client-runtime/src/connection/diagnosis.ts`：诊断报告抬头接入 `FORK_APP_NAME`。
+  3. `packages/client-runtime/src/state/peerPairingCode.ts`：跨设备配对标签接入 `FORK_APP_NAME`。
+  4. `knip.jsonc`：保留动态 `resolveId` 挂载的 `src/fork/gtReactBrandShim.tsx!` 入口白名单。
+  5. `apps/web/vite.config.ts`：注册 `forkBrandVitePlugin(...)`（仅非 Vitest dev/build 生效）。
+  6. `apps/web/src/branding.ts`：`APP_BASE_NAME` 接入 `FORK_APP_NAME`，沿用上游 `formatAppDisplayName` 渠道格式。
+  7. `apps/web/src/i18n/initializeI18n.ts`：语言包加载时稀疏替换品牌并保护官方下载/移动端条目。
+  8. `apps/web/src/i18n/messages.ts`：`m()` 仅在插值前替换模板，不改变量与官方链接文案（Vitest 下保持上游行为）。
+  9. `apps/web/src/components/sidebar/SidebarChrome.tsx`：复用 `<ForkBrandWordmark />`。
+  10. `apps/web/src/components/ui/standalone-page.tsx`：复用 `<ForkBrandWordmark size="lg" />`。
+- **桌面端打包、运行隔离与 Keychain 迁移（13 处）**：
+  11. `apps/desktop/package.json`：`productName` 设为 `"Cooool Agent"`。
+  12. `apps/desktop/vite.config.ts`：在主进程与 worker `vp pack` 入口接入 `desktopBrandPlugin()`。
+  13. `apps/desktop/src/electron/ElectronApp.ts`：读取 `package.json.name === "cooool-agent"` / `.app` 路径识别 `isForkPackaged`。
+  14. `apps/desktop/src/app/DesktopEnvironment.ts`：`APP_BASE_NAME` 接入 `FORK_APP_NAME`，按 `isForkPackaged` 分配独立 `appUserModelId`、`linuxDesktopEntryName` 与隔离 `baseDir`。
+  15. `apps/desktop/src/app/DesktopStatePaths.ts`：统一展开 `~` 并规范化绝对路径，Fork 包默认使用 `~/.t3-cooool-agent` 并拒绝 `~/.t3`。
+  16. `apps/desktop/src/app/DesktopUserData.ts`：规范化比较 `baseDir`（消除尾斜杠差异），Fork 默认持久化包使用独立 `cooool-agent-v2` / `cooool-agent-dev`（直接双击启动也可并存），拒绝回落官方目录。
+  17. `apps/desktop/src/app/DesktopEarlyElectronStartup.ts` / 18. `DesktopPreReadyPlatform.ts` / 19. `DesktopLinuxUrlHandler.ts`：向 Linux 预初始化传递 `isForkPackaged`，写独立 `.desktop` / 图标并跳过 `t3code://` 系统 URL scheme 注册。
+  20. `apps/desktop/src/app/DesktopAppIdentity.ts`：保留上游 `app.setName("T3 Code <stage>")` 以维持 User-Agent 与现有安装身份不变。
+  21. `apps/desktop/src/app/DesktopConnectionCatalogStore.ts`：当主 Keychain 解密失败时触发 `tryRecoverLegacyForkEncryptedCatalog` 并用当前密钥重加密落盘。
+  22. `apps/desktop/src/i18n/messages.ts`：模板插值前替换与稀疏翻译目录替换。
+  23. `scripts/build-desktop-artifact.ts`：写入独立 `appId`（`com.cooool.agent`）与 `package.json.name`（`cooool-agent` -> 独立 Keychain `"cooool-agent Safe Storage"`），移除系统 `t3code://` scheme 声明，保持原发布渠道与 `T3-Code-*`/`t3code` 产物命名，生成独立 Linux metainfo、Windows NSIS 标识并产出 `release/desktop-artifact.json`。
+- **既有单元测试预期适配（3 处，仅更新品牌展示预期，保留所有不变量）**：
+  `DesktopAppIdentity.test.ts`、`DesktopPreReadyPlatform.test.ts`、`scripts/build-desktop-artifact.test.ts`。
 
 ## 4. Bot 协作协议工具（MCP）
 

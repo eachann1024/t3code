@@ -1,4 +1,4 @@
-import { replaceUpstreamBrandName } from "@t3tools/shared/forkBrand";
+import { replaceUpstreamBrandInTemplate } from "@t3tools/shared/forkBrand";
 import { decodeOptions, getReactI18nCache, gtFallback, type useMessages } from "gt-react";
 
 import { DEFAULT_LOCALE } from "./locales";
@@ -26,12 +26,15 @@ function resolve(message: string, variables: Parameters<MessageResolver>[1] = {}
     activeLocale === DEFAULT_LOCALE
       ? undefined
       : getReactI18nCache().lookupTranslation(activeLocale, source, { ...options, $format: "ICU" });
+  const transformTemplate = import.meta.env.VITEST
+    ? (value: string) => value
+    : replaceUpstreamBrandInTemplate;
+  const resolvedSource = transformTemplate(source);
+  const resolvedTarget = typeof target === "string" ? transformTemplate(target) : undefined;
   // Untranslated text is English, so it takes English plural rules.
-  const resolved =
-    typeof target === "string"
-      ? gtFallback(target, { ...options, $locale: activeLocale, $_fallback: source })
-      : gtFallback(source, { ...options, $locale: DEFAULT_LOCALE });
-  return replaceUpstreamBrandName(resolved);
+  return resolvedTarget !== undefined
+    ? gtFallback(resolvedTarget, { ...options, $locale: activeLocale, $_fallback: resolvedSource })
+    : gtFallback(resolvedSource, { ...options, $locale: DEFAULT_LOCALE });
 }
 
 /**

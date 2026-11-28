@@ -198,11 +198,18 @@ describe("DesktopAppIdentity", () => {
         const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
         yield* identity.configure;
 
+        const expectedDisplayName = DesktopEnvironment.resolveDesktopAppBranding({
+          isDevelopment: stage === "Dev",
+          appVersion:
+            stage === "Nightly"
+              ? "0.0.43-nightly.20260929.2428"
+              : defaultEnvironmentInput.appVersion,
+        }).displayName;
         const runtimeName = calls.setName[0];
         assert.isDefined(runtimeName);
         assert.equal(runtimeName, `T3 Code ${stage}`);
         assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
-        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Code (${stage})`);
+        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, expectedDisplayName);
       }),
       { calls, environment },
     );

@@ -1,4 +1,3 @@
-import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
 import react from "@vitejs/plugin-react";
@@ -13,14 +12,13 @@ import pkg from "./package.json" with { type: "json" };
 import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 
 import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
-import { resolveForkAppDisplayName } from "@t3tools/shared/forkBrand";
 
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
+import { forkBrandVitePlugin } from "./src/fork/forkBrandVitePlugin";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
-import { resolveWebAppStageLabel } from "./src/branding.logic";
 
 const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
@@ -253,50 +251,6 @@ function bundledDevStableNamesPlugin(): Plugin {
   };
 }
 
-// Stamps index.html's title with the name branding.ts resolves once the app
-// loads, so a tab opens on the right channel instead of flashing another's.
-// Desktop swaps in its injected branding from an inline script in index.html.
-function bootstrapTitlePlugin(): Plugin {
-  let development = false;
-  return {
-    name: "t3code:bootstrap-title",
-    configResolved(config) {
-      // The same flag Vite exposes to the app as import.meta.env.DEV.
-      development = !config.isProduction;
-    },
-    transformIndexHtml(html) {
-      const stageLabel = resolveWebAppStageLabel({
-        hostedAppChannel: configuredHostedAppChannel,
-        development,
-      });
-      const title = resolveForkAppDisplayName({ stageLabel });
-      return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
-    },
-  };
-}
-
-const gtReactBrandShimPath = NodePath.resolve(import.meta.dirname, "src/fork/gtReactBrandShim.tsx");
-
-function forkGtReactBrandPlugin(): Plugin {
-  return {
-    name: "t3code:fork-gt-react-brand",
-    enforce: "pre",
-    resolveId(source, importer) {
-      if (source !== "gt-react" || !importer) {
-        return null;
-      }
-      const normalizedImporter = importer.replaceAll("\\", "/");
-      if (
-        normalizedImporter.includes("/src/fork/") ||
-        normalizedImporter.includes("/node_modules/")
-      ) {
-        return null;
-      }
-      return gtReactBrandShimPath;
-    },
-  };
-}
-
 // Allow Tailnet hosts for sharing; Tailscale-controlled DNS prevents attacker rebinding.
 const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
   .split(",")
@@ -324,8 +278,13 @@ export default defineConfig(({ command }) => {
     },
     assetsInclude: ["**/*.wasm"],
     plugins: [
-      forkGtReactBrandPlugin(),
-      bootstrapTitlePlugin(),
+      ...(process.env.VITEST
+        ? []
+        : [
+            forkBrandVitePlugin({
+              hostedAppChannel: configuredHostedAppChannel,
+            }),
+          ]),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
       builtDev

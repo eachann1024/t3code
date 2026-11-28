@@ -698,6 +698,10 @@
     "./forkBrand": {
       "types": "./src/fork/brand.ts",
       "import": "./src/fork/brand.ts"
+    },
+    "./forkBrandManifest": {
+      "types": "./src/fork/brandManifest.ts",
+      "import": "./src/fork/brandManifest.ts"
     }
   },
   "scripts": {

@@ -15,7 +15,7 @@ import {
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
-import { FORK_APP_SHORT_NAME, FORK_APP_SUFFIX_NAME } from "@t3tools/shared/forkBrand";
+import { ForkBrandWordmark } from "../../fork/ForkBrandWordmark";
 import {
   resolveEnvironmentIdentificationPillLabel,
   resolveSidebarStageBackdropVariant,
@@ -43,7 +43,6 @@ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUp
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { BotCollabLauncher } from "../../bot-collab/BotCollabPanel";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -187,21 +186,7 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
 }
 
 function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
-  return (
-    <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-semibold tracking-tight">
-      <span className={cn("truncate", onBackdrop ? "text-white" : "text-foreground")}>
-        {FORK_APP_SHORT_NAME}
-      </span>
-      <span
-        className={cn(
-          "truncate font-medium [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
-          onBackdrop ? "text-white/70" : "text-muted-foreground",
-        )}
-      >
-        {FORK_APP_SUFFIX_NAME}
-      </span>
-    </span>
-  );
+  return <ForkBrandWordmark decorative tone={onBackdrop ? "backdrop" : "default"} />;
 }
 
 function SidebarUtilityItem({
@@ -307,7 +292,6 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             label={gt("Usage")}
             onClick={handleUsageClick}
           />
-          <BotCollabLauncher />
         </>
       )}
       <SidebarThreadUndoNotice />
