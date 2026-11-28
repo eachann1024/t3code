@@ -3,6 +3,7 @@ import {
   replaceUpstreamBrandInTemplate,
 } from "@t3tools/shared/forkBrand";
 import { resolveLocale } from "@t3tools/client-runtime/locales";
+import { FORK_FALLBACK_LOCALE, filterForkLocales } from "@t3tools/shared/forkFeatures";
 import * as Effect from "effect/Effect";
 import { decodeOptions, gtFallback } from "gt-i18n";
 import { hashMessage } from "gt-i18n/internal";
@@ -11,7 +12,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 
 type Catalog = Readonly<Record<string, string>>;
 
-const DEFAULT_LOCALE = "en";
+const DEFAULT_LOCALE = FORK_FALLBACK_LOCALE || "en";
 
 // English is the source text and loads nothing. Keep the keys in step with gt.config.json.
 const CATALOGS: Readonly<Record<string, () => Promise<{ readonly default: Catalog }>>> = {
@@ -26,7 +27,9 @@ const CATALOGS: Readonly<Record<string, () => Promise<{ readonly default: Catalo
   sv: () => import("./translations/sv.json", { with: { type: "json" } }),
   zh: () => import("./translations/zh.json", { with: { type: "json" } }),
 };
-const SUPPORTED_LOCALES = [DEFAULT_LOCALE, ...Object.keys(CATALOGS)];
+const filteredLocales = filterForkLocales([DEFAULT_LOCALE, ...Object.keys(CATALOGS)]);
+const SUPPORTED_LOCALES: ReadonlyArray<string> =
+  filteredLocales.length > 0 ? filteredLocales : [DEFAULT_LOCALE];
 
 const loadedCatalogs = new Map<string, Catalog>([[DEFAULT_LOCALE, {}]]);
 const listeners = new Set<() => void>();
