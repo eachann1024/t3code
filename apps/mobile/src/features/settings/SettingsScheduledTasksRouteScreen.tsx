@@ -125,6 +125,10 @@ const THREAD_MODE_LABELS: Record<ScheduledTaskThreadMode, string> = {
   fresh_session: msg("One thread, fresh session"),
 };
 
+function isBotManagedTask(task: Pick<ScheduledTask, "id">): boolean {
+  return task.id.startsWith("bot-patrol:") || task.id.startsWith("bot-tidy:");
+}
+
 function describeSchedule(
   task: ScheduledTask,
   timeZone: string | undefined,
@@ -144,7 +148,10 @@ function describeSchedule(
     ? repeatLabel(task.schedule.weekdays, resolve, locale)
     : resolve(msg("Every day"));
   const zone = scheduleTimeZoneLabel(timeZone, task.nextRunAt);
-  const time = formatTime(task.schedule.timeOfDay);
+  const time =
+    task.schedule.type === "fixed_times"
+      ? task.schedule.timesOfDay.map(formatTime).join(", ")
+      : formatTime(task.schedule.timeOfDay);
   return zone === undefined
     ? resolve(msg("{days} at {time}", { days, time }))
     : resolve(msg("{days} at {time} {zone}", { days, time, zone }));
@@ -1196,36 +1203,46 @@ function TaskForm({
           </View>
           {draft.schedule.mode === "fixed_time" ? (
             <>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  runAtZone
-                    ? gt("Time, {time} {zone}", {
-                        time: formatTime(draft.schedule.timeOfDay),
-                        zone: runAtZone,
-                      })
-                    : gt("Time, {time}", { time: formatTime(draft.schedule.timeOfDay) })
-                }
-                onPress={() => setTimePickerOpen((open) => !open)}
-                className="min-h-14 flex-row items-center gap-3 border-t border-border-subtle px-4 py-3 active:opacity-70"
-              >
-                <Text textRole="body" className="text-foreground">
-                  {gt("Time", { $context: "time of day" })}
-                </Text>
-                <Text
-                  textRole="footnote"
-                  className="min-w-0 flex-1 text-right text-foreground-muted"
-                >
-                  {formatTime(draft.schedule.timeOfDay)}
-                  {runAtZone ? ` ${runAtZone}` : ""}
-                </Text>
-                <SymbolView
-                  name="chevron.right"
-                  size={14}
-                  tintColorClassName="accent-chevron"
-                  type="monochrome"
-                />
-              </Pressable>
+              {(() => {
+                const timeDisplay =
+                  draft.schedule.otherTimesOfDay.length > 0
+                    ? [draft.schedule.timeOfDay, ...draft.schedule.otherTimesOfDay]
+                        .map(formatTime)
+                        .join(", ")
+                    : formatTime(draft.schedule.timeOfDay);
+                return (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      runAtZone
+                        ? gt("Time, {time} {zone}", {
+                            time: timeDisplay,
+                            zone: runAtZone,
+                          })
+                        : gt("Time, {time}", { time: timeDisplay })
+                    }
+                    onPress={() => setTimePickerOpen((open) => !open)}
+                    className="min-h-14 flex-row items-center gap-3 border-t border-border-subtle px-4 py-3 active:opacity-70"
+                  >
+                    <Text textRole="body" className="text-foreground">
+                      {gt("Time", { $context: "time of day" })}
+                    </Text>
+                    <Text
+                      textRole="footnote"
+                      className="min-w-0 flex-1 text-right text-foreground-muted"
+                    >
+                      {timeDisplay}
+                      {runAtZone ? ` ${runAtZone}` : ""}
+                    </Text>
+                    <SymbolView
+                      name="chevron.right"
+                      size={14}
+                      tintColorClassName="accent-chevron"
+                      type="monochrome"
+                    />
+                  </Pressable>
+                );
+              })()}
               {timePickerOpen ? (
                 <DateTimePicker
                   value={timePickerValue(draft.schedule.timeOfDay)}
@@ -1680,112 +1697,124 @@ function EnvironmentTasks({
           {projectIds === null ? gt("No scheduled tasks yet.") : gt("No tasks in this project.")}
         </Text>
       ) : (
-        visibleTasks?.map((task, index) => (
-          <View
-            key={task.id}
-            className={
-              index === 0
-                ? "flex-row items-start gap-1 px-4 py-3"
-                : "flex-row items-start gap-1 border-t border-border-subtle px-4 py-3"
-            }
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt("Edit {title}", { title: task.title })}
-              onPress={() => {
-                onEdit(task);
-              }}
-              className="min-w-0 flex-1 gap-1 active:opacity-70"
-            >
-              <Text textRole="body" className="text-foreground" numberOfLines={1}>
-                {task.title}
-              </Text>
-              <Text className="text-sm text-foreground-muted" numberOfLines={2}>
-                {!task.enabled
-                  ? gt("{schedule} · Paused", {
-                      schedule: describeSchedule(task, tasks.data?.timeZone, m, locale),
-                    })
-                  : task.nextRunAt
-                    ? gt("{schedule} · {nextRun}", {
-                        schedule: describeSchedule(task, tasks.data?.timeZone, m, locale),
-                        nextRun: formatNextScheduledTaskRun(task.nextRunAt, now, m),
-                      })
-                    : describeSchedule(task, tasks.data?.timeZone, m, locale)}
-              </Text>
-              {task.blockedByPolicy ? (
-                <Text className="text-sm text-foreground-muted" numberOfLines={2}>
-                  {task.blockedByPolicy}
-                </Text>
-              ) : null}
-              {task.lastRunError ? (
-                <Text className="text-sm text-danger-foreground" numberOfLines={2}>
-                  <T>
-                    Last run failed: <Var>{task.lastRunError}</Var>
-                  </T>
-                </Text>
-              ) : null}
-            </Pressable>
-            <Menu
-              actions={[
-                { id: "edit", title: gt("Edit") },
-                ...(task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread"
-                  ? [{ id: "thread", title: gt("Open thread") }]
-                  : []),
-                {
-                  id: "toggle",
-                  title: task.enabled ? gt("Pause") : gt("Resume"),
-                  attributes: { disabled: !canOperate },
-                },
-                ...(task.schedule.type === "webhook"
-                  ? []
-                  : [{ id: "run", title: gt("Run now"), attributes: { disabled: !canOperate } }]),
-                {
-                  id: "delete",
-                  title: gt("Delete"),
-                  attributes: { destructive: true, disabled: !canOperate },
-                },
-              ]}
-              onPressAction={({ nativeEvent }) => {
-                const action = nativeEvent.event;
-                if (action === "edit") {
-                  onEdit(task);
-                } else if (action === "thread" && task.threadId !== null) {
-                  selectDetail({
-                    name: "Thread",
-                    params: {
-                      environmentId: String(environmentId),
-                      threadId: String(task.threadId),
-                    },
-                  });
-                } else if (action === "delete") {
-                  Dialog.alert(gt("Delete task?"), task.title, [
-                    { text: gt("Cancel"), style: "cancel" },
-                    {
-                      text: gt("Delete"),
-                      style: "destructive",
-                      onPress: () => void act(task, "delete"),
-                    },
-                  ]);
-                } else if (action === "toggle" || action === "run") {
-                  void act(task, action);
-                }
-              }}
+        visibleTasks?.map((task, index) => {
+          const botManaged = isBotManagedTask(task);
+          return (
+            <View
+              key={task.id}
+              className={
+                index === 0
+                  ? "flex-row items-start gap-1 px-4 py-3"
+                  : "flex-row items-start gap-1 border-t border-border-subtle px-4 py-3"
+              }
             >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={gt("Actions for {title}", { title: task.title })}
-                className="h-11 w-11 items-center justify-center"
+                accessibilityLabel={gt("Edit {title}", { title: task.title })}
+                disabled={botManaged}
+                onPress={() => {
+                  onEdit(task);
+                }}
+                className="min-w-0 flex-1 gap-1 active:opacity-70"
               >
-                <SymbolView
-                  name="ellipsis"
-                  size={18}
-                  tintColorClassName="accent-icon"
-                  type="monochrome"
-                />
+                <Text textRole="body" className="text-foreground" numberOfLines={1}>
+                  {task.title}
+                </Text>
+                <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+                  {!task.enabled
+                    ? gt("{schedule} · Paused", {
+                        schedule: describeSchedule(task, tasks.data?.timeZone, m, locale),
+                      })
+                    : task.nextRunAt
+                      ? gt("{schedule} · {nextRun}", {
+                          schedule: describeSchedule(task, tasks.data?.timeZone, m, locale),
+                          nextRun: formatNextScheduledTaskRun(task.nextRunAt, now, m),
+                        })
+                      : describeSchedule(task, tasks.data?.timeZone, m, locale)}
+                </Text>
+                {task.blockedByPolicy ? (
+                  <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+                    {task.blockedByPolicy}
+                  </Text>
+                ) : null}
+                {task.lastRunError ? (
+                  <Text className="text-sm text-danger-foreground" numberOfLines={2}>
+                    <T>
+                      Last run failed: <Var>{task.lastRunError}</Var>
+                    </T>
+                  </Text>
+                ) : null}
               </Pressable>
-            </Menu>
-          </View>
-        ))
+              <Menu
+                actions={[
+                  ...(botManaged ? [] : [{ id: "edit", title: gt("Edit") }]),
+                  ...(task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread"
+                    ? [{ id: "thread", title: gt("Open thread") }]
+                    : []),
+                  ...(botManaged
+                    ? []
+                    : [
+                        {
+                          id: "toggle",
+                          title: task.enabled ? gt("Pause") : gt("Resume"),
+                          attributes: { disabled: !canOperate },
+                        },
+                      ]),
+                  ...(task.schedule.type === "webhook"
+                    ? []
+                    : [{ id: "run", title: gt("Run now"), attributes: { disabled: !canOperate } }]),
+                  ...(botManaged
+                    ? []
+                    : [
+                        {
+                          id: "delete",
+                          title: gt("Delete"),
+                          attributes: { destructive: true, disabled: !canOperate },
+                        },
+                      ]),
+                ]}
+                onPressAction={({ nativeEvent }) => {
+                  const action = nativeEvent.event;
+                  if (action === "edit") {
+                    onEdit(task);
+                  } else if (action === "thread" && task.threadId !== null) {
+                    selectDetail({
+                      name: "Thread",
+                      params: {
+                        environmentId: String(environmentId),
+                        threadId: String(task.threadId),
+                      },
+                    });
+                  } else if (action === "delete") {
+                    Dialog.alert(gt("Delete task?"), task.title, [
+                      { text: gt("Cancel"), style: "cancel" },
+                      {
+                        text: gt("Delete"),
+                        style: "destructive",
+                        onPress: () => void act(task, "delete"),
+                      },
+                    ]);
+                  } else if (action === "toggle" || action === "run") {
+                    void act(task, action);
+                  }
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt("Actions for {title}", { title: task.title })}
+                  className="h-11 w-11 items-center justify-center"
+                >
+                  <SymbolView
+                    name="ellipsis"
+                    size={18}
+                    tintColorClassName="accent-icon"
+                    type="monochrome"
+                  />
+                </Pressable>
+              </Menu>
+            </View>
+          );
+        })
       )}
     </SettingsSection>
   );

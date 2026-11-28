@@ -268,6 +268,38 @@ interface WebhookDeliveryRow {
   readonly error: string | null;
 }
 
+export interface ScheduledTaskPromptContext {
+  readonly startedAtIso: string;
+  readonly trigger: "scheduled" | "manual" | "webhook";
+  readonly commandId: CommandId;
+  readonly messageId: MessageId;
+}
+
+export interface ScheduledTaskPromptResolution {
+  readonly prompt: string;
+  readonly skip?: boolean | undefined;
+  readonly skipReason?: string | undefined;
+  readonly onDispatched?: (info: {
+    readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+  }) => Effect.Effect<void>;
+}
+
+export type ScheduledTaskPromptResolver = (
+  task: ScheduledTask,
+  context: ScheduledTaskPromptContext,
+) => Effect.Effect<ScheduledTaskPromptResolution>;
+
+export interface ScheduledTaskInternalMutationOptions {
+  readonly allowBotOwned?: boolean | undefined;
+}
+
+const BOT_OWNED_TASK_PREFIXES = ["bot-patrol:", "bot-tidy:"] as const;
+
+function isBotOwnedScheduledTaskId(taskId: string): boolean {
+  return BOT_OWNED_TASK_PREFIXES.some((prefix) => taskId.startsWith(prefix));
+}
+
 export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
@@ -275,12 +307,14 @@ export class ScheduledTaskService extends Context.Service<
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
+      options?: ScheduledTaskInternalMutationOptions,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
     readonly setEnabled: (
       input: ScheduledTaskSetEnabledInput,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
     readonly delete: (
       input: ScheduledTaskDeleteInput,
+      options?: ScheduledTaskInternalMutationOptions,
     ) => Effect.Effect<ScheduledTaskDeleteResult, ScheduledTaskError>;
     /** Deletes only tasks that still target this thread, including their webhook deliveries. */
     readonly deleteForThread: (threadId: ThreadId) => Effect.Effect<void, ScheduledTaskError>;
@@ -290,10 +324,11 @@ export class ScheduledTaskService extends Context.Service<
       readonly projectId: ProjectId;
     }) => Effect.Effect<void, ScheduledTaskError>;
     /** The dispatched thread, or null if dispatch failed; leaves the task's binding unchanged. */
-    readonly runNow: (
-      input: ScheduledTaskRunNowInput,
-    ) => Effect.Effect<
-      ScheduledTaskRunNowResult & { readonly threadId: ThreadId | null },
+    readonly runNow: (input: ScheduledTaskRunNowInput) => Effect.Effect<
+      ScheduledTaskRunNowResult & {
+        readonly threadId: ThreadId | null;
+        readonly dispatchFailed?: boolean;
+      },
       ScheduledTaskError
     >;
     readonly rotateWebhookToken: (
@@ -309,6 +344,11 @@ export class ScheduledTaskService extends Context.Service<
     readonly triggerWebhook: (
       request: WebhookTriggerRequest,
     ) => Effect.Effect<WebhookTriggerResult, ScheduledTaskError>;
+    /** Optional dynamic prompt builder registered by server features (e.g. Bot Patrol/Upkeep). */
+    readonly registerPromptResolver?: (
+      taskIdPrefix: string,
+      resolver: ScheduledTaskPromptResolver,
+    ) => Effect.Effect<void>;
   }
 >()("t3/scheduledTasks/ScheduledTaskService") {}
 
@@ -527,6 +567,11 @@ export const layer = Layer.effect(
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
+    const promptResolvers = new Map<string, ScheduledTaskPromptResolver>();
+    const registerPromptResolver = (taskIdPrefix: string, resolver: ScheduledTaskPromptResolver) =>
+      Effect.sync(() => {
+        promptResolvers.set(taskIdPrefix, resolver);
+      });
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
@@ -1057,6 +1102,42 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
+        const fireKey =
+          webhook === undefined
+            ? `${active.id}:${DateTime.toEpochMillis(startedAt)}:${trigger}`
+            : `${active.id}:webhook:${webhook.deliveryId}`;
+        const commandId = CommandId.make(`scheduled-task:${fireKey}`);
+        const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
+        const matchingResolver =
+          webhook === undefined
+            ? [...promptResolvers.entries()].find(([prefix]) => active.id.startsWith(prefix))?.[1]
+            : undefined;
+        const resolved = matchingResolver
+          ? yield* matchingResolver(active, {
+              startedAtIso,
+              trigger,
+              commandId,
+              messageId,
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Scheduled task prompt resolver failed", {
+                  taskId: active.id,
+                  cause,
+                }).pipe(Effect.as(null)),
+              ),
+            )
+          : null;
+        if (resolved?.skip === true) {
+          if (trigger === "scheduled") {
+            yield* rescheduleMissedRun(
+              active,
+              startedAt,
+              resolved.skipReason ?? "skipped by handler",
+            );
+          }
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
+
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1075,13 +1156,7 @@ export const layer = Layer.effect(
 
         yield* notifyChanged;
 
-        const fireKey =
-          webhook === undefined
-            ? `${active.id}:${DateTime.toEpochMillis(startedAt)}:${trigger}`
-            : `${active.id}:webhook:${webhook.deliveryId}`;
-        const commandId = CommandId.make(`scheduled-task:${fireKey}`);
-        const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-        const prompt = webhook?.prompt ?? active.prompt;
+        const prompt = resolved?.prompt ?? webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
 
         // A bound thread can move to another project (No project to a project) while
@@ -1165,6 +1240,16 @@ export const layer = Layer.effect(
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
         const lastRunError = runSucceeded ? null : dispatchErrorMessage(result.cause);
         const threadId = runSucceeded ? result.value : null;
+        if (runSucceeded && threadId !== null && resolved?.onDispatched) {
+          yield* resolved.onDispatched({ threadId, messageId }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Scheduled task onDispatched callback failed", {
+                taskId: active.id,
+                cause,
+              }),
+            ),
+          );
+        }
         // One transaction, so an edit cannot land between reading the schedule and
         // writing the next run computed from it. The origin is read first: it reads
         // files, and the transaction holds SQLite's writer lock.
@@ -1468,7 +1553,7 @@ export const layer = Layer.effect(
 
     const upsert: ScheduledTaskService["Service"]["upsert"] = Effect.fn(
       "ScheduledTaskService.upsert",
-    )(function* (input) {
+    )(function* (input, options) {
       // A webhook task the policy blocks can still be edited while it is off.
       if (input.enabled && input.schedule.type === "webhook" && webhookPolicyBlock !== undefined) {
         return yield* taskError(
@@ -1492,6 +1577,9 @@ export const layer = Layer.effect(
         (input.commandId
           ? scheduledTaskIdForCommand(input.commandId)
           : ScheduledTaskId.make(`scheduled-task:${uuid}`));
+      if (!options?.allowBotOwned && isBotOwnedScheduledTaskId(id)) {
+        return yield* taskError("Bot routine tasks are managed in Bot settings.", { taskId: id });
+      }
       // Look up by the *resolved* id so idempotent creates (commandId replays)
       // keep their run history, and so real load failures propagate instead
       // of silently resetting an existing row.
@@ -1640,6 +1728,11 @@ export const layer = Layer.effect(
     const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = Effect.fn(
       "ScheduledTaskService.setEnabled",
     )(function* (input) {
+      if (isBotOwnedScheduledTaskId(input.id)) {
+        return yield* taskError("Bot routine tasks are managed in Bot settings.", {
+          taskId: input.id,
+        });
+      }
       const existing = yield* loadTask(input.id);
       if (existing.enabled === input.enabled) return { task: existing };
       if (
@@ -1718,12 +1811,14 @@ export const layer = Layer.effect(
         { discard: true },
       );
 
-    const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
-      deleteRow(input.id).pipe(
-        Effect.andThen(forgetWebhookTask(input.id)),
-        Effect.andThen(notifyChanged),
-        Effect.as({ id: input.id }),
-      );
+    const deleteTask: ScheduledTaskService["Service"]["delete"] = (input, options) =>
+      !options?.allowBotOwned && isBotOwnedScheduledTaskId(input.id)
+        ? taskError("Bot routine tasks are managed in Bot settings.", { taskId: input.id })
+        : deleteRow(input.id).pipe(
+            Effect.andThen(forgetWebhookTask(input.id)),
+            Effect.andThen(notifyChanged),
+            Effect.as({ id: input.id }),
+          );
 
     const deleteForThread = Effect.fn("ScheduledTaskService.deleteForThread")(function* (
       threadId: ThreadId,
@@ -2711,6 +2806,7 @@ export const layer = Layer.effect(
       listWebhookDeliveries,
       getWebhookDelivery,
       triggerWebhook,
+      registerPromptResolver,
     });
   }),
 );

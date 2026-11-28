@@ -56,7 +56,9 @@ export function scheduleLabel(
   if (schedule.type === "webhook") return resolve(msg("On webhook"));
   if (schedule.type === "once") {
     return resolve(
-      msg("Once, {time}", { time: formatDateTimeTimestamp(schedule.runAt, timestampFormat) }),
+      msg("Once, {time}", {
+        time: formatDateTimeTimestamp(schedule.runAt, timestampFormat, locale),
+      }),
     );
   }
   if (schedule.type === "interval") {
@@ -68,7 +70,10 @@ export function scheduleLabel(
   const weekdays = [...new Set(schedule.weekdays ?? [])]
     .filter((day) => day >= 0 && day <= 6)
     .toSorted((a, b) => a - b);
-  const time = formatTimeOfDay(schedule.timeOfDay, timestampFormat);
+  const time =
+    schedule.type === "fixed_times"
+      ? schedule.timesOfDay.map((entry) => formatTimeOfDay(entry, timestampFormat)).join(", ")
+      : formatTimeOfDay(schedule.timeOfDay, timestampFormat);
   const zone = scheduleTimeZoneLabel(timeZone, runAt);
   if (weekdays.length === 0 || weekdays.length === 7) {
     return zone === undefined
@@ -122,6 +127,8 @@ export interface DraftState {
   readonly scheduleMode: ScheduleMode;
   readonly intervalMinutes: string;
   readonly timeOfDay: string;
+  /** Further times of a task that runs several times a day; kept so a save does not drop them. */
+  readonly otherTimesOfDay: ReadonlyArray<string>;
   /** Local date and time as a `datetime-local` input value, such as 2026-11-02T15:00. */
   readonly runAt: string;
   /** The stored ISO run time, sent back unchanged when the field was not edited. */
@@ -301,18 +308,24 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
     return { type: "interval", everyMs };
   }
   const selectedEveryDay = draft.weekdays.size === 0 || draft.weekdays.size === 7;
-  return {
-    type: "fixed_time",
-    timeOfDay: draft.timeOfDay,
-    ...(selectedEveryDay ? {} : { weekdays: [...draft.weekdays].toSorted() }),
-  };
+  const weekdays = selectedEveryDay ? {} : { weekdays: [...draft.weekdays].toSorted() };
+  if (draft.otherTimesOfDay.length > 0) {
+    return {
+      type: "fixed_times",
+      timesOfDay: [...new Set([draft.timeOfDay, ...draft.otherTimesOfDay])].toSorted(),
+      ...weekdays,
+    };
+  }
+  return { type: "fixed_time", timeOfDay: draft.timeOfDay, ...weekdays };
 }
 
 export function taskToDraft(task: ScheduledTask): DraftState {
   const schedule = task.schedule;
   const filters = webhookFilterDrafts(schedule.type === "webhook" ? schedule.filters : undefined);
   const weekdays =
-    schedule.type === "fixed_time" && schedule.weekdays && schedule.weekdays.length > 0
+    (schedule.type === "fixed_time" || schedule.type === "fixed_times") &&
+    schedule.weekdays &&
+    schedule.weekdays.length > 0
       ? new Set(schedule.weekdays)
       : new Set([0, 1, 2, 3, 4, 5, 6]);
   return {
@@ -320,11 +333,21 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     title: task.title,
     prompt: task.prompt,
     enabled: task.enabled,
-    scheduleMode: schedule.type === "fixed_time" ? "fixed" : schedule.type,
+    scheduleMode:
+      schedule.type === "fixed_time" || schedule.type === "fixed_times" ? "fixed" : schedule.type,
     intervalMinutes:
       schedule.type === "interval" ? String(Math.max(1, schedule.everyMs / 60_000)) : "15",
     // A time input shows nothing for an unpadded hour such as 9:05, which agents may save.
-    timeOfDay: schedule.type === "fixed_time" ? schedule.timeOfDay.padStart(5, "0") : "09:00",
+    timeOfDay:
+      schedule.type === "fixed_time"
+        ? schedule.timeOfDay.padStart(5, "0")
+        : schedule.type === "fixed_times"
+          ? (schedule.timesOfDay[0]?.padStart(5, "0") ?? "09:00")
+          : "09:00",
+    otherTimesOfDay:
+      schedule.type === "fixed_times"
+        ? schedule.timesOfDay.slice(1).map((time) => time.padStart(5, "0"))
+        : [],
     runAt: schedule.type === "once" ? toDateTimeLocalValue(new Date(schedule.runAt)) : "",
     savedRunAt: schedule.type === "once" ? schedule.runAt : "",
     weekdays,
@@ -476,4 +499,47 @@ export function defaultScheduledTaskProjectId<
       (scopedToProject ? scopedProjects[0] : undefined)
     )?.id ?? ""
   );
+}
+
+/** Tasks a Bot schedules for itself are keyed `bot-patrol:<botId>` or `bot-tidy:<botId>` by the server. */
+const BOT_OWNED_TASK_ID = /^bot-(?:patrol|tidy):(.+)$/;
+
+export function scheduledTaskBotId(taskId: string): string | null {
+  return BOT_OWNED_TASK_ID.exec(taskId)?.[1] ?? null;
+}
+
+export interface ScheduledTaskBotGroup<Task> {
+  readonly botId: string;
+  readonly tasks: ReadonlyArray<Task>;
+}
+
+/** Splits tasks into ones the user made and one group per owning Bot, keeping list order. */
+export function groupScheduledTasksByBot<Task extends { readonly id: string }>(
+  tasks: ReadonlyArray<Task>,
+): {
+  readonly general: ReadonlyArray<Task>;
+  readonly bots: ReadonlyArray<ScheduledTaskBotGroup<Task>>;
+} {
+  const general: Task[] = [];
+  const byBot = new Map<string, Task[]>();
+  for (const task of tasks) {
+    const botId = scheduledTaskBotId(task.id);
+    if (botId === null) {
+      general.push(task);
+      continue;
+    }
+    const group = byBot.get(botId);
+    if (group) group.push(task);
+    else byBot.set(botId, [task]);
+  }
+  return { general, bots: [...byBot].map(([botId, botTasks]) => ({ botId, tasks: botTasks })) };
+}
+
+/** Bot task titles read `<Bot name> · Patrol`; under the Bot's own header the name is redundant. */
+export function stripBotTitlePrefix(title: string, botName: string | undefined): string {
+  const prefix = botName === undefined ? null : `${botName} · `;
+  if (prefix !== null && title.startsWith(prefix) && title.length > prefix.length) {
+    return title.slice(prefix.length);
+  }
+  return title;
 }

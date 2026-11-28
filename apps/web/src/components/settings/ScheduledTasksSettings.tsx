@@ -15,7 +15,7 @@ import {
   PlusIcon,
   Trash2Icon,
 } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { Fragment, type ReactNode, useRef, useState } from "react";
 import type {
   EnvironmentId,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
@@ -106,7 +106,11 @@ import {
   matchesScheduledTaskScope,
   scheduleFromDraft,
   scheduleLabel,
+  scheduledTaskBotId,
   scheduledTaskDefaultModel,
+  groupScheduledTasksByBot,
+  stripBotTitlePrefix,
+  type ScheduledTaskBotGroup,
   weekdayShortLabel,
   taskToDraft,
   unbindDraftFromThread,
@@ -115,6 +119,10 @@ import {
   type WorkspaceMode,
 } from "./scheduledTasksSettings.logic";
 import { Label } from "../ui/label";
+import { DateTimeField, TimeField } from "../ui/date-time-picker";
+import { cn } from "~/lib/utils";
+import { BotAvatar } from "../../bot-collab/BotAvatar";
+import { useBotCollabState } from "../../bot-collab/botCollabClient";
 import { Menu, MenuTrigger, MenuPopup, MenuItem, MenuSeparator } from "../ui/menu";
 import { ToggleGroup, Toggle } from "../ui/toggle-group";
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription, EmptyMedia } from "../ui/empty";
@@ -192,6 +200,7 @@ const EMPTY_DRAFT: DraftState = {
   scheduleMode: "fixed",
   intervalMinutes: "15",
   timeOfDay: "09:00",
+  otherTimesOfDay: [],
   runAt: "",
   savedRunAt: "",
   weekdays: new Set([1, 2, 3, 4, 5]),
@@ -623,15 +632,14 @@ function ScheduledTaskEnvironmentList({
                 {connectionStatusTitle(environment.connection, messages)}
               </span>
             </EnvironmentRow>
-            {tasks?.map((task) => (
-              <ScheduledTaskRow
-                key={task.id}
+            {tasks ? (
+              <ScheduledTaskGroupedRows
                 environmentId={environment.environmentId}
-                task={task}
+                tasks={tasks}
                 timeZone={timeZone}
-                onEdit={() => onEdit(environment.environmentId, task)}
+                onEdit={(task) => onEdit(environment.environmentId, task)}
               />
-            ))}
+            ) : null}
           </div>
         );
       })}
@@ -758,19 +766,160 @@ function ScheduledTaskEnvironmentSection({
               description={gt("No tasks match this environment and project selection.")}
             />
           ) : (
-            tasks.map((task) => (
-              <ScheduledTaskRow
-                key={task.id}
-                environmentId={environment.environmentId}
-                task={task}
-                timeZone={tasksQuery.data?.timeZone}
-                onEdit={() => onEdit(environment.environmentId, task)}
-              />
-            ))
+            <ScheduledTaskGroupedRows
+              environmentId={environment.environmentId}
+              tasks={tasks}
+              timeZone={tasksQuery.data?.timeZone}
+              onEdit={(task) => onEdit(environment.environmentId, task)}
+            />
           )}
         </>
       )}
     </SettingsSection>
+  );
+}
+
+interface ScheduledTaskRowsProps {
+  readonly environmentId: EnvironmentId;
+  readonly tasks: ReadonlyArray<ScheduledTask>;
+  readonly timeZone: string | undefined;
+  readonly onEdit: (task: ScheduledTask) => void;
+}
+
+/**
+ * Tasks a Bot keeps for itself sit under that Bot's header; the rest go under "Tasks" first, since
+ * those are the ones the user made and edits here. Without Bot tasks the list stays flat.
+ */
+function ScheduledTaskGroupedRows(props: ScheduledTaskRowsProps) {
+  const grouped = groupScheduledTasksByBot(props.tasks);
+  if (grouped.bots.length === 0) {
+    return props.tasks.map((task) => (
+      <ScheduledTaskRow
+        key={task.id}
+        environmentId={props.environmentId}
+        task={task}
+        timeZone={props.timeZone}
+        onEdit={() => props.onEdit(task)}
+      />
+    ));
+  }
+  return <ScheduledTaskBotGroups {...props} general={grouped.general} bots={grouped.bots} />;
+}
+
+function ScheduledTaskBotGroups({
+  environmentId,
+  timeZone,
+  onEdit,
+  general,
+  bots,
+}: ScheduledTaskRowsProps & {
+  readonly general: ReadonlyArray<ScheduledTask>;
+  readonly bots: ReadonlyArray<ScheduledTaskBotGroup<ScheduledTask>>;
+}) {
+  const gt = useGT();
+  const botRecords = useBotCollabState(environmentId).snapshot.bots ?? [];
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const toggle = (key: string) =>
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  const groups = bots
+    .map((group) => {
+      const bot = botRecords.find((record) => record.id === group.botId);
+      // Before the Bot list loads, the server's "<name> · Patrol" title still names the Bot.
+      const fallbackName = group.tasks[0]?.title.split(" · ")[0];
+      return { ...group, bot, name: bot?.name ?? fallbackName ?? gt("Bot") };
+    })
+    .toSorted((a, b) => a.name.localeCompare(b.name));
+  const renderRows = (tasks: ReadonlyArray<ScheduledTask>, botName?: string) =>
+    tasks.map((task) => (
+      <ScheduledTaskRow
+        key={task.id}
+        environmentId={environmentId}
+        task={task}
+        title={stripBotTitlePrefix(task.title, botName)}
+        timeZone={timeZone}
+        onEdit={() => onEdit(task)}
+      />
+    ));
+  return (
+    <>
+      {general.length > 0 ? (
+        <>
+          <ScheduledTaskGroupHeader
+            icon={
+              <span className="inline-flex size-5.5 items-center justify-center rounded-md border border-border/60 bg-muted/40 text-muted-foreground">
+                <Clock3Icon className="size-3.5" />
+              </span>
+            }
+            label={gt("Tasks", { $context: "group of scheduled tasks not owned by a Bot" })}
+            count={general.length}
+            expanded={!collapsed.has("tasks")}
+            onToggle={() => toggle("tasks")}
+          />
+          {collapsed.has("tasks") ? null : renderRows(general)}
+        </>
+      ) : null}
+      {groups.map((group) => {
+        const key = `bot:${group.botId}`;
+        const expanded = !collapsed.has(key);
+        return (
+          <Fragment key={key}>
+            <ScheduledTaskGroupHeader
+              icon={
+                <BotAvatar
+                  size="xs"
+                  color={group.bot?.avatar.color}
+                  image={group.bot?.avatar.image}
+                  status={group.bot?.paused ? "paused" : "idle"}
+                />
+              }
+              label={group.name}
+              count={group.tasks.length}
+              expanded={expanded}
+              onToggle={() => toggle(key)}
+            />
+            {expanded ? renderRows(group.tasks, group.name) : null}
+          </Fragment>
+        );
+      })}
+    </>
+  );
+}
+
+function ScheduledTaskGroupHeader({
+  icon,
+  label,
+  count,
+  expanded,
+  onToggle,
+}: {
+  readonly icon: ReactNode;
+  readonly label: string;
+  readonly count: number;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      onClick={onToggle}
+      className="flex w-full cursor-pointer items-center gap-2 bg-muted/24 px-3 py-2 text-left text-sm font-medium text-foreground outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60 sm:px-4"
+    >
+      <ChevronDownIcon
+        aria-hidden
+        className={cn(
+          "size-3.5 shrink-0 text-muted-foreground transition-transform",
+          !expanded && "-rotate-90",
+        )}
+      />
+      {icon}
+      <span className="min-w-0 truncate">{label}</span>
+      <span className="text-xs font-normal tabular-nums text-muted-foreground">{count}</span>
+    </button>
   );
 }
 
@@ -808,11 +957,14 @@ function ScheduledTaskRowsSkeleton() {
 function ScheduledTaskRow({
   environmentId,
   task,
+  title: displayTitle,
   timeZone,
   onEdit,
 }: {
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
+  /** Shown instead of the stored title, such as without the Bot name under the Bot's header. */
+  readonly title?: string;
   readonly timeZone: string | undefined;
   readonly onEdit: () => void;
 }) {
@@ -835,8 +987,10 @@ function ScheduledTaskRow({
   const remove = useAtomCommand(serverEnvironment.deleteScheduledTask, {
     label: "scheduled task delete",
   });
+  const isBotManaged = scheduledTaskBotId(task.id) !== null;
   const act = async (action: "toggle" | "run" | "delete") => {
     if (busy || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+    if (isBotManaged && action !== "run") return;
     if (action === "delete") {
       const message = `${gt('Delete "{title}"?', { title: task.title })}\n${gt("This cannot be undone.")}`;
       const confirmed =
@@ -864,7 +1018,7 @@ function ScheduledTaskRow({
   };
   return (
     <SettingsRow
-      title={task.title}
+      title={displayTitle ?? task.title}
       description={<span className="line-clamp-2">{task.prompt}</span>}
       status={
         <div className="flex flex-wrap items-center gap-2">
@@ -907,7 +1061,7 @@ function ScheduledTaskRow({
         <div className="flex items-center gap-2">
           <Switch
             checked={task.enabled}
-            disabled={busy || !canOperate}
+            disabled={busy || !canOperate || isBotManaged}
             aria-label={gt("Enable {title}", { title: task.title })}
             onCheckedChange={() => void act("toggle")}
           />
@@ -925,10 +1079,12 @@ function ScheduledTaskRow({
               <MoreHorizontalIcon className="size-4" />
             </MenuTrigger>
             <MenuPopup align="end">
-              <MenuItem onClick={onEdit}>
-                <PencilIcon />
-                <T>Edit</T>
-              </MenuItem>
+              {!isBotManaged ? (
+                <MenuItem onClick={onEdit}>
+                  <PencilIcon />
+                  <T>Edit</T>
+                </MenuItem>
+              ) : null}
               {isWebhook ? (
                 <MenuItem onClick={() => setDeliveriesOpen(true)}>
                   <InboxIcon />
@@ -940,11 +1096,15 @@ function ScheduledTaskRow({
                   <T>Run now</T>
                 </MenuItem>
               )}
-              <MenuSeparator />
-              <MenuItem onClick={() => void act("delete")}>
-                <Trash2Icon />
-                <T context="verb, delete the scheduled task">Delete</T>
-              </MenuItem>
+              {!isBotManaged ? (
+                <>
+                  <MenuSeparator />
+                  <MenuItem onClick={() => void act("delete")}>
+                    <Trash2Icon />
+                    <T context="verb, delete the scheduled task">Delete</T>
+                  </MenuItem>
+                </>
+              ) : null}
             </MenuPopup>
           </Menu>
           {deliveriesOpen ? (
@@ -2285,15 +2445,11 @@ function ScheduledTaskEditorForm({
                 <Label htmlFor="scheduled-task-run-at">
                   <T>Run on</T>
                 </Label>
-                <Input
-                  type="datetime-local"
+                <DateTimeField
                   id="scheduled-task-run-at"
-                  nativeInput
-                  className="w-56"
+                  className="w-64"
                   value={draft.runAt}
-                  onChange={(event) =>
-                    setDraft((current) => ({ ...current, runAt: event.target.value }))
-                  }
+                  onChange={(runAt) => setDraft((current) => ({ ...current, runAt }))}
                 />
               </div>
             ) : draft.scheduleMode === "fixed" ? (
@@ -2302,18 +2458,14 @@ function ScheduledTaskEditorForm({
                   <Label htmlFor="scheduled-task-time">
                     <T>Run at</T>
                   </Label>
-                  <Input
-                    type="time"
+                  <TimeField
                     id="scheduled-task-time"
                     aria-describedby={
                       runAtZone === undefined ? undefined : "scheduled-task-time-zone"
                     }
-                    nativeInput
-                    className="w-32"
+                    className="w-24"
                     value={draft.timeOfDay}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, timeOfDay: event.target.value }))
-                    }
+                    onChange={(timeOfDay) => setDraft((current) => ({ ...current, timeOfDay }))}
                   />
                   {runAtZone === undefined ? null : (
                     <span id="scheduled-task-time-zone" className="text-xs text-muted-foreground">

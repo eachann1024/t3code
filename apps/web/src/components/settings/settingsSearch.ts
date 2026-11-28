@@ -1723,11 +1723,12 @@ function isForkSettingsSearchItemVisible(item: SettingsSearchItem): boolean {
   }
   if (
     !isForkTelemetryEnabled() &&
-    (item.id === "telemetry-export" || item.id === "agent-feedback")
+    (item.id === "telemetry-export" || item.id === "agent-feedback" || item.id === "privacy-policy")
   ) {
     return false;
   }
-  if (isForkAccountAndConnectHidden() && item.cloudOnly) return false;
+  if (isForkAccountAndConnectHidden() && (item.cloudOnly || item.id === "guest-links"))
+    return false;
   if (isForkTailscaleHidden() && item.id === "tailscale-https") return false;
   if (isForkSecretProvidersHidden() && item.secretProvidersOnly) return false;
   if (isForkSimlockHidden() && item.id === "simlock-hosts") return false;

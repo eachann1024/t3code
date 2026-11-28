@@ -27,22 +27,35 @@ export function nextScheduledRunAt(
     return DateTime.addDuration(from, Math.max(schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS));
   }
 
-  const time = parseTimeOfDay(schedule.timeOfDay);
-  if (time === null) return null;
+  const times = (schedule.type === "fixed_times" ? schedule.timesOfDay : [schedule.timeOfDay])
+    .map(parseTimeOfDay)
+    .filter((entry): entry is { hour: number; minute: number } => entry !== null)
+    .toSorted((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+  if (times.length === 0) return null;
   const weekdays =
     schedule.weekdays && schedule.weekdays.length > 0 ? new Set(schedule.weekdays) : null;
+  const fromMs = DateTime.toEpochMillis(from);
+  let earliest: DateTime.DateTime | null = null;
+  let earliestMs = Infinity;
   for (let offset = 0; offset <= 7; offset += 1) {
-    const candidate = DateTime.setParts(DateTime.add(from, { days: offset }), {
-      hour: time.hour,
-      minute: time.minute,
-      second: 0,
-      millisecond: 0,
-    });
-    if (DateTime.toEpochMillis(candidate) <= DateTime.toEpochMillis(from)) continue;
-    if (weekdays !== null && !weekdays.has(DateTime.toParts(candidate).weekDay)) continue;
-    return candidate;
+    const dayBase = DateTime.add(from, { days: offset });
+    for (const time of times) {
+      const candidate = DateTime.setParts(dayBase, {
+        hour: time.hour,
+        minute: time.minute,
+        second: 0,
+        millisecond: 0,
+      });
+      const candidateMs = DateTime.toEpochMillis(candidate);
+      if (candidateMs <= fromMs) continue;
+      if (weekdays !== null && !weekdays.has(DateTime.toParts(candidate).weekDay)) continue;
+      if (candidateMs < earliestMs) {
+        earliest = candidate;
+        earliestMs = candidateMs;
+      }
+    }
   }
-  return null;
+  return earliest;
 }
 
 function weekdayKey(weekdays: ReadonlyArray<number> | undefined): string {
@@ -51,12 +64,35 @@ function weekdayKey(weekdays: ReadonlyArray<number> | undefined): string {
   return unique.join(",");
 }
 
+function normalizedTimesKey(timesOfDay: ReadonlyArray<string>): string {
+  const unique = new Set<string>();
+  const parsed: Array<{ hour: number; minute: number }> = [];
+  for (const raw of timesOfDay) {
+    const t = parseTimeOfDay(raw);
+    if (t === null) continue;
+    const key = `${t.hour}:${t.minute}`;
+    if (unique.has(key)) continue;
+    unique.add(key);
+    parsed.push(t);
+  }
+  return parsed
+    .toSorted((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute))
+    .map((t) => `${t.hour}:${t.minute}`)
+    .join(",");
+}
+
 export function isSameSchedule(a: ScheduledTaskSchedule, b: ScheduledTaskSchedule): boolean {
   if (a.type === "interval") {
     return b.type === "interval" && a.everyMs === b.everyMs;
   }
   if (a.type === "webhook") return b.type === "webhook";
   if (a.type === "once") return b.type === "once" && Date.parse(a.runAt) === Date.parse(b.runAt);
+  if (a.type === "fixed_times") {
+    if (b.type !== "fixed_times") return false;
+    const aKey = normalizedTimesKey(a.timesOfDay);
+    const bKey = normalizedTimesKey(b.timesOfDay);
+    return aKey.length > 0 && aKey === bKey && weekdayKey(a.weekdays) === weekdayKey(b.weekdays);
+  }
   if (b.type !== "fixed_time") return false;
   // Compare parsed times so padded-hour edits do not reschedule pending runs.
   const aTime = parseTimeOfDay(a.timeOfDay);
@@ -77,6 +113,6 @@ export function isMissedFixedTimeRun(
   dueAt: DateTime.DateTime,
   now: DateTime.DateTime,
 ): boolean {
-  if (schedule.type !== "fixed_time") return false;
+  if (schedule.type !== "fixed_time" && schedule.type !== "fixed_times") return false;
   return DateTime.toEpochMillis(now) - DateTime.toEpochMillis(dueAt) > MISSED_FIXED_TIME_GRACE_MS;
 }

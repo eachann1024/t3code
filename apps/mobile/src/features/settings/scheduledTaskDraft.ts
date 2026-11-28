@@ -55,6 +55,8 @@ export function scheduledTaskDefaultModel(
 export type ScheduleDraft = {
   readonly mode: "fixed_time" | "once" | "interval" | "webhook";
   readonly timeOfDay: string;
+  /** Further times of a task that runs several times a day; kept so a save does not drop them. */
+  readonly otherTimesOfDay: ReadonlyArray<string>;
   /** ISO time for a one-time run. Empty until the user picks the "Once" mode. */
   readonly runAt: string;
   readonly weekdays: ReadonlyArray<number>;
@@ -72,6 +74,7 @@ export type ScheduleDraft = {
 export const DEFAULT_SCHEDULE: ScheduleDraft = {
   mode: "fixed_time",
   timeOfDay: "09:00",
+  otherTimesOfDay: [],
   runAt: "",
   weekdays: [1, 2, 3, 4, 5],
   intervalMinutes: "15",
@@ -89,7 +92,16 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
     case "fixed_time":
       return {
         ...DEFAULT_SCHEDULE,
-        timeOfDay: task.schedule.timeOfDay,
+        timeOfDay: task.schedule.timeOfDay.padStart(5, "0"),
+        weekdays: task.schedule.weekdays?.length
+          ? [...new Set(task.schedule.weekdays)].sort((a, b) => a - b)
+          : [0, 1, 2, 3, 4, 5, 6],
+      };
+    case "fixed_times":
+      return {
+        ...DEFAULT_SCHEDULE,
+        timeOfDay: task.schedule.timesOfDay[0]?.padStart(5, "0") ?? "09:00",
+        otherTimesOfDay: task.schedule.timesOfDay.slice(1).map((time) => time.padStart(5, "0")),
         weekdays: task.schedule.weekdays?.length
           ? [...new Set(task.schedule.weekdays)].sort((a, b) => a - b)
           : [0, 1, 2, 3, 4, 5, 6],
@@ -190,10 +202,23 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
   ) {
     return null;
   }
+  const weekdayField = weekdays.length === 7 ? {} : { weekdays };
+  if (draft.otherTimesOfDay.length > 0) {
+    return {
+      type: "fixed_times",
+      timesOfDay: [
+        ...new Set([
+          draft.timeOfDay.padStart(5, "0"),
+          ...draft.otherTimesOfDay.map((time) => time.padStart(5, "0")),
+        ]),
+      ].sort(),
+      ...weekdayField,
+    };
+  }
   return {
     type: "fixed_time",
     timeOfDay: draft.timeOfDay,
-    ...(weekdays.length === 7 ? {} : { weekdays }),
+    ...weekdayField,
   };
 }
 
@@ -229,6 +254,7 @@ function draftSignature(draft: ScheduledTaskDraft): string {
       .map((option) => [option.id, option.value]),
     draft.schedule.mode,
     draft.schedule.timeOfDay,
+    draft.schedule.otherTimesOfDay,
     draft.schedule.runAt,
     [...draft.schedule.weekdays].sort((a, b) => a - b),
     draft.schedule.intervalMinutes,
