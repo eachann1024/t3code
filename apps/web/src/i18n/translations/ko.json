@@ -13439,5 +13439,11 @@
   "7bd429c81adba2b9": "컨텍스트 {before} → {after}",
   "7bbed693887bed28": "마무리 완료 · 커밋 {commits} · 항목 {count}개 접음",
   "dbdb63133ad87659": "요약 접기",
-  "18fb85a44e8e6970": "요약 보기"
+  "18fb85a44e8e6970": "요약 보기",
+  "c56a6b0a19385e2b": "Started",
+  "e795b3db84073927": "In progress",
+  "7cf651e38a6170a0": "Tokens used",
+  "db43dc1aee362c47": "Average speed",
+  "6ac4f2eca8415d59": "{speed} tokens/s",
+  "8a1f41ef960e85c0": "Thinking effort"
 }

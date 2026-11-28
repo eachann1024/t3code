@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
@@ -25,6 +26,7 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../components/ui/input-group";
+import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../components/ui/preview-card";
 import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
@@ -33,9 +35,9 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { cn } from "../lib/utils";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFormat";
-import { continueBotItem, dropBotItem, patrolBotNow } from "./botCollabClient";
+import { continueBotItem, dropBotItem, patrolBotNow, useBotCollabState } from "./botCollabClient";
 import { BotMiniTag } from "./BotChildThreads";
-import type { BotItemRecord, BotRecord } from "./types";
+import type { BotItemRecord, BotRecord, BotTaskStats } from "./types";
 
 const DAY_MS = 86_400_000;
 const WEEK_MS = 7 * DAY_MS;
@@ -197,9 +199,109 @@ export function BotStatusSection({
   );
 }
 
+/** What an Item's hover card shows, summed across the worker runs behind it. */
+interface ItemRunInfo {
+  readonly startedAt: string;
+  readonly endedAt: string | null;
+  readonly models: ReadonlyArray<string>;
+  readonly efforts: ReadonlyArray<string>;
+  readonly totalTokens: number | null;
+  readonly tokensPerSecond: number | null;
+}
+
+const sumKnown = (values: ReadonlyArray<number | null>) => {
+  const known = values.filter((value): value is number => value !== null);
+  return known.length > 0 ? known.reduce((sum, value) => sum + value, 0) : null;
+};
+
+const distinct = (values: ReadonlyArray<string | null>) => [
+  ...new Set(values.filter((value): value is string => value !== null && value.length > 0)),
+];
+
+function itemRunInfo(
+  item: BotItemRecord,
+  taskStats: Readonly<Record<string, BotTaskStats>> | undefined,
+): ItemRunInfo {
+  const runs = (item.workerTaskId ? [item.workerTaskId] : []).flatMap((taskId) => {
+    const stats = taskStats?.[taskId];
+    return stats ? [stats] : [];
+  });
+  if (runs.length === 0) {
+    const closed = item.state === "done" || item.state === "dropped";
+    return {
+      startedAt: item.createdAt,
+      endedAt: closed ? (item.closedAt ?? item.updatedAt) : null,
+      models: [],
+      efforts: [],
+      totalTokens: null,
+      tokensPerSecond: null,
+    };
+  }
+  const outputTokens = sumKnown(runs.map((run) => run.outputTokens));
+  const activeMs = sumKnown(runs.map((run) => run.activeMs));
+  const ends = runs.map((run) => run.endedAt);
+  return {
+    startedAt: runs.map((run) => run.startedAt).toSorted()[0] ?? item.createdAt,
+    endedAt: ends.includes(null) ? null : (ends.toSorted().at(-1) ?? null),
+    models: distinct(runs.map((run) => run.model)),
+    efforts: distinct(runs.map((run) => run.effort)),
+    totalTokens: sumKnown(runs.map((run) => run.totalTokens)),
+    tokensPerSecond:
+      outputTokens !== null && activeMs !== null && activeMs > 0
+        ? outputTokens / (activeMs / 1000)
+        : null,
+  };
+}
+
+const pad2 = (value: number) => String(value).padStart(2, "0");
+
+/** Local time as 2026-11-29 03:01. */
+function formatMinute(iso: string): string | null {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function ItemRunCard({ info }: { readonly info: ItemRunInfo }) {
+  const gt = useGT();
+  const speed = info.tokensPerSecond;
+  const rows: ReadonlyArray<readonly [string, string | null]> = [
+    [gt("Started"), formatMinute(info.startedAt)],
+    [
+      gt("Ended"),
+      info.endedAt === null
+        ? gt("In progress", { $context: "an item that has not ended yet" })
+        : formatMinute(info.endedAt),
+    ],
+    [gt("Model"), info.models.length > 0 ? info.models.join(", ") : null],
+    [gt("Tokens used"), info.totalTokens === null ? null : formatTokens(info.totalTokens)],
+    [
+      gt("Average speed"),
+      speed === null
+        ? null
+        : gt("{speed} tokens/s", { speed: speed >= 100 ? Math.round(speed) : speed.toFixed(1) }),
+    ],
+    [gt("Thinking effort"), info.efforts.length > 0 ? info.efforts.join(", ") : null],
+  ];
+  return (
+    <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+      {rows.map(([label, value]) =>
+        value === null ? null : (
+          <div key={label} className="contents">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="m-0 truncate text-foreground/90 tabular-nums">{value}</dd>
+          </div>
+        ),
+      )}
+    </dl>
+  );
+}
+
 function ItemRow({
   item,
   detail,
+  detailInline = false,
+  runInfo,
   detailClassName,
   workerThreadId,
   onOpenWorkerThread,
@@ -207,6 +309,9 @@ function ItemRow({
 }: {
   readonly item: BotItemRecord;
   readonly detail: string;
+  /** Puts the detail at the end of the title line instead of on its own line. */
+  readonly detailInline?: boolean;
+  readonly runInfo: ItemRunInfo;
   readonly detailClassName?: string;
   /** The worker thread doing this Item, when a dispatched worker has it. */
   readonly workerThreadId?: string | null | undefined;
@@ -221,49 +326,70 @@ function ItemRow({
     item.state === "waiting" ? item.waitingReason : null,
     item.closeNote,
   ].filter((text): text is string => typeof text === "string" && text.trim().length > 0);
-  return (
-    <li className="flex flex-col">
-      <button
-        type="button"
-        aria-expanded={opensWorker ? undefined : expanded}
-        onClick={() => {
-          if (opensWorker) onOpenWorkerThread(workerThreadId);
-          else setExpanded((value) => !value);
-        }}
-        className={cn(
-          "flex cursor-pointer flex-col gap-0.5 rounded-lg py-1.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-          THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-        )}
-      >
-        <span className="flex min-w-0 items-center gap-2 text-sm">
-          <span className="shrink-0 text-muted-foreground tabular-nums">#{item.number}</span>
-          <span
-            className={cn(
-              "min-w-0 flex-1 font-medium text-foreground/80",
-              expanded ? "whitespace-normal" : "truncate",
-            )}
-          >
-            {item.title}
-          </span>
-          {item.state === "done" || item.state === "dropped" ? null : (
-            <BotMiniTag kind={item.assigneeType === "worker" ? "worker" : "self"} />
+  const detailText =
+    item.assigneeType === "worker" && item.assigneeLabel && !detailInline
+      ? `${detail} · ${item.assigneeLabel}`
+      : detail;
+  const row = (
+    <button
+      type="button"
+      aria-expanded={opensWorker ? undefined : expanded}
+      onClick={() => {
+        if (opensWorker) onOpenWorkerThread(workerThreadId);
+        else setExpanded((value) => !value);
+      }}
+      className={cn(
+        "flex cursor-pointer flex-col gap-0.5 rounded-lg py-1.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+      )}
+    >
+      <span className="flex min-w-0 items-center gap-2 text-sm">
+        <span className="shrink-0 text-muted-foreground tabular-nums">#{item.number}</span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 font-medium text-foreground/80",
+            expanded ? "whitespace-normal" : "truncate",
           )}
+        >
+          {item.title}
         </span>
-        <span className={cn("truncate text-2xs text-muted-foreground", detailClassName)}>
-          {item.assigneeType === "worker" && item.assigneeLabel
-            ? `${detail} · ${item.assigneeLabel}`
-            : detail}
-        </span>
-        {expanded ? (
-          <span className="flex flex-col gap-0.5 pt-0.5 text-2xs leading-relaxed text-foreground/80">
-            {extra.length > 0 ? (
-              extra.map((text) => <span key={text}>{text}</span>)
-            ) : (
-              <span className="text-muted-foreground">{gt("No more details on this item.")}</span>
-            )}
+        {item.state === "done" || item.state === "dropped" ? null : (
+          <BotMiniTag kind={item.assigneeType === "worker" ? "worker" : "self"} />
+        )}
+        {detailInline ? (
+          <span
+            className={cn("shrink-0 text-2xs text-muted-foreground tabular-nums", detailClassName)}
+          >
+            {detailText}
           </span>
         ) : null}
-      </button>
+      </span>
+      {detailInline ? null : (
+        <span className={cn("truncate text-2xs text-muted-foreground", detailClassName)}>
+          {detailText}
+        </span>
+      )}
+      {expanded ? (
+        <span className="flex flex-col gap-0.5 pt-0.5 text-2xs leading-relaxed text-foreground/80">
+          {extra.length > 0 ? (
+            extra.map((text) => <span key={text}>{text}</span>)
+          ) : (
+            <span className="text-muted-foreground">{gt("No more details on this item.")}</span>
+          )}
+        </span>
+      ) : null}
+    </button>
+  );
+  return (
+    <li className="flex flex-col">
+      <PreviewCard>
+        <PreviewCardTrigger render={row} delay={500} />
+        <PreviewCardPopup side="left" align="start" className="max-w-72">
+          <div className="px-3 py-2">
+            <ItemRunCard info={runInfo} />
+          </div>
+        </PreviewCardPopup>
+      </PreviewCard>
       {children ? <div className={THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS}>{children}</div> : null}
     </li>
   );
@@ -301,6 +427,7 @@ export function BotItemsSection({
 
   const workerThreadOf = (item: BotItemRecord) =>
     item.workerTaskId ? (workerThreadIdByTaskId?.get(item.workerTaskId) ?? null) : null;
+  const taskStats = useBotCollabState(environmentId).snapshot.taskStatsByTaskId;
 
   const runItemAction = async (
     itemId: string,
@@ -384,6 +511,7 @@ export function BotItemsSection({
                   item={item}
                   workerThreadId={workerThreadOf(item)}
                   onOpenWorkerThread={onOpenWorkerThread}
+                  runInfo={itemRunInfo(item, taskStats)}
                   detail={gt("{origin} · started {time}", {
                     origin: originLabel(gt, item),
                     time: time.past(item.createdAt),
@@ -409,6 +537,7 @@ export function BotItemsSection({
                     item={item}
                     workerThreadId={workerThreadOf(item)}
                     onOpenWorkerThread={onOpenWorkerThread}
+                    runInfo={itemRunInfo(item, taskStats)}
                     detail={
                       waitDays >= 1
                         ? gt(
@@ -438,6 +567,7 @@ export function BotItemsSection({
                     item={item}
                     workerThreadId={workerThreadOf(item)}
                     onOpenWorkerThread={onOpenWorkerThread}
+                    runInfo={itemRunInfo(item, taskStats)}
                     detail={gt(
                       "{count, plural, one {{count} day idle} other {{count} days idle}}",
                       {
@@ -485,7 +615,9 @@ export function BotItemsSection({
                   item={item}
                   workerThreadId={workerThreadOf(item)}
                   onOpenWorkerThread={onOpenWorkerThread}
+                  runInfo={itemRunInfo(item, taskStats)}
                   detail={time.past(item.closedAt ?? item.updatedAt)}
+                  detailInline
                 />
               ))}
             </ul>

@@ -13514,5 +13514,11 @@
   "7bd429c81adba2b9": "context {before} → {after}",
   "7bbed693887bed28": "Wrapped up · {commits, plural, one {{commits} commit} other {{commits} commits}} · folded {count, plural, one {{count} item} other {{count} items}}",
   "dbdb63133ad87659": "Hide summary",
-  "18fb85a44e8e6970": "View summary"
+  "18fb85a44e8e6970": "View summary",
+  "c56a6b0a19385e2b": "Started",
+  "e795b3db84073927": "In progress",
+  "7cf651e38a6170a0": "Tokens used",
+  "db43dc1aee362c47": "Average speed",
+  "6ac4f2eca8415d59": "{speed} tokens/s",
+  "8a1f41ef960e85c0": "Thinking effort"
 }

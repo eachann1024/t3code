@@ -109,10 +109,12 @@ import type {
   BotRunRecord,
   BotStaleAfterDays,
   BotTaskRecord,
+  BotTaskStats,
   BotTaskTarget,
   BotTidySettings,
   BotTimelineRecord,
 } from "./types.ts";
+import { botTaskStatsFrom } from "./BotTaskStats.ts";
 
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
@@ -755,9 +757,37 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const newId = (prefix: string) =>
     random.uuidV4().pipe(Effect.map((uuid) => makeShortId(uuid, prefix)));
 
+  // Finished tasks no longer change, so their stats are read once.
+  const finishedTaskStats = new Map<string, BotTaskStats>();
+  const readTaskStats = Effect.fn("BotCollabService.readTaskStats")(function* (
+    raw: BotCollabSnapshot,
+  ) {
+    const linked = new Set(
+      raw.items.flatMap((item) => (item.workerTaskId ? [item.workerTaskId] : [])),
+    );
+    const stats: Record<string, BotTaskStats> = {};
+    for (const task of raw.tasks) {
+      if (!linked.has(task.id) || task.workerThreadId === null) continue;
+      const cached = finishedTaskStats.get(task.id);
+      if (cached) {
+        stats[task.id] = cached;
+        continue;
+      }
+      const records = yield* threadManagement
+        .getThreadRecords(ThreadId.make(task.workerThreadId), ["providerTurns"])
+        .pipe(Effect.orElseSucceed(() => null));
+      if (!records) continue;
+      const next = botTaskStatsFrom(task, records);
+      if (next.endedAt !== null) finishedTaskStats.set(task.id, next);
+      stats[task.id] = next;
+    }
+    return stats;
+  });
+
   const hydrateSnapshot = Effect.fn("BotCollabService.hydrateSnapshot")(function* (
     raw: BotCollabSnapshot,
   ) {
+    const taskStatsByTaskId = yield* readTaskStats(raw);
     const fallbackTimeZone = DateTime.zoneToString(DateTime.zoneMakeLocal());
     const listed = yield* scheduledTasks.list().pipe(
       Effect.orElseSucceed(() => ({
@@ -789,6 +819,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       ownedThreads,
       patrolNextRunByBotId,
       tidyNextRunByBotId,
+      taskStatsByTaskId,
       timeZone: listed.timeZone ?? fallbackTimeZone,
     } satisfies BotCollabSnapshot;
   });

@@ -351,5 +351,20 @@ export interface BotCollabSnapshot {
   readonly timelineRecords: ReadonlyArray<BotTimelineRecord>;
   readonly patrolNextRunByBotId: Readonly<Record<string, string | null>>;
   readonly tidyNextRunByBotId: Readonly<Record<string, string | null>>;
+  /** Run stats for the worker tasks Items point at, read from each worker thread. */
+  readonly taskStatsByTaskId?: Readonly<Record<string, BotTaskStats>> | undefined;
   readonly timeZone?: string | undefined;
+}
+
+export interface BotTaskStats {
+  readonly startedAt: string;
+  /** Null while the task is still running. */
+  readonly endedAt: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  /** Input plus output tokens; null when the provider reported none. */
+  readonly totalTokens: number | null;
+  readonly outputTokens: number | null;
+  /** Summed turn time, for an average output speed. */
+  readonly activeMs: number | null;
 }

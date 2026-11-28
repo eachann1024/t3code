@@ -13442,5 +13442,11 @@
   "7bd429c81adba2b9": "コンテキスト {before} → {after}",
   "7bbed693887bed28": "締めくくり完了 · コミット {commits} · {count} 件を折りたたみ",
   "dbdb63133ad87659": "概要を閉じる",
-  "18fb85a44e8e6970": "概要を見る"
+  "18fb85a44e8e6970": "概要を見る",
+  "c56a6b0a19385e2b": "Started",
+  "e795b3db84073927": "In progress",
+  "7cf651e38a6170a0": "Tokens used",
+  "db43dc1aee362c47": "Average speed",
+  "6ac4f2eca8415d59": "{speed} tokens/s",
+  "8a1f41ef960e85c0": "Thinking effort"
 }

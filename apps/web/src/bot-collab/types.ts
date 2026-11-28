@@ -309,5 +309,17 @@ export interface BotCollabSnapshot {
   readonly timelineRecords?: ReadonlyArray<BotTimelineRecord>;
   readonly patrolNextRunByBotId?: Readonly<Record<string, string | null>>;
   readonly tidyNextRunByBotId?: Readonly<Record<string, string | null>>;
+  readonly taskStatsByTaskId?: Readonly<Record<string, BotTaskStats>>;
   readonly timeZone?: string | undefined;
+}
+
+/** A worker task's run, read from its thread on the server. */
+export interface BotTaskStats {
+  readonly startedAt: string;
+  readonly endedAt: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly totalTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly activeMs: number | null;
 }
