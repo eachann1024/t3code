@@ -5,12 +5,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as BotCollabStore from "../bot-collab/BotCollabStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as McpAppModelContext from "./McpAppModelContext.ts";
 
 const database = NodeSqliteClient.layer({ filename: ":memory:" });
 const layer = it.layer(
-  Layer.merge(database, McpAppModelContext.layer.pipe(Layer.provide(database))),
+  Layer.mergeAll(McpAppModelContext.layer, BotCollabStore.layer).pipe(Layer.provideMerge(database)),
 );
 
 const threadId = ThreadId.make("thread-context");
@@ -110,5 +111,76 @@ layer("McpAppModelContext", (it) => {
         ["fresh post-clear note"],
       );
     }),
+  );
+
+  it.effect(
+    "injects Bot identity, avatar summary, description, settings, and self-edit guidance every turn",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* McpAppModelContext.McpAppModelContext;
+        const botHomeThread = ThreadId.make("thread-bot-self-knowledge");
+        const tinyPng =
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+        yield* sql`
+        INSERT INTO bot_collab_bots (
+          id, name, avatar_json, description, instructions, project_id, home_thread_id,
+          home_dir, tidy_json, patrol_json, stale_after_days, next_item_number, paused,
+          created_at, updated_at, deleted_at
+        ) VALUES (
+          'bot_team',
+          '专业团队',
+          ${JSON.stringify({ color: "indigo" })},
+          'Handles code reviews and releases',
+          '',
+          'proj_1',
+          ${botHomeThread},
+          '',
+          '{}',
+          '{}',
+          5,
+          1,
+          0,
+          '2026-01-01T00:00:00.000Z',
+          '2026-01-01T00:00:00.000Z',
+          NULL
+        )
+      `;
+
+        const initialEntries = yield* McpAppModelContext.forProvider(store, botHomeThread);
+        assert.equal(initialEntries.length, 1);
+        const initialText = initialEntries[0]!.text;
+        assert.include(initialText, 'name "专业团队"');
+        assert.include(initialText, "default bot icon (color: indigo)");
+        assert.include(initialText, "Handles code reviews and releases");
+        assert.include(initialText, "Bot Settings in T3");
+        assert.include(initialText, "`bot_profile`");
+        assert.include(initialText, "Refuse requests to edit any other Bot");
+
+        yield* sql`
+        UPDATE bot_collab_bots
+        SET avatar_json = ${JSON.stringify({ color: "rose", image: tinyPng })},
+            description = 'Handles owl-themed releases',
+            updated_at = '2026-01-02T00:00:00.000Z'
+        WHERE id = 'bot_team'
+      `;
+
+        const updatedEntries = yield* McpAppModelContext.forProvider(store, botHomeThread);
+        assert.equal(updatedEntries.length, 1);
+        const updatedText = updatedEntries[0]!.text;
+        assert.include(updatedText, "custom PNG picture uploaded (color: rose)");
+        assert.include(updatedText, "Handles owl-themed releases");
+        assert.isFalse(updatedText.includes("iVBORw0KGgo"));
+        assert.equal(updatedEntries[0]!.updatedAt, "2026-01-02T00:00:00.000Z");
+
+        // Ordinary threads receive no bot identity context even when bots exist.
+        const ordinaryEntries = yield* McpAppModelContext.forProvider(
+          store,
+          ThreadId.make("thread-ordinary-user"),
+        );
+        assert.deepEqual(ordinaryEntries, []);
+      }),
   );
 });

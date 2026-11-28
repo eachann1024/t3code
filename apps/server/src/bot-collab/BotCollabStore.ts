@@ -1,28 +1,178 @@
-import type {
-  OrchestrationV2LinkOrigin,
-  ProviderInteractionMode,
-  RuntimeMode,
+import {
+  DEFAULT_BOT_STALE_AFTER_DAYS,
+  DEFAULT_BOT_STALE_ITEMS,
+  decodeBotPatrolSettings,
+  decodeBotStaleAfterDays,
+  decodeBotStaleItemsSettings,
+  decodeBotTidySettings,
+  type BotStaleItemsSettings,
+  type ModelSelection,
+  type OrchestrationV2LinkOrigin,
+  type ProviderInteractionMode,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { isProtectedMemoryLine, isStandingRuleText } from "./BotHome.ts";
+import * as BotVault from "./BotVault.ts";
 import type {
+  BotAvatarSpec,
   BotCollabEventRecord,
   BotCollabSnapshot,
   BotGateRecord,
   BotGateStatus,
+  BotItemAssigneeType,
+  BotItemOrigin,
+  BotItemRecord,
+  BotItemState,
+  BotMemoryBatchRecord,
+  BotMemoryChangeItem,
+  BotMemoryKind,
+  BotMemoryLineRecord,
+  BotMemorySource,
   BotOutboxKind,
   BotOutboxRecord,
   BotOutboxStatus,
+  BotOwnedThreadKind,
+  BotPatrolSettings,
+  BotPeerRequestKind,
+  BotPeerRequestRecord,
+  BotPeerRequestStatus,
   BotQuestionRecord,
+  BotRecord,
   BotRunRecord,
   BotRunStatus,
+  BotStaleAfterDays,
   BotTaskRecord,
   BotTaskStatus,
   BotTaskTarget,
+  BotTidySettings,
+  BotTimelineRecord,
+  BotTimelineRecordKind,
 } from "./types.ts";
+
+interface RawBotRow {
+  readonly id: string;
+  readonly name: string;
+  readonly avatar_json: string;
+  readonly description: string;
+  readonly instructions: string;
+  readonly project_id: string;
+  readonly home_thread_id: string;
+  readonly home_dir: string;
+  readonly tidy_json: string;
+  readonly patrol_json: string;
+  readonly worker_model_json: string | null;
+  readonly stale_after_days: number | null;
+  readonly stale_items_on?: number | null | undefined;
+  readonly next_item_number: number;
+  readonly paused: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly deleted_at: string | null;
+}
+
+interface RawItemRow {
+  readonly id: string;
+  readonly bot_id: string;
+  readonly number: number;
+  readonly title: string;
+  readonly origin: BotItemOrigin;
+  readonly origin_detail: string | null;
+  readonly source_bot_id: string | null;
+  readonly assignee_type: BotItemAssigneeType;
+  readonly assignee_label: string | null;
+  readonly worker_task_id: string | null;
+  readonly state: BotItemState;
+  readonly waiting_reason: string | null;
+  readonly close_note: string | null;
+  readonly last_moved_at: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly closed_at: string | null;
+}
+
+interface RawMemoryLineRow {
+  readonly id: string;
+  readonly bot_id: string;
+  readonly kind: BotMemoryKind;
+  readonly topic: string | null;
+  readonly topic_title: string | null;
+  readonly text: string;
+  readonly date: string | null;
+  readonly source: BotMemorySource;
+  readonly protected_rule: number;
+  readonly source_quote: string | null;
+  readonly batch_id: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly archived_at: string | null;
+  readonly archive_reason: string | null;
+  readonly archived_from_text: string | null;
+}
+
+interface RawMemoryBatchRow {
+  readonly id: string;
+  readonly bot_id: string;
+  readonly source: BotMemoryBatchRecord["source"];
+  readonly summary: string;
+  readonly thread_id: string | null;
+  readonly run_id: string | null;
+  readonly message_id: string | null;
+  readonly changes_json: string;
+  readonly undone_by_batch_id: string | null;
+  readonly reverts_batch_id: string | null;
+  readonly created_at: string;
+}
+
+interface RawPeerRequestRow {
+  readonly id: string;
+  readonly kind: BotPeerRequestKind;
+  readonly from_bot_id: string;
+  readonly to_bot_id: string;
+  readonly from_thread_id: string;
+  readonly to_thread_id: string;
+  readonly title: string;
+  readonly body: string;
+  readonly status: BotPeerRequestStatus;
+  readonly reply: string | null;
+  readonly refusal_reason: string | null;
+  readonly item_id: string | null;
+  readonly created_at: string;
+  readonly resolved_at: string | null;
+}
+
+interface RawTimelineRow {
+  readonly id: string;
+  readonly bot_id: string;
+  readonly thread_id: string;
+  readonly kind: BotTimelineRecordKind;
+  readonly anchor_run_id: string | null;
+  readonly anchor_message_id: string | null;
+  readonly title: string;
+  readonly detail: string | null;
+  readonly secondary_detail: string | null;
+  readonly status: string;
+  readonly no_action_needed: number;
+  readonly related_task_id: string | null;
+  readonly related_peer_bot_id: string | null;
+  readonly related_peer_request_id: string | null;
+  readonly related_batch_id: string | null;
+  readonly related_thread_id?: string | null;
+  readonly looked_at: number | null;
+  readonly found: number | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface RawOwnedThreadRow {
+  readonly thread_id: string;
+  readonly bot_id: string;
+  readonly kind: BotOwnedThreadKind;
+}
 
 interface RawRunRow {
   readonly id: string;
@@ -169,6 +319,139 @@ function encodeJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function decodeBot(row: RawBotRow): BotRecord {
+  const staleItems: BotStaleItemsSettings =
+    row.stale_items_on === null || row.stale_items_on === undefined
+      ? decodeBotStaleItemsSettings(undefined, row.stale_after_days)
+      : {
+          on: row.stale_items_on === 1,
+          days: decodeBotStaleAfterDays(row.stale_after_days) ?? DEFAULT_BOT_STALE_AFTER_DAYS,
+        };
+  return {
+    id: row.id,
+    name: row.name,
+    avatar: parseJson<BotAvatarSpec>(row.avatar_json, { color: "indigo" }),
+    description: row.description,
+    instructions: row.instructions,
+    projectId: row.project_id,
+    homeThreadId: row.home_thread_id,
+    homeDir: row.home_dir,
+    tidy: decodeBotTidySettings(parseJson<unknown>(row.tidy_json, {})),
+    patrol: decodeBotPatrolSettings(parseJson<unknown>(row.patrol_json, {})),
+    workerModelSelection: parseJson<ModelSelection | null>(row.worker_model_json, null),
+    staleAfterDays: staleItems.on ? staleItems.days : null,
+    staleItems,
+    nextItemNumber: row.next_item_number ?? 1,
+    paused: row.paused === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    deletedAt: row.deleted_at,
+  };
+}
+
+function decodeItem(row: RawItemRow): BotItemRecord {
+  return {
+    id: row.id,
+    botId: row.bot_id,
+    number: row.number,
+    title: row.title,
+    origin: row.origin,
+    originDetail: row.origin_detail,
+    sourceBotId: row.source_bot_id,
+    assigneeType: row.assignee_type,
+    assigneeLabel: row.assignee_label,
+    workerTaskId: row.worker_task_id,
+    state: row.state,
+    waitingReason: row.waiting_reason,
+    closeNote: row.close_note,
+    lastMovedAt: row.last_moved_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    closedAt: row.closed_at,
+  };
+}
+
+function decodeMemoryLine(row: RawMemoryLineRow): BotMemoryLineRecord {
+  return {
+    id: row.id,
+    botId: row.bot_id,
+    kind: row.kind,
+    topic: row.topic,
+    topicTitle: row.topic_title,
+    text: row.text,
+    date: row.date,
+    source: row.source,
+    protectedRule: row.protected_rule === 1,
+    sourceQuote: row.source_quote,
+    batchId: row.batch_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    archivedAt: row.archived_at,
+    archiveReason: row.archive_reason,
+    archivedFromText: row.archived_from_text,
+  };
+}
+
+function decodeMemoryBatch(row: RawMemoryBatchRow): BotMemoryBatchRecord {
+  return {
+    id: row.id,
+    botId: row.bot_id,
+    source: row.source,
+    summary: row.summary,
+    threadId: row.thread_id,
+    runId: row.run_id,
+    messageId: row.message_id,
+    changes: parseJson<ReadonlyArray<BotMemoryChangeItem>>(row.changes_json, []),
+    undoneByBatchId: row.undone_by_batch_id,
+    revertsBatchId: row.reverts_batch_id,
+    createdAt: row.created_at,
+  };
+}
+
+function decodePeerRequest(row: RawPeerRequestRow): BotPeerRequestRecord {
+  return {
+    id: row.id,
+    kind: row.kind,
+    fromBotId: row.from_bot_id,
+    toBotId: row.to_bot_id,
+    fromThreadId: row.from_thread_id,
+    toThreadId: row.to_thread_id,
+    title: row.title,
+    body: row.body,
+    status: row.status,
+    reply: row.reply,
+    refusalReason: row.refusal_reason,
+    itemId: row.item_id,
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at,
+  };
+}
+
+function decodeTimeline(row: RawTimelineRow): BotTimelineRecord {
+  return {
+    id: row.id,
+    botId: row.bot_id,
+    threadId: row.thread_id,
+    kind: row.kind,
+    anchorRunId: row.anchor_run_id,
+    anchorMessageId: row.anchor_message_id,
+    title: row.title,
+    detail: row.detail,
+    secondaryDetail: row.secondary_detail,
+    status: row.status,
+    noActionNeeded: row.no_action_needed === 1,
+    relatedTaskId: row.related_task_id,
+    relatedPeerBotId: row.related_peer_bot_id,
+    relatedPeerRequestId: row.related_peer_request_id,
+    relatedBatchId: row.related_batch_id,
+    relatedThreadId: row.related_thread_id ?? null,
+    lookedAt: row.looked_at,
+    found: row.found,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function decodeRun(row: RawRunRow): BotRunRecord {
   return {
     id: row.id,
@@ -291,6 +574,156 @@ export class BotCollabStore extends Context.Service<
       readonly runId?: string | undefined;
       readonly coordinatorThreadId?: string | undefined;
     }) => Effect.Effect<BotCollabSnapshot>;
+    readonly listBots: () => Effect.Effect<ReadonlyArray<BotRecord>>;
+    readonly getBot: (botId: string) => Effect.Effect<BotRecord | null>;
+    readonly getBotByHomeThread: (homeThreadId: string) => Effect.Effect<BotRecord | null>;
+    readonly insertBot: (bot: BotRecord) => Effect.Effect<BotRecord>;
+    readonly updateBot: (input: {
+      readonly botId: string;
+      readonly name?: string | undefined;
+      readonly avatar?: BotAvatarSpec | undefined;
+      readonly description?: string | undefined;
+      readonly instructions?: string | undefined;
+      readonly projectId?: string | undefined;
+      readonly homeThreadId?: string | undefined;
+      readonly homeDir?: string | undefined;
+      readonly tidy?: BotTidySettings | undefined;
+      readonly patrol?: BotPatrolSettings | undefined;
+      readonly workerModelSelection?: ModelSelection | null | undefined;
+      readonly staleAfterDays?: BotStaleAfterDays | undefined;
+      readonly staleItems?: BotStaleItemsSettings | undefined;
+      readonly paused?: boolean | undefined;
+      readonly updatedAt: string;
+    }) => Effect.Effect<BotRecord | null>;
+    readonly recordTidyRunCompletion: (input: {
+      readonly botId: string;
+      readonly lastTidyAt: string;
+      readonly lastTidySummary: string;
+      readonly updatedAt: string;
+    }) => Effect.Effect<BotRecord | null>;
+    readonly recordPatrolRunCompletion: (input: {
+      readonly botId: string;
+      readonly lastPatrolAt: string;
+      readonly lastPatrolLookedAt: number;
+      readonly lastPatrolFound: number;
+      readonly lastPatrolSummary?: string | null | undefined;
+      readonly minCreatedAt?: string | undefined;
+      readonly updatedAt: string;
+    }) => Effect.Effect<BotRecord | null>;
+    readonly setRoutineTaskId: (input: {
+      readonly botId: string;
+      readonly kind: "tidy" | "patrol";
+      readonly taskId: string;
+      readonly updatedAt: string;
+    }) => Effect.Effect<BotRecord | null>;
+    readonly softDeleteBot: (botId: string, now: string) => Effect.Effect<boolean>;
+
+    readonly openItem: (input: {
+      readonly id: string;
+      readonly botId: string;
+      readonly title: string;
+      readonly origin: BotItemOrigin;
+      readonly originDetail: string | null;
+      readonly sourceBotId: string | null;
+      readonly assigneeType: BotItemAssigneeType;
+      readonly assigneeLabel: string | null;
+      readonly workerTaskId: string | null;
+      readonly state: BotItemState;
+      readonly waitingReason: string | null;
+      readonly now: string;
+    }) => Effect.Effect<BotItemRecord | null>;
+    readonly updateItem: (input: {
+      readonly itemId: string;
+      readonly title?: string | undefined;
+      readonly assigneeType?: BotItemAssigneeType | undefined;
+      readonly assigneeLabel?: string | null | undefined;
+      readonly workerTaskId?: string | null | undefined;
+      readonly state?: BotItemState | undefined;
+      readonly waitingReason?: string | null | undefined;
+      readonly closeNote?: string | null | undefined;
+      readonly bumpMovedAt?: boolean | undefined;
+      readonly now: string;
+    }) => Effect.Effect<BotItemRecord | null>;
+    readonly getItem: (itemId: string) => Effect.Effect<BotItemRecord | null>;
+    readonly getItemByWorkerTask: (workerTaskId: string) => Effect.Effect<BotItemRecord | null>;
+    readonly listItemsByBot: (botId: string) => Effect.Effect<ReadonlyArray<BotItemRecord>>;
+    readonly markStaleItems: (input: {
+      readonly botId: string;
+      readonly cutoffIso: string;
+      readonly now: string;
+    }) => Effect.Effect<number>;
+
+    // Memory lines & batches
+    readonly listMemoryLines: (botId: string) => Effect.Effect<ReadonlyArray<BotMemoryLineRecord>>;
+    readonly getMemoryLine: (lineId: string) => Effect.Effect<BotMemoryLineRecord | null>;
+    readonly seedMemoryLinesIfEmpty: (
+      botId: string,
+      initialLines: ReadonlyArray<BotMemoryLineRecord>,
+    ) => Effect.Effect<ReadonlyArray<BotMemoryLineRecord>>;
+    readonly applyMemoryChanges: (input: {
+      readonly batch: Omit<BotMemoryBatchRecord, "undoneByBatchId">;
+      readonly now: string;
+    }) => Effect.Effect<{
+      readonly batch: BotMemoryBatchRecord;
+      readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+    }>;
+    readonly getMemoryBatch: (batchId: string) => Effect.Effect<BotMemoryBatchRecord | null>;
+    readonly undoMemoryBatch: (input: {
+      readonly botId: string;
+      readonly batchId: string;
+      readonly undoBatchId: string;
+      readonly now: string;
+    }) => Effect.Effect<{
+      readonly undoBatch: BotMemoryBatchRecord;
+      readonly lines: ReadonlyArray<BotMemoryLineRecord>;
+    } | null>;
+
+    // Peer Bot requests
+    readonly createPeerRequest: (req: BotPeerRequestRecord) => Effect.Effect<BotPeerRequestRecord>;
+    readonly getPeerRequest: (requestId: string) => Effect.Effect<BotPeerRequestRecord | null>;
+    readonly listPendingPeerRequests: () => Effect.Effect<ReadonlyArray<BotPeerRequestRecord>>;
+    /** Requests one Bot sent another since the given time, whatever became of them. */
+    readonly countPeerRequestsSince: (input: {
+      readonly fromBotId: string;
+      readonly toBotId: string;
+      readonly sinceIso: string;
+    }) => Effect.Effect<number>;
+    readonly resolvePeerRequest: (input: {
+      readonly requestId: string;
+      readonly status: BotPeerRequestStatus;
+      readonly reply?: string | null | undefined;
+      readonly refusalReason?: string | null | undefined;
+      readonly itemId?: string | null | undefined;
+      readonly now: string;
+    }) => Effect.Effect<BotPeerRequestRecord | null>;
+
+    // Bot timeline rows
+    readonly insertTimelineRecord: (record: BotTimelineRecord) => Effect.Effect<BotTimelineRecord>;
+    readonly updateTimelineRecord: (input: {
+      readonly id: string;
+      readonly anchorRunId?: string | null | undefined;
+      readonly title?: string | undefined;
+      readonly detail?: string | null | undefined;
+      readonly secondaryDetail?: string | null | undefined;
+      readonly status?: string | undefined;
+      readonly noActionNeeded?: boolean | undefined;
+      readonly lookedAt?: number | null | undefined;
+      readonly found?: number | null | undefined;
+      readonly relatedBatchId?: string | null | undefined;
+      readonly now: string;
+    }) => Effect.Effect<BotTimelineRecord | null>;
+    readonly findTimelineByTaskAndKind: (input: {
+      readonly relatedTaskId: string;
+      readonly kind: BotTimelineRecordKind;
+    }) => Effect.Effect<BotTimelineRecord | null>;
+    readonly findTimelineByPeerRequest: (
+      peerRequestId: string,
+    ) => Effect.Effect<ReadonlyArray<BotTimelineRecord>>;
+    readonly getLatestRunningPatrolTimeline: (
+      botId: string,
+    ) => Effect.Effect<BotTimelineRecord | null>;
+
+    // Runs, Tasks, Questions, Gates, Events, Outbox, Checkpoints
     readonly getRun: (runId: string) => Effect.Effect<BotRunRecord | null>;
     readonly getActiveRunByCoordinator: (
       coordinatorThreadId: string,
@@ -673,6 +1106,167 @@ const make = Effect.gen(function* () {
         updated_at TEXT NOT NULL
       )
     `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_bots (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        avatar_json TEXT NOT NULL,
+        description TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        home_thread_id TEXT NOT NULL UNIQUE,
+        paused INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        deleted_at TEXT
+      )
+    `;
+    yield* ensureColumn("bot_collab_bots", "home_dir", "TEXT NOT NULL DEFAULT ''");
+    yield* ensureColumn("bot_collab_bots", "tidy_json", "TEXT NOT NULL DEFAULT '{}'");
+    yield* ensureColumn("bot_collab_bots", "patrol_json", "TEXT NOT NULL DEFAULT '{}'");
+    yield* ensureColumn("bot_collab_bots", "worker_model_json", "TEXT");
+    yield* ensureColumn("bot_collab_bots", "stale_after_days", "INTEGER DEFAULT 5");
+    yield* ensureColumn("bot_collab_bots", "stale_items_on", "INTEGER");
+    yield* ensureColumn("bot_collab_bots", "next_item_number", "INTEGER NOT NULL DEFAULT 1");
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_bots_active
+      ON bot_collab_bots (deleted_at, created_at ASC)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_bots_home_thread
+      ON bot_collab_bots (home_thread_id)
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_items (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        origin_detail TEXT,
+        source_bot_id TEXT,
+        assignee_type TEXT NOT NULL,
+        assignee_label TEXT,
+        worker_task_id TEXT,
+        state TEXT NOT NULL,
+        waiting_reason TEXT,
+        close_note TEXT,
+        last_moved_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        closed_at TEXT
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_items_bot
+      ON bot_collab_items (bot_id, number DESC)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_items_worker_task
+      ON bot_collab_items (worker_task_id)
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_memory_lines (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        topic TEXT,
+        topic_title TEXT,
+        text TEXT NOT NULL,
+        date TEXT,
+        source TEXT NOT NULL,
+        protected_rule INTEGER NOT NULL DEFAULT 0,
+        source_quote TEXT,
+        batch_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        archived_at TEXT,
+        archive_reason TEXT,
+        archived_from_text TEXT
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_memory_lines_bot
+      ON bot_collab_memory_lines (bot_id, kind, created_at ASC)
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_memory_batches (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        thread_id TEXT,
+        run_id TEXT,
+        message_id TEXT,
+        changes_json TEXT NOT NULL,
+        undone_by_batch_id TEXT,
+        reverts_batch_id TEXT,
+        created_at TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_memory_batches_bot
+      ON bot_collab_memory_batches (bot_id, created_at DESC)
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_peer_requests (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        from_bot_id TEXT NOT NULL,
+        to_bot_id TEXT NOT NULL,
+        from_thread_id TEXT NOT NULL,
+        to_thread_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reply TEXT,
+        refusal_reason TEXT,
+        item_id TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_peer_to
+      ON bot_collab_peer_requests (to_bot_id, status, created_at DESC)
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_timeline (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        anchor_run_id TEXT,
+        anchor_message_id TEXT,
+        title TEXT NOT NULL,
+        detail TEXT,
+        secondary_detail TEXT,
+        status TEXT NOT NULL,
+        no_action_needed INTEGER NOT NULL DEFAULT 1,
+        related_task_id TEXT,
+        related_peer_bot_id TEXT,
+        related_peer_request_id TEXT,
+        related_batch_id TEXT,
+        looked_at INTEGER,
+        found INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_timeline_bot
+      ON bot_collab_timeline (bot_id, created_at ASC)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_timeline_thread
+      ON bot_collab_timeline (thread_id, created_at ASC)
+    `;
+    yield* ensureColumn("bot_collab_timeline", "related_thread_id", "TEXT");
 
     // Backfill normalized dependency rows for tasks created before bot_collab_task_deps existed.
     const existingTasks = yield* sql<Pick<RawTaskRow, "id" | "run_id" | "depends_on_json">>`
@@ -690,6 +1284,953 @@ const make = Effect.gen(function* () {
   }).pipe(Effect.orDie);
 
   yield* ensureSchema;
+
+  const listBots: BotCollabStore["Service"]["listBots"] = () =>
+    sql<RawBotRow>`
+      SELECT * FROM bot_collab_bots
+      WHERE deleted_at IS NULL
+      ORDER BY created_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeBot)),
+      Effect.orDie,
+    );
+
+  const getBot: BotCollabStore["Service"]["getBot"] = (botId) =>
+    sql<RawBotRow>`
+      SELECT * FROM bot_collab_bots
+      WHERE id = ${botId} AND deleted_at IS NULL
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeBot(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const getBotByHomeThread: BotCollabStore["Service"]["getBotByHomeThread"] = (homeThreadId) =>
+    sql<RawBotRow>`
+      SELECT * FROM bot_collab_bots
+      WHERE home_thread_id = ${homeThreadId} AND deleted_at IS NULL
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeBot(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const insertBot: BotCollabStore["Service"]["insertBot"] = (bot) => {
+    const staleItems = bot.staleItems ?? decodeBotStaleItemsSettings(undefined, bot.staleAfterDays);
+    const stored: BotRecord = {
+      ...bot,
+      staleItems,
+      staleAfterDays: staleItems.on ? staleItems.days : null,
+    };
+    return sql`
+      INSERT INTO bot_collab_bots (
+        id, name, avatar_json, description, instructions, project_id, home_thread_id,
+        home_dir, tidy_json, patrol_json, worker_model_json, stale_after_days, stale_items_on,
+        next_item_number, paused, created_at, updated_at, deleted_at
+      ) VALUES (
+        ${stored.id}, ${stored.name}, ${encodeJson(stored.avatar)}, ${stored.description},
+        ${stored.instructions}, ${stored.projectId}, ${stored.homeThreadId},
+        ${stored.homeDir}, ${encodeJson(stored.tidy)}, ${encodeJson(stored.patrol)},
+        ${stored.workerModelSelection ? encodeJson(stored.workerModelSelection) : null},
+        ${staleItems.days}, ${staleItems.on ? 1 : 0}, ${stored.nextItemNumber},
+        ${stored.paused ? 1 : 0}, ${stored.createdAt}, ${stored.updatedAt}, ${stored.deletedAt}
+      )
+    `.pipe(
+      Effect.tap(() => bumpSnapshot),
+      Effect.as(stored),
+      Effect.orDie,
+    );
+  };
+
+  const updateBot: BotCollabStore["Service"]["updateBot"] = Effect.fn("BotCollabStore.updateBot")(
+    function* (input) {
+      const next = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<RawBotRow>`
+              SELECT * FROM bot_collab_bots
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+              LIMIT 1
+            `;
+            const existing = rows[0] ? decodeBot(rows[0]) : null;
+            if (!existing) return null;
+            const existingStaleItems =
+              existing.staleItems ??
+              decodeBotStaleItemsSettings(undefined, existing.staleAfterDays) ??
+              DEFAULT_BOT_STALE_ITEMS;
+            const nextStaleItems: BotStaleItemsSettings =
+              input.staleItems !== undefined
+                ? input.staleItems
+                : input.staleAfterDays === undefined
+                  ? existingStaleItems
+                  : input.staleAfterDays === null
+                    ? { on: false, days: existingStaleItems.days }
+                    : { on: true, days: input.staleAfterDays };
+            const updated: BotRecord = {
+              ...existing,
+              name: input.name ?? existing.name,
+              avatar: input.avatar ?? existing.avatar,
+              description: input.description ?? existing.description,
+              instructions: input.instructions ?? existing.instructions,
+              projectId: input.projectId ?? existing.projectId,
+              homeThreadId: input.homeThreadId ?? existing.homeThreadId,
+              homeDir: input.homeDir ?? existing.homeDir,
+              tidy: input.tidy ?? existing.tidy,
+              patrol: input.patrol ?? existing.patrol,
+              workerModelSelection:
+                input.workerModelSelection === undefined
+                  ? existing.workerModelSelection
+                  : input.workerModelSelection,
+              staleAfterDays: nextStaleItems.on ? nextStaleItems.days : null,
+              staleItems: nextStaleItems,
+              paused: input.paused ?? existing.paused,
+              updatedAt: input.updatedAt,
+            };
+            yield* sql`
+              UPDATE bot_collab_bots
+              SET name = ${updated.name},
+                  avatar_json = ${encodeJson(updated.avatar)},
+                  description = ${updated.description},
+                  instructions = ${updated.instructions},
+                  project_id = ${updated.projectId},
+                  home_thread_id = ${updated.homeThreadId},
+                  home_dir = ${updated.homeDir},
+                  tidy_json = ${encodeJson(updated.tidy)},
+                  patrol_json = ${encodeJson(updated.patrol)},
+                  worker_model_json = ${updated.workerModelSelection ? encodeJson(updated.workerModelSelection) : null},
+                  stale_after_days = ${nextStaleItems.days},
+                  stale_items_on = ${nextStaleItems.on ? 1 : 0},
+                  paused = ${updated.paused ? 1 : 0},
+                  updated_at = ${updated.updatedAt}
+              WHERE id = ${updated.id} AND deleted_at IS NULL
+            `;
+            return updated;
+          }),
+        )
+        .pipe(Effect.orDie);
+      if (next !== null) yield* bumpSnapshot;
+      return next;
+    },
+  );
+
+  const recordTidyRunCompletion: BotCollabStore["Service"]["recordTidyRunCompletion"] = Effect.fn(
+    "BotCollabStore.recordTidyRunCompletion",
+  )(function* (input) {
+    const next = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawBotRow>`
+            SELECT * FROM bot_collab_bots
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+            LIMIT 1
+          `;
+          const existing = rows[0] ? decodeBot(rows[0]) : null;
+          if (!existing) return null;
+          const nextTidy: BotTidySettings = {
+            ...existing.tidy,
+            lastTidyAt: input.lastTidyAt,
+            lastTidySummary: input.lastTidySummary,
+          };
+          yield* sql`
+            UPDATE bot_collab_bots
+            SET tidy_json = ${encodeJson(nextTidy)},
+                updated_at = ${input.updatedAt}
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+          `;
+          return { ...existing, tidy: nextTidy, updatedAt: input.updatedAt };
+        }),
+      )
+      .pipe(Effect.orDie);
+    if (next !== null) yield* bumpSnapshot;
+    return next;
+  });
+
+  const recordPatrolRunCompletion: BotCollabStore["Service"]["recordPatrolRunCompletion"] =
+    Effect.fn("BotCollabStore.recordPatrolRunCompletion")(function* (input) {
+      const next = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<RawBotRow>`
+              SELECT * FROM bot_collab_bots
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+              LIMIT 1
+            `;
+            const existing = rows[0] ? decodeBot(rows[0]) : null;
+            if (!existing) return null;
+            if (
+              input.minCreatedAt !== undefined &&
+              existing.patrol.lastPatrolAt !== null &&
+              existing.patrol.lastPatrolAt >= input.minCreatedAt
+            ) {
+              return null;
+            }
+            const nextPatrol: BotPatrolSettings = {
+              ...existing.patrol,
+              lastPatrolAt: input.lastPatrolAt,
+              lastPatrolLookedAt: input.lastPatrolLookedAt,
+              lastPatrolFound: input.lastPatrolFound,
+              ...(input.lastPatrolSummary !== undefined
+                ? { lastPatrolSummary: input.lastPatrolSummary }
+                : {}),
+            };
+            yield* sql`
+              UPDATE bot_collab_bots
+              SET patrol_json = ${encodeJson(nextPatrol)},
+                  updated_at = ${input.updatedAt}
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+            `;
+            return { ...existing, patrol: nextPatrol, updatedAt: input.updatedAt };
+          }),
+        )
+        .pipe(Effect.orDie);
+      if (next !== null) yield* bumpSnapshot;
+      return next;
+    });
+
+  const setRoutineTaskId: BotCollabStore["Service"]["setRoutineTaskId"] = Effect.fn(
+    "BotCollabStore.setRoutineTaskId",
+  )(function* (input) {
+    const next = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawBotRow>`
+            SELECT * FROM bot_collab_bots
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+            LIMIT 1
+          `;
+          const existing = rows[0] ? decodeBot(rows[0]) : null;
+          if (!existing) return null;
+          if (input.kind === "tidy") {
+            if (existing.tidy.taskId === input.taskId) return existing;
+            const nextTidy: BotTidySettings = { ...existing.tidy, taskId: input.taskId };
+            yield* sql`
+              UPDATE bot_collab_bots
+              SET tidy_json = ${encodeJson(nextTidy)},
+                  updated_at = ${input.updatedAt}
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+            `;
+            return { ...existing, tidy: nextTidy, updatedAt: input.updatedAt };
+          }
+          if (existing.patrol.taskId === input.taskId) return existing;
+          const nextPatrol: BotPatrolSettings = { ...existing.patrol, taskId: input.taskId };
+          yield* sql`
+            UPDATE bot_collab_bots
+            SET patrol_json = ${encodeJson(nextPatrol)},
+                updated_at = ${input.updatedAt}
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+          `;
+          return { ...existing, patrol: nextPatrol, updatedAt: input.updatedAt };
+        }),
+      )
+      .pipe(Effect.orDie);
+    if (next !== null) yield* bumpSnapshot;
+    return next;
+  });
+
+  const softDeleteBot: BotCollabStore["Service"]["softDeleteBot"] = Effect.fn(
+    "BotCollabStore.softDeleteBot",
+  )(function* (botId, now) {
+    const existing = yield* getBot(botId);
+    if (!existing) return false;
+    yield* sql`
+      UPDATE bot_collab_bots
+      SET deleted_at = ${now}, updated_at = ${now}
+      WHERE id = ${botId} AND deleted_at IS NULL
+    `.pipe(Effect.orDie);
+    yield* bumpSnapshot;
+    return true;
+  });
+
+  const openItem: BotCollabStore["Service"]["openItem"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const botRows = yield* sql<{ readonly next_item_number: number }>`
+            SELECT next_item_number FROM bot_collab_bots
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+            LIMIT 1
+          `;
+          const number = botRows[0]?.next_item_number;
+          if (number === undefined) return null;
+          yield* sql`
+            UPDATE bot_collab_bots
+            SET next_item_number = next_item_number + 1
+            WHERE id = ${input.botId}
+          `;
+          const closedAt = input.state === "done" || input.state === "dropped" ? input.now : null;
+          yield* sql`
+            INSERT INTO bot_collab_items (
+              id, bot_id, number, title, origin, origin_detail, source_bot_id,
+              assignee_type, assignee_label, worker_task_id, state, waiting_reason,
+              close_note, last_moved_at, created_at, updated_at, closed_at
+            ) VALUES (
+              ${input.id}, ${input.botId}, ${number}, ${input.title}, ${input.origin},
+              ${input.originDetail}, ${input.sourceBotId}, ${input.assigneeType},
+              ${input.assigneeLabel}, ${input.workerTaskId}, ${input.state},
+              ${input.waitingReason}, NULL, ${input.now}, ${input.now}, ${input.now}, ${closedAt}
+            )
+          `;
+          const rows = yield* sql<RawItemRow>`
+            SELECT * FROM bot_collab_items WHERE id = ${input.id} LIMIT 1
+          `;
+          return rows[0] ? decodeItem(rows[0]) : null;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const updateItem: BotCollabStore["Service"]["updateItem"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existingRows = yield* sql<RawItemRow>`
+            SELECT * FROM bot_collab_items WHERE id = ${input.itemId} LIMIT 1
+          `;
+          const existing = existingRows[0] ? decodeItem(existingRows[0]) : null;
+          if (!existing) return null;
+          const nextState = input.state ?? existing.state;
+          const nextClosedAt =
+            nextState === "done" || nextState === "dropped"
+              ? (existing.closedAt ?? input.now)
+              : null;
+          const nextLastMovedAt = input.bumpMovedAt === false ? existing.lastMovedAt : input.now;
+          const next: BotItemRecord = {
+            ...existing,
+            title: input.title ?? existing.title,
+            assigneeType: input.assigneeType ?? existing.assigneeType,
+            assigneeLabel:
+              input.assigneeLabel === undefined ? existing.assigneeLabel : input.assigneeLabel,
+            workerTaskId:
+              input.workerTaskId === undefined ? existing.workerTaskId : input.workerTaskId,
+            state: nextState,
+            waitingReason:
+              input.waitingReason === undefined ? existing.waitingReason : input.waitingReason,
+            closeNote: input.closeNote === undefined ? existing.closeNote : input.closeNote,
+            lastMovedAt: nextLastMovedAt,
+            updatedAt: input.now,
+            closedAt: nextClosedAt,
+          };
+          yield* sql`
+            UPDATE bot_collab_items
+            SET title = ${next.title},
+                assignee_type = ${next.assigneeType},
+                assignee_label = ${next.assigneeLabel},
+                worker_task_id = ${next.workerTaskId},
+                state = ${next.state},
+                waiting_reason = ${next.waitingReason},
+                close_note = ${next.closeNote},
+                last_moved_at = ${next.lastMovedAt},
+                updated_at = ${next.updatedAt},
+                closed_at = ${next.closedAt}
+            WHERE id = ${next.id}
+          `;
+          return next;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const getItem: BotCollabStore["Service"]["getItem"] = (itemId) =>
+    sql<RawItemRow>`SELECT * FROM bot_collab_items WHERE id = ${itemId} LIMIT 1`.pipe(
+      Effect.map((rows) => (rows[0] ? decodeItem(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const getItemByWorkerTask: BotCollabStore["Service"]["getItemByWorkerTask"] = (workerTaskId) =>
+    sql<RawItemRow>`
+      SELECT * FROM bot_collab_items
+      WHERE worker_task_id = ${workerTaskId}
+      ORDER BY number DESC LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeItem(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const listItemsByBot: BotCollabStore["Service"]["listItemsByBot"] = (botId) =>
+    sql<RawItemRow>`
+      SELECT * FROM bot_collab_items
+      WHERE bot_id = ${botId}
+      ORDER BY number ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeItem)),
+      Effect.orDie,
+    );
+
+  const markStaleItems: BotCollabStore["Service"]["markStaleItems"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_items
+      SET state = 'stale', updated_at = ${input.now}
+      WHERE bot_id = ${input.botId}
+        AND state = 'in_progress'
+        AND last_moved_at <= ${input.cutoffIso}
+      RETURNING id
+    `.pipe(
+      Effect.tap((rows) => bumpSnapshotIf(rows.length > 0)),
+      Effect.map((rows) => rows.length),
+      Effect.orDie,
+    );
+
+  // Memory lines & batches
+  const listMemoryLines: BotCollabStore["Service"]["listMemoryLines"] = (botId) =>
+    sql<RawMemoryLineRow>`
+      SELECT * FROM bot_collab_memory_lines
+      WHERE bot_id = ${botId}
+      ORDER BY created_at ASC, id ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeMemoryLine)),
+      Effect.orDie,
+    );
+
+  const getMemoryLine: BotCollabStore["Service"]["getMemoryLine"] = (lineId) =>
+    sql<RawMemoryLineRow>`
+      SELECT * FROM bot_collab_memory_lines WHERE id = ${lineId} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeMemoryLine(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const seedMemoryLinesIfEmpty: BotCollabStore["Service"]["seedMemoryLinesIfEmpty"] = (
+    botId,
+    initialLines,
+  ) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const countRows = yield* sql<RawCountRow>`
+            SELECT COUNT(*) AS cnt FROM bot_collab_memory_lines WHERE bot_id = ${botId}
+          `;
+          if ((countRows[0]?.cnt ?? 0) === 0 && initialLines.length > 0) {
+            for (const line of initialLines) {
+              yield* sql`
+                INSERT OR IGNORE INTO bot_collab_memory_lines (
+                  id, bot_id, kind, topic, topic_title, text, date, source, protected_rule,
+                  source_quote, batch_id, created_at, updated_at, archived_at,
+                  archive_reason, archived_from_text
+                ) VALUES (
+                  ${line.id}, ${line.botId}, ${line.kind}, ${line.topic}, ${line.topicTitle},
+                  ${line.text}, ${line.date}, ${line.source}, ${line.protectedRule ? 1 : 0},
+                  ${line.sourceQuote}, ${line.batchId}, ${line.createdAt}, ${line.updatedAt},
+                  ${line.archivedAt}, ${line.archiveReason}, ${line.archivedFromText}
+                )
+              `;
+            }
+          }
+          const rows = yield* sql<RawMemoryLineRow>`
+            SELECT * FROM bot_collab_memory_lines
+            WHERE bot_id = ${botId}
+            ORDER BY created_at ASC, id ASC
+          `;
+          return rows.map(decodeMemoryLine);
+        }),
+      )
+      .pipe(
+        Effect.tap(() => bumpSnapshot),
+        Effect.orDie,
+      );
+
+  const applySingleChange = Effect.fn("applySingleChange")(function* (
+    botId: string,
+    source: BotMemoryBatchRecord["source"],
+    batchId: string,
+    change: BotMemoryChangeItem,
+    now: string,
+  ) {
+    const lineSource: BotMemorySource =
+      source === "upkeep" ? "upkeep" : source === "chat" ? "chat" : "manual";
+    if (change.op === "add") {
+      const topic = change.topic ?? null;
+      const kind: BotMemoryKind = topic ? "topic" : "always";
+      const date = change.date === undefined ? null : change.date;
+      const protectedFlag = isStandingRuleText(change.text) || date === null;
+      yield* sql`
+          INSERT INTO bot_collab_memory_lines (
+            id, bot_id, kind, topic, topic_title, text, date, source, protected_rule,
+            source_quote, batch_id, created_at, updated_at, archived_at,
+            archive_reason, archived_from_text
+          ) VALUES (
+            ${change.lineId}, ${botId}, ${kind}, ${topic}, ${change.reason ?? topic},
+            ${change.text}, ${date}, ${lineSource}, ${protectedFlag ? 1 : 0},
+            ${change.sourceQuote ?? null}, ${batchId}, ${now}, ${now}, NULL, NULL, NULL
+          )
+        `;
+      return;
+    }
+    if (change.op === "edit" || change.op === "merge") {
+      const nextTopic = change.topic === undefined ? undefined : change.topic;
+      const nextKind: BotMemoryKind | undefined =
+        nextTopic === undefined ? undefined : nextTopic ? "topic" : "always";
+      const protectedFlag = isStandingRuleText(change.text) || change.date === null;
+      if (nextTopic === undefined) {
+        yield* sql`
+            UPDATE bot_collab_memory_lines
+            SET text = ${change.text},
+                date = COALESCE(${change.date ?? null}, date),
+                protected_rule = CASE WHEN ${protectedFlag ? 1 : 0} = 1 THEN 1 ELSE protected_rule END,
+                batch_id = ${batchId},
+                updated_at = ${now}
+            WHERE id = ${change.lineId} AND bot_id = ${botId}
+          `;
+      } else {
+        yield* sql`
+            UPDATE bot_collab_memory_lines
+            SET text = ${change.text},
+                kind = ${nextKind!},
+                topic = ${nextTopic},
+                topic_title = COALESCE(${change.reason ?? null}, topic_title),
+                batch_id = ${batchId},
+                updated_at = ${now}
+            WHERE id = ${change.lineId} AND bot_id = ${botId}
+          `;
+      }
+      return;
+    }
+    if (change.op === "move_to_topic") {
+      const topic = change.topic ?? null;
+      yield* sql`
+          UPDATE bot_collab_memory_lines
+          SET kind = ${topic ? "topic" : "always"},
+              topic = ${topic},
+              topic_title = ${change.reason ?? topic},
+              batch_id = ${batchId},
+              updated_at = ${now}
+          WHERE id = ${change.lineId} AND bot_id = ${botId}
+        `;
+      return;
+    }
+    if (change.op === "archive") {
+      yield* sql`
+          UPDATE bot_collab_memory_lines
+          SET kind = 'archived',
+              archived_at = ${now},
+              archive_reason = ${change.reason ?? null},
+              archived_from_text = text,
+              batch_id = ${batchId},
+              updated_at = ${now}
+          WHERE id = ${change.lineId} AND bot_id = ${botId}
+        `;
+      return;
+    }
+    if (change.op === "restore") {
+      const existingRows = yield* sql<RawMemoryLineRow>`
+          SELECT * FROM bot_collab_memory_lines WHERE id = ${change.lineId} AND bot_id = ${botId} LIMIT 1
+        `;
+      const row = existingRows[0];
+      if (!row) return;
+      const restoreKind: BotMemoryKind = row.topic ? "topic" : "always";
+      yield* sql`
+          UPDATE bot_collab_memory_lines
+          SET kind = ${restoreKind},
+              text = COALESCE(archived_from_text, text),
+              archived_at = NULL,
+              archive_reason = NULL,
+              batch_id = ${batchId},
+              updated_at = ${now}
+          WHERE id = ${change.lineId} AND bot_id = ${botId}
+        `;
+      return;
+    }
+    if (change.op === "forget") {
+      yield* sql`
+          DELETE FROM bot_collab_memory_lines
+          WHERE id = ${change.lineId} AND bot_id = ${botId}
+        `;
+    }
+  });
+
+  const applyMemoryChanges: BotCollabStore["Service"]["applyMemoryChanges"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const { batch, now } = input;
+          for (const change of batch.changes) {
+            yield* applySingleChange(batch.botId, batch.source, batch.id, change, now);
+          }
+          const fullBatch: BotMemoryBatchRecord = {
+            ...batch,
+            undoneByBatchId: null,
+          };
+          yield* sql`
+            INSERT INTO bot_collab_memory_batches (
+              id, bot_id, source, summary, thread_id, run_id, message_id,
+              changes_json, undone_by_batch_id, reverts_batch_id, created_at
+            ) VALUES (
+              ${fullBatch.id}, ${fullBatch.botId}, ${fullBatch.source}, ${fullBatch.summary},
+              ${fullBatch.threadId}, ${fullBatch.runId}, ${fullBatch.messageId},
+              ${encodeJson(fullBatch.changes)}, NULL, ${fullBatch.revertsBatchId}, ${fullBatch.createdAt}
+            )
+          `;
+          const rows = yield* sql<RawMemoryLineRow>`
+            SELECT * FROM bot_collab_memory_lines
+            WHERE bot_id = ${batch.botId}
+            ORDER BY created_at ASC, id ASC
+          `;
+          return { batch: fullBatch, lines: rows.map(decodeMemoryLine) };
+        }),
+      )
+      .pipe(
+        Effect.tap(() => bumpSnapshot),
+        Effect.orDie,
+      );
+
+  const getMemoryBatch: BotCollabStore["Service"]["getMemoryBatch"] = (batchId) =>
+    sql<RawMemoryBatchRow>`
+      SELECT * FROM bot_collab_memory_batches WHERE id = ${batchId} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeMemoryBatch(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const undoMemoryBatch: BotCollabStore["Service"]["undoMemoryBatch"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const batchRows = yield* sql<RawMemoryBatchRow>`
+            SELECT * FROM bot_collab_memory_batches
+            WHERE id = ${input.batchId} AND bot_id = ${input.botId}
+            LIMIT 1
+          `;
+          const batch = batchRows[0] ? decodeMemoryBatch(batchRows[0]) : null;
+          if (!batch || batch.undoneByBatchId !== null || batch.source === "undo") {
+            return null;
+          }
+          const reverseChanges: Array<BotMemoryChangeItem> = [];
+          for (const change of [...batch.changes].reverse()) {
+            // A line changed again after this batch keeps its newer state.
+            const currentRows = yield* sql<{ readonly batch_id: string | null }>`
+              SELECT batch_id FROM bot_collab_memory_lines
+              WHERE id = ${change.lineId} AND bot_id = ${input.botId}
+              LIMIT 1
+            `;
+            if (currentRows[0] && currentRows[0].batch_id !== batch.id) continue;
+            if (change.op === "add") {
+              yield* sql`
+                DELETE FROM bot_collab_memory_lines
+                WHERE id = ${change.lineId} AND bot_id = ${input.botId}
+              `;
+              reverseChanges.push({
+                op: "forget",
+                lineId: change.lineId,
+                text: change.text,
+              });
+            } else if (change.op === "forget") {
+              const kind: BotMemoryKind =
+                change.previousKind ?? (change.previousTopic ? "topic" : "always");
+              const restoredText = change.previousText ?? change.text;
+              const date = change.date === undefined ? null : change.date;
+              const protectedFlag = isProtectedMemoryLine({ text: restoredText, date });
+              yield* sql`
+                INSERT OR REPLACE INTO bot_collab_memory_lines (
+                  id, bot_id, kind, topic, topic_title, text, date, source, protected_rule,
+                  source_quote, batch_id, created_at, updated_at, archived_at,
+                  archive_reason, archived_from_text
+                ) VALUES (
+                  ${change.lineId}, ${input.botId}, ${kind}, ${change.previousTopic ?? null},
+                  ${change.previousTopicTitle ?? change.previousTopic ?? null}, ${restoredText},
+                  ${date}, 'manual', ${protectedFlag ? 1 : 0}, ${change.sourceQuote ?? null},
+                  ${input.undoBatchId}, ${input.now}, ${input.now}, NULL, NULL, NULL
+                )
+              `;
+              reverseChanges.push({
+                op: "add",
+                lineId: change.lineId,
+                text: restoredText,
+                topic: change.previousTopic ?? null,
+              });
+            } else if (change.op === "edit" || change.op === "merge") {
+              const restoredText = change.previousText ?? change.text;
+              const restoredTopic =
+                change.previousTopic === undefined ? undefined : change.previousTopic;
+              if (restoredTopic === undefined) {
+                yield* sql`
+                  UPDATE bot_collab_memory_lines
+                  SET text = ${restoredText},
+                      batch_id = ${input.undoBatchId},
+                      updated_at = ${input.now}
+                  WHERE id = ${change.lineId} AND bot_id = ${input.botId}
+                `;
+              } else {
+                const kind: BotMemoryKind = restoredTopic ? "topic" : "always";
+                yield* sql`
+                  UPDATE bot_collab_memory_lines
+                  SET text = ${restoredText},
+                      kind = ${kind},
+                      topic = ${restoredTopic},
+                      topic_title = ${change.previousTopicTitle ?? restoredTopic},
+                      batch_id = ${input.undoBatchId},
+                      updated_at = ${input.now}
+                  WHERE id = ${change.lineId} AND bot_id = ${input.botId}
+                `;
+              }
+              reverseChanges.push({
+                op: "edit",
+                lineId: change.lineId,
+                text: restoredText,
+                previousText: change.text,
+              });
+            } else if (change.op === "move_to_topic") {
+              const prevTopic = change.previousTopic ?? null;
+              const prevKind: BotMemoryKind = prevTopic ? "topic" : "always";
+              yield* sql`
+                UPDATE bot_collab_memory_lines
+                SET kind = ${prevKind},
+                    topic = ${prevTopic},
+                    topic_title = ${change.previousTopicTitle ?? prevTopic},
+                    batch_id = ${input.undoBatchId},
+                    updated_at = ${input.now}
+                WHERE id = ${change.lineId} AND bot_id = ${input.botId}
+              `;
+              reverseChanges.push({
+                op: "move_to_topic",
+                lineId: change.lineId,
+                text: change.text,
+                topic: prevTopic,
+                previousTopic: change.topic ?? null,
+              });
+            } else if (change.op === "archive") {
+              const prevKind: BotMemoryKind = change.previousTopic ? "topic" : "always";
+              yield* sql`
+                UPDATE bot_collab_memory_lines
+                SET kind = ${prevKind},
+                    text = COALESCE(archived_from_text, text),
+                    archived_at = NULL,
+                    archive_reason = NULL,
+                    batch_id = ${input.undoBatchId},
+                    updated_at = ${input.now}
+                WHERE id = ${change.lineId} AND bot_id = ${input.botId}
+              `;
+              reverseChanges.push({
+                op: "restore",
+                lineId: change.lineId,
+                text: change.previousText ?? change.text,
+              });
+            } else if (change.op === "restore") {
+              yield* sql`
+                UPDATE bot_collab_memory_lines
+                SET kind = 'archived',
+                    archived_at = ${input.now},
+                    batch_id = ${input.undoBatchId},
+                    updated_at = ${input.now}
+                WHERE id = ${change.lineId} AND bot_id = ${input.botId}
+              `;
+              reverseChanges.push({
+                op: "archive",
+                lineId: change.lineId,
+                text: change.text,
+              });
+            }
+          }
+          if (reverseChanges.length === 0) return null;
+          yield* sql`
+            UPDATE bot_collab_memory_batches
+            SET undone_by_batch_id = ${input.undoBatchId}
+            WHERE id = ${batch.id}
+          `;
+          const undoBatch: BotMemoryBatchRecord = {
+            id: input.undoBatchId,
+            botId: input.botId,
+            source: "undo",
+            summary: `Reverted: ${batch.summary}`,
+            threadId: batch.threadId,
+            runId: null,
+            messageId: null,
+            changes: reverseChanges,
+            undoneByBatchId: null,
+            revertsBatchId: batch.id,
+            createdAt: input.now,
+          };
+          yield* sql`
+            INSERT INTO bot_collab_memory_batches (
+              id, bot_id, source, summary, thread_id, run_id, message_id,
+              changes_json, undone_by_batch_id, reverts_batch_id, created_at
+            ) VALUES (
+              ${undoBatch.id}, ${undoBatch.botId}, ${undoBatch.source}, ${undoBatch.summary},
+              ${undoBatch.threadId}, NULL, NULL, ${encodeJson(undoBatch.changes)},
+              NULL, ${undoBatch.revertsBatchId}, ${undoBatch.createdAt}
+            )
+          `;
+          const rows = yield* sql<RawMemoryLineRow>`
+            SELECT * FROM bot_collab_memory_lines
+            WHERE bot_id = ${input.botId}
+            ORDER BY created_at ASC, id ASC
+          `;
+          return { undoBatch, lines: rows.map(decodeMemoryLine) };
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const createPeerRequest: BotCollabStore["Service"]["createPeerRequest"] = (req) =>
+    sql`
+      INSERT INTO bot_collab_peer_requests (
+        id, kind, from_bot_id, to_bot_id, from_thread_id, to_thread_id,
+        title, body, status, reply, refusal_reason, item_id, created_at, resolved_at
+      ) VALUES (
+        ${req.id}, ${req.kind}, ${req.fromBotId}, ${req.toBotId},
+        ${req.fromThreadId}, ${req.toThreadId}, ${req.title}, ${req.body},
+        ${req.status}, ${req.reply}, ${req.refusalReason}, ${req.itemId},
+        ${req.createdAt}, ${req.resolvedAt}
+      )
+    `.pipe(
+      Effect.tap(() => bumpSnapshot),
+      Effect.as(req),
+      Effect.orDie,
+    );
+
+  const getPeerRequest: BotCollabStore["Service"]["getPeerRequest"] = (requestId) =>
+    sql<RawPeerRequestRow>`
+      SELECT * FROM bot_collab_peer_requests WHERE id = ${requestId} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodePeerRequest(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const listPendingPeerRequests: BotCollabStore["Service"]["listPendingPeerRequests"] = () =>
+    sql<RawPeerRequestRow>`
+      SELECT * FROM bot_collab_peer_requests WHERE status = 'pending' ORDER BY created_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodePeerRequest)),
+      Effect.orDie,
+    );
+
+  const countPeerRequestsSince: BotCollabStore["Service"]["countPeerRequestsSince"] = (input) =>
+    sql<{ readonly total: number }>`
+      SELECT COUNT(*) AS total FROM bot_collab_peer_requests
+      WHERE from_bot_id = ${input.fromBotId} AND to_bot_id = ${input.toBotId}
+        AND created_at >= ${input.sinceIso}
+    `.pipe(
+      Effect.map((rows) => Number(rows[0]?.total ?? 0)),
+      Effect.orDie,
+    );
+
+  const resolvePeerRequest: BotCollabStore["Service"]["resolvePeerRequest"] = (input) =>
+    sql<RawPeerRequestRow>`
+      UPDATE bot_collab_peer_requests
+      SET status = ${input.status},
+          reply = COALESCE(${input.reply ?? null}, reply),
+          refusal_reason = COALESCE(${input.refusalReason ?? null}, refusal_reason),
+          item_id = COALESCE(${input.itemId ?? null}, item_id),
+          resolved_at = ${input.now}
+      WHERE id = ${input.requestId}
+      RETURNING *
+    `.pipe(
+      Effect.map((rows) => {
+        if (rows[0]) snapshotVersion += 1;
+        return rows[0] ? decodePeerRequest(rows[0]) : null;
+      }),
+      Effect.orDie,
+    );
+
+  // Timeline records
+  // Every conversation line passes here, so a worker's question, an approval or an answer that
+  // carries a password is blanked before it is stored or sent to a browser.
+  const secretRedactor = Effect.promise(() => BotVault.secretRedactor());
+
+  const insertTimelineRecord: BotCollabStore["Service"]["insertTimelineRecord"] = Effect.fn(
+    "BotCollabStore.insertTimelineRecord",
+  )(function* (unsafeRecord) {
+    const hide = yield* secretRedactor;
+    const record = {
+      ...unsafeRecord,
+      title: hide(unsafeRecord.title),
+      detail: unsafeRecord.detail === null ? null : hide(unsafeRecord.detail),
+      secondaryDetail:
+        unsafeRecord.secondaryDetail === null ? null : hide(unsafeRecord.secondaryDetail),
+    };
+    return yield* insertSafeTimelineRecord(record);
+  });
+
+  const insertSafeTimelineRecord = (record: BotTimelineRecord) =>
+    sql`
+      INSERT OR IGNORE INTO bot_collab_timeline (
+        id, bot_id, thread_id, kind, anchor_run_id, anchor_message_id,
+        title, detail, secondary_detail, status, no_action_needed,
+        related_task_id, related_peer_bot_id, related_peer_request_id,
+        related_batch_id, related_thread_id, looked_at, found, created_at, updated_at
+      ) VALUES (
+        ${record.id}, ${record.botId}, ${record.threadId}, ${record.kind},
+        ${record.anchorRunId}, ${record.anchorMessageId}, ${record.title},
+        ${record.detail}, ${record.secondaryDetail}, ${record.status},
+        ${record.noActionNeeded ? 1 : 0}, ${record.relatedTaskId},
+        ${record.relatedPeerBotId}, ${record.relatedPeerRequestId},
+        ${record.relatedBatchId}, ${record.relatedThreadId ?? null}, ${record.lookedAt}, ${record.found},
+        ${record.createdAt}, ${record.updatedAt}
+      )
+    `.pipe(
+      Effect.tap(() => bumpSnapshot),
+      Effect.as(record),
+      Effect.orDie,
+    );
+
+  const updateTimelineRecord: BotCollabStore["Service"]["updateTimelineRecord"] = Effect.fn(
+    "BotCollabStore.updateTimelineRecord",
+  )(function* (unsafeInput) {
+    const hide = yield* secretRedactor;
+    const hideOptional = <T extends string | null | undefined>(text: T) =>
+      (typeof text === "string" ? hide(text) : text) as T;
+    return yield* updateSafeTimelineRecord({
+      ...unsafeInput,
+      title: hideOptional(unsafeInput.title),
+      detail: hideOptional(unsafeInput.detail),
+      secondaryDetail: hideOptional(unsafeInput.secondaryDetail),
+    });
+  });
+
+  const updateSafeTimelineRecord = (
+    input: Parameters<BotCollabStore["Service"]["updateTimelineRecord"]>[0],
+  ) =>
+    sql<RawTimelineRow>`
+      UPDATE bot_collab_timeline
+      SET anchor_run_id = CASE WHEN ${input.anchorRunId !== undefined ? 1 : 0} = 1 THEN ${input.anchorRunId ?? null} ELSE anchor_run_id END,
+          title = COALESCE(${input.title ?? null}, title),
+          detail = CASE WHEN ${input.detail !== undefined ? 1 : 0} = 1 THEN ${input.detail ?? null} ELSE detail END,
+          secondary_detail = CASE WHEN ${input.secondaryDetail !== undefined ? 1 : 0} = 1 THEN ${input.secondaryDetail ?? null} ELSE secondary_detail END,
+          status = COALESCE(${input.status ?? null}, status),
+          no_action_needed = CASE WHEN ${input.noActionNeeded !== undefined ? 1 : 0} = 1 THEN ${input.noActionNeeded ? 1 : 0} ELSE no_action_needed END,
+          looked_at = CASE WHEN ${input.lookedAt !== undefined ? 1 : 0} = 1 THEN ${input.lookedAt ?? null} ELSE looked_at END,
+          found = CASE WHEN ${input.found !== undefined ? 1 : 0} = 1 THEN ${input.found ?? null} ELSE found END,
+          related_batch_id = CASE WHEN ${input.relatedBatchId !== undefined ? 1 : 0} = 1 THEN ${input.relatedBatchId ?? null} ELSE related_batch_id END,
+          updated_at = ${input.now}
+      WHERE id = ${input.id}
+      RETURNING *
+    `.pipe(
+      Effect.map((rows) => {
+        if (rows[0]) snapshotVersion += 1;
+        return rows[0] ? decodeTimeline(rows[0]) : null;
+      }),
+      Effect.orDie,
+    );
+
+  const findTimelineByTaskAndKind: BotCollabStore["Service"]["findTimelineByTaskAndKind"] = (
+    input,
+  ) =>
+    sql<RawTimelineRow>`
+      SELECT * FROM bot_collab_timeline
+      WHERE related_task_id = ${input.relatedTaskId} AND kind = ${input.kind}
+      ORDER BY created_at DESC LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const findTimelineByPeerRequest: BotCollabStore["Service"]["findTimelineByPeerRequest"] = (
+    peerRequestId,
+  ) =>
+    sql<RawTimelineRow>`
+      SELECT * FROM bot_collab_timeline
+      WHERE related_peer_request_id = ${peerRequestId}
+      ORDER BY created_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeTimeline)),
+      Effect.orDie,
+    );
+
+  const getLatestRunningPatrolTimeline: BotCollabStore["Service"]["getLatestRunningPatrolTimeline"] =
+    (botId) =>
+      sql<RawTimelineRow>`
+        SELECT * FROM bot_collab_timeline
+        WHERE bot_id = ${botId} AND kind = 'patrol_divider' AND status = 'running'
+        ORDER BY created_at DESC LIMIT 1
+      `.pipe(
+        Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
+        Effect.orDie,
+      );
 
   const getRun: BotCollabStore["Service"]["getRun"] = (runId) =>
     sql<RawRunRow>`SELECT * FROM bot_collab_runs WHERE id = ${runId} LIMIT 1`.pipe(
@@ -1591,7 +3132,25 @@ const make = Effect.gen(function* () {
   )(function* (filter) {
     const runId = filter?.runId;
     const coordinatorThreadId = filter?.coordinatorThreadId;
-    const { runs, tasks, questions, gates, events } = yield* Effect.all({
+    const {
+      bots,
+      runs,
+      tasks,
+      questions,
+      gates,
+      events,
+      items,
+      memoryLines,
+      memoryBatches,
+      peerRequests,
+      timelineRecords,
+      ownedThreads,
+    } = yield* Effect.all({
+      bots: sql<RawBotRow>`
+        SELECT * FROM bot_collab_bots
+        WHERE deleted_at IS NULL
+        ORDER BY created_at ASC
+      `,
       runs: coordinatorThreadId
         ? runId
           ? sql<RawRunRow>`
@@ -1713,20 +3272,145 @@ const make = Effect.gen(function* () {
         : runId
           ? sql<RawEventRow>`SELECT * FROM bot_collab_events WHERE run_id = ${runId} ORDER BY seq DESC LIMIT 100`
           : sql<RawEventRow>`SELECT * FROM bot_collab_events ORDER BY seq DESC LIMIT 100`,
+      items: coordinatorThreadId
+        ? sql<RawItemRow>`
+            SELECT i.* FROM bot_collab_items i
+            JOIN bot_collab_bots b ON b.id = i.bot_id
+            WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
+            ORDER BY i.number ASC
+          `
+        : sql<RawItemRow>`
+            SELECT i.* FROM bot_collab_items i
+            JOIN bot_collab_bots b ON b.id = i.bot_id
+            WHERE b.deleted_at IS NULL
+            ORDER BY i.number ASC
+          `,
+      memoryLines: coordinatorThreadId
+        ? sql<RawMemoryLineRow>`
+            SELECT m.* FROM bot_collab_memory_lines m
+            JOIN bot_collab_bots b ON b.id = m.bot_id
+            WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
+            ORDER BY m.created_at ASC, m.id ASC
+          `
+        : sql<RawMemoryLineRow>`
+            SELECT m.* FROM bot_collab_memory_lines m
+            JOIN bot_collab_bots b ON b.id = m.bot_id
+            WHERE b.deleted_at IS NULL
+            ORDER BY m.created_at ASC, m.id ASC
+          `,
+      memoryBatches: coordinatorThreadId
+        ? sql<RawMemoryBatchRow>`
+            SELECT mb.* FROM bot_collab_memory_batches mb
+            JOIN bot_collab_bots b ON b.id = mb.bot_id
+            WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
+            ORDER BY mb.created_at DESC
+            LIMIT 200
+          `
+        : sql<RawMemoryBatchRow>`
+            SELECT mb.* FROM bot_collab_memory_batches mb
+            JOIN bot_collab_bots b ON b.id = mb.bot_id
+            WHERE b.deleted_at IS NULL
+            ORDER BY mb.created_at DESC
+            LIMIT 200
+          `,
+      peerRequests: coordinatorThreadId
+        ? sql<RawPeerRequestRow>`
+            SELECT * FROM bot_collab_peer_requests
+            WHERE from_thread_id = ${coordinatorThreadId} OR to_thread_id = ${coordinatorThreadId}
+            ORDER BY created_at DESC
+            LIMIT 200
+          `
+        : sql<RawPeerRequestRow>`
+            SELECT * FROM bot_collab_peer_requests
+            ORDER BY created_at DESC
+            LIMIT 200
+          `,
+      timelineRecords: coordinatorThreadId
+        ? sql<RawTimelineRow>`
+            SELECT * FROM bot_collab_timeline
+            WHERE thread_id = ${coordinatorThreadId}
+            ORDER BY created_at ASC
+            LIMIT 400
+          `
+        : sql<RawTimelineRow>`
+            SELECT t.* FROM bot_collab_timeline t
+            JOIN bot_collab_bots b ON b.id = t.bot_id
+            WHERE b.deleted_at IS NULL
+            ORDER BY t.created_at ASC
+            LIMIT 1000
+          `,
+      // Every thread a live Bot runs for itself, unbounded, so clients can keep them all out of
+      // the owner's thread list however old they are.
+      ownedThreads: sql<RawOwnedThreadRow>`
+        SELECT DISTINCT t.worker_thread_id AS thread_id, b.id AS bot_id, 'worker' AS kind
+        FROM bot_collab_tasks t
+        JOIN bot_collab_runs r ON r.id = t.run_id
+        JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
+        WHERE t.worker_thread_id IS NOT NULL AND b.deleted_at IS NULL
+        UNION
+        SELECT DISTINCT tl.related_thread_id AS thread_id, b.id AS bot_id, 'upkeep' AS kind
+        FROM bot_collab_timeline tl
+        JOIN bot_collab_bots b ON b.id = tl.bot_id
+        WHERE tl.kind = 'upkeep_run' AND tl.related_thread_id IS NOT NULL AND b.deleted_at IS NULL
+      `,
     });
     return {
       version: snapshotVersion,
+      bots: bots.map(decodeBot),
       runs: runs.map(decodeRun),
       tasks: tasks.map(decodeTask),
       questions: questions.map(decodeQuestion),
       gates: gates.map(decodeGate),
       events: events.map(decodeEvent),
+      items: items.map(decodeItem),
+      memoryLines: memoryLines.map(decodeMemoryLine),
+      memoryBatches: memoryBatches.map(decodeMemoryBatch),
+      peerRequests: peerRequests.map(decodePeerRequest),
+      timelineRecords: timelineRecords.map(decodeTimeline),
+      ownedThreads: ownedThreads.map((row) => ({
+        threadId: row.thread_id,
+        botId: row.bot_id,
+        kind: row.kind,
+      })),
+      patrolNextRunByBotId: {},
+      tidyNextRunByBotId: {},
     } satisfies BotCollabSnapshot;
   }, Effect.orDie);
 
   return BotCollabStore.of({
     ensureSchema,
     getSnapshot,
+    listBots,
+    getBot,
+    getBotByHomeThread,
+    insertBot,
+    updateBot,
+    recordTidyRunCompletion,
+    recordPatrolRunCompletion,
+    setRoutineTaskId,
+    softDeleteBot,
+    openItem,
+    updateItem,
+    getItem,
+    getItemByWorkerTask,
+    listItemsByBot,
+    markStaleItems,
+    listMemoryLines,
+    getMemoryLine,
+    seedMemoryLinesIfEmpty,
+    applyMemoryChanges,
+    getMemoryBatch,
+    undoMemoryBatch,
+    createPeerRequest,
+    getPeerRequest,
+    listPendingPeerRequests,
+    countPeerRequestsSince,
+    resolvePeerRequest,
+    insertTimelineRecord,
+    updateTimelineRecord,
+    findTimelineByTaskAndKind,
+    findTimelineByPeerRequest,
+    getLatestRunningPatrolTimeline,
     getRun,
     getActiveRunByCoordinator,
     updateRunStatus,

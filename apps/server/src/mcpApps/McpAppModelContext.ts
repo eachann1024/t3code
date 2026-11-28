@@ -7,6 +7,32 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as BotHome from "../bot-collab/BotHome.ts";
+import * as BotVault from "../bot-collab/BotVault.ts";
+import { type BotAvatarColor, type BotAvatarSpec } from "../bot-collab/types.ts";
+
+const VALID_BOT_AVATAR_COLORS = new Set<BotAvatarColor>([
+  "indigo",
+  "amber",
+  "rose",
+  "slate",
+  "emerald",
+  "violet",
+]);
+
+function parseBotAvatarSummary(
+  colorRaw: string | null | undefined,
+  imagePrefix: string | null | undefined,
+): BotAvatarSpec {
+  const color =
+    typeof colorRaw === "string" && VALID_BOT_AVATAR_COLORS.has(colorRaw as BotAvatarColor)
+      ? (colorRaw as BotAvatarColor)
+      : "indigo";
+  return typeof imagePrefix === "string" && imagePrefix.length > 0
+    ? { color, image: imagePrefix }
+    : { color };
+}
+
 export const MCP_APP_MODEL_CONTEXT_MAX_BYTES = 16 * 1024;
 
 export class McpAppModelContextError extends Schema.TaggedError<McpAppModelContextError>()(
@@ -95,7 +121,7 @@ export const layer = Layer.effect(
     const forThread = Effect.fn("McpAppModelContext.forThread")(function* (threadId: ThreadId) {
       // Match by id across fork lineage; later source rollbacks leave the fork's copy intact,
       // while a started non-scheduled /clear (freshContext) run on this thread clears older notes.
-      return yield* sql<McpAppModelContextEntry>`
+      const appEntries = yield* sql<McpAppModelContextEntry>`
         WITH boundary AS (
           SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
           FROM orchestration_v2_projection_runs AS b
@@ -141,6 +167,143 @@ export const layer = Layer.effect(
           )
         ORDER BY context.updated_at, context.item_id
       `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail));
+
+      // Fork: a Bot's conversation is told who it is, what it remembers and how it works alone.
+      const selfBotRows = yield* sql<{
+        readonly id: string;
+        readonly name: string;
+        readonly avatar_color: string | null;
+        readonly avatar_image_prefix: string | null;
+        readonly description: string;
+        readonly home_thread_id: string;
+        readonly home_dir: string;
+        readonly paused: number;
+        readonly updated_at: string;
+      }>`
+        SELECT
+          id,
+          name,
+          CASE WHEN json_valid(avatar_json) THEN json_extract(avatar_json, '$.color') ELSE NULL END AS avatar_color,
+          CASE WHEN json_valid(avatar_json) THEN substr(json_extract(avatar_json, '$.image'), 1, 48) ELSE NULL END AS avatar_image_prefix,
+          description,
+          home_thread_id,
+          home_dir,
+          paused,
+          updated_at
+        FROM bot_collab_bots
+        WHERE home_thread_id = ${threadId} AND deleted_at IS NULL
+        LIMIT 1
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => []),
+      );
+
+      const selfBot = selfBotRows[0];
+      if (!selfBot) return appEntries;
+
+      const peerRows = yield* sql<{
+        readonly id: string;
+        readonly name: string;
+        readonly description: string;
+        readonly home_thread_id: string;
+        readonly home_dir: string;
+        readonly paused: number;
+      }>`
+        SELECT id, name, description, home_thread_id, home_dir, paused
+        FROM bot_collab_bots
+        WHERE deleted_at IS NULL AND id <> ${selfBot.id}
+        ORDER BY created_at ASC
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => []),
+      );
+
+      const peers = yield* Effect.promise(() =>
+        Promise.all(
+          peerRows.map(async (peer) => ({
+            id: peer.id,
+            name: peer.name,
+            threadId: peer.home_thread_id,
+            paused: peer.paused === 1,
+            purpose:
+              (peer.home_dir === ""
+                ? ""
+                : BotHome.soulPurpose((await BotHome.readBotFiles(peer.home_dir)).soul)) ||
+              peer.description.trim(),
+          })),
+        ),
+      );
+      const files =
+        selfBot.home_dir === ""
+          ? { soul: selfBot.description, memory: "" }
+          : yield* Effect.promise(() => BotHome.readBotFiles(selfBot.home_dir));
+      const filesChangedAt =
+        selfBot.home_dir === ""
+          ? 0
+          : yield* Effect.promise(() => BotHome.botFilesChangedAt(selfBot.home_dir));
+      const recordChangedAt = Date.parse(selfBot.updated_at);
+
+      const openItems = yield* sql<{
+        readonly id: string;
+        readonly botId: string;
+        readonly number: number;
+        readonly title: string;
+        readonly origin: "owner" | "patrol" | "handover";
+        readonly originDetail: string | null;
+        readonly sourceBotId: string | null;
+        readonly assigneeType: "bot" | "worker";
+        readonly assigneeLabel: string | null;
+        readonly workerTaskId: string | null;
+        readonly state: "in_progress" | "waiting" | "stale" | "done" | "dropped";
+        readonly waitingReason: string | null;
+        readonly closeNote: string | null;
+        readonly lastMovedAt: string;
+        readonly createdAt: string;
+        readonly updatedAt: string;
+        readonly closedAt: string | null;
+      }>`
+        SELECT
+          id, bot_id AS "botId", number, title, origin, origin_detail AS "originDetail",
+          source_bot_id AS "sourceBotId", assignee_type AS "assigneeType",
+          assignee_label AS "assigneeLabel", worker_task_id AS "workerTaskId", state,
+          waiting_reason AS "waitingReason", close_note AS "closeNote",
+          last_moved_at AS "lastMovedAt", created_at AS "createdAt",
+          updated_at AS "updatedAt", closed_at AS "closedAt"
+        FROM bot_collab_items
+        WHERE bot_id = ${selfBot.id} AND state NOT IN ('done', 'dropped')
+        ORDER BY number ASC
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => []),
+      );
+
+      return [
+        ...appEntries,
+        {
+          itemId: `bot_coordinator_${selfBot.id}`,
+          server: "t3-bot-collab",
+          tool: "bot_coordinator",
+          text: BotHome.botPersonaText({
+            id: selfBot.id,
+            name: selfBot.name,
+            avatar: parseBotAvatarSummary(selfBot.avatar_color, selfBot.avatar_image_prefix),
+            description: selfBot.description,
+            threadId: selfBot.home_thread_id,
+            homeDir: selfBot.home_dir,
+            paused: selfBot.paused === 1,
+            soul: files.soul,
+            memory: files.memory,
+            vaultBin: BotVault.configuredPaths()?.vaultBin ?? null,
+            items: openItems,
+            peers,
+          }),
+          // An edit to SOUL.md or MEMORY.md is as much a change as one to the Bot's record.
+          updatedAt:
+            filesChangedAt > recordChangedAt
+              ? DateTime.formatIso(DateTime.makeUnsafe(filesChangedAt))
+              : selfBot.updated_at,
+        },
+      ];
     });
 
     return McpAppModelContext.of({ set, forThread });

@@ -1,9 +1,14 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  BotPatrolUpdatePatch,
+  BotStaleAfterDays,
+  BotStaleItemsUpdatePatch,
+  BotTidyUpdatePatch,
   EnvironmentAuthInvalidError,
   EnvironmentInternalError,
   EnvironmentScopeRequiredError,
+  ModelSelection,
   OrchestratorMcpTargetOptions,
   ProviderInteractionMode,
   RuntimeMode,
@@ -34,7 +39,12 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import { BotCollabError, BotCollabService } from "./BotCollabService.ts";
 import * as BotCollabServiceModule from "./BotCollabService.ts";
-import type { BotCollabSnapshot } from "./types.ts";
+import {
+  BOT_DESCRIPTION_MAX_LENGTH,
+  BOT_NAME_MAX_LENGTH,
+  BotAvatarColor,
+  type BotCollabSnapshot,
+} from "./types.ts";
 
 const ReplyBody = Schema.Struct({
   questionId: TrimmedNonEmptyString,
@@ -66,10 +76,92 @@ const DispatchBody = Schema.Struct({
   interactionMode: Schema.optional(ProviderInteractionMode),
 });
 
+const BotAvatarBody = Schema.Struct({
+  color: BotAvatarColor,
+  image: Schema.optional(
+    Schema.String.check(
+      Schema.isPattern(/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/),
+      Schema.isMaxLength(96_000),
+    ),
+  ),
+});
+const CreateBotBody = Schema.Struct({
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_LENGTH)),
+  avatar: Schema.optional(BotAvatarBody),
+  description: Schema.optional(Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_LENGTH))),
+  instructions: Schema.optional(Schema.String),
+  projectId: Schema.optional(TrimmedNonEmptyString),
+  modelSelection: Schema.optional(
+    Schema.Struct({
+      instanceId: TrimmedNonEmptyString,
+      model: TrimmedNonEmptyString,
+    }),
+  ),
+  locale: Schema.optional(Schema.String),
+});
+const UpdateBotBody = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  name: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_LENGTH))),
+  avatar: Schema.optional(BotAvatarBody),
+  description: Schema.optional(Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_LENGTH))),
+  instructions: Schema.optional(Schema.String),
+  paused: Schema.optional(Schema.Boolean),
+  tidy: Schema.optional(BotTidyUpdatePatch),
+  patrol: Schema.optional(BotPatrolUpdatePatch),
+  workerModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  staleAfterDays: Schema.optional(BotStaleAfterDays),
+  staleItems: Schema.optional(BotStaleItemsUpdatePatch),
+});
+const WriteBotFilesBody = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  soul: Schema.optional(Schema.String),
+  memory: Schema.optional(Schema.String),
+  soulChangedAt: Schema.optional(Schema.Number),
+  memoryChangedAt: Schema.optional(Schema.Number),
+});
+const BotIdBody = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  deleteHomeThread: Schema.optional(Schema.Boolean),
+});
+const ItemActionBody = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+  note: Schema.optional(Schema.String),
+});
+const MemoryAddBody = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  text: TrimmedNonEmptyString,
+  topic: Schema.optional(Schema.NullOr(Schema.String)),
+  topicTitle: Schema.optional(Schema.NullOr(Schema.String)),
+});
+const MemoryEditBody = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  lineId: TrimmedNonEmptyString,
+  text: TrimmedNonEmptyString,
+  topic: Schema.optional(Schema.NullOr(Schema.String)),
+  topicTitle: Schema.optional(Schema.NullOr(Schema.String)),
+});
+const MemoryLineIdBody = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  lineId: TrimmedNonEmptyString,
+});
+const MemoryBatchIdBody = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  batchId: TrimmedNonEmptyString,
+});
+
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);
 const decodeGateResolveBody = Schema.decodeUnknownEffect(GateResolveBody);
 const decodeTaskIdBody = Schema.decodeUnknownEffect(TaskIdBody);
 const decodeDispatchBody = Schema.decodeUnknownEffect(DispatchBody);
+const decodeCreateBotBody = Schema.decodeUnknownEffect(CreateBotBody);
+const decodeUpdateBotBody = Schema.decodeUnknownEffect(UpdateBotBody);
+const decodeBotIdBody = Schema.decodeUnknownEffect(BotIdBody);
+const decodeWriteBotFilesBody = Schema.decodeUnknownEffect(WriteBotFilesBody);
+const decodeItemActionBody = Schema.decodeUnknownEffect(ItemActionBody);
+const decodeMemoryAddBody = Schema.decodeUnknownEffect(MemoryAddBody);
+const decodeMemoryEditBody = Schema.decodeUnknownEffect(MemoryEditBody);
+const decodeMemoryLineIdBody = Schema.decodeUnknownEffect(MemoryLineIdBody);
+const decodeMemoryBatchIdBody = Schema.decodeUnknownEffect(MemoryBatchIdBody);
 const encodeSnapshotJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 type BotCollabRouteError =
@@ -298,6 +390,212 @@ const layerCleanupTaskRoute = HttpRouter.add(
   ),
 );
 
+const layerCreateBotRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/create",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeCreateBotBody);
+      const service = yield* BotCollabService;
+      const bot = yield* service.createBot(body);
+      return HttpServerResponse.jsonUnsafe({ bot });
+    }),
+  ),
+);
+
+const layerUpdateBotRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/update",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeUpdateBotBody);
+      const service = yield* BotCollabService;
+      const bot = yield* service.updateBot(body);
+      return HttpServerResponse.jsonUnsafe({ bot });
+    }),
+  ),
+);
+
+const layerResetBotChatRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/reset-chat",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeBotIdBody);
+      const service = yield* BotCollabService;
+      const bot = yield* service.resetBotHomeChat({ botId: body.botId });
+      return HttpServerResponse.jsonUnsafe({ bot });
+    }),
+  ),
+);
+
+const layerDeleteBotRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/delete",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeBotIdBody);
+      const service = yield* BotCollabService;
+      const result = yield* service.deleteBot({
+        botId: body.botId,
+        deleteHomeThread: body.deleteHomeThread,
+      });
+      return HttpServerResponse.jsonUnsafe(result);
+    }),
+  ),
+);
+
+const layerReadBotFilesRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/files/read",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationReadScope);
+      const body = yield* readJsonBody(decodeBotIdBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.readBotFiles(body.botId));
+    }),
+  ),
+);
+
+const layerWriteBotFilesRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/files/write",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeWriteBotFilesBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.writeBotFiles(body));
+    }),
+  ),
+);
+
+const layerTidyBotRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/tidy",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeBotIdBody);
+      const service = yield* BotCollabService;
+      const bot = yield* service.tidyNow(body.botId);
+      return HttpServerResponse.jsonUnsafe({ bot });
+    }),
+  ),
+);
+
+const layerPatrolBotRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/patrol",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeBotIdBody);
+      const service = yield* BotCollabService;
+      const bot = yield* service.patrolNow(body.botId);
+      return HttpServerResponse.jsonUnsafe({ bot });
+    }),
+  ),
+);
+
+const layerContinueItemRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/items/continue",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeItemActionBody);
+      const service = yield* BotCollabService;
+      const item = yield* service.continueStaleItem({ itemId: body.itemId });
+      return HttpServerResponse.jsonUnsafe({ item });
+    }),
+  ),
+);
+
+const layerDropItemRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/items/drop",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeItemActionBody);
+      const service = yield* BotCollabService;
+      const item = yield* service.dropItem({ itemId: body.itemId, note: body.note });
+      return HttpServerResponse.jsonUnsafe({ item });
+    }),
+  ),
+);
+
+const layerMemoryAddRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/memory/add",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeMemoryAddBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.addMemoryLine(body));
+    }),
+  ),
+);
+
+const layerMemoryEditRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/memory/edit",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeMemoryEditBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.editMemoryLine(body));
+    }),
+  ),
+);
+
+const layerMemoryForgetRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/memory/forget",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeMemoryLineIdBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.forgetMemoryLine(body));
+    }),
+  ),
+);
+
+const layerMemoryRestoreRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/memory/restore",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeMemoryLineIdBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.restoreMemoryLine(body));
+    }),
+  ),
+);
+
+const layerMemoryUndoRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/memory/undo",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeMemoryBatchIdBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.undoMemoryBatch(body));
+    }),
+  ),
+);
+
 export const httpRoutesLayer = Layer.mergeAll(
   layerStateRoute,
   layerEventsRoute,
@@ -306,6 +604,21 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerDispatchRoute,
   layerCancelTaskRoute,
   layerCleanupTaskRoute,
+  layerCreateBotRoute,
+  layerUpdateBotRoute,
+  layerResetBotChatRoute,
+  layerDeleteBotRoute,
+  layerReadBotFilesRoute,
+  layerWriteBotFilesRoute,
+  layerTidyBotRoute,
+  layerPatrolBotRoute,
+  layerContinueItemRoute,
+  layerDropItemRoute,
+  layerMemoryAddRoute,
+  layerMemoryEditRoute,
+  layerMemoryForgetRoute,
+  layerMemoryRestoreRoute,
+  layerMemoryUndoRoute,
 );
 
 export const layer = BotCollabServiceModule.layer.pipe(

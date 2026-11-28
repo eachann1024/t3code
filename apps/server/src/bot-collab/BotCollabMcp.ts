@@ -22,6 +22,7 @@ import {
   type BotDispatchTaskInput,
   BotCollabService,
 } from "./BotCollabService.ts";
+import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH, BotAvatarColor } from "./types.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -40,6 +41,7 @@ const BotTaskSpecInput = Schema.Struct({
   target: Schema.optional(OrchestratorMcpTarget),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  itemId: Schema.optional(TrimmedNonEmptyString),
 });
 
 const BotDispatchInputSchema = Schema.Struct({
@@ -57,6 +59,7 @@ const BotDispatchInputSchema = Schema.Struct({
   target: Schema.optional(OrchestratorMcpTarget),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  itemId: Schema.optional(TrimmedNonEmptyString),
 });
 
 const BotTaskSummarySchema = Schema.Struct({
@@ -97,7 +100,7 @@ const BotDispatchTool = Tool.make("bot_dispatch", {
 
 const BotAskTool = Tool.make("bot_ask", {
   description:
-    "Worker action: pause only this worker and ask the coordinator or user a question. End your turn immediately after calling; you will be automatically woken when replied.",
+    "Worker action: pause only this worker and ask the coordinator Bot a question. End your turn immediately after calling; you will be automatically woken when replied.",
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -115,7 +118,7 @@ const BotAskTool = Tool.make("bot_ask", {
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Ask coordinator or user as bot worker")
+  .annotate(Tool.Title, "Ask coordinator as bot worker")
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -259,6 +262,142 @@ const BotCleanupTool = Tool.make("bot_cleanup", {
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const BotPatrolReportTool = Tool.make("bot_patrol_report", {
+  description:
+    "Report counts of places checked and findings discovered for the current scheduled patrol run.",
+  parameters: Schema.Struct({
+    lookedAt: Schema.Int,
+    found: Schema.Int,
+    summary: Schema.optional(Schema.String),
+  }),
+  success: Schema.Struct({
+    ok: Schema.Boolean,
+    timelineId: Schema.NullOr(Schema.String),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Report patrol counts")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const BotItemSchema = Schema.Struct({
+  id: Schema.String,
+  number: Schema.Int,
+  title: Schema.String,
+  origin: Schema.String,
+  assigneeType: Schema.String,
+  assigneeLabel: Schema.NullOr(Schema.String),
+  workerTaskId: Schema.NullOr(Schema.String),
+  state: Schema.String,
+  waitingReason: Schema.NullOr(Schema.String),
+  lastMovedAt: Schema.String,
+});
+
+const BotItemTool = Tool.make("bot_item", {
+  description:
+    "Manage numbered Items on the Bot's plate: list, open, update, put into waiting with a reason, or close (`done` / `dropped`).",
+  parameters: Schema.Struct({
+    action: Schema.Literals(["list", "open", "update", "wait", "close"]),
+    itemId: Schema.optional(TrimmedNonEmptyString),
+    title: Schema.optional(TrimmedNonEmptyString),
+    origin: Schema.optional(Schema.Literals(["owner", "patrol", "handover"])),
+    originDetail: Schema.optional(Schema.String),
+    assigneeType: Schema.optional(Schema.Literals(["bot", "worker"])),
+    assigneeLabel: Schema.optional(Schema.String),
+    workerTaskId: Schema.optional(TrimmedNonEmptyString),
+    state: Schema.optional(Schema.Literals(["in_progress", "waiting", "stale", "done", "dropped"])),
+    waitingReason: Schema.optional(Schema.String),
+    note: Schema.optional(Schema.String),
+  }),
+  success: Schema.Struct({
+    item: Schema.optional(BotItemSchema),
+    items: Schema.optional(Schema.Array(BotItemSchema)),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Manage Bot plate items")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const BotMemoryTool = Tool.make("bot_memory", {
+  description:
+    "Record one concise lasting fact, preference, decision, or correction stated by the owner immediately (rejects secrets).",
+  parameters: Schema.Struct({
+    action: Schema.Literals(["add"]),
+    text: TrimmedNonEmptyString,
+    topic: Schema.optional(TrimmedNonEmptyString),
+    topicTitle: Schema.optional(TrimmedNonEmptyString),
+  }),
+  success: Schema.Struct({
+    lineId: Schema.String,
+    batchId: Schema.String,
+    kind: Schema.String,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Save a concise Bot memory line")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const BotPeerTool = Tool.make("bot_peer", {
+  description:
+    "Ask another Bot for input (`ask`), answer a peer ask (`reply`), or hand over a job to a peer Bot's plate (`handover`). Paused peers refuse immediately.",
+  parameters: Schema.Struct({
+    action: Schema.Literals(["ask", "reply", "handover"]),
+    targetBotId: Schema.optional(TrimmedNonEmptyString),
+    title: Schema.optional(TrimmedNonEmptyString),
+    body: Schema.optional(TrimmedNonEmptyString),
+    requestId: Schema.optional(TrimmedNonEmptyString),
+    reply: Schema.optional(TrimmedNonEmptyString),
+  }),
+  success: Schema.Struct({
+    requestId: Schema.String,
+    status: Schema.String,
+    itemId: Schema.NullOr(Schema.String),
+    refusalReason: Schema.NullOr(Schema.String),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Communicate with peer Bots")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const BotProfileTool = Tool.make("bot_profile", {
+  description:
+    "Update this Bot's own profile (name, description, or avatar color/image from an http(s) URL, or clear avatar image). Never edits other Bots.",
+  parameters: Schema.Struct({
+    name: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_LENGTH))),
+    description: Schema.optional(
+      Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_LENGTH)),
+    ),
+    avatarColor: Schema.optional(BotAvatarColor),
+    avatarUrl: Schema.optional(TrimmedNonEmptyString),
+    clearAvatarImage: Schema.optional(Schema.Boolean),
+  }),
+  success: Schema.Struct({
+    botId: Schema.String,
+    name: Schema.String,
+    description: Schema.String,
+    avatarColor: BotAvatarColor,
+    hasCustomAvatarImage: Schema.Boolean,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Update own Bot profile")
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const BotCollabToolkit = Toolkit.make(
   BotDispatchTool,
   BotAskTool,
@@ -267,6 +406,11 @@ export const BotCollabToolkit = Toolkit.make(
   BotGateTool,
   BotStatusTool,
   BotCleanupTool,
+  BotPatrolReportTool,
+  BotItemTool,
+  BotMemoryTool,
+  BotPeerTool,
+  BotProfileTool,
 );
 
 function mapCollabError(error: BotCollabError): OrchestratorMcpFailure {
@@ -385,7 +529,12 @@ export const handlersLayer = McpToolAccess.toLayer(
           const service = yield* requireService();
           const taskList: Array<BotDispatchTaskInput> = [];
           if (input.tasks && input.tasks.length > 0) {
-            for (const item of input.tasks) {
+            // A top-level `itemId` beside `tasks` names the Item the batch works on; it goes to the
+            // first task, unless a task already names its own.
+            const sharedItemId = input.tasks.some((item) => item.itemId !== undefined)
+              ? undefined
+              : input.itemId;
+            for (const [index, item] of input.tasks.entries()) {
               taskList.push({
                 alias: item.alias,
                 title: item.title,
@@ -395,6 +544,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                 requiresGate: item.requiresGate,
                 gateTitle: item.gateTitle,
                 gateQuestion: item.gateQuestion,
+                itemId: item.itemId ?? (index === 0 ? sharedItemId : undefined),
                 target: normalizeTarget(
                   item.target,
                   item.runtimeMode ?? input.runtimeMode,
@@ -411,6 +561,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               requiresGate: input.requiresGate,
               gateTitle: input.gateTitle,
               gateQuestion: input.gateQuestion,
+              itemId: input.itemId,
               target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
             });
           } else {
@@ -457,7 +608,7 @@ export const handlersLayer = McpToolAccess.toLayer(
             taskId: result.task.id,
             dispatchId: result.question.dispatchId,
             status: result.task.status,
-            next: "End your turn now. You will be automatically woken when the coordinator or user replies.",
+            next: "End your turn now. The coordinator Bot will reply automatically.",
           };
         }),
       ),
@@ -644,6 +795,131 @@ export const handlersLayer = McpToolAccess.toLayer(
             kept: result.kept.map((item) => ({ path: item.path, reason: item.reason })),
             reason: result.reason,
           };
+        }),
+      ),
+      bot_patrol_report: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(
+            scope,
+            "bot_patrol_report",
+          );
+          const service = yield* requireService();
+          return yield* service
+            .patrolReport({
+              callerThreadId: threadScope.thread.threadId,
+              lookedAt: input.lookedAt,
+              found: input.found,
+              summary: input.summary,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+        }),
+      ),
+      bot_item: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_item");
+          const service = yield* requireService();
+          const result = yield* service
+            .itemAction({
+              callerThreadId: threadScope.thread.threadId,
+              action: input.action,
+              itemId: input.itemId,
+              title: input.title,
+              origin: input.origin,
+              originDetail: input.originDetail,
+              assigneeType: input.assigneeType,
+              assigneeLabel: input.assigneeLabel,
+              workerTaskId: input.workerTaskId,
+              state: input.state,
+              waitingReason: input.waitingReason,
+              note: input.note,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+          return {
+            ...(result.item
+              ? {
+                  item: {
+                    id: result.item.id,
+                    number: result.item.number,
+                    title: result.item.title,
+                    origin: result.item.origin,
+                    assigneeType: result.item.assigneeType,
+                    assigneeLabel: result.item.assigneeLabel,
+                    workerTaskId: result.item.workerTaskId,
+                    state: result.item.state,
+                    waitingReason: result.item.waitingReason,
+                    lastMovedAt: result.item.lastMovedAt,
+                  },
+                }
+              : {}),
+            ...(result.items
+              ? {
+                  items: result.items.map((item) => ({
+                    id: item.id,
+                    number: item.number,
+                    title: item.title,
+                    origin: item.origin,
+                    assigneeType: item.assigneeType,
+                    assigneeLabel: item.assigneeLabel,
+                    workerTaskId: item.workerTaskId,
+                    state: item.state,
+                    waitingReason: item.waitingReason,
+                    lastMovedAt: item.lastMovedAt,
+                  })),
+                }
+              : {}),
+          };
+        }),
+      ),
+      bot_memory: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_memory");
+          const service = yield* requireService();
+          return yield* service
+            .memoryAddFromBot({
+              callerThreadId: threadScope.thread.threadId,
+              text: input.text,
+              topic: input.topic,
+              topicTitle: input.topicTitle,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+        }),
+      ),
+      bot_peer: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_peer");
+          const service = yield* requireService();
+          return yield* service
+            .peerAction({
+              callerThreadId: threadScope.thread.threadId,
+              action: input.action,
+              targetBotId: input.targetBotId,
+              title: input.title,
+              body: input.body,
+              requestId: input.requestId,
+              reply: input.reply,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+        }),
+      ),
+      bot_profile: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_profile");
+          const service = yield* requireService();
+          return yield* service
+            .updateSelfProfile({
+              callerThreadId: threadScope.thread.threadId,
+              name: input.name,
+              description: input.description,
+              avatarColor: input.avatarColor,
+              avatarUrl: input.avatarUrl,
+              clearAvatarImage: input.clearAvatarImage,
+            })
+            .pipe(Effect.mapError(mapCollabError));
         }),
       ),
     } satisfies McpToolAccess.Handlers<typeof BotCollabToolkit.tools>;

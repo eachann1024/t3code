@@ -1,8 +1,22 @@
 import type {
+  BotPatrolSettings,
+  BotStaleAfterDays,
+  BotTidySettings,
+  ModelSelection,
   OrchestrationV2LinkOrigin,
   ProviderInteractionMode,
   ProviderOptionSelection,
   RuntimeMode,
+} from "@t3tools/contracts";
+export {
+  type BotPatrolSettings,
+  type BotPatrolUpdatePatch,
+  type BotStaleAfterDays,
+  type BotStaleItemsSettings,
+  type BotStaleItemsUpdatePatch,
+  type BotTidySettings,
+  type BotTidyUpdatePatch,
+  type BotWeekday,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -28,6 +42,174 @@ export type BotGateStatus = typeof BotGateStatus.Type;
 
 export type BotOutboxKind = "worker_reply" | "coordinator_wake";
 export type BotOutboxStatus = "pending" | "delivered" | "dead";
+
+export const BOT_NAME_MAX_LENGTH = 100;
+export const BOT_DESCRIPTION_MAX_LENGTH = 500;
+
+export const BotAvatarColor = Schema.Literals([
+  "indigo",
+  "amber",
+  "rose",
+  "slate",
+  "emerald",
+  "violet",
+]);
+export type BotAvatarColor = typeof BotAvatarColor.Type;
+
+export interface BotAvatarSpec {
+  readonly color: BotAvatarColor;
+  /** Small uploaded picture as a data URL; it rides every snapshot, so the client shrinks it first. */
+  readonly image?: string | undefined;
+}
+
+export interface BotRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly avatar: BotAvatarSpec;
+  readonly description: string;
+  readonly instructions: string;
+  readonly projectId: string;
+  readonly homeThreadId: string;
+  /** Folder holding SOUL.md, MEMORY.md and memory/. */
+  readonly homeDir: string;
+  readonly tidy: BotTidySettings;
+  readonly patrol: BotPatrolSettings;
+  readonly workerModelSelection: ModelSelection | null;
+  readonly staleAfterDays: BotStaleAfterDays;
+  readonly staleItems?: import("@t3tools/contracts").BotStaleItemsSettings | undefined;
+  readonly nextItemNumber: number;
+  readonly paused: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly deletedAt: string | null;
+}
+
+export type BotItemOrigin = "owner" | "patrol" | "handover";
+export type BotItemState = "in_progress" | "waiting" | "stale" | "done" | "dropped";
+export type BotItemAssigneeType = "bot" | "worker";
+
+export interface BotItemRecord {
+  readonly id: string;
+  readonly botId: string;
+  readonly number: number;
+  readonly title: string;
+  readonly origin: BotItemOrigin;
+  readonly originDetail: string | null;
+  readonly sourceBotId: string | null;
+  readonly assigneeType: BotItemAssigneeType;
+  readonly assigneeLabel: string | null;
+  readonly workerTaskId: string | null;
+  readonly state: BotItemState;
+  readonly waitingReason: string | null;
+  readonly closeNote: string | null;
+  readonly lastMovedAt: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly closedAt: string | null;
+}
+
+export type BotMemoryKind = "always" | "topic" | "archived";
+export type BotMemorySource = "chat" | "manual" | "learned" | "upkeep" | "topic_pointer";
+
+export interface BotMemoryLineRecord {
+  readonly id: string;
+  readonly botId: string;
+  readonly kind: BotMemoryKind;
+  readonly topic: string | null;
+  readonly topicTitle: string | null;
+  readonly text: string;
+  readonly date: string | null;
+  readonly source: BotMemorySource;
+  readonly protectedRule: boolean;
+  readonly sourceQuote: string | null;
+  readonly batchId: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archivedAt: string | null;
+  readonly archiveReason: string | null;
+  readonly archivedFromText: string | null;
+}
+
+export interface BotMemoryChangeItem {
+  readonly op: "add" | "edit" | "merge" | "move_to_topic" | "archive" | "forget" | "restore";
+  readonly lineId: string;
+  readonly text: string;
+  readonly previousText?: string | undefined;
+  readonly topic?: string | null | undefined;
+  readonly previousTopic?: string | null | undefined;
+  readonly previousKind?: BotMemoryKind | undefined;
+  readonly previousTopicTitle?: string | null | undefined;
+  readonly date?: string | null | undefined;
+  readonly sourceQuote?: string | null | undefined;
+  readonly reason?: string | null | undefined;
+}
+
+export interface BotMemoryBatchRecord {
+  readonly id: string;
+  readonly botId: string;
+  readonly source: "chat" | "upkeep" | "manual" | "undo";
+  readonly summary: string;
+  readonly threadId: string | null;
+  readonly runId: string | null;
+  readonly messageId: string | null;
+  readonly changes: ReadonlyArray<BotMemoryChangeItem>;
+  readonly undoneByBatchId: string | null;
+  readonly revertsBatchId: string | null;
+  readonly createdAt: string;
+}
+
+export type BotPeerRequestKind = "ask" | "handover";
+export type BotPeerRequestStatus = "pending" | "answered" | "accepted" | "refused";
+
+export interface BotPeerRequestRecord {
+  readonly id: string;
+  readonly kind: BotPeerRequestKind;
+  readonly fromBotId: string;
+  readonly toBotId: string;
+  readonly fromThreadId: string;
+  readonly toThreadId: string;
+  readonly title: string;
+  readonly body: string;
+  readonly status: BotPeerRequestStatus;
+  readonly reply: string | null;
+  readonly refusalReason: string | null;
+  readonly itemId: string | null;
+  readonly createdAt: string;
+  readonly resolvedAt: string | null;
+}
+
+export type BotTimelineRecordKind =
+  | "patrol_divider"
+  | "worker_qa"
+  | "worker_gate"
+  | "vault_secret"
+  | "peer_request"
+  | "upkeep_summary"
+  | "upkeep_run";
+
+export interface BotTimelineRecord {
+  readonly id: string;
+  readonly botId: string;
+  readonly threadId: string;
+  readonly kind: BotTimelineRecordKind;
+  readonly anchorRunId: string | null;
+  readonly anchorMessageId: string | null;
+  readonly title: string;
+  readonly detail: string | null;
+  readonly secondaryDetail: string | null;
+  readonly status: string;
+  readonly noActionNeeded: boolean;
+  readonly relatedTaskId: string | null;
+  readonly relatedPeerBotId: string | null;
+  readonly relatedPeerRequestId: string | null;
+  readonly relatedBatchId: string | null;
+  /** The Bot's own child thread this row stands for, such as a memory upkeep run's thread. */
+  readonly relatedThreadId?: string | null | undefined;
+  readonly lookedAt: number | null;
+  readonly found: number | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
 
 export interface BotRunRecord {
   readonly id: string;
@@ -140,11 +322,30 @@ export interface BotOutboxRecord {
   readonly deliveredAt: string | null;
 }
 
+export type BotOwnedThreadKind = "worker" | "upkeep";
+
+/** A thread a Bot runs on its own behalf; clients keep it out of the owner's thread list. */
+export interface BotOwnedThreadRecord {
+  readonly threadId: string;
+  readonly botId: string;
+  readonly kind: BotOwnedThreadKind;
+}
+
 export interface BotCollabSnapshot {
   readonly version: number;
+  readonly ownedThreads?: ReadonlyArray<BotOwnedThreadRecord> | undefined;
+  readonly bots: ReadonlyArray<BotRecord>;
   readonly runs: ReadonlyArray<BotRunRecord>;
   readonly tasks: ReadonlyArray<BotTaskRecord>;
   readonly questions: ReadonlyArray<BotQuestionRecord>;
   readonly gates: ReadonlyArray<BotGateRecord>;
   readonly events: ReadonlyArray<BotCollabEventRecord>;
+  readonly items: ReadonlyArray<BotItemRecord>;
+  readonly memoryLines: ReadonlyArray<BotMemoryLineRecord>;
+  readonly memoryBatches: ReadonlyArray<BotMemoryBatchRecord>;
+  readonly peerRequests: ReadonlyArray<BotPeerRequestRecord>;
+  readonly timelineRecords: ReadonlyArray<BotTimelineRecord>;
+  readonly patrolNextRunByBotId: Readonly<Record<string, string | null>>;
+  readonly tidyNextRunByBotId: Readonly<Record<string, string | null>>;
+  readonly timeZone?: string | undefined;
 }

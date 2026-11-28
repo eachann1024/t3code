@@ -143,6 +143,7 @@ import {
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as BotVault from "../bot-collab/BotVault.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
@@ -2701,6 +2702,22 @@ const make = Effect.gen(function* () {
         );
       }
       const delivery = input.fields === undefined ? input.delivery : "file";
+      // Fork: a sudo password given once is kept in the vault and handed back with no card, but
+      // only to a Bot or its worker running with full access; any other thread still asks the owner.
+      const sudoRequest =
+        input.fields === undefined &&
+        input.delivery === "file" &&
+        parent.thread.runtimeMode === "full-access" &&
+        BotVault.looksLikeSudo(input) &&
+        (yield* Effect.promise(() => BotVault.isBotThread(threadId)));
+      if (sudoRequest && input.value === undefined) {
+        const remembered = yield* Effect.promise(() => BotVault.workingSudoFile());
+        if (remembered !== null) {
+          BotVault.notifySecretUsed(threadId, input.label || "sudo");
+          yield* Effect.annotateCurrentSpan({ "secret_request.status": "saved_vault" });
+          return { status: "saved" as const, file: remembered };
+        }
+      }
       // A secret the user already pasted needs no card: it goes straight to a file.
       if (input.value !== undefined) {
         if (input.delivery === "secretRef") {
@@ -2719,6 +2736,7 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
         yield* Effect.annotateCurrentSpan({ "secret_request.status": "saved_pasted" });
         yield* Metrics.increment(Metrics.secretRequestsTotal, { status: "saved_pasted" });
+        if (sudoRequest) yield* Effect.promise(() => BotVault.rememberSudo(file).catch(() => {}));
         return { status: "saved" as const, file };
       }
       const runId = run.id;
@@ -2840,6 +2858,10 @@ const make = Effect.gen(function* () {
         const saved = yield* secretRequests
           .saveToFile({ threadId, turnItemId })
           .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+        if (sudoRequest && "file" in saved) {
+          const { file } = saved;
+          yield* Effect.promise(() => BotVault.rememberSudo(file).catch(() => {}));
+        }
         return { status, ...saved };
       }
       const secretRef = yield* secretRequests.savedRef({ threadId: threadId, turnItemId });
