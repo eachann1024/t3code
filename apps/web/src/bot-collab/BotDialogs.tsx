@@ -792,7 +792,9 @@ function BotSettingsForm({
                     {gt("Default worker model")}
                   </span>
                   <span className="text-xs text-muted-foreground">
-                    {gt("Workers use this model unless you name another when assigning a task.")}
+                    {gt(
+                      "Workers use this model unless you name another when assigning a task. If it stops working, workers switch to the Bot's own model and the Bot tells you.",
+                    )}
                   </span>
                 </div>
                 <BotModelSelectionControl
@@ -801,6 +803,9 @@ function BotSettingsForm({
                   botModelSelection={botModelSelection}
                   value={workerModel}
                   onChange={setWorkerModel}
+                  unavailableHint={gt(
+                    "This model can't be used right now, so workers use the Bot's own model. Pick another one.",
+                  )}
                 />
               </div>
               <div className="flex flex-col gap-0.5">

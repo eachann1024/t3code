@@ -2690,8 +2690,11 @@ function attachBotTimelineRows(
   const botId = input.botId;
   if (!botId) return rows;
 
-  const records = (input.botTimelineRecords ?? []).filter((record) => record.botId === botId);
   const homeThreadId = (input.bots ?? []).find((bot) => bot.id === botId)?.homeThreadId ?? null;
+  // A fresh conversation swaps the home thread; the old thread's cards stay behind.
+  const records = (input.botTimelineRecords ?? []).filter(
+    (record) => record.botId === botId && record.threadId === homeThreadId,
+  );
   const homeRunIds = new Set(
     homeThreadId === null
       ? []
@@ -2705,6 +2708,7 @@ function attachBotTimelineRows(
   const chatBatches = (input.botMemoryBatches ?? []).filter(
     (batch) =>
       batch.botId === botId &&
+      batch.threadId === homeThreadId &&
       batch.source === "chat" &&
       batch.undoneByBatchId === null &&
       batch.changes.length > 0,

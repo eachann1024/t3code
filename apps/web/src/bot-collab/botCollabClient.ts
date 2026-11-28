@@ -548,22 +548,6 @@ export async function undoBotMemoryBatch(
   return result;
 }
 
-export async function resetBotHomeChat(
-  environmentId: EnvironmentId | null,
-  botId: string,
-): Promise<BotRecord> {
-  const result = await requestJson<{ readonly bot: BotRecord }>(
-    environmentId,
-    "/api/bot/bots/reset-chat",
-    {
-      method: "POST",
-      body: JSON.stringify({ botId }),
-    },
-  );
-  void refreshBotSnapshot(environmentId);
-  return normalizeBotResponse(environmentId, result.bot);
-}
-
 export async function deleteBot(
   environmentId: EnvironmentId | null,
   botId: string,

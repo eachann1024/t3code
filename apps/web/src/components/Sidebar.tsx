@@ -1505,9 +1505,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ...(botCollabState.snapshot.items ?? [])
               .filter((item) => item.botId === bot.id)
               .map((item) => item.title),
-            ...botCollabState.snapshot.tasks
-              .filter((task) => runIds.has(task.runId))
-              .flatMap((task) => [task.title, task.summary ?? ""]),
+            ...botCollabState.snapshot.tasks.flatMap((task) =>
+              runIds.has(task.runId) ? [task.title, task.summary ?? ""] : [],
+            ),
           ]
             .join("\n")
             .toLowerCase();
@@ -3602,14 +3602,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               onThreadClick={handleThreadClick}
               onThreadActivate={navigateToThread}
               onContextMenu={handleThreadContextMenu}
-              onPinThread={(threadRef) => {
-                const key = scopedThreadKey(threadRef);
-                if (threadByKeyRef.current.get(key)?.pinnedAt != null) {
-                  attemptUnpin(threadRef);
-                } else {
-                  attemptPin(threadRef);
-                }
-              }}
               onBotDeleted={(homeThreadKey) => {
                 const navigateAfterDelete = planForwardNavigation(homeThreadKey);
                 navigateAfterDelete?.();

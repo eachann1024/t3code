@@ -73,6 +73,7 @@ export function BotModelSelectionControl({
   value,
   onChange,
   disabled = false,
+  unavailableHint,
 }: {
   readonly environmentId: EnvironmentId;
   readonly projectId: string;
@@ -80,6 +81,7 @@ export function BotModelSelectionControl({
   readonly value: ModelSelection | null;
   readonly onChange: (model: ModelSelection | null) => void;
   readonly disabled?: boolean;
+  readonly unavailableHint?: string;
 }) {
   const gt = useGT();
   const settings = useEnvironmentSettings(environmentId);
@@ -102,49 +104,62 @@ export function BotModelSelectionControl({
     shownInstanceId,
     shownModel,
   );
+  const unavailable =
+    unavailableHint !== undefined &&
+    value !== null &&
+    providers.length > 0 &&
+    (!activeEntry ||
+      !activeEntry.enabled ||
+      !activeEntry.installed ||
+      !activeEntry.isAvailable ||
+      (activeEntry.models.length > 0 &&
+        !activeEntry.models.some((model) => model.slug === value.model)));
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-      <ProviderModelPicker
-        environmentId={environmentId}
-        disabled={disabled}
-        activeInstanceId={shownInstanceId}
-        model={shownModel}
-        lockedProvider={null}
-        instanceEntries={instanceEntries}
-        modelOptionsByInstance={modelOptionsByInstance}
-        isComposerOwned={false}
-        triggerClassName={cn(SETTINGS_PICKER_TRIGGER_CLASSNAME, "min-w-0 flex-1 truncate")}
-        {...(value === null ? { triggerLabel: gt("Follow this Bot's model") } : {})}
-        onInstanceModelChange={(instanceId, model) => {
-          if (value && instanceId === value.instanceId && model === value.model) {
-            return;
-          }
-          onChange(createModelSelection(instanceId, model));
-        }}
-      />
-      {value !== null && activeEntry ? (
-        <TraitsPicker
-          provider={activeEntry.driverKind}
-          models={activeEntry.models}
-          model={value.model}
-          modelOptions={value.options ?? []}
-          allowPromptInjectedEffort={false}
+    <div className="flex min-w-0 flex-col gap-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <ProviderModelPicker
+          environmentId={environmentId}
           disabled={disabled}
-          triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-          onModelOptionsChange={(options) =>
-            onChange(createModelSelection(value.instanceId, value.model, options))
-          }
+          activeInstanceId={shownInstanceId}
+          model={shownModel}
+          lockedProvider={null}
+          instanceEntries={instanceEntries}
+          modelOptionsByInstance={modelOptionsByInstance}
+          isComposerOwned={false}
+          triggerClassName={cn(SETTINGS_PICKER_TRIGGER_CLASSNAME, "min-w-0 flex-1 truncate")}
+          {...(value === null ? { triggerLabel: gt("Follow this Bot's model") } : {})}
+          onInstanceModelChange={(instanceId, model) => {
+            if (value && instanceId === value.instanceId && model === value.model) {
+              return;
+            }
+            onChange(createModelSelection(instanceId, model));
+          }}
         />
-      ) : null}
-      {value !== null ? (
-        <SettingResetButton
-          ariaLabel={gt("Use the Bot's own model")}
-          tooltip={gt("Use the Bot's own model")}
-          disabled={disabled}
-          onClick={() => onChange(null)}
-        />
-      ) : null}
+        {value !== null && activeEntry ? (
+          <TraitsPicker
+            provider={activeEntry.driverKind}
+            models={activeEntry.models}
+            model={value.model}
+            modelOptions={value.options ?? []}
+            allowPromptInjectedEffort={false}
+            disabled={disabled}
+            triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+            onModelOptionsChange={(options) =>
+              onChange(createModelSelection(value.instanceId, value.model, options))
+            }
+          />
+        ) : null}
+        {value !== null ? (
+          <SettingResetButton
+            ariaLabel={gt("Use the Bot's own model")}
+            tooltip={gt("Use the Bot's own model")}
+            disabled={disabled}
+            onClick={() => onChange(null)}
+          />
+        ) : null}
+      </div>
+      {unavailable ? <span className="text-xs text-warning">{unavailableHint}</span> : null}
     </div>
   );
 }

@@ -12,8 +12,9 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import { useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, PinIcon, PlusIcon } from "lucide-react";
+import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import {
   memo,
   useLayoutEffect,
@@ -25,6 +26,7 @@ import {
 
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { useClientSettings } from "../hooks/useSettings";
+import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { readLocalApi } from "../localApi";
 import { formatRelativeTimeLabel, formatUpcomingTimestamp } from "../timestampFormat";
@@ -40,13 +42,7 @@ import {
   getBotPendingOutgoingPeerAsk,
   getVisibleWorkerTasksForBot,
 } from "./botSelectors";
-import {
-  deleteBot,
-  patrolBotNow,
-  resetBotHomeChat,
-  updateBot,
-  useBotCollabState,
-} from "./botCollabClient";
+import { deleteBot, patrolBotNow, updateBot, useBotCollabState } from "./botCollabClient";
 import type { BotRecord, BotTaskRecord } from "./types";
 
 function isBotThreadUnread(thread: EnvironmentThreadShell | undefined): boolean {
@@ -119,6 +115,8 @@ function BotRevealRow({
   return <div ref={rowRef} {...props} />;
 }
 
+const FoldedBotIdsSchema = Schema.Array(Schema.String);
+
 export const SidebarBotsSection = memo(function SidebarBotsSection({
   environmentId,
   threadsByKey,
@@ -129,7 +127,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   onThreadClick,
   onThreadActivate,
   onContextMenu,
-  onPinThread,
   onBotDeleted,
 }: {
   readonly environmentId: EnvironmentId | null;
@@ -145,7 +142,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     position: { x: number; y: number },
     source: ContextMenuSource,
   ) => void;
-  readonly onPinThread: (threadRef: ScopedThreadRef) => void;
   readonly onBotDeleted?: (homeThreadKey: string) => void;
 }) {
   const gt = useGT();
@@ -156,8 +152,17 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const botState = useBotCollabState(environmentId);
   const bots = botState.snapshot.bots ?? [];
 
-  const [sectionExpanded, setSectionExpanded] = useState(true);
-  const [foldedBotIds, setFoldedBotIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [sectionExpanded, setSectionExpanded] = useLocalStorage(
+    "t3code:sidebar:bots-expanded",
+    true,
+    Schema.Boolean,
+  );
+  const [foldedBotIdList, setFoldedBotIdList] = useLocalStorage(
+    "t3code:sidebar:bots-folded",
+    [] as ReadonlyArray<string>,
+    FoldedBotIdsSchema,
+  );
+  const foldedBotIds = new Set(foldedBotIdList);
   const [newBotOpen, setNewBotOpen] = useState(false);
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
 
@@ -165,32 +170,14 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
   const editingBot = editingBotId ? (bots.find((bot) => bot.id === editingBotId) ?? null) : null;
 
-  const visibleBots = [...bots].toSorted((a, b) => {
-    const keyA = scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(a.homeThreadId)));
-    const keyB = scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(b.homeThreadId)));
-    const pinnedA = threadsByKey.get(keyA)?.pinnedAt ? 1 : 0;
-    const pinnedB = threadsByKey.get(keyB)?.pinnedAt ? 1 : 0;
-    if (pinnedA !== pinnedB) return pinnedB - pinnedA;
-    return a.createdAt.localeCompare(b.createdAt);
-  });
+  const visibleBots = [...bots].toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
 
   const handleBotRowContextMenu = (bot: BotRecord, event: ReactMouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
     const api = readLocalApi();
     const homeThreadRef = scopeThreadRef(environmentId, ThreadId.make(bot.homeThreadId));
-    const homeThreadKey = scopedThreadKey(homeThreadRef);
-    const homeThread = threadsByKey.get(homeThreadKey);
-    const isPinned = homeThread?.pinnedAt != null;
-
-    if (!api) {
-      onContextMenu(
-        homeThreadRef,
-        { x: event.clientX, y: event.clientY },
-        contextMenuSourceOf(event),
-      );
-      return;
-    }
+    if (!api) return;
 
     const pos = { x: event.clientX, y: event.clientY };
     const source = contextMenuSourceOf(event);
@@ -198,30 +185,16 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       const clicked = await settlePromise(() =>
         api.contextMenu.show(
           [
-            ...(!isPinned
-              ? [
-                  {
-                    id: "pin-home" as const,
-                    label: gt("Pin thread"),
-                    icon: "pin",
-                  },
-                ]
-              : []),
-            {
-              id: "edit-bot",
-              label: gt("Bot settings…"),
-              icon: "settings",
-              separatorBefore: !isPinned,
-            },
             {
               id: "patrol-now",
               label: gt("Patrol now"),
               disabled: bot.paused,
             },
             {
-              id: "new-home",
-              label: gt("Start a fresh conversation"),
-              icon: "message-square-plus",
+              id: "edit-bot",
+              label: gt("Bot settings…"),
+              icon: "settings",
+              separatorBefore: true,
             },
             {
               id: "toggle-pause",
@@ -240,9 +213,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       );
       if (clicked._tag === "Failure" || clicked.value === null) return;
       switch (clicked.value) {
-        case "pin-home":
-          onPinThread(homeThreadRef);
-          return;
         case "edit-bot":
           setEditingBotId(bot.id);
           return;
@@ -258,18 +228,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
             toastManager.add({
               type: "error",
               title: gt("Patrol did not start"),
-              description: error instanceof Error ? error.message : String(error),
-            });
-          }
-          return;
-        case "new-home":
-          try {
-            const updated = await resetBotHomeChat(environmentId, bot.id);
-            onThreadActivate(scopeThreadRef(environmentId, ThreadId.make(updated.homeThreadId)));
-          } catch (error) {
-            toastManager.add({
-              type: "error",
-              title: gt("Failed to update bot"),
               description: error instanceof Error ? error.message : String(error),
             });
           }
@@ -522,16 +480,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               >
                                 {bot.name}
                               </span>
-                              {bot.paused ? (
-                                <span className="shrink-0 rounded bg-sidebar-border/60 px-1 text-3xs leading-4 font-medium text-sidebar-muted-foreground">
-                                  {gt("Paused")}
-                                </span>
-                              ) : null}
                             </span>
                             <span className="flex shrink-0 items-center gap-1 text-3xs leading-4 text-sidebar-muted-foreground tabular-nums">
-                              {homeThread?.pinnedAt != null ? (
-                                <PinIcon className="size-2.5" aria-hidden="true" />
-                              ) : null}
                               {timeLabel}
                             </span>
                           </span>
@@ -550,12 +500,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           aria-expanded={!isFolded}
                           onClick={(event) => {
                             event.stopPropagation();
-                            setFoldedBotIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(bot.id)) next.delete(bot.id);
-                              else next.add(bot.id);
-                              return next;
-                            });
+                            setFoldedBotIdList((prev) =>
+                              prev.includes(bot.id)
+                                ? prev.filter((id) => id !== bot.id)
+                                : [...prev, bot.id],
+                            );
                           }}
                           className="mt-1 inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
                         >

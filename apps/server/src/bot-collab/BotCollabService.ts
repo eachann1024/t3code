@@ -1468,6 +1468,46 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
+  // A Bot's saved worker model can go stale (provider off, signed out, model removed). Workers then
+  // fall back to the Bot's own conversation model instead of failing, and the caller tells the owner.
+  const pickWorkerDefault = Effect.fn("BotCollabService.pickWorkerDefault")(function* (input: {
+    readonly projectId: ProjectId;
+    readonly saved: ModelSelection | null;
+    readonly session: ModelSelection;
+  }) {
+    const saved = input.saved;
+    if (saved === null) return { selection: input.session, fallback: null };
+    const provider = (yield* providersRegistry.getProviders).find(
+      (entry) => entry.instanceId === saved.instanceId,
+    );
+    const capable = yield* providerAdapters
+      .list()
+      .pipe(Effect.map((ids) => ids.includes(saved.instanceId)));
+    const enabledForProject = provider
+      ? yield* threadManagement
+          .isProviderInstanceEnabledForProject({
+            projectId: input.projectId,
+            instanceId: provider.instanceId,
+          })
+          .pipe(Effect.orElseSucceed(() => false))
+      : false;
+    const reason = !provider
+      ? "its provider was removed"
+      : !provider.enabled || !provider.installed || !capable
+        ? "its provider is turned off or not installed"
+        : provider.auth.status === "unauthenticated"
+          ? "its provider is signed out"
+          : !isProviderAvailable(provider)
+            ? "its provider is unavailable right now"
+            : !enabledForProject
+              ? "its provider is not enabled for this project"
+              : provider.models.length > 0 && !provider.models.some((m) => m.slug === saved.model)
+                ? "the provider no longer offers this model"
+                : null;
+    if (reason === null) return { selection: saved, fallback: null };
+    return { selection: input.session, fallback: { from: saved, reason } };
+  });
+
   const launchWorkerTask = Effect.fn("BotCollabService.launchWorkerTask")(function* (
     run: BotRunRecord,
     task: BotTaskRecord,
@@ -1520,11 +1560,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
         activeLimit?.interactionMode,
       );
 
+      const workerDefault = yield* pickWorkerDefault({
+        projectId: ProjectId.make(run.projectId),
+        saved: isBotOwner ? coordinatorBot.workerModelSelection : null,
+        session: coordinatorShell.modelSelection,
+      });
       const resolved = yield* resolveTargetConfiguration({
         projectId: ProjectId.make(run.projectId),
-        coordinatorSelection:
-          (isBotOwner ? coordinatorBot.workerModelSelection : null) ??
-          coordinatorShell.modelSelection,
+        coordinatorSelection: workerDefault.selection,
         parentRuntimeMode: effectiveParentRuntime,
         parentInteractionMode: effectiveParentInteraction,
         target:
@@ -1633,6 +1676,28 @@ const make = Effect.fn("BotCollabService.make")(function* (
         branch: launchResult.projection.thread.branch,
         now: attachNow,
       });
+      const fallback = workerDefault.fallback;
+      if (
+        fallback !== null &&
+        !activeTask.target?.model &&
+        !activeTask.target?.providerInstanceId
+      ) {
+        const from = `${fallback.from.instanceId} / ${fallback.from.model}`;
+        const to = `${resolved.modelSelection.instanceId} / ${resolved.modelSelection.model}`;
+        yield* makeOutboxInput({
+          dedupeKey: `worker-model-fallback:${run.id}:${from}`,
+          kind: "coordinator_wake",
+          runId: run.id,
+          taskId: activeTask.id,
+          projectId: run.projectId,
+          targetThreadId: run.coordinatorThreadId,
+          senderThreadId: null,
+          text: `[Bot Worker Model Fallback]\nYour default worker model (${from}) cannot be used: ${fallback.reason}. Task ${activeTask.id} (${activeTask.title}) runs on your own conversation model (${to}) instead, and later workers will too until it is fixed.\nTell your owner in one short line, and ask them to pick a working model under Bot settings → General → Default worker model. Do not stop or redo the task.`,
+          mode: "queue",
+          createdAt: attachNow,
+        }).pipe(Effect.flatMap(store.enqueueOutbox));
+        yield* flushOutbox;
+      }
       return attached;
     });
 
@@ -1912,10 +1977,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       for (const [index, taskInput] of input.tasks.entries()) {
         const taskId = preparedIds[index]!;
+        const workerDefault = yield* pickWorkerDefault({
+          projectId: shell.projectId,
+          saved: coordinatorIsBot ? coordinatorBot.workerModelSelection : null,
+          session: shell.modelSelection,
+        });
         const resolvedConfig = yield* resolveTargetConfiguration({
           projectId: shell.projectId,
-          coordinatorSelection:
-            (coordinatorIsBot ? coordinatorBot.workerModelSelection : null) ?? shell.modelSelection,
+          coordinatorSelection: workerDefault.selection,
           parentRuntimeMode: effectiveParentRuntime,
           parentInteractionMode: effectiveParentInteraction,
           target:
@@ -2977,7 +3046,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               projectId: run.projectId,
               targetThreadId: run.coordinatorThreadId,
               senderThreadId: task.workerThreadId,
-              text: `[Bot Worker Failed]\nTask: ${task.id} (${task.title})\nReason: ${reason}`,
+              text: `[Bot Worker Failed]\nTask: ${task.id} (${task.title})\nModel: ${task.providerInstanceId ?? "?"} / ${task.model ?? "?"}\nReason: ${reason}\nRead thread ${task.workerThreadId} to see why before you decide what to do.`,
               mode: "queue",
               createdAt: now,
             })
