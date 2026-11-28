@@ -103,9 +103,32 @@ export const traceMaxFilesConfig = Config.Int("T3CODE_TRACE_MAX_FILES").pipe(
   Config.withDefault(10),
 );
 
+// Env values like `info` or `DEBUG` are common; Effect's LogLevel literals are TitleCase.
+const LogLevelFromString = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.Literals(LogLevel.values),
+    SchemaTransformation.transformEffect({
+      decode: (value) => {
+        const lower = value.trim().toLowerCase();
+        const level = LogLevel.values.find((candidate) => candidate.toLowerCase() === lower);
+        return level
+          ? Effect.succeed(level)
+          : Effect.fail(
+              new SchemaIssue.InvalidValue({
+                message: `Expected one of ${LogLevel.values.join(", ")} (case-insensitive)`,
+              }),
+            );
+      },
+      encode: (level) => Effect.succeed(level),
+    }),
+  ),
+);
+const envLogLevel = (name: string) =>
+  Config.schema(LogLevelFromString, name).pipe(Config.withDefault("Info" as const));
+
 const EnvServerConfig = Config.all({
-  logLevel: Config.LogLevel("T3CODE_LOG_LEVEL").pipe(Config.withDefault("Info")),
-  traceMinLevel: Config.LogLevel("T3CODE_TRACE_MIN_LEVEL").pipe(Config.withDefault("Info")),
+  logLevel: envLogLevel("T3CODE_LOG_LEVEL"),
+  traceMinLevel: envLogLevel("T3CODE_TRACE_MIN_LEVEL"),
   traceTimingEnabled: Config.Boolean("T3CODE_TRACE_TIMING_ENABLED").pipe(Config.withDefault(true)),
   traceFile: traceFileConfig,
   traceMaxBytes: Config.Int("T3CODE_TRACE_MAX_BYTES").pipe(Config.withDefault(10 * 1024 * 1024)),

@@ -32,6 +32,7 @@ import { archiveImageUrl } from "./archiveImageUrl";
 import { PreviewImage } from "./PreviewImage";
 import { readBinaryPreview } from "./readBinaryPreview";
 import { previewErrorText, previewFailureText } from "./previewFailureMessages";
+import { dateLocale } from "~/timestampFormat";
 
 const SourcePreview = lazy(() => import("./ReadOnlySourcePreview"));
 type Archive = Extract<BinaryWorkerResult, { type: "archive" }>;
@@ -388,7 +389,7 @@ export default function BinaryViewer(props: {
                     {formatAttachmentSize(item.size, messages)}
                   </td>
                   <td className="w-28 border-b border-border/60 px-3 py-2 text-right whitespace-nowrap text-muted-foreground">
-                    {formatArchiveModifiedDate(item.modified)}
+                    {formatArchiveModifiedDate(item.modified, dateLocale())}
                   </td>
                 </tr>
               ))}

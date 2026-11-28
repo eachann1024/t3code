@@ -2,11 +2,13 @@ import type { RelayClientDeviceRecord } from "@t3tools/contracts/relay";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
+import { dateLocale } from "~/timestampFormat";
 
-const mobileClientUpdatedAtFormatter = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
+const mobileClientUpdatedAtFormatter = () =>
+  new Intl.DateTimeFormat(dateLocale(), {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
 
 const NOTIFICATION_PREFERENCES = [
   ["notifyOnApproval", msg("approvals")],
@@ -51,5 +53,5 @@ export function mobileClientUpdatedAtLabel(
   const date = new Date(updatedAt);
   return Number.isNaN(date.getTime())
     ? resolve(msg("Update time unavailable"))
-    : resolve(msg("Updated {date}", { date: mobileClientUpdatedAtFormatter.format(date) }));
+    : resolve(msg("Updated {date}", { date: mobileClientUpdatedAtFormatter().format(date) }));
 }

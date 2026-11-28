@@ -29,15 +29,16 @@ import {
   ClerkUserProfileRow,
 } from "./ClerkUserProfilePage";
 import { m, type MessageResolver } from "../../i18n/messages";
+import { dateLocale } from "../../timestampFormat";
 import { useT3ChatLink } from "./useT3ChatLink";
 
-const linkedAtFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+const linkedAtFormatter = () => new Intl.DateTimeFormat(dateLocale(), { dateStyle: "medium" });
 
 function linkedAtLabel(value: string, resolve: MessageResolver): string {
   const linkedAt = new Date(value);
   return Number.isNaN(linkedAt.getTime())
     ? resolve(msg("Link date unavailable"))
-    : resolve(msg("Linked {date}", { date: linkedAtFormatter.format(linkedAt) }));
+    : resolve(msg("Linked {date}", { date: linkedAtFormatter().format(linkedAt) }));
 }
 
 function endpointLabel(

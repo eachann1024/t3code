@@ -44,6 +44,11 @@ function readHostSystemLocale(): string | null {
 
 const timestampLocale = resolveTimestampLocale(readHostSystemLocale());
 
+/** English follows the host's date style; another UI language writes dates its own way. */
+export function dateLocale(uiLocale: string = getActiveLocale()): string | undefined {
+  return uiLocale === DEFAULT_LOCALE ? timestampLocale : uiLocale;
+}
+
 const WEEKDAY_INDEXES = [0, 1, 2, 3, 4, 5, 6] as const;
 type WeekdayIndex = (typeof WEEKDAY_INDEXES)[number];
 
@@ -176,7 +181,7 @@ export function formatChatTimestampTooltip(
 
 export function formatFullTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {
   return new Date(isoDate).toLocaleString(
-    timestampLocale,
+    dateLocale(),
     timestampFormat === "locale" ? undefined : { hour12: timestampFormat === "12-hour" },
   );
 }
@@ -191,20 +196,32 @@ export function formatShortTimestamp(
   return getTimestampFormatter(timestampFormat, false, "UTC", locale).format(wallClockAsUtc(date));
 }
 
-const dateTimeFormatterCache = new Map<TimestampFormat, Intl.DateTimeFormat>();
+const dateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
-export function formatDateTimeTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {
+export function formatDateTimeTimestamp(
+  isoDate: string,
+  timestampFormat: TimestampFormat,
+  uiLocale?: string,
+): string {
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
-  let formatter = dateTimeFormatterCache.get(timestampFormat);
+  const locale = dateLocale(uiLocale);
+  const cacheKey = `${timestampFormat}:${locale ?? ""}`;
+  let formatter = dateTimeFormatterCache.get(cacheKey);
   if (!formatter) {
-    formatter = new Intl.DateTimeFormat(timestampLocale, {
+    const hour12 =
+      timestampFormat === "locale"
+        ? locale === timestampLocale
+          ? undefined
+          : resolveHour12(timestampFormat)
+        : timestampFormat === "12-hour";
+    formatter = new Intl.DateTimeFormat(locale, {
       dateStyle: "medium",
       timeStyle: "short",
       timeZone: "UTC",
-      ...(timestampFormat === "locale" ? {} : { hour12: timestampFormat === "12-hour" }),
+      ...(hour12 === undefined ? {} : { hour12 }),
     });
-    dateTimeFormatterCache.set(timestampFormat, formatter);
+    dateTimeFormatterCache.set(cacheKey, formatter);
   }
   return formatter.format(wallClockAsUtc(date));
 }
@@ -220,18 +237,25 @@ export function formatTimeOfDay(timeOfDay: string, timestampFormat: TimestampFor
 }
 
 const numericDateOptions: Intl.DateTimeFormatOptions = { month: "numeric", day: "numeric" };
-const numericDateWithYearOptions: Intl.DateTimeFormatOptions = {
-  ...numericDateOptions,
-  year: "numeric",
-};
-const numericDateFormatter = new Intl.DateTimeFormat(timestampLocale, {
-  ...numericDateOptions,
-  timeZone: "UTC",
-});
-const numericDateWithYearFormatter = new Intl.DateTimeFormat(timestampLocale, {
-  ...numericDateWithYearOptions,
-  timeZone: "UTC",
-});
+// Other UI languages name the month, so Chinese reads 12月3日 rather than 12/3.
+const namedMonthDateOptions: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+const numericDateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getNumericDateFormatter(withYear: boolean, timeZone = "UTC"): Intl.DateTimeFormat {
+  const uiLocale = getActiveLocale();
+  const locale = dateLocale(uiLocale);
+  const cacheKey = `${withYear}:${timeZone}:${locale ?? ""}`;
+  let formatter = numericDateFormatterCache.get(cacheKey);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      ...(uiLocale === DEFAULT_LOCALE ? numericDateOptions : namedMonthDateOptions),
+      ...(withYear ? { year: "numeric" } : {}),
+      timeZone,
+    });
+    numericDateFormatterCache.set(cacheKey, formatter);
+  }
+  return formatter;
+}
 
 interface CalendarDay {
   year: number;
@@ -257,15 +281,9 @@ function calendarDay(date: Date, timeZone: string | undefined): CalendarDay {
 }
 
 function formatNumericDate(date: Date, sameYear: boolean, timeZone: string | undefined): string {
-  if (!timeZone) {
-    return (sameYear ? numericDateFormatter : numericDateWithYearFormatter).format(
-      wallClockAsUtc(date),
-    );
-  }
-  return new Intl.DateTimeFormat(timestampLocale, {
-    ...(sameYear ? numericDateOptions : numericDateWithYearOptions),
-    timeZone,
-  }).format(date);
+  return timeZone
+    ? getNumericDateFormatter(!sameYear, timeZone).format(date)
+    : getNumericDateFormatter(!sameYear).format(wallClockAsUtc(date));
 }
 
 export function formatDayAwareTimestamp(
