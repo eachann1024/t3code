@@ -13520,5 +13520,9 @@
   "b7df38b7d8792d78": "Otwórz przewodnik",
   "9e91e9a77b664e4e": "Nie udało się rozpocząć przewodnika przeglądu",
   "3d91c4bff92dcd00": "Więcej {count}",
-  "2a54abb1b8420eac": "Ukończono {count}"
+  "2a54abb1b8420eac": "Ukończono {count}",
+  "5987644898346bae": "Waiting for {names}: it changes the same files",
+  "bc07806554604677": "Waiting for a free slot; running now: {names}",
+  "09ce175037dc4067": "Waiting for {names} to finish first",
+  "ab2fa025d7ee4f0b": "Queued"
 }

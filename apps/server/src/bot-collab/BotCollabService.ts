@@ -55,6 +55,7 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -87,6 +88,7 @@ import * as BotAvatarImage from "./BotAvatarImage.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
 import * as BotHome from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
+import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
 import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH, type BotAvatarColor } from "./types.ts";
 import type {
@@ -108,6 +110,7 @@ import type {
   BotRecord,
   BotRunRecord,
   BotStaleAfterDays,
+  BotTaskQueue,
   BotTaskRecord,
   BotTaskStats,
   BotTaskTarget,
@@ -119,6 +122,9 @@ import { botTaskStatsFrom } from "./BotTaskStats.ts";
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
+const DEFAULT_MAX_PARALLEL_TASKS = 3;
+/** A merge handed back to its worker this many times goes to the coordinator instead. */
+const MAX_MERGE_RETURNS = 3;
 const EVENT_CHECKPOINT_NAME = "orchestration_event_sink";
 const decodeTrimmedNonEmptyString = Schema.decodeEffect(TrimmedNonEmptyString);
 
@@ -142,6 +148,10 @@ export interface BotDispatchTaskInput {
   readonly gateQuestion?: string | undefined;
   readonly target?: BotTaskTarget | undefined;
   readonly itemId?: string | undefined;
+  /** A path in the git repository to work on; the worker gets its own worktree of it. */
+  readonly repo?: string | undefined;
+  /** Paths or globs the task will touch; tasks with overlapping scopes in one repo queue. */
+  readonly scope?: ReadonlyArray<string> | undefined;
 }
 
 export interface BotDispatchInput {
@@ -355,6 +365,12 @@ function readWatchdogTimeoutMs(): number {
   return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : DEFAULT_WATCHDOG_TIMEOUT_MS;
 }
 
+/** How many workers of one run may work at once; `T3_FORK_BOT_MAX_PARALLEL` overrides 3. */
+function readMaxParallelTasks(): number {
+  const parsed = Number(process.env["T3_FORK_BOT_MAX_PARALLEL"]);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : DEFAULT_MAX_PARALLEL_TASKS;
+}
+
 function readPrepWatchdogTimeoutMs(execTimeoutMs: number): number {
   return Math.min(Math.max(execTimeoutMs * 2, DEFAULT_PREP_WATCHDOG_TIMEOUT_MS), 30 * 60_000);
 }
@@ -366,7 +382,27 @@ function buildWorkerPreamble(input: {
   readonly coordinatorThreadId: string;
   readonly title: string;
   readonly spec: string;
+  readonly workspace?:
+    | {
+        readonly repoPath: string;
+        readonly targetBranch: string;
+        readonly worktreePath: string;
+        readonly branch: string;
+      }
+    | undefined;
 }): string {
+  const ws = input.workspace;
+  const folderLines = ws
+    ? [
+        `- Your git worktree is ${ws.worktreePath} (branch \`${ws.branch}\`, cut from the latest \`${ws.targetBranch}\` of ${ws.repoPath}). Other workers run in parallel in their own worktrees. Edit, build and commit ONLY in this worktree; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
+        `- The worktree starts without installed dependencies or build output; install them in the worktree first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
+        `- Commit on \`${ws.branch}\` (hooks must pass) and leave the worktree clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this worktree (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
+        `- Skip steps that must run from the merged \`${ws.targetBranch}\` checkout (such as a desktop install from ${ws.repoPath}); say in \`bot_worker_done\` that they are still to do.`,
+      ]
+    : [
+        `- Your working folder is yours alone: a git worktree for a git project, or a scratch folder for a Bot without one. When the spec names a repository and branch, work there directly, commit there, and leave its working tree clean; never leave changes only in your own folder or as a patch file.`,
+        `- If the repository's AGENTS.md defines an install or build step after changes (for example a desktop install), run it after your last commit and put its outcome in \`bot_worker_done\`.`,
+      ];
   return [
     `[Orca Bot Worker Assignment]`,
     `Run ID: ${input.runId}`,
@@ -376,9 +412,8 @@ function buildWorkerPreamble(input: {
     `Task Title: ${input.title}`,
     ``,
     `Instructions:`,
-    `- Your working folder is yours alone: a git worktree for a git project, or a scratch folder for a Bot without one. When the spec names a repository and branch, work there directly, commit there, and leave its working tree clean; never leave changes only in your own folder or as a patch file.`,
+    ...folderLines,
     `- Never bypass git hooks (no \`--no-verify\`, no \`-n\`, no \`HUSKY=0\` or similar). If a pre-commit or other hook fails, fix the cause and commit again; if you cannot, call \`bot_ask\`.`,
-    `- If the repository's AGENTS.md defines an install or build step after changes (for example a desktop install), run it after your last commit and put its outcome in \`bot_worker_done\`.`,
     `- Do not start subagents unless explicitly asked.`,
     `- If you need a decision or clarification before continuing, call \`bot_ask\` (if MCP tools are deferred, run \`tool_search("bot")\` then \`tool_call\`) with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, and \`question\`, then END YOUR TURN IMMEDIATELY. You will be automatically woken up when answered.`,
     `- When finished (whether succeeded or failed), you MUST call \`bot_worker_done\` ONCE with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, \`status: "completed" | "failed"\`, \`summary\`, \`result\`, and \`changedFiles\`.`,
@@ -386,6 +421,32 @@ function buildWorkerPreamble(input: {
     `Task Spec:`,
     input.spec,
   ].join("\n");
+}
+
+/** A started task holds its scope and a parallel slot until it settles (merge included). */
+function isOccupyingTask(task: BotTaskRecord): boolean {
+  return (
+    task.dispatchId !== null &&
+    (task.status === "running" || task.status === "waiting_reply" || task.status === "stuck")
+  );
+}
+
+/** Why a ready task must still wait: an overlapping scope first, then its run's parallel cap. */
+function queueBlockers(
+  task: BotTaskRecord,
+  occupying: ReadonlyArray<BotTaskRecord>,
+  maxParallel: number,
+): BotTaskQueue | null {
+  const others = occupying.filter((t) => t.id !== task.id);
+  const describe = (list: ReadonlyArray<BotTaskRecord>) =>
+    list.map((t) => ({ taskId: t.id, title: t.title }));
+  const overlapping = others.filter(
+    (t) => t.repoPath === task.repoPath && BotWorktreeMerge.scopesOverlap(t.scope, task.scope),
+  );
+  if (overlapping.length > 0) return { reason: "scope", waitingOn: describe(overlapping) };
+  const sameRun = others.filter((t) => t.runId === task.runId);
+  if (sameRun.length >= maxParallel) return { reason: "limit", waitingOn: describe(sameRun) };
+  return null;
 }
 
 // OpenCode drops the Bot's coordinator instructions on send, so it cannot run a Bot.
@@ -829,6 +890,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
     PubSub.shutdown,
   );
   const outboxSemaphore = Semaphore.makeUnsafe(1);
+  // Merges move a shared branch; one at a time keeps every rebase on a settled tip.
+  const mergeSemaphore = Semaphore.makeUnsafe(1);
+  const serviceScope = yield* Scope.Scope;
   const pinSemaphore = Semaphore.makeUnsafe(1);
   const runSemaphores = new Map<string, Semaphore.Semaphore>();
   const withRunLock = <A, E, R>(runId: string, effect: Effect.Effect<A, E, R>) => {
@@ -1191,7 +1255,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             !task ||
             task.status === "completed" ||
             task.status === "failed" ||
-            task.workerDoneSubmittedAt !== null
+            (task.workerDoneSubmittedAt !== null && task.mergeState !== "conflict")
           ) {
             yield* store.markOutboxDead(item.id, "Worker task is already settled.");
             continue;
@@ -1601,9 +1665,41 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const effectiveLinkOrigin = activeTask.linkOrigin ?? coordinatorShell.linkOrigin ?? undefined;
 
       const projectId = ProjectId.make(run.projectId);
-      const nonGit = yield* threadLaunch.isNonGitProject(projectId);
       let workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy;
-      if (nonGit) {
+      let taskWorkspace:
+        | {
+            readonly repoPath: string;
+            readonly targetBranch: string;
+            readonly worktreePath: string;
+            readonly branch: string;
+          }
+        | undefined;
+      if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
+        const worktreePath =
+          activeTask.worktreePath ??
+          pathService.join(serverConfig.worktreesDir, "bot", activeTask.id);
+        const branch = activeTask.branch ?? BotWorktreeMerge.taskBranchName(activeTask.id);
+        yield* fs
+          .makeDirectory(pathService.dirname(worktreePath), { recursive: true })
+          .pipe(Effect.ignore);
+        const ensured = yield* BotWorktreeMerge.ensureTaskWorktree(gitDriver, {
+          repoPath: activeTask.repoPath,
+          targetBranch: activeTask.targetBranch,
+          worktreePath,
+          branch,
+          exists: yield* fs.exists(worktreePath).pipe(Effect.orElseSucceed(() => false)),
+        });
+        if (!ensured.ok) {
+          return yield* makeBotCollabError("launch_failed", ensured.reason);
+        }
+        taskWorkspace = {
+          repoPath: activeTask.repoPath,
+          targetBranch: activeTask.targetBranch,
+          worktreePath,
+          branch,
+        };
+        workspaceStrategy = { type: "existing_worktree", worktreePath, branch };
+      } else if (yield* threadLaunch.isNonGitProject(projectId)) {
         workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
       } else {
         const projectOption = yield* projects
@@ -1648,6 +1744,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               coordinatorThreadId: run.coordinatorThreadId,
               title: activeTask.title,
               spec: activeTask.spec,
+              workspace: taskWorkspace,
             }),
             attachments: [],
           },
@@ -1672,8 +1769,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
         workerThreadId: launchResult.threadId,
         providerInstanceId: resolved.modelSelection.instanceId,
         model: resolved.modelSelection.model,
-        worktreePath: launchResult.projection.thread.worktreePath,
-        branch: launchResult.projection.thread.branch,
+        worktreePath:
+          launchResult.projection.thread.worktreePath ?? taskWorkspace?.worktreePath ?? null,
+        branch: launchResult.projection.thread.branch ?? taskWorkspace?.branch ?? null,
         now: attachNow,
       });
       const fallback = workerDefault.fallback;
@@ -1751,6 +1849,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const scheduleReadyTasks = Effect.fn("BotCollabService.scheduleReadyTasks")(function* (
     runId: string,
   ) {
+    yield* scheduleRun(runId);
+    // A task that settles can free a scope that tasks of other runs wait on.
+    const waitingRunIds = new Set(
+      (yield* store.listActiveTasks())
+        .filter((t) => t.runId !== runId && t.status === "queued" && t.queue?.reason === "scope")
+        .map((t) => t.runId),
+    );
+    for (const otherRunId of waitingRunIds) {
+      yield* scheduleRun(otherRunId);
+    }
+  });
+
+  const scheduleRun = Effect.fn("BotCollabService.scheduleRun")(function* (runId: string) {
     yield* withRunLock(
       runId,
       Effect.gen(function* () {
@@ -1765,6 +1876,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
           const taskById = new Map(tasks.map((task) => [task.id, task]));
           const gateById = new Map(gates.map((gate) => [gate.id, gate]));
           const now = yield* nowIso;
+          const maxParallel = readMaxParallelTasks();
+          const occupying = (yield* store.listActiveTasks()).filter(isOccupyingTask);
 
           for (const task of tasks) {
             if (task.status !== "queued" && task.status !== "waiting_gate") continue;
@@ -1801,10 +1914,25 @@ const make = Effect.fn("BotCollabService.make")(function* (
               continue;
             }
 
-            const depsCompleted = task.dependsOn.every(
-              (depId) => taskById.get(depId)?.status === "completed",
+            const openDeps = task.dependsOn.filter(
+              (depId) => taskById.get(depId)?.status !== "completed",
             );
-            if (!depsCompleted) continue;
+            if (openDeps.length > 0) {
+              if (task.status === "queued") {
+                yield* store.setTaskQueue({
+                  taskId: task.id,
+                  queue: {
+                    reason: "depends",
+                    waitingOn: openDeps.map((depId) => ({
+                      taskId: depId,
+                      title: taskById.get(depId)?.title ?? depId,
+                    })),
+                  },
+                  now,
+                });
+              }
+              continue;
+            }
 
             const gate = task.gateId ? gateById.get(task.gateId) : undefined;
             if (task.gateId && (!gate || gate.runId !== runId)) {
@@ -1849,9 +1977,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
               }
             }
 
+            const blocked = queueBlockers(task, occupying, maxParallel);
+            if (blocked !== null) {
+              yield* store.setTaskQueue({ taskId: task.id, queue: blocked, now });
+              continue;
+            }
+
             const launchOutcome = yield* launchWorkerTask(run, task);
             if (launchOutcome.kind === "launched" || launchOutcome.kind === "failed") {
               progressed = true;
+            }
+            if (launchOutcome.kind === "launched" && launchOutcome.task) {
+              occupying.push(launchOutcome.task);
             }
           }
         }
@@ -1964,6 +2101,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
         readonly interactionMode: ProviderInteractionMode;
       }> = [];
       const resolvedDepsList: Array<ReadonlyArray<string>> = [];
+      const resolvedRepos: Array<{
+        readonly repoPath: string | null;
+        readonly targetBranch: string | null;
+        readonly scope: ReadonlyArray<string>;
+      }> = [];
       const adjacency = new Map<string, ReadonlyArray<string>>();
       for (const existing of existingTasks) {
         adjacency.set(existing.id, existing.dependsOn);
@@ -1996,6 +2138,31 @@ const make = Effect.fn("BotCollabService.make")(function* (
           runtimeMode: coordinatorIsBot ? BOT_RUNTIME_MODE : resolvedConfig.runtimeMode,
           interactionMode: resolvedConfig.interactionMode,
         });
+
+        const repoInput = taskInput.repo?.trim();
+        if (repoInput) {
+          if (!pathService.isAbsolute(repoInput)) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `\`repo\` for task "${taskInput.title}" must be an absolute path.`,
+            );
+          }
+          const repo = yield* BotWorktreeMerge.resolveRepository(gitDriver, repoInput);
+          if (!repo.ok) {
+            return yield* makeBotCollabError("invalid_request", repo.reason);
+          }
+          resolvedRepos.push({
+            repoPath: repo.repoPath,
+            targetBranch: repo.targetBranch,
+            scope: BotWorktreeMerge.normalizeScope(taskInput.scope, repo.repoPath),
+          });
+        } else {
+          resolvedRepos.push({
+            repoPath: null,
+            targetBranch: null,
+            scope: BotWorktreeMerge.normalizeScope(taskInput.scope, null),
+          });
+        }
 
         const deps = (taskInput.dependsOn ?? []).map((dep) => aliasMap.get(dep) ?? dep);
         const dedupedDeps = [...new Set(deps)];
@@ -2076,6 +2243,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const cfg = resolvedConfigs[index]!;
         const deps = resolvedDepsList[index]!;
         const { gateId, initialPending } = gateIdByIndex[index]!;
+        const repo = resolvedRepos[index]!;
         tasksToCreate.push({
           id: taskId,
           runId,
@@ -2103,6 +2271,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
           errorMessage: null,
           lastActivityAt: null,
           stuckNotifiedAt: null,
+          repoPath: repo.repoPath,
+          targetBranch: repo.targetBranch,
+          scope: repo.scope,
+          mergeState: null,
+          mergeNote: null,
+          mergeAttempts: 0,
+          queue: null,
           createdAt: now,
           updatedAt: now,
         });
@@ -2387,6 +2562,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
             errorMessage: null,
             lastActivityAt: now,
             stuckNotifiedAt: null,
+            repoPath: null,
+            targetBranch: null,
+            scope: [],
+            mergeState: null,
+            mergeNote: null,
+            mergeAttempts: 0,
+            queue: null,
             createdAt: now,
             updatedAt: now,
           } satisfies BotTaskRecord);
@@ -2508,15 +2690,44 @@ const make = Effect.fn("BotCollabService.make")(function* (
       dispatchId: input.dispatchId,
       allowedStatuses: ["running", "stuck"],
     });
-    if (task.workerDoneSubmittedAt !== null) {
+    // A merge handed back to the worker takes a fresh report.
+    if (task.workerDoneSubmittedAt !== null && task.mergeState !== "conflict") {
       return yield* makeBotCollabError(
         "already_submitted",
-        `worker_done was already submitted for task ${task.id} at ${task.workerDoneSubmittedAt}.`,
+        task.mergeState === "merging"
+          ? `worker_done was already accepted for task ${task.id}; T3 is merging it now and will message you if it needs changes.`
+          : `worker_done was already submitted for task ${task.id} at ${task.workerDoneSubmittedAt}.`,
       );
     }
 
+    const mergeInto =
+      input.status === "completed" &&
+      task.repoPath !== null &&
+      task.targetBranch !== null &&
+      task.worktreePath !== null
+        ? {
+            repoPath: task.repoPath,
+            targetBranch: task.targetBranch,
+            worktreePath: task.worktreePath,
+          }
+        : null;
+    if (mergeInto !== null) {
+      const notReady = yield* BotWorktreeMerge.worktreeNotReady(gitDriver, mergeInto.worktreePath);
+      if (notReady !== null) {
+        return yield* makeBotCollabError("worktree_not_ready", notReady);
+      }
+    }
+
     let changedFiles = [...(input.changedFiles ?? [])];
-    if (changedFiles.length === 0 && task.worktreePath) {
+    if (changedFiles.length === 0 && mergeInto !== null) {
+      changedFiles = [
+        ...(yield* BotWorktreeMerge.changedFilesVsTarget(
+          gitDriver,
+          mergeInto.worktreePath,
+          mergeInto.targetBranch,
+        )),
+      ];
+    } else if (changedFiles.length === 0 && task.worktreePath) {
       const status = yield* gitDriver
         .status({ cwd: task.worktreePath })
         .pipe(Effect.orElseSucceed(() => null));
@@ -2534,6 +2745,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       summary: input.summary.trim(),
       result: input.result?.trim() ?? null,
       changedFiles,
+      holdForMerge: mergeInto !== null,
       now,
     });
     if (!accepted) {
@@ -2551,6 +2763,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
         assigneeLabel: null,
         now,
       });
+    }
+
+    if (mergeInto !== null) {
+      // The coordinator hears once the merge settles; the task holds its scope until then.
+      yield* runTaskMerge(task.id).pipe(Effect.forkIn(serviceScope));
+      yield* publishSnapshot;
+      const runStatus = yield* recomputeRunStatus(task.runId);
+      return { task: (yield* store.getTask(task.id)) ?? task, runStatus };
     }
 
     yield* scheduleReadyTasks(task.runId);
@@ -2580,6 +2800,135 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* publishSnapshot;
     return { task: updatedTask, runStatus };
   });
+
+  /** Rebases a finished worker's commits onto its target branch and merges them, or hands back. */
+  const runTaskMerge = (taskId: string) =>
+    mergeSemaphore
+      .withPermits(1)(
+        Effect.gen(function* () {
+          const task = yield* store.getTask(taskId);
+          if (
+            !task ||
+            task.status !== "running" ||
+            task.mergeState !== "merging" ||
+            task.repoPath === null ||
+            task.targetBranch === null ||
+            task.worktreePath === null
+          ) {
+            return;
+          }
+          const run = yield* store.getRun(task.runId);
+          if (!run) return;
+          const { repoPath, targetBranch, worktreePath } = task;
+          const outcome = yield* BotWorktreeMerge.mergeTaskBranch(gitDriver, {
+            repoPath,
+            targetBranch,
+            worktreePath,
+          });
+          const now = yield* nowIso;
+
+          if (outcome.kind === "merged" || outcome.kind === "nothing") {
+            const note =
+              outcome.kind === "merged"
+                ? `Merged ${outcome.commits} commit(s) into ${targetBranch} at ${outcome.commit.slice(0, 10)}.`
+                : `No new commits; nothing merged into ${targetBranch}.`;
+            const merged = yield* store.markTaskMerged({ taskId, note, now });
+            if (!merged) return;
+            const removal = yield* BotWorktreeMerge.removeTaskWorktree(gitDriver, {
+              repoPath,
+              worktreePath,
+              branch: task.branch,
+            });
+            if (removal.removed) {
+              yield* store.markTaskWorktreeCleaned({
+                taskId,
+                runId: task.runId,
+                now,
+                removedPaths: [worktreePath],
+              });
+            }
+            yield* scheduleReadyTasks(task.runId);
+            const runStatus = yield* recomputeRunStatus(task.runId);
+            yield* enqueueAndFlushWake({
+              run,
+              taskId,
+              text: [
+                `[Bot Worker Done]`,
+                `Task: ${task.id} (${task.title})`,
+                `Status: completed`,
+                `Merge: ${note} ${removal.removed ? "Worktree removed." : `Worktree kept at ${worktreePath}: ${removal.reason}`}`,
+                `Changed Files: ${task.changedFiles.length > 0 ? task.changedFiles.join(", ") : "(none)"}`,
+                `Summary: ${task.summary ?? ""}`,
+                ...(task.result ? [`Result:\n${task.result}`] : []),
+                `Run Status: ${runStatus}`,
+              ].join("\n"),
+              dedupeKey: `done:${task.id}:${task.dispatchId ?? ""}:merged`,
+              senderThreadId: task.workerThreadId,
+            });
+            yield* publishSnapshot;
+            return;
+          }
+
+          const giveUp =
+            task.mergeAttempts + 1 >= MAX_MERGE_RETURNS || task.workerThreadId === null;
+          let outbox: BotCollabStore.NewOutboxInput;
+          if (!giveUp && task.workerThreadId !== null) {
+            const shell = yield* threadManagement
+              .getThreadShell(ThreadId.make(task.workerThreadId))
+              .pipe(Effect.orElseSucceed(() => null));
+            const fix =
+              outcome.kind === "target"
+                ? "Your change is not the cause. Wait a minute, then call `bot_worker_done` again; if it keeps failing, call `bot_ask`."
+                : `Fix it in your worktree ${worktreePath}: run \`git rebase ${targetBranch}\`, resolve any conflicts, make sure the pre-commit hook passes (install dependencies first if they are missing), commit, then call \`bot_worker_done\` again with the same taskId and dispatchId.`;
+            outbox = yield* makeOutboxInput({
+              dedupeKey: `merge:${task.id}:${task.mergeAttempts}`,
+              kind: "worker_reply",
+              runId: run.id,
+              taskId,
+              projectId: run.projectId,
+              targetThreadId: task.workerThreadId,
+              senderThreadId: run.coordinatorThreadId,
+              waitForRunId: shell?.activeRunId ?? null,
+              text: [
+                `[Bot Merge Returned]`,
+                `Task: ${task.id} (${task.title})`,
+                outcome.detail,
+                fix,
+              ].join("\n"),
+              mode: "queue",
+              createdAt: now,
+            });
+          } else {
+            outbox = yield* makeOutboxInput({
+              dedupeKey: `merge-stuck:${task.id}:${task.mergeAttempts}`,
+              kind: "coordinator_wake",
+              runId: run.id,
+              taskId,
+              projectId: run.projectId,
+              targetThreadId: run.coordinatorThreadId,
+              senderThreadId: task.workerThreadId,
+              text: [
+                `[Bot Merge Conflict]`,
+                `Task: ${task.id} (${task.title})`,
+                outcome.detail,
+                `Nothing was forced into ${targetBranch}; the worktree ${worktreePath} keeps the commits. Have the worker (thread ${task.workerThreadId ?? "unknown"}) rebase onto ${targetBranch} and call \`bot_worker_done\` again, or cancel the task. Tasks waiting on its scope stay queued until then.`,
+              ].join("\n"),
+              mode: "queue",
+              createdAt: now,
+            });
+          }
+          yield* store.markTaskMergeFailed({
+            taskId,
+            status: giveUp ? "stuck" : "running",
+            note: outcome.detail,
+            now,
+            outbox,
+          });
+          yield* flushOutbox;
+          yield* publishSnapshot;
+        }),
+      )
+      .pipe(Effect.ignoreCause({ log: true }));
 
   const gateCreate: BotCollabService["Service"]["gateCreate"] = Effect.fn(
     "BotCollabService.gateCreate",
@@ -2941,10 +3290,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
           reason: kept[0]!.reason,
         };
       }
-      if (status.isRepo && projectRoot !== null) {
+      // A worker with `repo` got a worktree of that repository, not of the Bot's project.
+      const worktreeOwner = task.repoPath ?? projectRoot;
+      if (status.isRepo && worktreeOwner !== null) {
         yield* gitDriver
           .removeWorktree({
-            cwd: projectRoot,
+            cwd: worktreeOwner,
             path: task.worktreePath,
             force: false,
           })
@@ -4448,6 +4799,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
     for (const task of activeTasks) {
       if (task.status !== "running" || task.dispatchId === null) continue;
+      // T3 itself is merging; the worker has nothing left to do until it hears back.
+      if (task.mergeState === "merging") continue;
       const anchorStr = task.lastActivityAt ?? task.updatedAt;
       const lastMs = Date.parse(anchorStr);
       if (!Number.isFinite(lastMs)) continue;
@@ -4658,6 +5011,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
     for (const runId of runIds) {
       yield* scheduleReadyTasks(runId);
+    }
+    // A merge cut short by a restart starts over; it aborts a half-done rebase first.
+    for (const task of yield* store.listMergingTasks()) {
+      yield* runTaskMerge(task.id).pipe(Effect.forkIn(serviceScope));
     }
     yield* flushOutbox;
   }).pipe(Effect.ignoreCause({ log: true }));

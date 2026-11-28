@@ -243,8 +243,16 @@ export interface BotTaskRecord {
   readonly errorMessage: string | null;
   readonly lastActivityAt: string | null;
   readonly stuckNotifiedAt: string | null;
+  /** Why a ready task still waits; older servers send none. */
+  readonly queue?: BotTaskQueue | null;
+  readonly mergeState?: "merging" | "conflict" | "merged" | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface BotTaskQueue {
+  readonly reason: "scope" | "limit" | "depends";
+  readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 
 export interface BotQuestionRecord {

@@ -112,8 +112,11 @@ export function getVisibleWorkerTasksForBot(
   if (botRuns.length === 0) return [];
   const botRunIds = new Set(botRuns.map((run) => run.id));
   const latestRunId = botRuns[0]!.id;
+  // A queued task has no thread yet; it shows so its "Queued" tag can say what it waits for.
   const botTasks = snapshot.tasks.filter(
-    (task) => botRunIds.has(task.runId) && task.workerThreadId !== null,
+    (task) =>
+      botRunIds.has(task.runId) &&
+      (task.workerThreadId !== null || (task.status === "queued" && task.queue != null)),
   );
   const activeTasks = botTasks.filter((task) => isWorkerActiveStatus(task.status));
   const recentTerminalTasks = botTasks

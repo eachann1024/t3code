@@ -261,8 +261,28 @@ export interface BotTaskRecord {
   readonly errorMessage: string | null;
   readonly lastActivityAt: string | null;
   readonly stuckNotifiedAt: string | null;
+  /** Git repository the worker's own worktree is cut from; null keeps the old shared-folder flow. */
+  readonly repoPath: string | null;
+  /** Branch of `repoPath` the worker starts from and is merged back into. */
+  readonly targetBranch: string | null;
+  /** Paths or globs the task expects to touch; overlapping scopes in one repo run one at a time. */
+  readonly scope: ReadonlyArray<string>;
+  readonly mergeState: BotTaskMergeState | null;
+  readonly mergeNote: string | null;
+  readonly mergeAttempts: number;
+  /** Why a ready task still waits; null once it starts. */
+  readonly queue: BotTaskQueue | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+/** merging: T3 is rebasing and merging; conflict: handed back to the worker; merged: in the branch. */
+export type BotTaskMergeState = "merging" | "conflict" | "merged";
+
+export interface BotTaskQueue {
+  /** scope: an overlapping scope is taken; limit: the run is at its parallel cap; depends: dependsOn. */
+  readonly reason: "scope" | "limit" | "depends";
+  readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 
 export interface BotQuestionRecord {

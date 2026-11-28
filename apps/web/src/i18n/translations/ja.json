@@ -13448,5 +13448,9 @@
   "b7df38b7d8792d78": "ガイドを開く",
   "9e91e9a77b664e4e": "レビューガイドを開始できませんでした",
   "3d91c4bff92dcd00": "さらに {count}",
-  "2a54abb1b8420eac": "完了 {count}"
+  "2a54abb1b8420eac": "完了 {count}",
+  "5987644898346bae": "Waiting for {names}: it changes the same files",
+  "bc07806554604677": "Waiting for a free slot; running now: {names}",
+  "09ce175037dc4067": "Waiting for {names} to finish first",
+  "ab2fa025d7ee4f0b": "Queued"
 }

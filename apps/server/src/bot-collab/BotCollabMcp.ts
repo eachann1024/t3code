@@ -22,7 +22,13 @@ import {
   type BotDispatchTaskInput,
   BotCollabService,
 } from "./BotCollabService.ts";
-import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH, BotAvatarColor } from "./types.ts";
+import {
+  BOT_DESCRIPTION_MAX_LENGTH,
+  BOT_NAME_MAX_LENGTH,
+  BotAvatarColor,
+  type BotTaskMergeState,
+  type BotTaskQueue,
+} from "./types.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -42,6 +48,8 @@ const BotTaskSpecInput = Schema.Struct({
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
+  repo: Schema.optional(TrimmedNonEmptyString),
+  scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 
 const BotDispatchInputSchema = Schema.Struct({
@@ -60,6 +68,8 @@ const BotDispatchInputSchema = Schema.Struct({
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
+  repo: Schema.optional(TrimmedNonEmptyString),
+  scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 
 const BotTaskSummarySchema = Schema.Struct({
@@ -67,6 +77,10 @@ const BotTaskSummarySchema = Schema.Struct({
   runId: Schema.String,
   title: Schema.String,
   status: Schema.String,
+  /** One line: running, queued behind which task and why, merging, merge conflict. */
+  state: Schema.String,
+  repo: Schema.NullOr(Schema.String),
+  scope: Schema.Array(Schema.String),
   dispatchId: Schema.NullOr(Schema.String),
   workerThreadId: Schema.NullOr(Schema.String),
   providerInstanceId: Schema.NullOr(Schema.String),
@@ -82,7 +96,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Dispatch one or more bot worker tasks in isolated git worktrees (supports cross-provider/model `target`, `dependsOn` task DAGs, and `gateId`/`requiresGate`). Coordinator is woken when workers ask, finish, or get stuck.",
+    "Dispatch one or more bot worker tasks; they run in parallel. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo) so tasks with overlapping scopes in one repo queue automatically; without `scope` tasks run in parallel. Use `dependsOn` only when a task needs another's result. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -144,7 +158,7 @@ const BotReplyTool = Tool.make("bot_reply", {
 
 const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   description:
-    "Worker action: submit final completion report (status, summary, result, changedFiles). May be called only once per worker dispatch; automatically schedules downstream tasks and wakes the coordinator.",
+    "Worker action: submit final completion report (status, summary, result, changedFiles). Call once per worker dispatch, and again only after T3 hands a merge back to you. With a T3-made worktree, commit everything first: T3 then rebases and merges your branch, schedules downstream tasks and wakes the coordinator.",
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -202,7 +216,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect bot collaboration runs, worker statuses, pending questions, and decision gates for this coordinator thread.",
+    "Inspect bot collaboration runs, worker statuses, pending questions, and decision gates for this coordinator thread. Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn), merging, or in merge conflict.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
   }),
@@ -483,12 +497,20 @@ function toTaskSummary(task: {
   readonly gateId: string | null;
   readonly summary: string | null;
   readonly changedFiles: ReadonlyArray<string>;
+  readonly repoPath: string | null;
+  readonly scope: ReadonlyArray<string>;
+  readonly mergeState: BotTaskMergeState | null;
+  readonly mergeNote: string | null;
+  readonly queue: BotTaskQueue | null;
 }) {
   return {
     id: task.id,
     runId: task.runId,
     title: task.title,
     status: task.status,
+    state: describeTaskState(task),
+    repo: task.repoPath,
+    scope: [...task.scope],
     dispatchId: task.dispatchId,
     workerThreadId: task.workerThreadId,
     providerInstanceId: task.providerInstanceId,
@@ -501,6 +523,32 @@ function toTaskSummary(task: {
     summary: task.summary,
     changedFiles: [...task.changedFiles],
   };
+}
+
+function describeTaskState(task: {
+  readonly status: string;
+  readonly mergeState: BotTaskMergeState | null;
+  readonly mergeNote: string | null;
+  readonly queue: BotTaskQueue | null;
+}): string {
+  if (task.mergeState === "merging" && task.status === "running") return "merging";
+  if (task.mergeState === "conflict" && (task.status === "running" || task.status === "stuck")) {
+    const who = task.status === "running" ? "handed back to the worker" : "needs the coordinator";
+    return `merge conflict (${who}): ${task.mergeNote ?? ""}`.trim();
+  }
+  if (task.mergeState === "merged") return `completed, ${task.mergeNote ?? "merged"}`;
+  if (task.status === "queued" && task.queue) {
+    const names = task.queue.waitingOn.map((t) => `${t.taskId} (${t.title})`).join(", ");
+    switch (task.queue.reason) {
+      case "scope":
+        return `queued: scope overlaps ${names}`;
+      case "limit":
+        return `queued: parallel limit reached (running: ${names})`;
+      case "depends":
+        return `queued: waiting for dependsOn ${names}`;
+    }
+  }
+  return task.status;
 }
 
 function resolveConcreteRuntimeMode(
@@ -582,6 +630,8 @@ export const handlersLayer = McpToolAccess.toLayer(
                 gateTitle: item.gateTitle,
                 gateQuestion: item.gateQuestion,
                 itemId: item.itemId ?? (index === 0 ? sharedItemId : undefined),
+                repo: item.repo ?? input.repo,
+                scope: item.scope,
                 target: normalizeTarget(
                   item.target,
                   item.runtimeMode ?? input.runtimeMode,
@@ -599,6 +649,8 @@ export const handlersLayer = McpToolAccess.toLayer(
               gateTitle: input.gateTitle,
               gateQuestion: input.gateQuestion,
               itemId: input.itemId,
+              repo: input.repo,
+              scope: input.scope,
               target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
             });
           } else {

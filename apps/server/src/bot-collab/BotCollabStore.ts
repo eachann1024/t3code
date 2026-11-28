@@ -48,6 +48,8 @@ import type {
   BotRunRecord,
   BotRunStatus,
   BotStaleAfterDays,
+  BotTaskMergeState,
+  BotTaskQueue,
   BotTaskRecord,
   BotTaskStatus,
   BotTaskTarget,
@@ -214,6 +216,13 @@ interface RawTaskRow {
   readonly error_message: string | null;
   readonly last_activity_at: string | null;
   readonly stuck_notified_at: string | null;
+  readonly repo_path: string | null;
+  readonly target_branch: string | null;
+  readonly scope_json: string | null;
+  readonly merge_state: BotTaskMergeState | null;
+  readonly merge_note: string | null;
+  readonly merge_attempts: number | null;
+  readonly queue_json: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -496,6 +505,13 @@ function decodeTask(row: RawTaskRow): BotTaskRecord {
     errorMessage: row.error_message,
     lastActivityAt: row.last_activity_at,
     stuckNotifiedAt: row.stuck_notified_at,
+    repoPath: row.repo_path ?? null,
+    targetBranch: row.target_branch ?? null,
+    scope: parseJson<string[]>(row.scope_json, []),
+    mergeState: row.merge_state ?? null,
+    mergeNote: row.merge_note ?? null,
+    mergeAttempts: row.merge_attempts ?? 0,
+    queue: parseJson<BotTaskQueue | null>(row.queue_json, null),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -833,8 +849,30 @@ export class BotCollabStore extends Context.Service<
       readonly summary: string;
       readonly result: string | null;
       readonly changedFiles: ReadonlyArray<string>;
+      /** Keep the task running in `merging` until T3 merges its worktree branch. */
+      readonly holdForMerge: boolean;
       readonly now: string;
     }) => Effect.Effect<boolean>;
+    /** Records why a ready task still waits; returns whether anything changed. */
+    readonly setTaskQueue: (input: {
+      readonly taskId: string;
+      readonly queue: BotTaskQueue | null;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
+    /** A failed merge: hand the task back to its worker (`running`) or mark it `stuck`. */
+    readonly markTaskMergeFailed: (input: {
+      readonly taskId: string;
+      readonly status: "running" | "stuck";
+      readonly note: string;
+      readonly now: string;
+      readonly outbox: NewOutboxInput | null;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    readonly markTaskMerged: (input: {
+      readonly taskId: string;
+      readonly note: string;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    readonly listMergingTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly getQuestion: (questionId: string) => Effect.Effect<BotQuestionRecord | null>;
     readonly askQuestionAtomically: (input: {
       readonly question: BotQuestionRecord;
@@ -1006,6 +1044,13 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_tasks", "interaction_mode", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "link_origin_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "worktree_cleaned_at", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "repo_path", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "target_branch", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "scope_json", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_state", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_note", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_attempts", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_tasks", "queue_json", "TEXT");
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_tasks_run
       ON bot_collab_tasks (run_id, created_at ASC)
@@ -2417,7 +2462,7 @@ const make = Effect.gen(function* () {
                 status, dispatch_id, worker_thread_id, provider_instance_id, model,
                 worktree_path, branch, worktree_cleaned_at, result_status, summary, result,
                 changed_files_json, worker_done_submitted_at, error_message, last_activity_at,
-                stuck_notified_at, created_at, updated_at
+                stuck_notified_at, repo_path, target_branch, scope_json, created_at, updated_at
               ) VALUES (
                 ${task.id}, ${task.runId}, ${task.title}, ${task.spec},
                 ${encodeJson(task.dependsOn)}, ${task.gateId},
@@ -2429,6 +2474,8 @@ const make = Effect.gen(function* () {
                 ${task.worktreeCleanedAt}, ${task.resultStatus}, ${task.summary}, ${task.result},
                 ${encodeJson(task.changedFiles)}, ${task.workerDoneSubmittedAt},
                 ${task.errorMessage}, ${task.lastActivityAt}, ${task.stuckNotifiedAt},
+                ${task.repoPath}, ${task.targetBranch},
+                ${task.scope.length > 0 ? encodeJson(task.scope) : null},
                 ${task.createdAt}, ${task.updatedAt}
               )
             `;
@@ -2462,6 +2509,7 @@ const make = Effect.gen(function* () {
         dispatch_id = ${input.dispatchId},
         last_activity_at = ${input.now},
         stuck_notified_at = NULL,
+        queue_json = NULL,
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
         AND run_id = ${input.runId}
@@ -2782,7 +2830,7 @@ const make = Effect.gen(function* () {
           const rows = yield* sql<{ readonly id: string; readonly run_id: string }>`
             UPDATE bot_collab_tasks
             SET
-              status = ${input.resultStatus},
+              status = ${input.holdForMerge ? "running" : input.resultStatus},
               result_status = ${input.resultStatus},
               summary = ${input.summary},
               result = ${input.result},
@@ -2791,12 +2839,13 @@ const make = Effect.gen(function* () {
               error_message = ${input.resultStatus === "failed" ? input.summary : null},
               last_activity_at = ${input.now},
               stuck_notified_at = NULL,
+              merge_state = ${input.holdForMerge ? "merging" : null},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND worker_thread_id = ${input.workerThreadId}
               AND dispatch_id = ${input.dispatchId}
               AND status IN ('running', 'stuck')
-              AND worker_done_submitted_at IS NULL
+              AND (worker_done_submitted_at IS NULL OR merge_state = 'conflict')
             RETURNING id, run_id
           `;
           const row = rows[0];
@@ -2831,6 +2880,96 @@ const make = Effect.gen(function* () {
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const setTaskQueue: BotCollabStore["Service"]["setTaskQueue"] = (input) => {
+    const queueJson = input.queue ? encodeJson(input.queue) : null;
+    return sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks
+      SET queue_json = ${queueJson}, updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND COALESCE(queue_json, '') != COALESCE(${queueJson}, '')
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.tap(bumpSnapshotIf),
+      Effect.orDie,
+    );
+  };
+
+  const markTaskMergeFailed: BotCollabStore["Service"]["markTaskMergeFailed"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = ${input.status},
+              merge_state = 'conflict',
+              merge_note = ${input.note},
+              merge_attempts = COALESCE(merge_attempts, 0) + 1,
+              last_activity_at = ${input.now},
+              stuck_notified_at = ${input.status === "stuck" ? input.now : null},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND status = 'running'
+              AND merge_state = 'merging'
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.merge_conflict",
+            payload: { note: input.note, status: input.status },
+            createdAt: input.now,
+          });
+          if (input.outbox) yield* insertOutboxRow(input.outbox);
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const markTaskMerged: BotCollabStore["Service"]["markTaskMerged"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'completed',
+              merge_state = 'merged',
+              merge_note = ${input.note},
+              last_activity_at = ${input.now},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND status = 'running'
+              AND merge_state = 'merging'
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.merged",
+            payload: { note: input.note },
+            createdAt: input.now,
+          });
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const listMergingTasks: BotCollabStore["Service"]["listMergingTasks"] = () =>
+    sql<RawTaskRow>`
+      SELECT * FROM bot_collab_tasks
+      WHERE status = 'running' AND merge_state = 'merging'
+      ORDER BY updated_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
 
   const getQuestion: BotCollabStore["Service"]["getQuestion"] = (questionId) =>
     sql<RawQuestionRow>`SELECT * FROM bot_collab_questions WHERE id = ${questionId} LIMIT 1`.pipe(
@@ -3480,6 +3619,10 @@ const make = Effect.gen(function* () {
     cancelTaskAtomically,
     markTaskWorktreeCleaned,
     submitWorkerDoneOnce,
+    setTaskQueue,
+    markTaskMergeFailed,
+    markTaskMerged,
+    listMergingTasks,
     getQuestion,
     askQuestionAtomically,
     answerQuestionAtomically,
