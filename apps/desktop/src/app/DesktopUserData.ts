@@ -36,9 +36,18 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
     readonly appDataDirectory: string;
     readonly isDevelopment: boolean;
     readonly platform: NodeJS.Platform;
+    readonly baseDir?: string;
+    readonly homeDirectory?: string;
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    if (
+      input.baseDir !== undefined &&
+      input.homeDirectory !== undefined &&
+      input.baseDir !== path.join(input.homeDirectory, ".t3")
+    ) {
+      return path.join(input.baseDir, input.isDevelopment ? "electron-dev" : "electron-userdata");
+    }
     const names = input.isDevelopment
       ? { current: "t3code-dev", legacy: "T3 Code (Dev)" }
       : { current: "t3code-v2", legacy: "T3 Code (Alpha)" };

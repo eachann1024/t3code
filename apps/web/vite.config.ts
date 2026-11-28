@@ -1,3 +1,4 @@
+import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
 import react from "@vitejs/plugin-react";
@@ -12,13 +13,14 @@ import pkg from "./package.json" with { type: "json" };
 import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 
 import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
+import { resolveForkAppDisplayName } from "@t3tools/shared/forkBrand";
 
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
-import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
+import { resolveWebAppStageLabel } from "./src/branding.logic";
 
 const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
@@ -267,8 +269,30 @@ function bootstrapTitlePlugin(): Plugin {
         hostedAppChannel: configuredHostedAppChannel,
         development,
       });
-      const title = formatAppDisplayName({ baseName: "T3 Code", stageLabel });
+      const title = resolveForkAppDisplayName({ stageLabel });
       return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
+    },
+  };
+}
+
+const gtReactBrandShimPath = NodePath.resolve(import.meta.dirname, "src/fork/gtReactBrandShim.tsx");
+
+function forkGtReactBrandPlugin(): Plugin {
+  return {
+    name: "t3code:fork-gt-react-brand",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (source !== "gt-react" || !importer) {
+        return null;
+      }
+      const normalizedImporter = importer.replaceAll("\\", "/");
+      if (
+        normalizedImporter.includes("/src/fork/") ||
+        normalizedImporter.includes("/node_modules/")
+      ) {
+        return null;
+      }
+      return gtReactBrandShimPath;
     },
   };
 }
@@ -300,6 +324,7 @@ export default defineConfig(({ command }) => {
     },
     assetsInclude: ["**/*.wasm"],
     plugins: [
+      forkGtReactBrandPlugin(),
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
