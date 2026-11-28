@@ -21,6 +21,7 @@ import {
   FORK_APP_NAME,
   FORK_LINUX_WM_CLASS,
   FORK_PACKAGE_NAME,
+  FORK_PROTOCOL_SCHEME,
   FORK_WINDOWS_NSIS_GUID,
 } from "@t3tools/shared/forkBrand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -2582,6 +2583,14 @@ export const stageDesktopDmgBackground = Effect.fn("stageDesktopDmgBackground")(
   if (!(yield* fs.exists(sourcePath))) {
     return yield* new DesktopDmgBackgroundSourceMissingError({ channel, sourcePath });
   }
+  const sourceSvg = yield* fs.readFileString(sourcePath);
+  const brandedSvg = sourceSvg.replaceAll(
+    "Drag T3 Code into Applications.",
+    `Drag ${FORK_APP_NAME} into Applications.`,
+  );
+  if (brandedSvg !== sourceSvg) {
+    yield* fs.writeFileString(sourcePath, brandedSvg);
+  }
 
   for (const output of [
     { suffix: "", width: 640, height: 432 },
@@ -2832,6 +2841,16 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
     artifactName: "T3-Code-${version}-${arch}.${ext}",
+    ...(platform !== "mac"
+      ? {
+          protocols: [
+            {
+              name: FORK_APP_NAME,
+              schemes: [FORK_PROTOCOL_SCHEME],
+            },
+          ],
+        }
+      : {}),
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
     // binary as Node, and that mode still accepts inspector flags.
@@ -2916,6 +2935,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
           name: "Web site URL",
           schemes: ["http", "https"],
           role: "Viewer",
+        },
+        {
+          name: FORK_APP_NAME,
+          schemes: [FORK_PROTOCOL_SCHEME],
+          role: "Editor",
         },
       ],
       ...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),
@@ -3832,6 +3856,25 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* Effect.log("[desktop-artifact] Staging release app...");
   yield* fs.copy(distDirs.desktopDist, path.join(stageAppDir, "apps/desktop/dist-electron"));
   yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
+  if (options.platform === "win") {
+    const stagedNshPath = path.join(stageResourcesDir, "installer.nsh");
+    const rawNsh = yield* fs.readFileString(stagedNshPath);
+    const forkNsh = rawNsh
+      .replace(
+        "'T3 Code (Alpha)', 'T3 Code (Beta)', 'T3 Code (Nightly)'",
+        `'${FORK_APP_NAME}', '${FORK_APP_NAME} (Alpha)', '${FORK_APP_NAME} (Beta)', '${FORK_APP_NAME} (Nightly)'`,
+      )
+      .replace(
+        `      \${If} $1 == "T3 Code (Alpha)"
+      \${OrIf} $1 == "T3 Code (Beta)"
+      \${OrIf} $1 == "T3 Code (Nightly)"`,
+        `      \${If} $1 == "${FORK_APP_NAME}"
+      \${OrIf} $1 == "${FORK_APP_NAME} (Alpha)"
+      \${OrIf} $1 == "${FORK_APP_NAME} (Beta)"
+      \${OrIf} $1 == "${FORK_APP_NAME} (Nightly)"`,
+      );
+    yield* fs.writeFileString(stagedNshPath, forkNsh);
+  }
   if (options.platform === "linux") {
     const extensionDir = path.join(stageAppDir, "apps/desktop/gnome-extension");
     yield* fs.makeDirectory(extensionDir, { recursive: true });

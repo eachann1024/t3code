@@ -1,12 +1,19 @@
 import { isOfficialBrandTemplate, replaceUpstreamBrandInTemplate } from "@t3tools/shared/forkBrand";
 import {
+  Currency,
+  DateTime,
+  GtInternalVar,
+  Num,
+  RelativeTime,
   T as RealT,
   Var as RealVar,
+  createRenderPipeline,
   decodeOptions,
   getReactI18nCache,
   useGT as useRealGT,
   useLocale as useRealLocale,
   useMessages as useRealMessages,
+  type RenderPreparedT,
 } from "gt-react";
 import { cloneElement, isValidElement, type ComponentProps, type ReactNode } from "react";
 
@@ -59,6 +66,7 @@ function replaceBrandInReactNode(node: ReactNode): ReactNode {
   if (isValidElement<{ readonly children?: ReactNode }>(node)) {
     if (
       node.type === RealVar ||
+      node.type === GtInternalVar ||
       (typeof node.type === "string" && PRESERVED_ELEMENT_TAGS.has(node.type))
     ) {
       return node;
@@ -141,14 +149,37 @@ export function useMessages(...idArgs: Parameters<typeof useRealMessages>): Real
   return wrapped;
 }
 
-export function T(props: ComponentProps<typeof RealT>) {
-  const locale = useRealLocale();
-  if (locale === "en") {
-    const staticText = getStaticTemplateText(props.children);
-    if (staticText !== null && isOfficialBrandTemplate(staticText)) {
-      return <RealT {...props} />;
-    }
-    return <RealT {...props}>{replaceBrandInReactNode(props.children)}</RealT>;
+const baseRenderPipeline = createRenderPipeline({
+  Currency,
+  GtInternalCurrency: Currency,
+  DateTime,
+  GtInternalDateTime: DateTime,
+  Num,
+  GtInternalNum: Num,
+  RelativeTime,
+  GtInternalRelativeTime: RelativeTime,
+  Var: RealVar,
+  GtInternalVar,
+} as Parameters<typeof createRenderPipeline>[0]);
+
+const forkRenderPreparedT: RenderPreparedT = (args) => {
+  if (!args.shouldTranslate || args.targetJsxChildren == null) {
+    return baseRenderPipeline.renderPreparedT({
+      ...args,
+      taggedSourceChildren: replaceBrandInReactNode(
+        args.taggedSourceChildren,
+      ) as typeof args.taggedSourceChildren,
+    });
   }
-  return <RealT {...props} />;
+  return baseRenderPipeline.renderPreparedT(args);
+};
+
+export function T(props: ComponentProps<typeof RealT>) {
+  const staticText = getStaticTemplateText(props.children);
+  if (staticText !== null && isOfficialBrandTemplate(staticText)) {
+    return <RealT {...props} />;
+  }
+  return (
+    <RealT {...props} {...({ _renderPreparedT: forkRenderPreparedT } as Record<string, unknown>)} />
+  );
 }

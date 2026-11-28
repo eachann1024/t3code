@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import { codexAuthDeliveryUrl, readCodexAuthHandoff } from "@t3tools/shared/codexAuthHandoff";
+import { getForkExternalProtocolScheme, mapProtocolSchemeUrl } from "@t3tools/shared/forkBrand";
 import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
@@ -198,9 +199,13 @@ export const make = Effect.gen(function* () {
         return true;
       };
       const resumeProviderAuth = (value: string | undefined) => {
-        const destination = providerAuthReturnUrl(value);
-        const expectedOrigin = `${ElectronProtocol.getDesktopScheme(environment.isDevelopment)}://app`;
-        if (!destination?.startsWith(`${expectedOrigin}/`)) return false;
+        const sanitized = providerAuthReturnUrl(value);
+        if (!sanitized) return false;
+        const forkScheme = getForkExternalProtocolScheme(environment.isDevelopment);
+        const internalScheme = ElectronProtocol.getDesktopScheme(environment.isDevelopment);
+        const destination = mapProtocolSchemeUrl(sanitized, forkScheme, internalScheme);
+        const expectedOrigin = `${internalScheme}://app`;
+        if (!destination.startsWith(`${expectedOrigin}/`)) return false;
         void runPromise(
           Effect.gen(function* () {
             const mainWindow = yield* electronWindow.currentMainOrFirst;

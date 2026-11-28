@@ -94,6 +94,42 @@ export function tryRecoverLegacyForkEncryptedCatalog(input: {
   readonly platform: NodeJS.Platform;
   readonly isValidCatalogJson: (candidate: string) => boolean;
 }): RecoveredLegacyCatalogResult | null {
+  return tryRecoverLegacyForkEncryptedString({
+    encrypted: input.encryptedCatalog,
+    platform: input.platform,
+    isValidPlaintext: input.isValidCatalogJson,
+  });
+}
+
+function isPlausibleDecryptedSecret(candidate: string): boolean {
+  if (candidate.length === 0 || candidate.includes("\uFFFD")) {
+    return false;
+  }
+  for (let index = 0; index < candidate.length; index += 1) {
+    const code = candidate.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function tryRecoverLegacyForkEncryptedSecret(input: {
+  readonly encryptedSecret: Uint8Array;
+  readonly platform: NodeJS.Platform;
+}): RecoveredLegacyCatalogResult | null {
+  return tryRecoverLegacyForkEncryptedString({
+    encrypted: input.encryptedSecret,
+    platform: input.platform,
+    isValidPlaintext: isPlausibleDecryptedSecret,
+  });
+}
+
+function tryRecoverLegacyForkEncryptedString(input: {
+  readonly encrypted: Uint8Array;
+  readonly platform: NodeJS.Platform;
+  readonly isValidPlaintext: (candidate: string) => boolean;
+}): RecoveredLegacyCatalogResult | null {
   const candidates: Array<{
     readonly source: string;
     readonly password: string;
@@ -106,12 +142,8 @@ export function tryRecoverLegacyForkEncryptedCatalog(input: {
         : [];
 
   for (const candidate of candidates) {
-    const decrypted = decryptChromiumV10(
-      input.encryptedCatalog,
-      candidate.password,
-      candidate.iterations,
-    );
-    if (decrypted !== null && input.isValidCatalogJson(decrypted)) {
+    const decrypted = decryptChromiumV10(input.encrypted, candidate.password, candidate.iterations);
+    if (decrypted !== null && input.isValidPlaintext(decrypted)) {
       return { plaintext: decrypted, source: candidate.source };
     }
   }
@@ -122,8 +154,8 @@ export function tryRecoverLegacyForkEncryptedCatalog(input: {
       if (secret === null) {
         continue;
       }
-      const decrypted = decryptChromiumV10(input.encryptedCatalog, secret, 1003);
-      if (decrypted !== null && input.isValidCatalogJson(decrypted)) {
+      const decrypted = decryptChromiumV10(input.encrypted, secret, 1003);
+      if (decrypted !== null && input.isValidPlaintext(decrypted)) {
         return { plaintext: decrypted, source: `keychain:${serviceName}` };
       }
     }

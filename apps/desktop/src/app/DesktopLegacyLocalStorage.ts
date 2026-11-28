@@ -7,6 +7,7 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
+import { FORK_OFFICIAL_HOME_DIR_NAME } from "@t3tools/shared/forkBrand";
 import { readChromiumLocalStorage } from "./chromiumLocalStorage.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
@@ -72,7 +73,13 @@ const make = Effect.gen(function* () {
   });
 
   const load = Effect.fn("desktop.legacyLocalStorage.load")(function* (userDataPath: string) {
-    if (environment.isDevelopment) return;
+    if (environment.isDevelopment || environment.isForkPackaged) return;
+    if (
+      path.resolve(environment.baseDir) !==
+      path.resolve(environment.homeDirectory, FORK_OFFICIAL_HOME_DIR_NAME)
+    ) {
+      return;
+    }
     const marker = path.join(userDataPath, MARKER_FILE_NAME);
     if (yield* fs.exists(marker).pipe(Effect.orElseSucceed(() => true))) return;
     yield* Ref.set(markerPath, Option.some(marker));

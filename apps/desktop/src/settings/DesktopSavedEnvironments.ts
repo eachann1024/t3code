@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { tryRecoverLegacyForkEncryptedSecret } from "../fork/keychainMigration.ts";
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 
 type PersistedSavedEnvironmentDesktopSsh = NonNullable<
@@ -61,6 +62,9 @@ const SavedEnvironmentRegistryDocumentJson = fromLenientJson(
   SavedEnvironmentRegistryDocumentSchema,
 );
 const decodeSavedEnvironmentRegistryDocumentJson = Schema.decodeEffect(
+  SavedEnvironmentRegistryDocumentJson,
+);
+const encodeSavedEnvironmentRegistryDocumentJson = Schema.encodeEffect(
   SavedEnvironmentRegistryDocumentJson,
 );
 
@@ -269,18 +273,76 @@ export const make = Effect.gen(function* () {
         environment.savedEnvironmentRegistryPath,
         encoded.value,
       );
-      return Option.some(
-        yield* safeStorage.decryptString(secretBytes).pipe(
-          Effect.mapError(
-            (cause) =>
-              new DesktopSavedEnvironmentSecretProtectionError({
-                operation: "decrypt-secret",
+      const persistUpdatedToken = Effect.fn("DesktopSavedEnvironments.persistUpdatedToken")(
+        function* (nextEncryptedToken: string | null) {
+          const updatedDocument: SavedEnvironmentRegistryDocument = {
+            version: document.version,
+            records: document.records.map((record) => {
+              if (record.environmentId !== environmentId) {
+                return record;
+              }
+              if (nextEncryptedToken === null) {
+                const { encryptedBearerToken: _omitted, ...rest } = record;
+                return rest;
+              }
+              return { ...record, encryptedBearerToken: nextEncryptedToken };
+            }),
+          };
+          const serialized = yield* encodeSavedEnvironmentRegistryDocumentJson(updatedDocument);
+          yield* fileSystem.writeFileString(
+            environment.savedEnvironmentRegistryPath,
+            `${serialized}\n`,
+          );
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Failed to update saved environment registry secret.", {
                 environmentId,
                 registryPath: environment.savedEnvironmentRegistryPath,
-                cause,
+                cause: String(error),
               }),
+            ),
           ),
-        ),
+      );
+
+      const handleDecryptError = Effect.fn("DesktopSavedEnvironments.handleDecryptError")(
+        function* (decryptError: ElectronSafeStorage.ElectronSafeStorageDecryptError) {
+          const recovered = tryRecoverLegacyForkEncryptedSecret({
+            encryptedSecret: secretBytes,
+            platform: environment.platform,
+          });
+          if (recovered !== null) {
+            const reEncrypted = yield* safeStorage
+              .encryptString(recovered.plaintext)
+              .pipe(Effect.option);
+            if (Option.isSome(reEncrypted)) {
+              yield* persistUpdatedToken(Base64.encode(reEncrypted.value));
+            }
+            yield* Effect.logInfo("Migrated legacy saved environment secret encryption.", {
+              environmentId,
+              source: recovered.source,
+            });
+            return Option.some(recovered.plaintext);
+          }
+          yield* Effect.logWarning(
+            "Could not decrypt saved environment secret under current keychain; clearing stale token.",
+            {
+              environmentId,
+              registryPath: environment.savedEnvironmentRegistryPath,
+              cause: String(decryptError),
+            },
+          );
+          yield* persistUpdatedToken(null);
+          return Option.none<string>();
+        },
+      );
+
+      return yield* safeStorage.decryptString(secretBytes).pipe(
+        Effect.asSome,
+        Effect.catchTags({
+          ElectronSafeStorageDecryptError: handleDecryptError,
+        }),
       );
     }),
   });

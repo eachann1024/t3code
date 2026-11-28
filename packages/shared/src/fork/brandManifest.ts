@@ -1,4 +1,4 @@
-import { FORK_APP_NAME } from "./brand.ts";
+import { FORK_APP_NAME, FORK_APP_SHORT_NAME, FORK_APP_SUFFIX_NAME } from "./brand.ts";
 
 export interface BrandReplacementRule {
   readonly file: string;
@@ -18,12 +18,6 @@ export const WEB_BRAND_REPLACEMENTS: ReadonlyArray<BrandReplacementRule> = [
     file: "apps/web/src/components/chat/turnDetailAnnouncement.ts",
     find: 'const MESSAGE_AUTHOR = "T3 Code";',
     replace: `const MESSAGE_AUTHOR = "${FORK_APP_NAME}";`,
-    expectedMatches: 1,
-  },
-  {
-    file: "apps/web/src/components/clerk/MobileClientsUserProfilePage.logic.ts",
-    find: '`${platform}${device.appVersion ? ` · T3 Code ${device.appVersion}` : ""}`',
-    replace: `\`\${platform}\${device.appVersion ? \` · ${FORK_APP_NAME} \${device.appVersion}\` : ""}\``,
     expectedMatches: 1,
   },
   {
@@ -146,6 +140,189 @@ export const DESKTOP_BRAND_REPLACEMENTS: ReadonlyArray<BrandReplacementRule> = [
   },
 ];
 
+export const SERVER_BRAND_REPLACEMENTS: ReadonlyArray<BrandReplacementRule> = [
+  {
+    file: "apps/server/src/binCli.ts",
+    find: '"Run T3 Code in this terminal and open it in your browser. To use it from your other devices, run `t3 up`."',
+    replace: `"Run ${FORK_APP_NAME} in this terminal and open it in your browser. To use it from your other devices, run \`t3 up\`."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/acpMcpBridge.ts",
+    find: `"Bridge T3 Code's MCP endpoint to stdio for ACP agents."`,
+    replace: `"Bridge ${FORK_APP_NAME}'s MCP endpoint to stdio for ACP agents."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/acpMcpBridge.ts",
+    find: '"Call one T3 Code MCP tool from an ACP agent terminal."',
+    replace: `"Call one ${FORK_APP_NAME} MCP tool from an ACP agent terminal."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/app.ts",
+    find: '"Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running T3 Code server is not enough."',
+    replace: `"Could not reach the ${FORK_APP_NAME} desktop app. Start or update the desktop app on this machine, then run \`t3 app\` again. A running ${FORK_APP_NAME} server is not enough."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/app.ts",
+    find: "`T3 Code could not open ${this.workspaceRoot} (${this.code}).`",
+    replace: `\`${FORK_APP_NAME} could not open \${this.workspaceRoot} (\${this.code}).\``,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/app.ts",
+    find: "`Opened ${workspaceRoot} in T3 Code.`",
+    replace: `\`Opened \${workspaceRoot} in ${FORK_APP_NAME}.\``,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/app.ts",
+    find: '"Open a project in the running T3 Code desktop app."',
+    replace: `"Open a project in the running ${FORK_APP_NAME} desktop app."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/config.ts",
+    find: '"Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."',
+    replace: `"Explicit ${FORK_APP_NAME} data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME)."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/doctor.ts",
+    find: '"Inspect this T3 Code data directory and repair it. Pauses and restarts the background service as needed."',
+    replace: `"Inspect this ${FORK_APP_NAME} data directory and repair it. Pauses and restarts the background service as needed."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/environment.ts",
+    find: '"Link another T3 Code environment, so agents here can work there. It shows up there under Authorized clients in Settings → Sharing & access, where it can be revoked."',
+    replace: `"Link another ${FORK_APP_NAME} environment, so agents here can work there. It shows up there under Authorized clients in Settings → Sharing & access, where it can be revoked."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/environment.ts",
+    find: '"Link other T3 Code environments, so agents here can work there."',
+    replace: `"Link other ${FORK_APP_NAME} environments, so agents here can work there."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/feedback.ts",
+    find: '"Send feedback about T3 Code to the T3 team. Needs Agent feedback set to Automatic in Settings > Labs; to approve a report first, ask your agent in a thread."',
+    replace: `"Send feedback about ${FORK_APP_NAME} to the T3 team. Needs Agent feedback set to Automatic in Settings > Labs; to approve a report first, ask your agent in a thread."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/pair.ts",
+    find: '"Mint a pairing token for a running T3 Code server and print it as a QR code."',
+    replace: `"Mint a pairing token for a running ${FORK_APP_NAME} server and print it as a QR code."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/server.ts",
+    find: '"Run T3 Code in this terminal, with no browser."',
+    replace: `"Run ${FORK_APP_NAME} in this terminal, with no browser."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/server.ts",
+    find: '"Run T3 Code in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with `t3 pair`. To set up access from your other devices, run `t3 up`."',
+    replace: `"Run ${FORK_APP_NAME} in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with \`t3 pair\`. To set up access from your other devices, run \`t3 up\`."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/service.ts",
+    find: '"Install T3 Code as a background service for this user. `t3 up` also chooses how your other devices reach it."',
+    replace: `"Install ${FORK_APP_NAME} as a background service for this user. \`t3 up\` also chooses how your other devices reach it."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/service.ts",
+    find: '"Stop and remove the T3 Code background service."',
+    replace: `"Stop and remove the ${FORK_APP_NAME} background service."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/service.ts",
+    find: '"Show whether the T3 Code background service is installed."',
+    replace: `"Show whether the ${FORK_APP_NAME} background service is installed."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/service.ts",
+    find: '"Protect the T3 Code server from agents under memory pressure (Linux with systemd). Asks for sudo."',
+    replace: `"Protect the ${FORK_APP_NAME} server from agents under memory pressure (Linux with systemd). Asks for sudo."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/service.ts",
+    find: '"Manage the T3 Code background service."',
+    replace: `"Manage the ${FORK_APP_NAME} background service."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/triage.ts",
+    find: '"Investigate a T3 Code problem on this machine with Claude Code, Codex, or Antigravity, and help file a good issue."',
+    replace: `"Investigate a ${FORK_APP_NAME} problem on this machine with Claude Code, Codex, or Antigravity, and help file a good issue."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/up.ts",
+    find: '"Set up remote access and the T3 Code background service."',
+    replace: `"Set up remote access and the ${FORK_APP_NAME} background service."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/cli/up.ts",
+    find: '"Set up remote access and the T3 Code background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns."',
+    replace: `"Set up remote access and the ${FORK_APP_NAME} background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
+    find: `"Returning to T3 Code. You're ready to continue."`,
+    replace: `"Returning to ${FORK_APP_NAME}. You're ready to continue."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
+    find: '"Return to T3 Code to continue. You can close this tab."',
+    replace: `"Return to ${FORK_APP_NAME} to continue. You can close this tab."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
+    find: '"Return to T3 Code and try signing in again."',
+    replace: `"Return to ${FORK_APP_NAME} and try signing in again."`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
+    find: "<title>${escapeHtml(title)} · T3 Code</title>",
+    replace: `<title>\${escapeHtml(title)} · ${FORK_APP_NAME}</title>`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
+    find: '<div class="brand"><strong>T3</strong> Code</div>',
+    replace: `<div class="brand"><strong>${FORK_APP_SHORT_NAME}</strong> ${FORK_APP_SUFFIX_NAME}</div>`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
+    find: "Return to T3 Code</a>",
+    replace: `Return to ${FORK_APP_NAME}</a>`,
+    expectedMatches: 1,
+  },
+  {
+    file: "apps/server/src/startupAccess.ts",
+    find: '"T3 Code server is ready.",',
+    replace: `"${FORK_APP_NAME} server is ready.",`,
+    expectedMatches: 2,
+  },
+];
+
 function countOccurrences(source: string, target: string): number {
   let count = 0;
   let offset = 0;
@@ -204,4 +381,32 @@ export function validateBrandReplacementManifest(
     const source = readSourceFile(file);
     applyExactBrandReplacements(source, rules);
   }
+}
+
+export function createExactBrandTransformHandlers(input: {
+  readonly manifest: ReadonlyArray<BrandReplacementRule>;
+  readonly readSourceFile: (relativeFilePath: string) => string;
+}) {
+  let validated = false;
+
+  return {
+    buildStart() {
+      if (validated) {
+        return;
+      }
+      validateBrandReplacementManifest(input.manifest, input.readSourceFile);
+      validated = true;
+    },
+    transform: {
+      order: "pre" as const,
+      handler(code: string, id: string) {
+        const rules = findBrandRulesForModuleId(id, input.manifest);
+        if (rules.length === 0) {
+          return null;
+        }
+        const result = applyExactBrandReplacements(code, rules);
+        return result.changed ? { code: result.code, map: null } : null;
+      },
+    },
+  };
 }

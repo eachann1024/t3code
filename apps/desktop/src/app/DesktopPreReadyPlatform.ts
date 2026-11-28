@@ -10,7 +10,7 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isForkPackagedApp } from "@t3tools/shared/forkBrand";
+import { getForkExternalProtocolScheme, isForkPackagedApp } from "@t3tools/shared/forkBrand";
 
 import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import { trimmedString } from "./DesktopConfig.ts";
@@ -183,9 +183,9 @@ export const make = Effect.gen(function* () {
                   () => linuxDesktopEntryConfig.appImagePath,
                 ),
               ) ?? process.execPath,
-            ...(isForkPackaged
-              ? {}
-              : { scheme: ElectronProtocol.getDesktopScheme(linux.isDevelopment) }),
+            scheme: isForkPackaged
+              ? getForkExternalProtocolScheme(linux.isDevelopment)
+              : ElectronProtocol.getDesktopScheme(linux.isDevelopment),
             ...(iconPath === undefined ? {} : { iconPath }),
           }),
           "utf8",

@@ -16,6 +16,7 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 import { codexAuthHandoffUrl } from "@t3tools/shared/codexAuthHandoff";
+import { getForkExternalProtocolScheme, mapProtocolSchemeUrl } from "@t3tools/shared/forkBrand";
 import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import { CheckIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
@@ -106,6 +107,18 @@ interface CodexSetupSectionProps {
   readonly displayName?: string | undefined;
   readonly onAutoStartConsumed?: () => void;
   readonly onSignInCancelled?: (() => void) | undefined;
+}
+
+function toExternalProviderReturnUrl(rawUrl: string): string {
+  const url = new URL(rawUrl);
+  if (url.protocol !== "t3code:" && url.protocol !== "t3code-dev:") {
+    return rawUrl;
+  }
+  return mapProtocolSchemeUrl(
+    rawUrl,
+    url.protocol.slice(0, -1),
+    getForkExternalProtocolScheme(url.protocol === "t3code-dev:"),
+  );
 }
 
 export function CodexSetupSection(props: CodexSetupSectionProps) {
@@ -331,6 +344,7 @@ function ManagedCodexSetup({
   if (returnUrl.pathname === "/welcome") returnUrl.hash = `agents:${environmentId}`;
   if (returnUrl.pathname === "/settings/providers")
     returnUrl.searchParams.set("instanceId", instanceId);
+  const externalReturnUrl = toExternalProviderReturnUrl(returnUrl.toString());
   const needsManualCallback = remoteWeb;
   const callbackHelpId = useId();
   const [callbackHelpOpen, setCallbackHelpOpen] = useState(false);
@@ -514,6 +528,7 @@ function ManagedCodexSetup({
     if (returnUrl.pathname === "/welcome") returnUrl.hash = `agents:${environmentId}`;
     if (returnUrl.pathname === "/settings/providers")
       returnUrl.searchParams.set("instanceId", instanceId);
+    const nextExternalReturnUrl = toExternalProviderReturnUrl(returnUrl.toString());
     const { clientCallback, remoteWeb, primaryAuthEnvironmentId } =
       readSignInRouting(environmentId);
     if (primaryAuthEnvironmentId) {
@@ -527,7 +542,7 @@ function ManagedCodexSetup({
               instanceId,
               environmentId,
               attemptId,
-              returnUrl: returnUrl.toString(),
+              returnUrl: nextExternalReturnUrl,
               profile,
             },
           };
@@ -551,7 +566,7 @@ function ManagedCodexSetup({
           input: {
             instanceId,
             methodId,
-            returnUrl: returnUrl.toString(),
+            returnUrl: nextExternalReturnUrl,
             callbackMode: clientCallback ? "client" : "server",
           },
         }),
@@ -685,16 +700,17 @@ function ManagedCodexSetup({
   );
 
   const handoffUrl =
-    needsManualCallback && url && auth?.flowId && providerAuthReturnUrl(returnUrl.toString())
+    needsManualCallback && url && auth?.flowId && providerAuthReturnUrl(externalReturnUrl)
       ? codexAuthHandoffUrl(
           {
             authorizationUrl: url,
-            returnUrl: returnUrl.toString(),
+            returnUrl: externalReturnUrl,
             environmentId,
             instanceId,
             flowId: auth.flowId,
           },
           import.meta.env.DEV,
+          getForkExternalProtocolScheme(import.meta.env.DEV),
         )
       : null;
   const waitingControl = (

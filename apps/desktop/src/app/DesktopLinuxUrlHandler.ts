@@ -8,6 +8,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
+import { getForkExternalProtocolScheme } from "@t3tools/shared/forkBrand";
 import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
@@ -154,7 +155,9 @@ export const make = Effect.gen(function* () {
   const assets = yield* DesktopAssets.DesktopAssets;
 
   const isForkPackaged = Boolean(environment.isForkPackaged);
-  const scheme = ElectronProtocol.getDesktopScheme(environment.isDevelopment);
+  const scheme = isForkPackaged
+    ? getForkExternalProtocolScheme(environment.isDevelopment)
+    : ElectronProtocol.getDesktopScheme(environment.isDevelopment);
   const desktopEntryPath = environment.path.join(
     environment.linuxApplicationsDir,
     environment.linuxDesktopEntryName,
@@ -176,7 +179,7 @@ export const make = Effect.gen(function* () {
     const content = renderUrlHandlerDesktopEntry({
       displayName: environment.displayName,
       execTarget,
-      ...(isForkPackaged ? {} : { scheme }),
+      scheme,
       ...(environment.isPackaged ? { iconPath } : {}),
     });
     // Avoid truncating the pre-ready entry while the portal may be reading it.
@@ -352,10 +355,8 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-    if (!isForkPackaged) {
-      yield* setDefaultHandler;
-      yield* logInfo("registered URL scheme handler", { scheme });
-    }
+    yield* setDefaultHandler;
+    yield* logInfo("registered URL scheme handler", { scheme });
   }).pipe(
     Effect.catch((error) =>
       logWarning("URL scheme handler registration failed", {

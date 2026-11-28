@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as NetService from "@t3tools/shared/Net";
+import { getForkExternalProtocolScheme } from "@t3tools/shared/forkBrand";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
@@ -429,6 +430,14 @@ const startup = Effect.gen(function* () {
     });
   }
   yield* appIdentity.configure;
+  if (
+    environment.isForkPackaged &&
+    (environment.platform === "darwin" || environment.platform === "win32")
+  ) {
+    yield* electronApp
+      .setAsDefaultProtocolClient(getForkExternalProtocolScheme(environment.isDevelopment))
+      .pipe(Effect.ignore);
+  }
   // Sets canInstallUpdates, which the backend bootstrap payload reads.
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;

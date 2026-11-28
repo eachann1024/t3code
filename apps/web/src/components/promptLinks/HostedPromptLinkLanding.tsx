@@ -1,3 +1,4 @@
+import { FORK_PROTOCOL_SCHEME } from "@t3tools/shared/forkBrand";
 import {
   type LinkedPrompt,
   promptLinkAppPath,
@@ -142,7 +143,7 @@ function HostedPromptLinkLanding({
   const m = useMessages();
   const summary = summarize(appPath, m);
   const [remember, setRemember] = useState(false);
-  const deepLink = promptLinkDeepLink(appPath);
+  const deepLink = promptLinkDeepLink(appPath, FORK_PROTOCOL_SCHEME);
   const onPhone = /android|iphone|ipad/i.test(navigator.userAgent);
   const autoOpenedRef = useRef(false);
 

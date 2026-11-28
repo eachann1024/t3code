@@ -1,0 +1,20 @@
+{
+  "appName": "Cooool Agent",
+  "appShortName": "Cooool",
+  "appSuffixName": "Agent",
+  "packageName": "cooool-agent",
+  "appId": "com.cooool.agent",
+  "devAppId": "com.cooool.agent.dev",
+  "protocolScheme": "coooolagent",
+  "devProtocolScheme": "coooolagent-dev",
+  "windowsNsisGuid": "8e9a4c1d-5b72-4f3a-9c6e-2d1a0b8f4e73",
+  "linuxWmClass": "com.cooool.Agent",
+  "linuxDesktopEntryName": "com.cooool.Agent.desktop",
+  "linuxDevDesktopEntryName": "com.cooool.Agent.Development.desktop",
+  "defaultBaseDirName": ".t3-cooool-agent",
+  "officialHomeDirName": ".t3",
+  "userDataDirNames": {
+    "production": "cooool-agent-v2",
+    "development": "cooool-agent-dev"
+  }
+}

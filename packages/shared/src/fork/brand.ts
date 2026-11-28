@@ -1,19 +1,20 @@
-export const FORK_APP_NAME = "Cooool Agent";
-export const FORK_APP_SHORT_NAME = "Cooool";
-export const FORK_APP_SUFFIX_NAME = "Agent";
-export const FORK_PACKAGE_NAME = "cooool-agent";
-export const FORK_APP_ID = "com.cooool.agent";
-export const FORK_DEV_APP_ID = "com.cooool.agent.dev";
-export const FORK_WINDOWS_NSIS_GUID = "8e9a4c1d-5b72-4f3a-9c6e-2d1a0b8f4e73";
-export const FORK_LINUX_WM_CLASS = "com.cooool.Agent";
-export const FORK_LINUX_DESKTOP_ENTRY_NAME = "com.cooool.Agent.desktop";
-export const FORK_LINUX_DEV_DESKTOP_ENTRY_NAME = "com.cooool.Agent.Development.desktop";
-export const FORK_DEFAULT_BASE_DIR_NAME = ".t3-cooool-agent";
-export const FORK_USER_DATA_DIR_NAMES = {
-  production: "cooool-agent-v2",
-  development: "cooool-agent-dev",
-} as const;
-export const FORK_OFFICIAL_HOME_DIR_NAME = ".t3";
+import forkBrandConfig from "./brand.json" with { type: "json" };
+
+export const FORK_APP_NAME = forkBrandConfig.appName;
+export const FORK_APP_SHORT_NAME = forkBrandConfig.appShortName;
+export const FORK_APP_SUFFIX_NAME = forkBrandConfig.appSuffixName;
+export const FORK_PACKAGE_NAME = forkBrandConfig.packageName;
+export const FORK_APP_ID = forkBrandConfig.appId;
+export const FORK_DEV_APP_ID = forkBrandConfig.devAppId;
+export const FORK_PROTOCOL_SCHEME = forkBrandConfig.protocolScheme;
+export const FORK_DEV_PROTOCOL_SCHEME = forkBrandConfig.devProtocolScheme;
+export const FORK_WINDOWS_NSIS_GUID = forkBrandConfig.windowsNsisGuid;
+export const FORK_LINUX_WM_CLASS = forkBrandConfig.linuxWmClass;
+export const FORK_LINUX_DESKTOP_ENTRY_NAME = forkBrandConfig.linuxDesktopEntryName;
+export const FORK_LINUX_DEV_DESKTOP_ENTRY_NAME = forkBrandConfig.linuxDevDesktopEntryName;
+export const FORK_DEFAULT_BASE_DIR_NAME = forkBrandConfig.defaultBaseDirName;
+export const FORK_USER_DATA_DIR_NAMES = forkBrandConfig.userDataDirNames;
+export const FORK_OFFICIAL_HOME_DIR_NAME = forkBrandConfig.officialHomeDirName;
 
 const UPSTREAM_HYPHEN_BRAND_PATTERN = /\bT3-Code\b/g;
 const UPSTREAM_POSSESSIVE_SWEDISH_PATTERN = /\bT3 Codes\b/g;
@@ -21,20 +22,49 @@ const UPSTREAM_BRAND_PATTERN = /\bT3 Code\b/g;
 const INLINE_BACKTICK_SPAN_PATTERN = /(`[^`\n]*`)/g;
 
 /**
- * Copy tied to official t3.codes download / mobile store destinations must keep "T3 Code"
- * so link text matches its destination.
+ * Copy tied to official t3.codes download / mobile store destinations or upstream peer client
+ * prefixes must keep "T3 Code" so link text and instructions match reality.
  */
 const OFFICIAL_BRAND_TEMPLATES = new Set([
   "Get T3 Code",
   "Use T3 Code on your phone",
   "T3 Code app for iPhone and Android",
+  "Install T3 Code on your phone and sign in to T3 Connect to get push notifications and Live Activities.",
+  "Revoke \"T3 Code · …\" in {label}''s Sharing & access to end the session there too.",
 ]);
 
 const OFFICIAL_BRAND_TRANSLATION_KEYS = new Set([
-  "5765f408ae142259", // Get T3 Code
-  "0070a15f6b693068", // Use T3 Code on your phone
-  "0f7c08d8284fee68", // T3 Code app for iPhone and Android
+  "5765f408ae142259",
+  "0070a15f6b693068",
+  "0f7c08d8284fee68",
+  "3260726e13a6882b",
+  "34ccbdf619b83be3",
 ]);
+
+export function getForkExternalProtocolScheme(isDevelopment: boolean): string {
+  return isDevelopment ? FORK_DEV_PROTOCOL_SCHEME : FORK_PROTOCOL_SCHEME;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const SUPPORTED_EXTERNAL_APP_PROTOCOL_PATTERN = new RegExp(
+  `^(?:t3code|${escapeRegExp(FORK_PROTOCOL_SCHEME)})(?:-[a-z]+)?:$`,
+  "i",
+);
+
+export function isSupportedExternalAppProtocol(protocolWithColon: string): boolean {
+  return SUPPORTED_EXTERNAL_APP_PROTOCOL_PATTERN.test(protocolWithColon);
+}
+
+export function mapProtocolSchemeUrl(rawUrl: string, fromScheme: string, toScheme: string): string {
+  const fromPrefix = `${fromScheme}:`;
+  if (!rawUrl.toLowerCase().startsWith(fromPrefix.toLowerCase())) {
+    return rawUrl;
+  }
+  return `${toScheme}:${rawUrl.slice(fromPrefix.length)}`;
+}
 
 export function resolveForkAppDisplayName(input: { readonly stageLabel: string }): string {
   const normalized = input.stageLabel.trim();
@@ -128,8 +158,12 @@ export function assertSafeForkBaseDir(candidatePath: string, helpers: ForkPathHe
   return normalized;
 }
 
+function normalizeTemplateWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 export function isOfficialBrandTemplate(text: string): boolean {
-  return OFFICIAL_BRAND_TEMPLATES.has(text.trim());
+  return OFFICIAL_BRAND_TEMPLATES.has(normalizeTemplateWhitespace(text));
 }
 
 function replaceUpstreamBrandName(text: string): string {
