@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
+import { isForkAutoUpdateEnabled } from "@t3tools/shared/forkFeatures";
 
 export interface UpdatePolicy {
   readonly mode: ManagedUpdatesMode;
@@ -50,6 +51,14 @@ function resolveUpdatePolicy(document: ManagedPolicyDocument | undefined): Updat
 const { logInfo, logError } = DesktopObservability.makeComponentLogger("desktop-update-policy");
 
 const make = Effect.gen(function* () {
+  if (!isForkAutoUpdateEnabled()) {
+    return {
+      mode: "off",
+      feedUrl: undefined,
+      allowNightly: false,
+      message: "Automatic updates are disabled in this build.",
+    } satisfies UpdatePolicy;
+  }
   return yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
     Effect.map((found) => ({
       source: found?.source,

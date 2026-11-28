@@ -7,6 +7,7 @@ import { T, useGT, useMessages } from "gt-react";
 import { useEffect, useEffectEvent, useState, type CSSProperties } from "react";
 
 import { primaryServerProvidersAtom } from "../../state/server";
+import { isForkAutoUpdateEnabled, isForkProviderVisible } from "@t3tools/shared/forkFeatures";
 import {
   getProviderUpdateSidebarPillView,
   type ProviderUpdateSidebarPillView,
@@ -47,7 +48,10 @@ export function SidebarProviderUpdatePill() {
   const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
-  const providers = useAtomValue(primaryServerProvidersAtom);
+  const rawProviders = useAtomValue(primaryServerProvidersAtom);
+  const providers = isForkAutoUpdateEnabled()
+    ? rawProviders.filter((provider) => isForkProviderVisible(provider.driver))
+    : [];
   const [dismissedKeys, setDismissedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [renderedView, setRenderedView] = useState<ProviderUpdateSidebarPillView | null>(null);
   const [pendingView, setPendingView] = useState<ProviderUpdateSidebarPillView | null>(null);

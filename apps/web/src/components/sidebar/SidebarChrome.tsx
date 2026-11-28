@@ -43,6 +43,7 @@ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUp
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { isForkAutoUpdateEnabled } from "@t3tools/shared/forkFeatures";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -295,7 +296,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
         </>
       )}
       <SidebarThreadUndoNotice />
-      <SidebarUpdatePill />
+      {isForkAutoUpdateEnabled() ? <SidebarUpdatePill /> : null}
     </SidebarMenu>
   );
 });
@@ -305,7 +306,7 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
     <SidebarFooter>
       <SidebarHostPressureWarning />
       <SidebarProviderUpdatePill />
-      <SidebarUpdateArchitectureWarning />
+      {isForkAutoUpdateEnabled() ? <SidebarUpdateArchitectureWarning /> : null}
       <SidebarUtilityMenu />
     </SidebarFooter>
   );

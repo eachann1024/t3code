@@ -14,6 +14,7 @@ import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { applyLanguage, m, onLocaleChange } from "../i18n/messages.ts";
+import { isForkAutoUpdateEnabled } from "@t3tools/shared/forkFeatures";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
@@ -243,10 +244,14 @@ export const make = Effect.gen(function* () {
         label: environment.displayName,
         submenu: [
           { role: "about", label: m(msg("About {appName}"), { appName: environment.displayName }) },
-          {
-            label: m(msg("Check for Updates...")),
-            click: checkForUpdatesClick,
-          },
+          ...(isForkAutoUpdateEnabled()
+            ? [
+                {
+                  label: m(msg("Check for Updates...")),
+                  click: checkForUpdatesClick,
+                },
+              ]
+            : []),
           { type: "separator" },
           {
             label: m(msg("Settings...")),
@@ -416,16 +421,20 @@ export const make = Effect.gen(function* () {
             : []),
         ],
       },
-      {
-        role: "help",
-        label: m(msg("Help", { $context: "menu bar title" })),
-        submenu: [
-          {
-            label: m(msg("Check for Updates...")),
-            click: checkForUpdatesClick,
-          },
-        ],
-      },
+      ...(isForkAutoUpdateEnabled()
+        ? [
+            {
+              role: "help" as const,
+              label: m(msg("Help", { $context: "menu bar title" })),
+              submenu: [
+                {
+                  label: m(msg("Check for Updates...")),
+                  click: checkForUpdatesClick,
+                },
+              ],
+            },
+          ]
+        : []),
     );
 
     yield* electronMenu.setApplicationMenu(template);

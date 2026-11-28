@@ -39,6 +39,7 @@ import * as IpcChannels from "../ipc/channels.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironment.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
+import { isForkAutoUpdateEnabled } from "@t3tools/shared/forkFeatures";
 import {
   normalizeDesktopUpdateReleaseNotes,
   releaseNotesOfOfferedVersion,
@@ -1091,6 +1092,9 @@ export const make = Effect.gen(function* () {
   });
 
   const startUpdatePollers: Effect.Effect<void, never, Scope.Scope> = Effect.gen(function* () {
+    if (!isForkAutoUpdateEnabled()) {
+      return;
+    }
     yield* Effect.sleep(AUTO_UPDATE_STARTUP_DELAY).pipe(
       Effect.andThen(checkForUpdates("startup")),
       Effect.catchCause((cause) => {
@@ -1354,6 +1358,16 @@ export const make = Effect.gen(function* () {
       }
 
       const settings = yield* desktopSettings.get;
+      if (!isForkAutoUpdateEnabled()) {
+        yield* Ref.set(desktopState.canInstallUpdates, false);
+        yield* setState(
+          yield* baseUpdateState(
+            settings.updateChannel,
+            Option.some("Automatic updates are disabled in this build."),
+          ),
+        );
+        return;
+      }
       const disabledReason = yield* resolveDisabledReason;
       // A blocked nightly channel still lets the user switch back to stable, so it stays updatable.
       yield* Ref.set(desktopState.canInstallUpdates, Option.isNone(disabledReason));
@@ -1478,7 +1492,7 @@ export const make = Effect.gen(function* () {
       options?: { readonly allowDowngrade?: boolean },
     ) {
       yield* Effect.annotateCurrentSpan({ reason });
-      if (!(yield* Ref.get(updaterConfiguredRef))) {
+      if (!isForkAutoUpdateEnabled() || !(yield* Ref.get(updaterConfiguredRef))) {
         return {
           checked: false,
           state: yield* Ref.get(updateStateRef),
@@ -1491,6 +1505,13 @@ export const make = Effect.gen(function* () {
       };
     }),
     download: Effect.gen(function* () {
+      if (!isForkAutoUpdateEnabled()) {
+        return {
+          accepted: false,
+          completed: false,
+          state: yield* Ref.get(updateStateRef),
+        };
+      }
       const result = yield* downloadAvailableUpdate(true);
       return {
         accepted: result.accepted,
@@ -1498,10 +1519,28 @@ export const make = Effect.gen(function* () {
         state: yield* Ref.get(updateStateRef),
       };
     }).pipe(Effect.withSpan("desktop.updates.download")),
-    install: installWithExpectedVersion().pipe(
-      Effect.map(({ accepted, completed, state }) => ({ accepted, completed, state })),
-    ),
+    install: isForkAutoUpdateEnabled()
+      ? installWithExpectedVersion().pipe(
+          Effect.map(({ accepted, completed, state }) => ({ accepted, completed, state })),
+        )
+      : Effect.gen(function* () {
+          return {
+            accepted: false,
+            completed: false,
+            state: yield* Ref.get(updateStateRef),
+          };
+        }),
     installPrepared: Effect.fn("DesktopUpdates.installPrepared")(function (expectedVersion) {
+      if (!isForkAutoUpdateEnabled()) {
+        return Effect.gen(function* () {
+          return {
+            accepted: false,
+            completed: false,
+            failed: false,
+            state: yield* Ref.get(updateStateRef),
+          };
+        });
+      }
       return installWithExpectedVersion(expectedVersion);
     }),
   });
