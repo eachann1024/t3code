@@ -2,6 +2,17 @@ import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
+import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
+import { openBotChildThread } from "../bot-collab/BotChildThreads";
+import { BotSettingsDialog } from "../bot-collab/BotDialogs";
+import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
+import { undoBotMemoryBatch, useBotCollabState } from "../bot-collab/botCollabClient";
+import {
+  getBotForHomeThread,
+  getBotWorkerTasks,
+  getBotItems,
+  isBotOwnedThreadId,
+} from "../bot-collab/botSelectors";
 import {
   draftRuntimeModeLimitsInstance,
   draftSupportedRuntimeModes,
@@ -86,7 +97,8 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   type ScopedThreadRef,
-  type ThreadId,
+  type RuntimeRequestId,
+  ThreadId,
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
@@ -175,6 +187,8 @@ import {
   findLatestTaskList,
   findRevertCheckpoint,
   isLatestRunSettled,
+  type PendingApproval,
+  type PendingUserInput,
 } from "../session-logic";
 import { type LegendListRef } from "@legendapp/list/react";
 import { useWorkspaceRevision } from "../hooks/useWorkspaceRevision";
@@ -304,6 +318,7 @@ import {
   useThreadStatus,
   useThreadHistory,
   useQuietThreadShell,
+  useQuietThreadShells,
   useThreadCheckpointSummaries,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
@@ -448,6 +463,9 @@ const EMPTY_AUTO_UPDATE_ENVIRONMENTS: ReadonlyArray<EnvironmentPresentation> = [
 const EMPTY_COMPOSER_BANNER_ITEMS: ReadonlyArray<ComposerBannerStackItem> = [];
 
 const EMPTY_PENDING_FILE_SURFACE_IDS: ReadonlySet<string> = new Set();
+const EMPTY_PENDING_APPROVALS: PendingApproval[] = [];
+const EMPTY_PENDING_USER_INPUTS: PendingUserInput[] = [];
+const EMPTY_RESPONDING_REQUEST_IDS: RuntimeRequestId[] = [];
 
 type ChatViewProps =
   | {
@@ -490,6 +508,10 @@ export default function ChatView(props: ChatViewProps) {
   } = props;
   const embedded = parentPanel !== undefined;
   const panelHostShell = useQuietThreadShell(parentPanel?.hostRef ?? null);
+  const allThreadShells = useQuietThreadShells();
+  const botCollab = useBotCollabState(environmentId);
+  const activeBot = getBotForHomeThread(botCollab.snapshot, threadId);
+  const isBotOwnedThread = isBotOwnedThreadId(botCollab.snapshot, allThreadShells, threadId);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
@@ -1070,10 +1092,11 @@ export default function ChatView(props: ChatViewProps) {
     localServerError === null && visibleThreadError === serverRuntime?.lastError;
   const defaultRuntimeMode = resolveProjectSettings(settings, activeThread?.projectId ?? null)
     .settings.defaultRuntimeMode;
-  const runtimeMode =
-    composerRuntimeMode ??
-    (isServerThread ? activeThread?.runtimeMode : undefined) ??
-    defaultRuntimeMode;
+  const runtimeMode = isBotOwnedThread
+    ? "full-access"
+    : (composerRuntimeMode ??
+      (isServerThread ? activeThread?.runtimeMode : undefined) ??
+      defaultRuntimeMode);
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
   const activeThreadId = activeThread?.id ?? null;
@@ -1486,12 +1509,12 @@ export default function ChatView(props: ChatViewProps) {
     setLocalDraftErrorsByDraftId,
   });
   const {
-    pendingApprovals,
-    pendingUserInputs,
-    activePendingApproval,
-    activePendingUserInput,
+    pendingApprovals: rawPendingApprovals,
+    pendingUserInputs: rawPendingUserInputs,
+    activePendingApproval: rawActivePendingApproval,
+    activePendingUserInput: rawActivePendingUserInput,
     activePendingIsResponding,
-    respondingRequestIds,
+    respondingRequestIds: rawRespondingRequestIds,
     onRespondToApproval: onRespondToApprovalStable,
     onDismissUserInput: onDismissUserInputStable,
     onSelectActivePendingUserInputOption: onSelectActivePendingUserInputOptionStable,
@@ -1510,6 +1533,13 @@ export default function ChatView(props: ChatViewProps) {
     composerRef,
     setThreadError,
   });
+  const pendingApprovals = isBotOwnedThread ? EMPTY_PENDING_APPROVALS : rawPendingApprovals;
+  const pendingUserInputs = isBotOwnedThread ? EMPTY_PENDING_USER_INPUTS : rawPendingUserInputs;
+  const activePendingApproval = isBotOwnedThread ? null : rawActivePendingApproval;
+  const activePendingUserInput = isBotOwnedThread ? null : rawActivePendingUserInput;
+  const respondingRequestIds = isBotOwnedThread
+    ? EMPTY_RESPONDING_REQUEST_IDS
+    : rawRespondingRequestIds;
   const [heldApprovalRequestIds, setHeldApprovalRequestIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -2249,13 +2279,14 @@ export default function ChatView(props: ChatViewProps) {
       }
     }
 
-    if (input.runtimeMode !== serverThread.runtimeMode) {
+    const effectiveRuntimeMode = isBotOwnedThread ? "full-access" : input.runtimeMode;
+    if (effectiveRuntimeMode !== serverThread.runtimeMode) {
       result = mapAtomCommandResult(
         await setThreadRuntimeMode({
           environmentId,
           input: {
             threadId: input.threadId,
-            runtimeMode: input.runtimeMode,
+            runtimeMode: effectiveRuntimeMode,
             createdAt: input.createdAt,
           },
         }),
@@ -2602,9 +2633,9 @@ export default function ChatView(props: ChatViewProps) {
   const {
     acknowledgeActiveThreadWoke,
     activeBranchMismatchKey,
-    attentionNow,
+    attentionNow: rawAttentionNow,
     workNow,
-    childInputNow,
+    childInputNow: rawChildInputNow,
     goalNow,
     handleSwitchCheckoutToThread,
     handleSwitchCheckoutToThreadStable,
@@ -2653,6 +2684,9 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     persistThreadSettingsForNextTurn,
   });
+  const childInputNow = isBotOwnedThread ? null : rawChildInputNow;
+  const attentionNow =
+    isBotOwnedThread && rawAttentionNow === rawChildInputNow ? null : rawAttentionNow;
   const activeThreadHasCompactableConversation = hasCompactableConversation({
     visibleTurnItems: serverVisibleTurnItems,
     hasMoreHistory: serverThreadHistory.hasMoreHistory,
@@ -3131,6 +3165,7 @@ export default function ChatView(props: ChatViewProps) {
     multipleModelSelections,
     runtimeMode,
     isLocalDraftThread,
+    lockRuntimeMode: isBotOwnedThread,
     canOverrideServerThreadEnvMode,
     setPendingServerThreadEnvModeEntry,
     setPendingServerThreadStartFromOriginByThreadId,
@@ -3466,6 +3501,41 @@ export default function ChatView(props: ChatViewProps) {
     openToolDiff: onOpenToolDiffStable,
     runShellCommand: runSideChatShellCommandStable,
   };
+  const [botSettingsOpen, setBotSettingsOpen] = useState(false);
+  const [undoingBotMemoryBatchId, setUndoingBotMemoryBatchId] = useState<string | null>(null);
+  const openBotSettingsStable = useStableCallback(() => setBotSettingsOpen(true));
+  const handleUndoBotMemoryBatchStable = useStableCallback((batchId: string) => {
+    if (undoingBotMemoryBatchId !== null || !activeBot) return;
+    setUndoingBotMemoryBatchId(batchId);
+    void undoBotMemoryBatch(environmentId, { botId: activeBot.id, batchId }).then(
+      () => {
+        setUndoingBotMemoryBatchId(null);
+        toastManager.add({
+          type: "success",
+          title: gt("Memory changes undone"),
+        });
+      },
+      (error: unknown) => {
+        setUndoingBotMemoryBatchId(null);
+        toastManager.add({
+          type: "error",
+          title: gt("Could not undo memory change"),
+          description: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
+  });
+  const handleOpenBotPeerThreadStable = useStableCallback((targetThreadId: string) => {
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(scopeThreadRef(environmentId, ThreadId.make(targetThreadId))),
+    });
+  });
+
+  // A Bot's worker and upkeep threads open beside its chat, which stays on screen.
+  const handleOpenBotChildThreadStable = useStableCallback((childThreadId: string) => {
+    openBotChildThread(scopeThreadRef(environmentId, threadId), childThreadId);
+  });
 
   if (!activeThread) {
     return embedded ? null : <NoActiveThreadState />;
@@ -3563,6 +3633,7 @@ export default function ChatView(props: ChatViewProps) {
       {panelToggleControls}
     </WorkspaceTitlebarControls>
   );
+
   const workspaceFileDropHandlers = makeWorkspaceFileDropHandlers({
     setDragActive: setIsWorkspaceFileDragActive,
     addFiles: addDroppedFilesToComposer,
@@ -3637,6 +3708,11 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              {...(activeBot
+                ? {
+                    botHeader: <BotChatHeaderContent bot={activeBot} isWorking={isWorking} />,
+                  }
+                : {})}
             />
           </header>
         )}
@@ -3712,7 +3788,7 @@ export default function ChatView(props: ChatViewProps) {
                       ? "approval"
                       : activePendingUserInput !== null ||
                           // A secret request has no runtime request; the shell carries it.
-                          activeThreadShell?.hasPendingUserInput === true
+                          (!isBotOwnedThread && activeThreadShell?.hasPendingUserInput === true)
                         ? "input"
                         : null
                   }
@@ -3792,6 +3868,27 @@ export default function ChatView(props: ChatViewProps) {
                   {...(threadHistoryControls === undefined
                     ? {}
                     : { historyControls: threadHistoryControls })}
+                  {...(activeBot
+                    ? {
+                        botId: activeBot.id,
+                        botName: activeBot.name,
+                        botTimelineRecords: botCollab.snapshot.timelineRecords,
+                        botMemoryBatches: botCollab.snapshot.memoryBatches,
+                        botPeerRequests: botCollab.snapshot.peerRequests,
+                        botTasks: botCollab.snapshot.tasks,
+                        botRuns: botCollab.snapshot.runs,
+                        botMemoryLines: botCollab.snapshot.memoryLines,
+                        bots: botCollab.snapshot.bots,
+                        undoingBotMemoryBatchId,
+                        onUndoBotMemoryBatch: handleUndoBotMemoryBatchStable,
+                        onOpenBotPeerThread: handleOpenBotPeerThreadStable,
+                        onOpenBotChildThread: handleOpenBotChildThreadStable,
+                        activeBotChildThreadId:
+                          rightPanelState.isOpen && activeRightPanelSurface?.kind === "thread"
+                            ? activeRightPanelSurface.threadId
+                            : null,
+                      }
+                    : {})}
                 />
               </WorkspaceMutationIdContext>
 
@@ -3854,7 +3951,12 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {isBotOwnedThread ? null : (
+                      <>
+                        <ChildThreadApprovals threadRef={activeThreadRef} />
+                        <BotThreadApprovals threadRef={activeThreadRef} />
+                      </>
+                    )}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
@@ -4001,8 +4103,16 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 onComposerOverlayHeightChange={publishComposerOverlayHeightStable}
                                 permissionsShownInStrip={
-                                  showComposerContextStrip && !isServerThread
+                                  showComposerContextStrip && !isServerThread && !isBotOwnedThread
                                 }
+                                hidePermissions={isBotOwnedThread}
+                                {...(activeBot
+                                  ? {
+                                      placeholderOverride: gt(
+                                        "Assign a task or ask about its work…",
+                                      ),
+                                    }
+                                  : {})}
                                 promptRef={promptRef}
                                 composerImagesRef={composerImagesRef}
                                 composerFilesRef={composerFilesRef}
@@ -4237,6 +4347,24 @@ export default function ChatView(props: ChatViewProps) {
                     contextWindow: activeContextWindow,
                   }}
                   taskList={findLatestTaskList(serverProjection)}
+                  {...(activeBot
+                    ? {
+                        bot: {
+                          record: activeBot,
+                          items: getBotItems(botCollab.snapshot, activeBot.id),
+                          patrolNextRunAt:
+                            botCollab.snapshot.patrolNextRunByBotId?.[activeBot.id] ?? null,
+                          isWorking,
+                          onOpenSettings: openBotSettingsStable,
+                          workerThreadIdByTaskId: new Map(
+                            getBotWorkerTasks(botCollab.snapshot, activeBot).map(
+                              (task) => [task.id, task.workerThreadId!] as const,
+                            ),
+                          ),
+                          onOpenWorkerThread: handleOpenBotChildThreadStable,
+                        },
+                      }
+                    : {})}
                 />
 
                 <PullRequestThreadDialogHost
@@ -4348,6 +4476,14 @@ export default function ChatView(props: ChatViewProps) {
       {embedded ? null : <LinkPullRequestDialogHost />}
       <ThreadVisitWatermark threadRef={routeThreadRef} />
       <ExpandedImageDialogHost threadKey={routeThreadKey} />
+      {embedded ? null : (
+        <BotSettingsDialog
+          bot={botSettingsOpen ? activeBot : null}
+          botModelSelection={activeThread?.modelSelection ?? null}
+          environmentId={environmentId}
+          onOpenChange={setBotSettingsOpen}
+        />
+      )}
     </div>
   );
   return (

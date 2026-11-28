@@ -1,3 +1,8 @@
+import type {
+  BotMemoryBatchRecord,
+  BotMemoryLineRecord,
+  BotTaskRecord,
+} from "../../bot-collab/types";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
@@ -107,6 +112,15 @@ export interface TimelineRowSharedState {
   onWorktreeSetupWorkLocally: (() => void) | null;
   onOpenWorktreeSetupTerminal: ((terminalId: string) => void) | null;
   workGroupViewState: WorkGroupViewState;
+  botTasksById?: ReadonlyMap<string, BotTaskRecord> | undefined;
+  undoingBotMemoryBatchId?: string | null | undefined;
+  onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
+  onOpenBotMemoryDiff?: ((batch: BotMemoryBatchRecord) => void) | undefined;
+  onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
+  /** Opens one of the Bot's own threads (a worker or memory upkeep run) beside the Bot's chat. */
+  onOpenBotChildThread?: ((threadId: string) => void) | undefined;
+  activeBotChildThreadId?: string | null | undefined;
+  botMemoryLinesById?: ReadonlyMap<string, BotMemoryLineRecord> | undefined;
 }
 
 export interface TimelineRowActivityState {

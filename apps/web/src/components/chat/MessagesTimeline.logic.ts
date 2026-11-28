@@ -68,6 +68,14 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/shell";
+import type {
+  BotMemoryBatchRecord,
+  BotPeerRequestRecord,
+  BotRecord,
+  BotRunRecord,
+  BotTaskRecord,
+  BotTimelineRecord,
+} from "../../bot-collab/types";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import { resolveT3McpToolDefinition } from "@t3tools/shared/t3McpToolPresentation";
 import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
@@ -702,6 +710,51 @@ type MessagesTimelineRowContent =
       itemId: TurnItemId;
       revision: string;
       mcpApp: McpAppReference;
+    }
+  | {
+      kind: "bot-patrol-divider";
+      id: string;
+      createdAt: string;
+      record: BotTimelineRecord;
+    }
+  | {
+      kind: "bot-quiet-group";
+      id: string;
+      createdAt: string;
+      botName: string;
+      records: ReadonlyArray<BotTimelineRecord>;
+    }
+  | {
+      kind: "bot-peer-request";
+      id: string;
+      createdAt: string;
+      botName: string;
+      record: BotTimelineRecord;
+      peerRequest: BotPeerRequestRecord | null;
+      peerBot: BotRecord | null;
+    }
+  | {
+      kind: "bot-upkeep-summary";
+      id: string;
+      createdAt: string;
+      record: BotTimelineRecord;
+      batch: BotMemoryBatchRecord | null;
+    }
+  | {
+      kind: "bot-memory-note";
+      id: string;
+      createdAt: string;
+      batch: BotMemoryBatchRecord;
+    }
+  | {
+      /** A thread the Bot ran on its own behalf: a worker, or a memory upkeep run. */
+      kind: "bot-child-thread";
+      id: string;
+      createdAt: string;
+      threadId: string;
+      task: BotTaskRecord | null;
+      record: BotTimelineRecord | null;
+      batch: BotMemoryBatchRecord | null;
     };
 
 export interface StableMessagesTimelineRowsState {
@@ -1557,10 +1610,34 @@ function timelineRowEntries(
     | "latestRun"
     | "runningRunId"
     | "pendingApprovalRequestIds"
+    | "botId"
+    | "botTimelineRecords"
   >,
 ) {
   const visibility = input.toolCallVisibility ?? "showAll";
-  const entries = input.timelineEntries;
+  let entries = input.timelineEntries;
+  if (input.botId && input.botTimelineRecords && input.botTimelineRecords.length > 0) {
+    const patrolAnchorMessageIds = new Set<string>();
+    for (const record of input.botTimelineRecords) {
+      if (
+        record.botId === input.botId &&
+        record.kind === "patrol_divider" &&
+        record.anchorMessageId !== null
+      ) {
+        patrolAnchorMessageIds.add(record.anchorMessageId);
+      }
+    }
+    if (patrolAnchorMessageIds.size > 0) {
+      entries = entries.filter(
+        (entry) =>
+          !(
+            entry.kind === "message" &&
+            entry.message.role === "user" &&
+            patrolAnchorMessageIds.has(entry.message.id)
+          ),
+      );
+    }
+  }
   let shown = entries;
   if (visibility === "zen") {
     const answering = input.isWorking && input.latestRun?.turnEnded !== true;
@@ -1605,6 +1682,8 @@ function deriveTimelineTurnFolds(
     | "runningRunId"
     | "toolCallVisibility"
     | "revealedMessageId"
+    | "botId"
+    | "botTimelineRecords"
   >,
 ) {
   if (input.toolCallVisibility === "zen") return new Map<string, TurnFold>();
@@ -1650,6 +1729,14 @@ export function deriveMessagesTimelineRows(
     worktreeSetup?: WorktreeSetupSnapshot | null;
     toolCallVisibility?: ToolCallVisibility;
     revealedMessageId?: MessageId | null;
+    botId?: string | undefined;
+    botName?: string | undefined;
+    botTimelineRecords?: ReadonlyArray<BotTimelineRecord> | undefined;
+    botMemoryBatches?: ReadonlyArray<BotMemoryBatchRecord> | undefined;
+    botPeerRequests?: ReadonlyArray<BotPeerRequestRecord> | undefined;
+    bots?: ReadonlyArray<BotRecord> | undefined;
+    botTasks?: ReadonlyArray<BotTaskRecord> | undefined;
+    botRuns?: ReadonlyArray<BotRunRecord> | undefined;
   },
   resolve: MessageResolver = m,
 ): MessagesTimelineRow[] {
@@ -2441,8 +2528,11 @@ export function deriveMessagesTimelineRows(
     }
   }
 
-  const result = attachTrailingToolGroupsToAssistant(
-    attachCreatedThreadSummaries(nextRows, timelineEntries, collapsedFoldMemberIds),
+  const result = attachBotTimelineRows(
+    attachTrailingToolGroupsToAssistant(
+      attachCreatedThreadSummaries(nextRows, timelineEntries, collapsedFoldMemberIds),
+    ),
+    input,
   );
   return result.map((row, index) => {
     if (timelineRowIsWorkLog(row) && timelineRowIsWorkLog(result[index + 1])) {
@@ -2533,6 +2623,357 @@ function attachCreatedThreadSummaries(
   });
 }
 
+function rowRunId(row: MessagesTimelineRow): string | null {
+  switch (row.kind) {
+    case "message":
+    case "assistant-meta":
+      return row.message.runId ?? null;
+    case "turn-fold":
+    case "attempt-fold":
+      return row.runId;
+    case "work-toggle":
+      return row.runId ?? null;
+    case "work":
+    case "work-live":
+      return row.groupedEntries.find((entry) => entry.runId != null)?.runId ?? null;
+    case "event":
+      return row.projectedItem.item.runId ?? null;
+    default:
+      return null;
+  }
+}
+
+function timelineRowTimestampMs(createdAt: string | null): number | null {
+  if (!createdAt) return null;
+  const parsed = Date.parse(createdAt);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+type PendingBotSlotItem =
+  | {
+      readonly slot: number;
+      readonly priority: number;
+      readonly createdAt: string;
+      readonly order: number;
+      readonly kind: "quiet";
+      readonly record: BotTimelineRecord;
+    }
+  | {
+      readonly slot: number;
+      readonly priority: number;
+      readonly createdAt: string;
+      readonly order: number;
+      readonly kind: "row";
+      readonly row: MessagesTimelineRow;
+    };
+
+function attachBotTimelineRows(
+  rows: MessagesTimelineRow[],
+  input: Pick<
+    MessagesTimelineRowsInput,
+    | "botId"
+    | "botName"
+    | "botTimelineRecords"
+    | "botMemoryBatches"
+    | "botPeerRequests"
+    | "bots"
+    | "botTasks"
+    | "botRuns"
+  >,
+): MessagesTimelineRow[] {
+  const botId = input.botId;
+  if (!botId) return rows;
+
+  const records = (input.botTimelineRecords ?? []).filter((record) => record.botId === botId);
+  const homeThreadId = (input.bots ?? []).find((bot) => bot.id === botId)?.homeThreadId ?? null;
+  const homeRunIds = new Set(
+    homeThreadId === null
+      ? []
+      : (input.botRuns ?? [])
+          .filter((run) => run.coordinatorThreadId === homeThreadId)
+          .map((run) => run.id),
+  );
+  const workerTasks = (input.botTasks ?? []).filter(
+    (task) => task.workerThreadId !== null && homeRunIds.has(task.runId),
+  );
+  const chatBatches = (input.botMemoryBatches ?? []).filter(
+    (batch) =>
+      batch.botId === botId &&
+      batch.source === "chat" &&
+      batch.undoneByBatchId === null &&
+      batch.changes.length > 0,
+  );
+  if (records.length === 0 && chatBatches.length === 0 && workerTasks.length === 0) return rows;
+
+  const botName = input.botName ?? "Bot";
+  const batchById = new Map((input.botMemoryBatches ?? []).map((batch) => [batch.id, batch]));
+  const peerRequestById = new Map((input.botPeerRequests ?? []).map((req) => [req.id, req]));
+  const botById = new Map((input.bots ?? []).map((bot) => [bot.id, bot]));
+
+  const firstIndexByRunId = new Map<string, number>();
+  const lastIndexByRunId = new Map<string, number>();
+  const indexByMessageId = new Map<string, number>();
+  const assistantMetaIndexByMessageId = new Map<string, number>();
+  const lastAssistantIndexByRunId = new Map<string, number>();
+  const rowTimes: Array<number | null> = [];
+
+  for (const [index, row] of rows.entries()) {
+    rowTimes.push(timelineRowTimestampMs(row.createdAt));
+    const runId = rowRunId(row);
+    if (runId !== null) {
+      if (!firstIndexByRunId.has(runId)) firstIndexByRunId.set(runId, index);
+      lastIndexByRunId.set(runId, index);
+    }
+    if (row.kind === "message") {
+      indexByMessageId.set(row.message.id, index);
+      if (row.message.role === "assistant" && row.message.runId != null) {
+        lastAssistantIndexByRunId.set(row.message.runId, index);
+      }
+    } else if (row.kind === "assistant-meta") {
+      assistantMetaIndexByMessageId.set(row.message.id, index);
+      if (row.message.runId != null) {
+        lastAssistantIndexByRunId.set(row.message.runId, index);
+      }
+    }
+  }
+
+  const slotBeforeTimestamp = (createdAt: string): number => {
+    const targetMs = timelineRowTimestampMs(createdAt);
+    if (targetMs === null) return rows.length;
+    for (let index = 0; index < rowTimes.length; index += 1) {
+      const rowMs = rowTimes[index] ?? null;
+      if (rowMs !== null && rowMs >= targetMs) return index;
+    }
+    return rows.length;
+  };
+
+  const slotAfterTimestamp = (createdAt: string): number => {
+    const targetMs = timelineRowTimestampMs(createdAt);
+    if (targetMs === null) return rows.length;
+    let slot = 0;
+    for (let index = 0; index < rowTimes.length; index += 1) {
+      const rowMs = rowTimes[index] ?? null;
+      if (rowMs !== null && rowMs <= targetMs) slot = index + 1;
+    }
+    return slot;
+  };
+
+  const pending: PendingBotSlotItem[] = [];
+  let order = 0;
+
+  for (const batch of chatBatches) {
+    let slot: number | undefined;
+    if (batch.messageId !== null) {
+      const metaIdx = assistantMetaIndexByMessageId.get(batch.messageId);
+      const msgIdx = indexByMessageId.get(batch.messageId);
+      const targetIdx = metaIdx ?? msgIdx;
+      if (targetIdx !== undefined) slot = targetIdx + 1;
+    }
+    if (slot === undefined && batch.runId !== null) {
+      const assistantIdx = lastAssistantIndexByRunId.get(batch.runId);
+      const runEndIdx = lastIndexByRunId.get(batch.runId);
+      const targetIdx = assistantIdx ?? runEndIdx;
+      if (targetIdx !== undefined) slot = targetIdx + 1;
+    }
+    if (slot === undefined) {
+      slot = slotAfterTimestamp(batch.createdAt);
+    }
+    pending.push({
+      slot,
+      priority: 0,
+      createdAt: batch.createdAt,
+      order: order++,
+      kind: "row",
+      row: {
+        kind: "bot-memory-note",
+        id: `bot-memory:${batch.id}`,
+        createdAt: batch.createdAt,
+        batch,
+      },
+    });
+  }
+
+  for (const record of records) {
+    if (record.kind === "patrol_divider") {
+      const firstRunIdx =
+        record.anchorRunId !== null ? firstIndexByRunId.get(record.anchorRunId) : undefined;
+      const slot = firstRunIdx !== undefined ? firstRunIdx : slotBeforeTimestamp(record.createdAt);
+      pending.push({
+        slot,
+        priority: -1,
+        createdAt: record.createdAt,
+        order: order++,
+        kind: "row",
+        row: {
+          kind: "bot-patrol-divider",
+          id: `bot-patrol:${record.id}`,
+          createdAt: record.createdAt,
+          record,
+        },
+      });
+      continue;
+    }
+
+    let slot: number | undefined;
+    if (record.anchorMessageId !== null) {
+      const metaIdx = assistantMetaIndexByMessageId.get(record.anchorMessageId);
+      const msgIdx = indexByMessageId.get(record.anchorMessageId);
+      const targetIdx = metaIdx ?? msgIdx;
+      if (targetIdx !== undefined) slot = targetIdx + 1;
+    }
+    if (slot === undefined && record.anchorRunId !== null) {
+      const runEndIdx = lastIndexByRunId.get(record.anchorRunId);
+      if (runEndIdx !== undefined) slot = runEndIdx + 1;
+    }
+    if (slot === undefined) {
+      slot = slotAfterTimestamp(record.createdAt);
+    }
+
+    if (
+      record.kind === "worker_qa" ||
+      record.kind === "worker_gate" ||
+      record.kind === "vault_secret"
+    ) {
+      pending.push({
+        slot,
+        priority: 1,
+        createdAt: record.createdAt,
+        order: order++,
+        kind: "quiet",
+        record,
+      });
+    } else if (record.kind === "peer_request") {
+      const peerRequest =
+        (record.relatedPeerRequestId ? peerRequestById.get(record.relatedPeerRequestId) : null) ??
+        null;
+      const peerBotId =
+        record.relatedPeerBotId ??
+        (peerRequest
+          ? peerRequest.fromBotId === botId
+            ? peerRequest.toBotId
+            : peerRequest.fromBotId
+          : null);
+      const peerBot = (peerBotId ? botById.get(peerBotId) : null) ?? null;
+      pending.push({
+        slot,
+        priority: 1,
+        createdAt: record.createdAt,
+        order: order++,
+        kind: "row",
+        row: {
+          kind: "bot-peer-request",
+          id: `bot-peer:${record.id}`,
+          createdAt: record.createdAt,
+          botName,
+          record,
+          peerRequest,
+          peerBot,
+        },
+      });
+    } else if (record.kind === "upkeep_run" && record.relatedThreadId) {
+      pending.push({
+        slot,
+        priority: 1,
+        createdAt: record.createdAt,
+        order: order++,
+        kind: "row",
+        row: {
+          kind: "bot-child-thread",
+          id: `bot-child:${record.id}`,
+          createdAt: record.createdAt,
+          threadId: record.relatedThreadId,
+          task: null,
+          record,
+          batch: (record.relatedBatchId ? batchById.get(record.relatedBatchId) : null) ?? null,
+        },
+      });
+    } else if (record.kind === "upkeep_summary") {
+      const batch = (record.relatedBatchId ? batchById.get(record.relatedBatchId) : null) ?? null;
+      pending.push({
+        slot,
+        priority: 1,
+        createdAt: record.createdAt,
+        order: order++,
+        kind: "row",
+        row: {
+          kind: "bot-upkeep-summary",
+          id: `bot-upkeep:${record.id}`,
+          createdAt: record.createdAt,
+          record,
+          batch,
+        },
+      });
+    }
+  }
+
+  for (const task of workerTasks) {
+    pending.push({
+      slot: slotAfterTimestamp(task.createdAt),
+      priority: 1,
+      createdAt: task.createdAt,
+      order: order++,
+      kind: "row",
+      row: {
+        kind: "bot-child-thread",
+        id: `bot-child:${task.id}`,
+        createdAt: task.createdAt,
+        threadId: task.workerThreadId!,
+        task,
+        record: null,
+        batch: null,
+      },
+    });
+  }
+
+  const bySlot = new Map<number, PendingBotSlotItem[]>();
+  for (const item of pending) {
+    const bucket = bySlot.get(item.slot);
+    if (bucket) bucket.push(item);
+    else bySlot.set(item.slot, [item]);
+  }
+
+  const buildBucketRows = (slot: number): MessagesTimelineRow[] => {
+    const items = bySlot.get(slot);
+    if (!items || items.length === 0) return [];
+    const sorted = [...items].toSorted((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      const cmp = a.createdAt.localeCompare(b.createdAt);
+      return cmp !== 0 ? cmp : a.order - b.order;
+    });
+    const emitted: MessagesTimelineRow[] = [];
+    let quietGroup: BotTimelineRecord[] = [];
+    const flushQuiet = () => {
+      if (quietGroup.length === 0) return;
+      emitted.push({
+        kind: "bot-quiet-group",
+        id: `bot-quiet:${quietGroup[0]!.id}`,
+        createdAt: quietGroup[0]!.createdAt,
+        botName,
+        records: quietGroup,
+      });
+      quietGroup = [];
+    };
+    for (const item of sorted) {
+      if (item.kind === "quiet") {
+        quietGroup.push(item.record);
+      } else {
+        flushQuiet();
+        emitted.push(item.row);
+      }
+    }
+    flushQuiet();
+    return emitted;
+  };
+
+  const result: MessagesTimelineRow[] = [];
+  for (let index = 0; index <= rows.length; index += 1) {
+    result.push(...buildBucketRows(index));
+    const row = rows[index];
+    if (row) result.push(row);
+  }
+  return result;
+}
+
 const WORKTREE_SETUP_ROW_ID = "worktree-setup-row";
 
 export type MessagesTimelineRowsInput = Parameters<typeof deriveMessagesTimelineRows>[0];
@@ -2556,6 +2997,8 @@ export function timelineTurnFoldRunIdsByEntryId(
     | "runningRunId"
     | "toolCallVisibility"
     | "revealedMessageId"
+    | "botId"
+    | "botTimelineRecords"
   >,
 ): ReadonlyMap<string, RunId> {
   const byEntryId = new Map<string, RunId>();
@@ -2787,10 +3230,93 @@ export function computeStableMessagesTimelineRows(
   return anyChanged ? { byId: next, result } : previous;
 }
 
+function botMemoryBatchEqual(
+  a: BotMemoryBatchRecord | null,
+  b: BotMemoryBatchRecord | null,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  return (
+    a.id === b.id &&
+    a.botId === b.botId &&
+    a.source === b.source &&
+    a.summary === b.summary &&
+    a.threadId === b.threadId &&
+    a.runId === b.runId &&
+    a.messageId === b.messageId &&
+    a.undoneByBatchId === b.undoneByBatchId &&
+    a.revertsBatchId === b.revertsBatchId &&
+    a.createdAt === b.createdAt &&
+    a.changes.length === b.changes.length &&
+    a.changes.every((change, index) => shallow(change, b.changes[index]))
+  );
+}
+
 function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean {
   if (a.kind !== b.kind || a.id !== b.id || a.continuesWorkLog !== b.continuesWorkLog) return false;
 
   switch (a.kind) {
+    case "bot-patrol-divider": {
+      const bp = b as typeof a;
+      return a.createdAt === bp.createdAt && shallow(a.record, bp.record);
+    }
+    case "bot-quiet-group": {
+      const bq = b as typeof a;
+      return (
+        a.createdAt === bq.createdAt &&
+        a.botName === bq.botName &&
+        a.records.length === bq.records.length &&
+        a.records.every((record, index) => shallow(record, bq.records[index]))
+      );
+    }
+    case "bot-peer-request": {
+      const br = b as typeof a;
+      const peerBotEqual =
+        a.peerBot === br.peerBot ||
+        (a.peerBot !== null &&
+          br.peerBot !== null &&
+          a.peerBot.id === br.peerBot.id &&
+          a.peerBot.name === br.peerBot.name &&
+          a.peerBot.homeThreadId === br.peerBot.homeThreadId &&
+          a.peerBot.avatar.color === br.peerBot.avatar.color &&
+          a.peerBot.avatar.image === br.peerBot.avatar.image);
+      return (
+        a.createdAt === br.createdAt &&
+        a.botName === br.botName &&
+        shallow(a.record, br.record) &&
+        shallow(a.peerRequest, br.peerRequest) &&
+        peerBotEqual
+      );
+    }
+    case "bot-upkeep-summary": {
+      const bu = b as typeof a;
+      return (
+        a.createdAt === bu.createdAt &&
+        shallow(a.record, bu.record) &&
+        botMemoryBatchEqual(a.batch, bu.batch)
+      );
+    }
+    case "bot-memory-note": {
+      const bm = b as typeof a;
+      return a.createdAt === bm.createdAt && botMemoryBatchEqual(a.batch, bm.batch);
+    }
+    case "bot-child-thread": {
+      const bc = b as typeof a;
+      return (
+        a.createdAt === bc.createdAt &&
+        a.threadId === bc.threadId &&
+        shallow(a.record, bc.record) &&
+        botMemoryBatchEqual(a.batch, bc.batch) &&
+        (a.task === bc.task ||
+          (a.task !== null &&
+            bc.task !== null &&
+            a.task.status === bc.task.status &&
+            a.task.title === bc.task.title &&
+            a.task.summary === bc.task.summary &&
+            a.task.errorMessage === bc.task.errorMessage &&
+            a.task.updatedAt === bc.task.updatedAt))
+      );
+    }
     case "working":
       return (
         a.createdAt === (b as typeof a).createdAt && a.compacting === (b as typeof a).compacting

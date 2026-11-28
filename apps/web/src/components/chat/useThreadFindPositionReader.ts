@@ -1,6 +1,7 @@
 import { useLayoutEffect } from "react";
 import type { RunId } from "@t3tools/contracts";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
+import type { BotTimelineRecord } from "../../bot-collab/types";
 import type { TimelineEntry } from "../../session-logic";
 import {
   timelineTurnFoldRunIdsByEntryId,
@@ -25,6 +26,8 @@ export function useThreadFindPositionReader({
   toolCallVisibility,
   rows,
   contentInsetEndAdjustment,
+  botId,
+  botTimelineRecords,
 }: {
   readonly threadKey: string;
   readonly navigate: () => void;
@@ -38,6 +41,8 @@ export function useThreadFindPositionReader({
   readonly toolCallVisibility: ToolCallVisibility;
   readonly rows: MessagesTimelineRow[];
   readonly contentInsetEndAdjustment: number;
+  readonly botId?: string | undefined;
+  readonly botTimelineRecords?: ReadonlyArray<BotTimelineRecord> | undefined;
 }) {
   // Layout effect so a find opened right after a thread switch reads this viewport.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches the timeline viewport's position reader to the thread find registry
@@ -53,6 +58,8 @@ export function useThreadFindPositionReader({
           isWorking,
           runlessWorkActive,
           toolCallVisibility,
+          botId,
+          botTimelineRecords,
         });
       const entryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
       return readThreadFindPosition(
@@ -104,5 +111,7 @@ export function useThreadFindPositionReader({
     timelineEntries,
     timelineViewportElement,
     toolCallVisibility,
+    botId,
+    botTimelineRecords,
   ]);
 }

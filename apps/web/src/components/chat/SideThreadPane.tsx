@@ -35,11 +35,22 @@ import {
 import { useOpenThreadFamily } from "../ThreadRouteView";
 import { useAtomCommand } from "../../state/use-atom-command";
 import ChatView from "../ChatView";
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { useBotCollabState } from "../../bot-collab/botCollabClient";
+import { getBotChildThreadOwner } from "../../bot-collab/botSelectors";
+import {
+  BotChildStatus,
+  BotMiniTag,
+  BotRawThreadToggle,
+  BotUpkeepRunsSummary,
+  botChildTaskStatus,
+  useRawThreadToggle,
+} from "../../bot-collab/BotChildThreads";
 
 /**
  * A side chat or a subagent as a tab: the thread's own chat, which decides its bottom, the
@@ -142,14 +153,27 @@ export default function SideThreadPane(props: {
     }
   };
 
+  const botCollab = useBotCollabState(parentRef.environmentId);
+  const botChild = getBotChildThreadOwner(botCollab.snapshot, threadId);
+  const botTask =
+    botChild?.kind === "worker"
+      ? (botCollab.snapshot.tasks.find((task) => task.workerThreadId === threadId) ?? null)
+      : null;
+  const botTaskStatus = botTask ? botChildTaskStatus(gt, botTask.status) : null;
+  const [rawOpen, toggleRaw] = useRawThreadToggle();
+
   const title =
-    thread === null
-      ? isSideChat
-        ? gt("Side chat")
-        : gt("Subagent")
-      : isSideChat
-        ? thread.title
-        : formatSubagentDisplayTitle(thread.title);
+    botChild !== null
+      ? botChild.kind === "upkeep"
+        ? gt("{name} · Memory upkeep", { name: botChild.bot.name })
+        : (botTask?.title ?? thread?.title ?? gt("Worker"))
+      : thread === null
+        ? isSideChat
+          ? gt("Side chat")
+          : gt("Subagent")
+        : isSideChat
+          ? thread.title
+          : formatSubagentDisplayTitle(thread.title);
 
   return (
     <div
@@ -157,7 +181,43 @@ export default function SideThreadPane(props: {
       data-testid="side-thread-pane"
       className="flex h-full min-h-0 flex-col"
     >
-      {isSideChat ? (
+      {botChild !== null ? (
+        <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border pr-1 pl-3">
+          <h2 className="min-w-0 truncate text-xs font-medium">{title}</h2>
+          <BotMiniTag kind={botChild.kind === "upkeep" ? "upkeep" : "worker"} />
+          <span className="flex-1" />
+          {botTaskStatus ? (
+            <BotChildStatus label={botTaskStatus.label} tone={botTaskStatus.tone} />
+          ) : null}
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            aria-label={gt("Close {title}", { title })}
+            onClick={props.onClose}
+          >
+            <XIcon />
+          </Button>
+        </div>
+      ) : null}
+      {botChild?.kind === "upkeep" ? (
+        <div
+          className={cn(
+            "flex min-h-0 flex-col overflow-y-auto",
+            rawOpen ? "max-h-[45%] shrink-0" : "flex-1",
+          )}
+        >
+          <BotUpkeepRunsSummary
+            environmentId={parentRef.environmentId}
+            bot={botChild.bot}
+            threadId={threadId}
+            snapshot={botCollab.snapshot}
+          />
+        </div>
+      ) : null}
+      {botChild?.kind === "upkeep" ? (
+        <BotRawThreadToggle open={rawOpen} onToggle={toggleRaw} />
+      ) : null}
+      {botChild?.kind === "upkeep" && !rawOpen ? null : isSideChat ? (
         <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-3">
           <h2 className="min-w-0 flex-1 truncate text-xs font-medium">{title}</h2>
           <SharedTooltipTrigger
@@ -197,7 +257,7 @@ export default function SideThreadPane(props: {
           </Button>
         </div>
       ) : null}
-      {renderState === "missing" ? (
+      {botChild?.kind === "upkeep" && !rawOpen ? null : renderState === "missing" ? (
         <p className="p-3 text-xs text-muted-foreground">
           {isSideChat ? (
             <T>This side chat was deleted.</T>

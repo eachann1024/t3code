@@ -33,6 +33,7 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 const NOOP_USE_ARTIFACT_TEMPLATE = () => {};
 const EMPTY_PENDING_APPROVALS: ReadonlyArray<PendingApproval> = [];
 const EMPTY_RESPONDING_REQUEST_IDS: TimelineRowSharedState["respondingRequestIds"] = [];
+const EMPTY_BOT_TASKS_MAP: ReadonlyMap<string, BotTaskRecord> = new Map();
 
 const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
 
@@ -146,6 +147,24 @@ import { useThreadFindPositionReader } from "./useThreadFindPositionReader";
 import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
 import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from "./useTimelineRows";
 import { useClientSettings } from "../../hooks/useSettings";
+import {
+  BotMemoryDiffDialog,
+  BotMemoryNoteRow,
+  BotPatrolDividerRow,
+  BotPeerRequestRow,
+  BotQuietGroupRow,
+  BotUpkeepSummaryRow,
+} from "../../bot-collab/BotTimelineRows";
+import { BotChildThreadCard } from "../../bot-collab/BotChildThreads";
+import type {
+  BotMemoryBatchRecord,
+  BotMemoryLineRecord,
+  BotPeerRequestRecord,
+  BotRecord,
+  BotRunRecord,
+  BotTaskRecord,
+  BotTimelineRecord,
+} from "../../bot-collab/types";
 
 function timelineListStateFor(identity: string): {
   readonly identity: string;
@@ -347,6 +366,20 @@ interface MessagesTimelineProps {
   findQuery?: string;
   activeFindMatch?: ThreadFindMatch | null;
   findNavigationId?: number;
+  botId?: string | undefined;
+  botName?: string | undefined;
+  botTimelineRecords?: ReadonlyArray<BotTimelineRecord> | undefined;
+  botMemoryBatches?: ReadonlyArray<BotMemoryBatchRecord> | undefined;
+  botPeerRequests?: ReadonlyArray<BotPeerRequestRecord> | undefined;
+  botTasks?: ReadonlyArray<BotTaskRecord> | undefined;
+  botRuns?: ReadonlyArray<BotRunRecord> | undefined;
+  botMemoryLines?: ReadonlyArray<BotMemoryLineRecord> | undefined;
+  bots?: ReadonlyArray<BotRecord> | undefined;
+  undoingBotMemoryBatchId?: string | null | undefined;
+  onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
+  onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
+  onOpenBotChildThread?: ((threadId: string) => void) | undefined;
+  activeBotChildThreadId?: string | null | undefined;
 }
 
 export function MessagesTimeline(props: MessagesTimelineProps) {
@@ -441,6 +474,20 @@ const ConversationTimeline = memo(function ConversationTimeline({
   emptyPlaceholderInset,
   topFadeEnabled = false,
   historyControls,
+  botId,
+  botName,
+  botTimelineRecords,
+  botMemoryBatches,
+  botPeerRequests,
+  botTasks,
+  botRuns,
+  botMemoryLines,
+  bots,
+  undoingBotMemoryBatchId,
+  onUndoBotMemoryBatch,
+  onOpenBotPeerThread,
+  onOpenBotChildThread,
+  activeBotChildThreadId,
 }: MessagesTimelineProps) {
   const gt = useGT();
   const canvas = useChatCanvas();
@@ -474,6 +521,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     () => new Map(),
   );
   const [fullscreenAppRowId, setFullscreenAppRowId] = useState<string | null>(null);
+  const [botMemoryDiffBatch, setBotMemoryDiffBatch] = useState<BotMemoryBatchRecord | null>(null);
   let paintedExpandedRunIds = expandedRunIds;
   let paintedExpandedWorkGroupIds = expandedWorkGroupIds;
   let paintedExpandedAttemptIds = expandedAttemptIds;
@@ -494,6 +542,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     // A viewer pinned in another thread must not keep live follow off here,
     // nor when that thread comes back.
     setFullscreenAppRowId(null);
+    setBotMemoryDiffBatch(null);
     paintedExpandedRunIds = rememberedPosition?.disclosures?.runs ?? new Set();
     paintedExpandedWorkGroupIds = rememberedPosition?.disclosures?.workGroups ?? new Set();
     paintedExpandedAttemptIds = rememberedPosition?.disclosures?.attempts ?? new Set();
@@ -675,6 +724,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
         runlessWorkActive,
         toolCallVisibility,
         revealedMessageId,
+        botId,
+        botTimelineRecords,
       })
     : null;
   const activeFindRunId =
@@ -719,6 +770,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
         runlessWorkActive,
         toolCallVisibility,
         revealedMessageId,
+        botId,
+        botTimelineRecords,
       })
     ).get(citedEntry.id);
     setCitationExpandedFor(citationRequest.key);
@@ -780,6 +833,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
     worktreeSetup,
     toolCallVisibility,
     revealedMessageId,
+    botId,
+    botName,
+    botTimelineRecords,
+    botMemoryBatches,
+    botPeerRequests,
+    bots,
+    botTasks,
+    botRuns,
   });
   const rows = useStableRows(rawRows, listIdentityKey);
   const matchedApprovalRequestIds = new Set<string>();
@@ -1127,6 +1188,15 @@ const ConversationTimeline = memo(function ConversationTimeline({
     };
   };
 
+  const botTasksById =
+    botTasks && botTasks.length > 0
+      ? new Map(botTasks.map((task) => [task.id, task] as const))
+      : EMPTY_BOT_TASKS_MAP;
+  const activeBotMemoryDiffBatch =
+    botMemoryDiffBatch === null
+      ? null
+      : (botMemoryBatches?.find((entry) => entry.id === botMemoryDiffBatch.id) ??
+        botMemoryDiffBatch);
   // Built from props after the last hook so the compiler can memoize the row context; a map
   // made before a hook would rebuild it, and re-render every row, on each streamed update.
   const pendingApprovalsByRequestId = new Map(
@@ -1191,6 +1261,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onWorktreeSetupWorkLocally: onWorktreeSetupWorkLocally ?? null,
     onOpenWorktreeSetupTerminal: onOpenWorktreeSetupTerminal ?? null,
     workGroupViewState,
+    botTasksById,
+    undoingBotMemoryBatchId,
+    onUndoBotMemoryBatch,
+    onOpenBotMemoryDiff: setBotMemoryDiffBatch,
+    onOpenBotPeerThread,
+    onOpenBotChildThread,
+    activeBotChildThreadId,
+    botMemoryLinesById: new Map((botMemoryLines ?? []).map((line) => [line.id, line] as const)),
   };
   const compactionAwaitingRow =
     isCompacting &&
@@ -1368,6 +1446,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     isWorking,
     runlessWorkActive,
     toolCallVisibility,
+    botId,
+    botTimelineRecords,
     rows,
     contentInsetEndAdjustment,
   });
@@ -1567,6 +1647,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
           </TooltipScrollDismissArea>
         </TimelineRowActivityCtx>
       </MarkdownFindContext>
+      <BotMemoryDiffDialog
+        environmentId={activeThreadEnvironmentId}
+        batch={activeBotMemoryDiffBatch}
+        onOpenChange={(open) => {
+          if (!open) setBotMemoryDiffBatch(null);
+        }}
+        {...(onUndoBotMemoryBatch ? { onUndo: onUndoBotMemoryBatch } : {})}
+        undoing={Boolean(
+          activeBotMemoryDiffBatch && undoingBotMemoryBatchId === activeBotMemoryDiffBatch.id,
+        )}
+      />
     </>
   );
 });
@@ -1686,22 +1777,29 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       className={cn(
         isWorkLogRow || isSubagentGroup
           ? undefined
-          : row.kind === "turn-fold" || row.kind === "working"
-            ? "pb-1.5"
-            : row.kind === "message" && row.groupedWithNext
-              ? "pb-1"
-              : (row.kind === "message" &&
-                    row.message.role === "assistant" &&
-                    !row.showAssistantMeta) ||
-                  row.kind === "worktree-setup" ||
-                  row.kind === "event" ||
-                  row.kind === "attempt-fold" ||
-                  row.kind === "html-render" ||
-                  row.kind === "sent-message" ||
-                  row.kind === "mcp-app" ||
-                  row.kind === "viewed-images"
-                ? "pb-2"
-                : "pb-4",
+          : row.kind === "bot-memory-note"
+            ? "-mt-2 pb-4"
+            : row.kind === "turn-fold" || row.kind === "working"
+              ? "pb-1.5"
+              : row.kind === "message" && row.groupedWithNext
+                ? "pb-1"
+                : (row.kind === "message" &&
+                      row.message.role === "assistant" &&
+                      !row.showAssistantMeta) ||
+                    row.kind === "worktree-setup" ||
+                    row.kind === "event" ||
+                    row.kind === "attempt-fold" ||
+                    row.kind === "html-render" ||
+                    row.kind === "sent-message" ||
+                    row.kind === "mcp-app" ||
+                    row.kind === "viewed-images" ||
+                    row.kind === "bot-patrol-divider" ||
+                    row.kind === "bot-quiet-group" ||
+                    row.kind === "bot-peer-request" ||
+                    row.kind === "bot-upkeep-summary" ||
+                    row.kind === "bot-child-thread"
+                  ? "pb-2"
+                  : "pb-4",
         (row.kind === "message" && row.message.role === "assistant") ||
           row.kind === "assistant-meta"
           ? "group/assistant"
@@ -1754,9 +1852,113 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
       {row.kind === "worktree-setup" ? <WorktreeSetupTimelineRow row={row} /> : null}
       {row.kind === "event" ? <V2EventTimelineRow row={row} /> : null}
+      {row.kind === "bot-patrol-divider" ? <BotPatrolDividerTimelineRow row={row} /> : null}
+      {row.kind === "bot-quiet-group" ? <BotQuietGroupTimelineRow row={row} /> : null}
+      {row.kind === "bot-peer-request" ? <BotPeerRequestTimelineRow row={row} /> : null}
+      {row.kind === "bot-upkeep-summary" ? <BotUpkeepSummaryTimelineRow row={row} /> : null}
+      {row.kind === "bot-memory-note" ? <BotMemoryNoteTimelineRow row={row} /> : null}
+      {row.kind === "bot-child-thread" ? <BotChildThreadTimelineRow row={row} /> : null}
     </div>
   );
 });
+
+function BotPatrolDividerTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-patrol-divider" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  return <BotPatrolDividerRow environmentId={ctx.activeThreadEnvironmentId} record={row.record} />;
+}
+
+function BotQuietGroupTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-quiet-group" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <BotQuietGroupRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      botName={row.botName}
+      records={row.records}
+      tasksById={ctx.botTasksById ?? EMPTY_BOT_TASKS_MAP}
+    />
+  );
+}
+
+function BotPeerRequestTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-peer-request" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <BotPeerRequestRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      botName={row.botName}
+      record={row.record}
+      peerRequest={row.peerRequest}
+      peerBot={row.peerBot}
+      onOpenPeerThread={ctx.onOpenBotPeerThread}
+    />
+  );
+}
+
+function BotUpkeepSummaryTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-upkeep-summary" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <BotUpkeepSummaryRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      record={row.record}
+      batch={row.batch}
+      undoing={row.batch !== null && ctx.undoingBotMemoryBatchId === row.batch.id}
+      onOpenDiff={ctx.onOpenBotMemoryDiff}
+      onUndo={ctx.onUndoBotMemoryBatch}
+    />
+  );
+}
+
+function BotChildThreadTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-child-thread" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <BotChildThreadCard
+      environmentId={ctx.activeThreadEnvironmentId}
+      threadId={row.threadId}
+      task={row.task}
+      record={row.record}
+      batch={row.batch}
+      active={ctx.activeBotChildThreadId === row.threadId}
+      onOpen={ctx.onOpenBotChildThread}
+    />
+  );
+}
+
+function BotMemoryNoteTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-memory-note" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  if (!ctx.onUndoBotMemoryBatch) return null;
+  return (
+    <BotMemoryNoteRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      linesById={ctx.botMemoryLinesById}
+      batch={row.batch}
+      undoing={ctx.undoingBotMemoryBatchId === row.batch.id}
+      onUndo={ctx.onUndoBotMemoryBatch}
+    />
+  );
+}
 
 function WorktreeSetupTimelineRow({
   row,

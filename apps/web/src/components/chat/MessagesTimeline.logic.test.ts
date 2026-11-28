@@ -40,6 +40,12 @@ import {
   workEntryReadOutput,
 } from "./MessagesTimeline.logic";
 import { workEntryIconName } from "./TimelineWorkEntryRow.logic";
+import type {
+  BotMemoryBatchRecord,
+  BotPeerRequestRecord,
+  BotRecord,
+  BotTimelineRecord,
+} from "../../bot-collab/types";
 
 describe("resolveTimelineMinimapHitStrip", () => {
   it.each([
@@ -5299,4 +5305,330 @@ it("updates cached rows whose spacing or setup handoff changed without new conte
     cached,
   );
   expect(next.result).toEqual([{ ...setup, embedded: true }, settledWorking]);
+});
+
+describe("Bot timeline records and memory batches", () => {
+  const makeBot = (id: string, name: string, homeThreadId: string): BotRecord => ({
+    id,
+    name,
+    avatar: { color: "indigo" },
+    description: "",
+    instructions: "",
+    projectId: "project-1",
+    homeThreadId,
+    homeDir: `/tmp/${id}`,
+    tidy: {
+      on: true,
+      timeOfDay: "03:00",
+      days: [0, 1, 2, 3, 4, 5, 6],
+      modelSelection: null,
+      taskId: null,
+    },
+    patrol: {
+      on: true,
+      mode: "interval",
+      intervalHours: 4,
+      from: "08:00",
+      to: "20:00",
+      times: ["09:00", "13:30", "18:00"],
+      days: [0, 1, 2, 3, 4, 5, 6],
+      focus: "",
+      taskId: null,
+      lastPatrolAt: null,
+      lastPatrolLookedAt: null,
+      lastPatrolFound: null,
+      lastPatrolSummary: null,
+    },
+    workerModelSelection: null,
+    staleAfterDays: 5,
+    nextItemNumber: 1,
+    paused: false,
+    createdAt: "2026-11-28T08:00:00Z",
+    updatedAt: "2026-11-28T08:00:00Z",
+    deletedAt: null,
+  });
+
+  const makeTimelineRecord = (
+    overrides: Partial<BotTimelineRecord> & Pick<BotTimelineRecord, "id" | "kind" | "createdAt">,
+  ): BotTimelineRecord => ({
+    botId: "bot-1",
+    threadId: "thread-bot-1",
+    anchorRunId: null,
+    anchorMessageId: null,
+    title: overrides.id,
+    detail: null,
+    secondaryDetail: null,
+    status: "completed",
+    noActionNeeded: true,
+    relatedTaskId: null,
+    relatedPeerBotId: null,
+    relatedPeerRequestId: null,
+    relatedBatchId: null,
+    lookedAt: null,
+    found: null,
+    updatedAt: overrides.createdAt,
+    ...overrides,
+  });
+
+  it("hides synthetic patrol prompts, places patrol dividers before patrol runs, coalesces consecutive quiet records, and attaches memory notes by runId and messageId", () => {
+    const patrolRunId = RunId.make("run-patrol");
+    const chatRunId = RunId.make("run-chat");
+    const patrolPromptId = MessageId.make("patrol-prompt");
+    const patrolReplyId = MessageId.make("patrol-reply");
+    const userMsgId = MessageId.make("user-chat");
+    const botReplyId = MessageId.make("bot-chat");
+
+    const timelineEntries: TimelineEntry[] = [
+      {
+        kind: "message",
+        id: patrolPromptId,
+        createdAt: "2026-11-28T08:00:00Z",
+        message: {
+          id: patrolPromptId,
+          role: "user",
+          runId: patrolRunId,
+          text: "[Scheduled Patrol] Inspect things silently.",
+          streaming: false,
+          createdAt: "2026-11-28T08:00:00Z",
+          updatedAt: "2026-11-28T08:00:00Z",
+        },
+      },
+      {
+        kind: "message",
+        id: patrolReplyId,
+        createdAt: "2026-11-28T08:01:00Z",
+        message: {
+          id: patrolReplyId,
+          role: "assistant",
+          runId: patrolRunId,
+          text: "Checked 4 PRs; everything is green.",
+          streaming: false,
+          createdAt: "2026-11-28T08:01:00Z",
+          updatedAt: "2026-11-28T08:01:00Z",
+        },
+      },
+      {
+        kind: "message",
+        id: userMsgId,
+        createdAt: "2026-11-28T09:00:00Z",
+        message: {
+          id: userMsgId,
+          role: "user",
+          runId: chatRunId,
+          text: "Always prefer pnpm over npm.",
+          streaming: false,
+          createdAt: "2026-11-28T09:00:00Z",
+          updatedAt: "2026-11-28T09:00:00Z",
+        },
+      },
+      {
+        kind: "message",
+        id: botReplyId,
+        createdAt: "2026-11-28T09:00:10Z",
+        message: {
+          id: botReplyId,
+          role: "assistant",
+          runId: chatRunId,
+          text: "Understood, noted in memory.",
+          streaming: false,
+          createdAt: "2026-11-28T09:00:10Z",
+          updatedAt: "2026-11-28T09:00:10Z",
+        },
+      },
+    ];
+
+    const peerBot = makeBot("bot-2", "Ops Bot", "thread-bot-2");
+    const peerRequest: BotPeerRequestRecord = {
+      id: "pr-1",
+      kind: "ask",
+      fromBotId: "bot-1",
+      toBotId: "bot-2",
+      fromThreadId: "thread-bot-1",
+      toThreadId: "thread-bot-2",
+      title: "Did staging deploy succeed?",
+      body: "Checking health probes.",
+      status: "answered",
+      reply: "Yes, healthy.",
+      refusalReason: null,
+      itemId: null,
+      createdAt: "2026-11-28T08:32:00Z",
+      resolvedAt: "2026-11-28T08:33:00Z",
+    };
+
+    const chatBatch: BotMemoryBatchRecord = {
+      id: "batch-chat",
+      botId: "bot-1",
+      source: "chat",
+      summary: "Learned preference",
+      threadId: "thread-bot-1",
+      runId: chatRunId,
+      messageId: null,
+      changes: [{ op: "add", lineId: "line-1", text: "Always use pnpm instead of npm." }],
+      undoneByBatchId: null,
+      revertsBatchId: null,
+      createdAt: "2026-11-28T09:00:12Z",
+    };
+
+    const undoneBatch: BotMemoryBatchRecord = {
+      ...chatBatch,
+      id: "batch-undone",
+      undoneByBatchId: "batch-undo",
+      changes: [{ op: "add", lineId: "line-2", text: "Reverted fact" }],
+    };
+
+    const upkeepBatch: BotMemoryBatchRecord = {
+      id: "batch-upkeep",
+      botId: "bot-1",
+      source: "upkeep",
+      summary: "Tidied memory",
+      threadId: "thread-bot-1",
+      runId: null,
+      messageId: null,
+      changes: [
+        { op: "merge", lineId: "line-3", text: "Merged duplicate rule" },
+        { op: "archive", lineId: "line-4", text: "Archived old note" },
+      ],
+      undoneByBatchId: null,
+      revertsBatchId: null,
+      createdAt: "2026-11-28T09:30:00Z",
+    };
+
+    const botTimelineRecords: BotTimelineRecord[] = [
+      makeTimelineRecord({
+        id: "rec-patrol",
+        kind: "patrol_divider",
+        anchorRunId: patrolRunId,
+        anchorMessageId: patrolPromptId,
+        lookedAt: 4,
+        found: 0,
+        createdAt: "2026-11-28T08:00:00Z",
+      }),
+      makeTimelineRecord({
+        id: "rec-qa",
+        kind: "worker_qa",
+        title: "Fix lint",
+        detail: "Should I update tsconfig?",
+        secondaryDetail: "No, keep tsconfig unchanged.",
+        relatedTaskId: "task-1",
+        createdAt: "2026-11-28T08:30:00Z",
+      }),
+      makeTimelineRecord({
+        id: "rec-secret",
+        kind: "vault_secret",
+        title: "Vault secret",
+        detail: 'Used saved vault secret "GITHUB_TOKEN"',
+        noActionNeeded: false,
+        createdAt: "2026-11-28T08:31:00Z",
+      }),
+      makeTimelineRecord({
+        id: "rec-peer",
+        kind: "peer_request",
+        title: "Asked Ops Bot",
+        detail: "Did staging deploy succeed?",
+        secondaryDetail: "Yes, healthy.",
+        relatedPeerBotId: "bot-2",
+        relatedPeerRequestId: "pr-1",
+        createdAt: "2026-11-28T08:32:00Z",
+      }),
+      makeTimelineRecord({
+        id: "rec-gate",
+        kind: "worker_gate",
+        title: "Publish release",
+        detail: "Ready to push tag v1.2.3?",
+        secondaryDetail: "Approved",
+        relatedTaskId: "task-2",
+        createdAt: "2026-11-28T08:35:00Z",
+      }),
+      makeTimelineRecord({
+        id: "rec-upkeep",
+        kind: "upkeep_summary",
+        title: "Tidied memory",
+        relatedBatchId: "batch-upkeep",
+        found: 2,
+        createdAt: "2026-11-28T09:30:00Z",
+      }),
+    ];
+
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries,
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      botId: "bot-1",
+      botName: "Release Bot",
+      botTimelineRecords,
+      botMemoryBatches: [chatBatch, undoneBatch, upkeepBatch],
+      botPeerRequests: [peerRequest],
+      bots: [makeBot("bot-1", "Release Bot", "thread-bot-1"), peerBot],
+    });
+
+    expect(rows.some((row) => row.kind === "message" && row.message.id === patrolPromptId)).toBe(
+      false,
+    );
+
+    expect(rows.map((row) => row.kind)).toEqual([
+      "bot-patrol-divider",
+      "message",
+      "bot-quiet-group",
+      "bot-peer-request",
+      "bot-quiet-group",
+      "message",
+      "message",
+      "bot-memory-note",
+      "bot-upkeep-summary",
+    ]);
+
+    const firstGroup = rows[2];
+    expect(
+      firstGroup?.kind === "bot-quiet-group" ? firstGroup.records.map((r) => r.id) : [],
+    ).toEqual(["rec-qa", "rec-secret"]);
+    const peerRow = rows[3];
+    expect(peerRow).toMatchObject({
+      kind: "bot-peer-request",
+      peerRequest,
+      peerBot,
+    });
+    const memoryRow = rows[7];
+    expect(memoryRow).toMatchObject({
+      kind: "bot-memory-note",
+      batch: chatBatch,
+    });
+    const upkeepRow = rows[8];
+    expect(upkeepRow).toMatchObject({
+      kind: "bot-upkeep-summary",
+      batch: upkeepBatch,
+    });
+
+    const foldMap = timelineTurnFoldRunIdsByEntryId({
+      timelineEntries,
+      isWorking: false,
+      botId: "bot-1",
+      botTimelineRecords,
+    });
+    expect(foldMap.has(patrolPromptId)).toBe(false);
+
+    // Row stability preserves object identity on identical clones.
+    const stable1 = computeStableMessagesTimelineRows(rows, { result: [], byId: new Map() });
+    const rows2 = deriveMessagesTimelineRows({
+      timelineEntries,
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      botId: "bot-1",
+      botName: "Release Bot",
+      botTimelineRecords: botTimelineRecords.map((r) => ({ ...r })),
+      botMemoryBatches: [
+        { ...chatBatch, changes: [...chatBatch.changes] },
+        undoneBatch,
+        upkeepBatch,
+      ],
+      botPeerRequests: [{ ...peerRequest }],
+      bots: [
+        makeBot("bot-1", "Release Bot", "thread-bot-1"),
+        { ...peerBot, avatar: { ...peerBot.avatar } },
+      ],
+    });
+    const stable2 = computeStableMessagesTimelineRows(rows2, stable1);
+    expect(stable2).toBe(stable1);
+  });
 });
