@@ -21,7 +21,7 @@ import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { reconcileSnoozeDraft, sortSnoozeRows } from "./SnoozePresetsSettings.logic";
 import { formatShortTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
-import { Input } from "../ui/input";
+import { TimeField } from "../ui/date-time-picker";
 import {
   NumberField,
   NumberFieldDecrement,
@@ -406,17 +406,13 @@ function SnoozePresetFields(props: {
           <span className="text-xs text-muted-foreground">
             {gt("at", { $context: "before a time of day, as in: Monday at 09:00" })}
           </span>
-          <Input
-            nativeInput
+          <TimeField
             size="sm"
-            type="time"
-            className="w-32"
+            className="w-24"
             aria-label={gt("Time", { $context: "time of day" })}
             value={preset.time}
-            onChange={(event) => {
-              if (/^\d{2}:\d{2}$/.test(event.target.value)) {
-                onChange({ ...preset, time: event.target.value });
-              }
+            onChange={(time) => {
+              if (/^\d{2}:\d{2}$/.test(time)) onChange({ ...preset, time });
             }}
           />
         </div>
