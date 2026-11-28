@@ -77,7 +77,7 @@
 
 - `.repos/`（参考资料库）
 - `apps/marketing/`（官网/营销站，已同步清理 `package.json`、`knip.jsonc`）
-- `infra/`（`infra/relay`、`infra/task-cache` 中继与缓存服务，已同步清理 `pnpm-workspace.yaml`、`knip.jsonc`）
+- `infra/`（`infra/relay`、`infra/task-cache` 中继与缓存服务，已同步清理 `pnpm-workspace.yaml`、`knip.jsonc`、`vite.config.ts`）
 - `evals/`（评测集，已同步清理 `pnpm-workspace.yaml`、`knip.jsonc`）
 - `.github/` 下的上游 CI 流水线、Actions、Issue/PR 模板与分诊机器人脚本（仅保留 `scripts/check-changed.ts` 依赖的 `.github/scripts/ci-changes.cjs` / `.d.cts`）
 
