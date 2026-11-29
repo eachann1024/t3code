@@ -3028,9 +3028,8 @@ function foldedRowRunId(row: MessagesTimelineRow): string | null {
 }
 
 /**
- * A wrap-up result card replaces the turns it summarised, so those turns leave the timeline.
- * Their records stay in the thread; find and citations pass their run ids in `revealedRunIds`
- * to bring a turn back while it is the target.
+ * A completed wrap-up compacts history: every turn that started before it settled leaves the
+ * timeline, even one no result card lists. Find and citations reveal a turn via `revealedRunIds`.
  */
 function hideBotWrapUpFoldedRows(
   rows: MessagesTimelineRow[],
@@ -3038,13 +3037,28 @@ function hideBotWrapUpFoldedRows(
   revealedRunIds: ReadonlySet<string> | undefined,
 ): MessagesTimelineRow[] {
   const foldedRunIds = new Set<string>();
+  let compactedBeforeMs = Number.NEGATIVE_INFINITY;
   for (const record of records) {
     if (record.kind !== "wrap_up" || record.status !== "completed") continue;
+    const settledMs = Date.parse(record.updatedAt);
+    if (Number.isFinite(settledMs)) compactedBeforeMs = Math.max(compactedBeforeMs, settledMs);
     for (const card of parseBotWrapUpDetail(record.detail).cards) {
       for (const runId of card.runIds) foldedRunIds.add(runId);
     }
   }
-  if (foldedRunIds.size === 0) return rows;
+  const compacts = Number.isFinite(compactedBeforeMs);
+  if (foldedRunIds.size === 0 && !compacts) return rows;
+
+  const runStartMs = new Map<string, number>();
+  if (compacts) {
+    for (const row of rows) {
+      const runId = foldedRowRunId(row);
+      const rowMs = row.createdAt === null ? Number.NaN : Date.parse(row.createdAt);
+      if (runId === null || !Number.isFinite(rowMs)) continue;
+      const earliest = runStartMs.get(runId);
+      if (earliest === undefined || rowMs < earliest) runStartMs.set(runId, rowMs);
+    }
+  }
 
   const visible: MessagesTimelineRow[] = [];
   let previousHidden = false;
@@ -3054,7 +3068,9 @@ function hideBotWrapUpFoldedRows(
     const trailing = row.kind === "viewed-images" || row.kind === "thinking";
     const hidden: boolean =
       runId !== null
-        ? foldedRunIds.has(runId) && revealedRunIds?.has(runId) !== true
+        ? revealedRunIds?.has(runId) !== true &&
+          (foldedRunIds.has(runId) ||
+            (runStartMs.get(runId) ?? Number.POSITIVE_INFINITY) < compactedBeforeMs)
         : trailing && previousHidden;
     previousHidden = hidden;
     if (!hidden) visible.push(row);
