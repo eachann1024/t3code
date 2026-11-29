@@ -129,7 +129,7 @@ import * as UsageService from "../usage/UsageService.ts";
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
-const DEFAULT_MAX_PARALLEL_TASKS = 3;
+const DEFAULT_MAX_PARALLEL_TASKS = 8;
 /** A merge handed back to its worker this many times goes to the coordinator instead. */
 const MAX_MERGE_RETURNS = 3;
 const EVENT_CHECKPOINT_NAME = "orchestration_event_sink";
@@ -161,7 +161,7 @@ export interface BotDispatchTaskInput {
   readonly autoClose?: boolean | undefined;
   /** A path in the git repository to work on; the worker gets its own worktree of it. */
   readonly repo?: string | undefined;
-  /** Paths or globs the task will touch; tasks with overlapping scopes in one repo queue. */
+  /** Paths or globs the task will touch. Overlap does not queue; only `dependsOn` does. */
   readonly scope?: ReadonlyArray<string> | undefined;
 }
 
@@ -407,7 +407,7 @@ function readWatchdogTimeoutMs(): number {
   return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : DEFAULT_WATCHDOG_TIMEOUT_MS;
 }
 
-/** How many workers of one run may work at once; `T3_FORK_BOT_MAX_PARALLEL` overrides 3. */
+/** How many workers of one run may work at once; `T3_FORK_BOT_MAX_PARALLEL` overrides 8. */
 function readMaxParallelTasks(): number {
   const parsed = Number(process.env["T3_FORK_BOT_MAX_PARALLEL"]);
   return Number.isInteger(parsed) && parsed >= 1 ? parsed : DEFAULT_MAX_PARALLEL_TASKS;
@@ -429,16 +429,15 @@ function buildWorkerPreamble(input: {
         readonly repoPath: string;
         readonly targetBranch: string;
         readonly worktreePath: string;
-        readonly branch: string;
       }
     | undefined;
 }): string {
   const ws = input.workspace;
   const folderLines = ws
     ? [
-        `- Your git worktree is ${ws.worktreePath} (branch \`${ws.branch}\`, cut from the latest \`${ws.targetBranch}\` of ${ws.repoPath}). Other workers run in parallel in their own worktrees. Edit, build and commit ONLY in this worktree; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
-        `- The worktree starts without installed dependencies or build output; install them in the worktree first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
-        `- Commit on \`${ws.branch}\` (hooks must pass) and leave the worktree clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this worktree (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
+        `- Your working directory is ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. It is not a branch. Other workers run in parallel in their own directories. Edit, build and commit ONLY here; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
+        `- The directory starts without installed dependencies or build output; install them here first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
+        `- Commit here (hooks must pass) and leave the directory clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself, and do not create a branch: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this directory (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
         `- Do NOT run \`desktop-install\` or other post-merge repo-wide install steps yourself when working in a \`repo\` worktree; T3 runs post-merge verification (\`check:changed\`) and \`desktop-install\` automatically on \`${ws.targetBranch}\` once the repo's batch finishes merging.`,
       ]
     : [
@@ -465,7 +464,7 @@ function buildWorkerPreamble(input: {
   ].join("\n");
 }
 
-/** A started task holds its scope and a parallel slot until it settles (merge included). */
+/** A started task holds a parallel slot until it settles (merge included). */
 function isOccupyingTask(task: BotTaskRecord): boolean {
   return (
     task.dispatchId !== null &&
@@ -473,7 +472,7 @@ function isOccupyingTask(task: BotTaskRecord): boolean {
   );
 }
 
-/** Why a ready task must still wait: an overlapping scope first, then its run's parallel cap. */
+/** Why a ready task must still wait: its run's parallel cap. Overlapping scopes do not queue. */
 function queueBlockers(
   task: BotTaskRecord,
   occupying: ReadonlyArray<BotTaskRecord>,
@@ -482,12 +481,6 @@ function queueBlockers(
   const others = occupying.filter((t) => t.id !== task.id);
   const describe = (list: ReadonlyArray<BotTaskRecord>) =>
     list.map((t) => ({ taskId: t.id, title: t.title }));
-  const overlapping = others.filter(
-    (t) =>
-      BotWorktreeMerge.repoIdentity(t) === BotWorktreeMerge.repoIdentity(task) &&
-      BotWorktreeMerge.scopesOverlap(t.scope, task.scope),
-  );
-  if (overlapping.length > 0) return { reason: "scope", waitingOn: describe(overlapping) };
   const sameRun = others.filter((t) => t.runId === task.runId);
   if (sameRun.length >= maxParallel) return { reason: "limit", waitingOn: describe(sameRun) };
   return null;
@@ -2175,14 +2168,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
             readonly repoPath: string;
             readonly targetBranch: string;
             readonly worktreePath: string;
-            readonly branch: string;
           }
         | undefined;
       if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
         const worktreePath =
           activeTask.worktreePath ??
           pathService.join(serverConfig.worktreesDir, "bot", activeTask.id);
-        const branch = activeTask.branch ?? BotWorktreeMerge.taskBranchName(activeTask.id);
         yield* fs
           .makeDirectory(pathService.dirname(worktreePath), { recursive: true })
           .pipe(Effect.ignore);
@@ -2190,7 +2181,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
           repoPath: activeTask.repoPath,
           targetBranch: activeTask.targetBranch,
           worktreePath,
-          branch,
           exists: yield* fs.exists(worktreePath).pipe(Effect.orElseSucceed(() => false)),
         });
         if (!ensured.ok) {
@@ -2200,9 +2190,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
           repoPath: activeTask.repoPath,
           targetBranch: activeTask.targetBranch,
           worktreePath,
-          branch,
         };
-        workspaceStrategy = { type: "existing_worktree", worktreePath, branch };
+        // No branch: the checkout is detached, so the launch must not name one either.
+        workspaceStrategy = { type: "existing_worktree", worktreePath };
       } else if (yield* threadLaunch.isNonGitProject(projectId)) {
         workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
       } else {
@@ -2305,7 +2295,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         model: activeSelection.model,
         worktreePath:
           launchResult.projection.thread.worktreePath ?? taskWorkspace?.worktreePath ?? null,
-        branch: launchResult.projection.thread.branch ?? taskWorkspace?.branch ?? null,
+        branch: launchResult.projection.thread.branch ?? null,
         now: attachNow,
       });
       const defaultFallback = workerDefault.fallback;
@@ -2391,15 +2381,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     runId: string,
   ) {
     yield* scheduleRun(runId);
-    // A task that settles can free a scope that tasks of other runs wait on.
-    const waitingRunIds = new Set(
-      (yield* store.listActiveTasks())
-        .filter((t) => t.runId !== runId && t.status === "queued" && t.queue?.reason === "scope")
-        .map((t) => t.runId),
-    );
-    for (const otherRunId of waitingRunIds) {
-      yield* scheduleRun(otherRunId);
-    }
   });
 
   const scheduleRun = Effect.fn("BotCollabService.scheduleRun")(function* (runId: string) {
@@ -3307,8 +3288,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
           }
         : null;
     if (mergeInto !== null) {
-      const notReady = yield* BotWorktreeMerge.worktreeNotReady(gitDriver, mergeInto.worktreePath);
+      const notReady = yield* BotWorktreeMerge.worktreeNotReady(
+        gitDriver,
+        fs,
+        mergeInto.worktreePath,
+      );
       if (notReady !== null) {
+        // Nothing is recorded, so fixing the directory and calling worker_done again is accepted.
         return yield* makeBotCollabError("worktree_not_ready", notReady);
       }
     }
@@ -3397,25 +3383,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
           dedupeKey: `done:${task.id}:${task.dispatchId!}`,
           senderThreadId: task.workerThreadId,
         });
-      if (input.status === "completed" && updatedTask.worktreePath !== null) {
-        // A finished worker's folder goes as soon as nothing in it would be lost; the notice
-        // says what was kept and why, so the coordinator needs no `bot_cleanup`.
-        yield* Effect.gen(function* () {
-          const reclaim = yield* reclaimTaskFolder(updatedTask, run);
-          if (reclaim.cleaned) {
-            yield* store.markTaskWorktreeCleaned({
-              taskId: task.id,
-              runId: task.runId,
-              now: yield* nowIso,
-              removedPaths: reclaim.removedPaths,
-            });
-          }
-          yield* notify(folderLine(updatedTask.worktreePath, reclaim));
-          yield* publishSnapshot;
-        }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(serviceScope));
-      } else {
-        yield* notify([]);
-      }
+      // The folder stays until the worker's turn ends: deleting it now would pull the
+      // directory out from under the command the worker is still running.
+      yield* notify([]);
     }
     yield* maybeAutoCloseItemsForTask(task.id);
     yield* publishSnapshot;
@@ -3736,16 +3706,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
-  const folderLine = (
-    worktreePath: string | null,
-    reclaim: { readonly cleaned: boolean; readonly reason: string | null } | null,
-  ) => {
-    if (worktreePath === null || reclaim === null) return [];
-    return reclaim.cleaned
-      ? [`Folder: removed ${worktreePath}.`]
-      : [`Folder kept at ${worktreePath}: ${reclaim.reason ?? "kept"}`];
-  };
-
   /** Hands a merge that did not land back to the worker, or to the coordinator after too many. */
   const handBackMerge = Effect.fn("BotCollabService.handBackMerge")(function* (
     task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string },
@@ -3820,9 +3780,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
   });
 
   /**
-   * Records a landed (or empty) merge: removes the task's folder when nothing would be lost, then
-   * completes the task and queues the coordinator's notice in one transaction. Runs under the
-   * repository's land lock, so a cancel can't get in between. Null when the task stopped merging.
+   * Records a landed (or empty) merge: completes the task and queues the coordinator's notice in
+   * one transaction. The folder stays until the worker's turn ends, so a command it is still
+   * running keeps its directory. Runs under the repository's land lock, so a cancel can't get in
+   * between. Null when the task stopped merging.
    */
   const completeMergedTask = Effect.fn("BotCollabService.completeMergedTask")(function* (input: {
     readonly task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string };
@@ -3833,7 +3794,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     readonly outsideScope: ReadonlyArray<string>;
   }) {
     const { task, run } = input;
-    const reclaim = yield* reclaimTaskFolder(task, run);
     const runStatus = yield* runStatusAfterCompleting(task.runId, task.id);
     const now = yield* nowIso;
     const outbox = yield* makeOutboxInput({
@@ -3849,7 +3809,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         `Task: ${task.id} (${task.title})`,
         `Status: completed`,
         `Merge: ${input.note}`,
-        ...folderLine(task.worktreePath, reclaim),
+        `Folder: kept at ${task.worktreePath} until the worker's turn ends.`,
         ...(input.outsideScope.length > 0
           ? [
               `Outside scope: ${input.outsideScope.slice(0, 20).join(", ")}${input.outsideScope.length > 20 ? ` (+${input.outsideScope.length - 20} more)` : ""} (not in the task's scope ${task.scope.join(", ")}).`,
@@ -3868,7 +3828,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       note: input.note,
       mergedCommitSha: input.commit,
       preCommitExitCode: input.hookExitCode,
-      removedPaths: reclaim.cleaned ? reclaim.removedPaths : null,
+      removedPaths: null,
       outbox,
       now,
     });
@@ -3901,30 +3861,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* publishSnapshot;
   });
 
-  /** Files the change touches outside its scope, and running tasks whose scope holds them. */
+  /** Files the change touches outside its scope. Overlap never blocks the merge; the notice names them. */
   const scopeCheck = Effect.fn("BotCollabService.scopeCheck")(function* (
     task: BotTaskRecord & { readonly repoPath: string },
     tip: string,
     head: string,
   ) {
-    if (task.scope.length === 0) return { outside: [], clashes: [] };
+    if (task.scope.length === 0) return [];
     const changed = yield* BotWorktreeMerge.changedFilesBetween(
       gitDriver,
       task.repoPath,
       tip,
       head,
     );
-    const outside = BotWorktreeMerge.filesOutsideScope(changed, task.scope);
-    if (outside.length === 0) return { outside, clashes: [] };
-    const clashes = (yield* store.listActiveTasks()).filter(
-      (other) =>
-        other.id !== task.id &&
-        isOccupyingTask(other) &&
-        BotWorktreeMerge.repoIdentity(other) === BotWorktreeMerge.repoIdentity(task) &&
-        other.scope.length > 0 &&
-        BotWorktreeMerge.filesOutsideScope(outside, other.scope).length < outside.length,
-    );
-    return { outside, clashes };
+    return [...BotWorktreeMerge.filesOutsideScope(changed, task.scope)];
   });
 
   /** Rebases a finished worker's commits onto its target branch and merges them, or hands back. */
@@ -3960,7 +3910,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const scope =
           task.mergeExpectedTip !== null && task.mergeExpectedTip !== undefined
             ? yield* scopeCheck(task, task.mergeExpectedTip, verifiedSha)
-            : { outside: [], clashes: [] };
+            : [];
         const merged = yield* landLocked(
           Effect.gen(function* () {
             const current = yield* store.getTask(taskId);
@@ -3971,7 +3921,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               note: `Merged into ${targetBranch} at ${verifiedSha.slice(0, 10)} (recorded after a restart).`,
               commit: verifiedSha,
               hookExitCode: current.preCommitExitCode ?? null,
-              outsideScope: scope.outside,
+              outsideScope: scope,
             });
           }),
         );
@@ -3986,6 +3936,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         repoPath,
         targetBranch,
         worktreePath,
+        fs,
       });
       if (prepared.kind === "nothing") {
         const merged = yield* landLocked(
@@ -4011,13 +3962,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
 
       const scope = yield* scopeCheck(task, prepared.tip, prepared.head);
-      if (scope.clashes.length > 0) {
-        yield* handBackMerge(task, run, {
-          kind: "scope",
-          detail: `These changes are outside the task's scope (${task.scope.join(", ")}) and inside the scope of running task(s) ${scope.clashes.map((t) => `${t.id} (${t.title})`).join(", ")}: ${scope.outside.slice(0, 20).join(", ")}. T3 does not merge into a scope another running task holds.`,
-        });
-        return;
-      }
 
       const now = yield* nowIso;
       const staged = yield* store.recordMergeStage({
@@ -4047,7 +3991,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             note: `Merged ${prepared.commits} commit(s) into ${targetBranch} at ${prepared.head.slice(0, 10)} (pre-commit exit ${prepared.hookExitCode}).`,
             commit: prepared.head,
             hookExitCode: prepared.hookExitCode,
-            outsideScope: scope.outside,
+            outsideScope: scope,
           });
           return { kind: "landed" as const, merged };
         }),
@@ -5336,6 +5280,33 @@ const make = Effect.fn("BotCollabService.make")(function* (
     };
   });
 
+  /**
+   * Removes a finished worker's folder once its turn has ended. `bot_worker_done` returns while
+   * the turn is still running, and deleting then would take the directory out from under it.
+   */
+  const reclaimSettledWorkerFolder = Effect.fn("BotCollabService.reclaimSettledWorkerFolder")(
+    function* (task: BotTaskRecord) {
+      if (task.worktreePath === null || task.worktreeCleanedAt !== null) return;
+      const run = yield* store.getRun(task.runId);
+      if (!run) return;
+      const reclaim = yield* reclaimTaskFolder(task, run);
+      if (!reclaim.cleaned) {
+        yield* Effect.logInfo("bot worker folder kept after its turn ended", {
+          taskId: task.id,
+          reason: reclaim.reason,
+        });
+        return;
+      }
+      yield* store.markTaskWorktreeCleaned({
+        taskId: task.id,
+        runId: task.runId,
+        now: yield* nowIso,
+        removedPaths: reclaim.removedPaths,
+      });
+      yield* publishSnapshot;
+    },
+  );
+
   const handleTerminalWorkerRun = Effect.fn("BotCollabService.handleTerminalWorkerRun")(
     function* (input: {
       readonly task: BotTaskRecord;
@@ -5343,7 +5314,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
       readonly runStatus: "failed" | "interrupted" | "completed";
     }) {
       const { task } = input;
-      if (task.workerDoneSubmittedAt !== null) return;
+      if (task.workerDoneSubmittedAt !== null) {
+        if (
+          task.status === "completed" ||
+          task.status === "failed" ||
+          task.status === "cancelled"
+        ) {
+          yield* reclaimSettledWorkerFolder(task);
+        }
+        return;
+      }
       if (task.status !== "running" && task.status !== "stuck") return;
 
       const now = yield* nowIso;
@@ -7283,6 +7263,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const now = yield* nowIso;
     const execTimeoutMs = readWatchdogTimeoutMs();
     const prepTimeoutMs = readPrepWatchdogTimeoutMs(execTimeoutMs);
+
+    // A worker that finished keeps its folder until its turn ends, so this catches the ones
+    // whose turn ended while no event was being watched.
+    for (const task of yield* store.listUncleanedFinishedTasks()) {
+      if (task.workerThreadId === null) continue;
+      const shell = yield* threadManagement
+        .getThreadShell(ThreadId.make(task.workerThreadId))
+        .pipe(Effect.orElseSucceed(() => null));
+      if (shell !== null && shell.deletedAt === null && shell.activeRunId !== null) continue;
+      yield* reclaimSettledWorkerFolder(task);
+    }
 
     for (const task of activeTasks) {
       if (task.status !== "running" || task.dispatchId === null) continue;

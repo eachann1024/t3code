@@ -20,7 +20,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { isProtectedMemoryLine, isStandingRuleText } from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
-import { repoIdentity, scopesOverlap } from "./BotWorktreeMerge.ts";
 import type {
   BotAvatarSpec,
   BotCollabEventRecord,
@@ -817,6 +816,8 @@ export class BotCollabStore extends Context.Service<
     readonly getTaskByWorkerThread: (threadId: string) => Effect.Effect<BotTaskRecord | null>;
     readonly listTasksByRun: (runId: string) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly listActiveTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
+    /** Finished tasks whose folder is still on disk. */
+    readonly listUncleanedFinishedTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     /** Every task of every run this thread coordinates, newest first. */
     readonly listTasksByCoordinator: (
       coordinatorThreadId: string,
@@ -829,10 +830,7 @@ export class BotCollabStore extends Context.Service<
       readonly tasks: ReadonlyArray<BotTaskRecord>;
       readonly now: string;
     }) => Effect.Effect<void>;
-    /**
-     * Starts a queued task. A task whose scope overlaps a started task of the same repository
-     * stays queued (behind it) instead: the check and the claim share one transaction.
-     */
+    /** Starts a queued task whose dependencies are done. Overlapping scopes do not block it. */
     readonly claimTaskForLaunch: (input: {
       readonly taskId: string;
       readonly runId: string;
@@ -2660,6 +2658,18 @@ const make = Effect.gen(function* () {
       Effect.orDie,
     );
 
+  const listUncleanedFinishedTasks: BotCollabStore["Service"]["listUncleanedFinishedTasks"] = () =>
+    sql<RawTaskRow>`
+        SELECT * FROM bot_collab_tasks
+        WHERE status IN ('completed', 'failed', 'cancelled')
+          AND worktree_path IS NOT NULL
+          AND worktree_cleaned_at IS NULL
+        ORDER BY updated_at ASC
+      `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
+
   const listInterruptedLaunches: BotCollabStore["Service"]["listInterruptedLaunches"] = () =>
     sql<RawTaskRow>`
       SELECT * FROM bot_collab_tasks
@@ -2785,33 +2795,6 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const candidate = yield* getTask(input.taskId);
           if (!candidate) return null;
-          if (candidate.scope.length > 0) {
-            const startedRows = yield* sql<RawTaskRow>`
-              SELECT * FROM bot_collab_tasks
-              WHERE id != ${input.taskId}
-                AND dispatch_id IS NOT NULL
-                AND status IN ('running', 'waiting_reply', 'stuck')
-            `;
-            const overlapping = startedRows
-              .map(decodeTask)
-              .filter(
-                (other) =>
-                  repoIdentity(other) === repoIdentity(candidate) &&
-                  scopesOverlap(other.scope, candidate.scope),
-              );
-            if (overlapping.length > 0) {
-              const queue: BotTaskQueue = {
-                reason: "scope",
-                waitingOn: overlapping.map((other) => ({ taskId: other.id, title: other.title })),
-              };
-              yield* sql`
-                UPDATE bot_collab_tasks
-                SET queue_json = ${encodeJson(queue)}, updated_at = ${input.now}
-                WHERE id = ${input.taskId} AND status = 'queued'
-              `;
-              return null;
-            }
-          }
           const rows = yield* sql<RawTaskRow>`
       UPDATE bot_collab_tasks
       SET
@@ -4339,6 +4322,7 @@ const make = Effect.gen(function* () {
     getTaskByWorkerThread,
     listTasksByRun,
     listActiveTasks,
+    listUncleanedFinishedTasks,
     listInterruptedLaunches,
     createDispatchBatch,
     claimTaskForLaunch,

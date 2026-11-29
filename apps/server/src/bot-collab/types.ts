@@ -272,7 +272,7 @@ export interface BotTaskRecord {
   readonly repoPath: string | null;
   /** Branch of `repoPath` the worker starts from and is merged back into. */
   readonly targetBranch: string | null;
-  /** Paths or globs the task expects to touch; overlapping scopes in one repo run one at a time. */
+  /** Paths or globs the task expects to touch. A label only: overlap never queues the task. */
   readonly scope: ReadonlyArray<string>;
   /** Real path of `repoPath`'s git common dir: every checkout of one repository shares it. */
   readonly repoKey?: string | null | undefined;
@@ -307,7 +307,7 @@ export type BotTaskMergeState = "merging" | "conflict" | "merged";
 export type BotTaskMergeStage = "checking" | "landing";
 
 export interface BotTaskQueue {
-  /** scope: an overlapping scope is taken; limit: the run is at its parallel cap; depends: dependsOn. */
+  /** limit: the run is at its parallel cap; depends: dependsOn. `scope` is no longer assigned. */
   readonly reason: "scope" | "limit" | "depends";
   readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }

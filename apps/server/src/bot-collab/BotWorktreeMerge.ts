@@ -1,5 +1,5 @@
-// A Bot worker with a `repo` gets its own git worktree cut from the repo's checked-out branch.
-// When it finishes, T3 rebases that worktree's commits onto the branch's latest tip, runs the
+// A Bot worker with a `repo` gets its own detached git worktree of the repo's checked-out branch;
+// no branch is created. When it finishes, T3 rebases that worktree's commits onto the branch's latest tip, runs the
 // pre-commit hook over the combined change and fast-forwards the branch. Nothing is ever forced
 // or discarded: a conflict, a failing hook or a failing Git step goes back to the worker.
 import * as NodeModule from "node:module";
@@ -49,8 +49,6 @@ const run = (git: Git, cwd: string, args: ReadonlyArray<string>, timeoutMs?: num
 const tail = (text: string) =>
   text.length > OUTPUT_TAIL_CHARS ? `…${text.slice(-OUTPUT_TAIL_CHARS)}` : text;
 
-export const taskBranchName = (taskId: string) => `bot/${taskId}`;
-
 /** Resolves a path inside a repository to its top level and the branch checked out there. */
 export const resolveRepository = Effect.fn("BotWorktreeMerge.resolveRepository")(function* (
   git: Git,
@@ -70,14 +68,13 @@ export const resolveRepository = Effect.fn("BotWorktreeMerge.resolveRepository")
   return { ok: true as const, repoPath: top.stdout, targetBranch: branch.stdout };
 });
 
-/** Creates (or reuses, after a restart) the task's worktree at the target branch's latest tip. */
+/** Creates (or reuses, after a restart) a detached worktree at the target branch's latest tip. */
 export const ensureTaskWorktree = Effect.fn("BotWorktreeMerge.ensureTaskWorktree")(function* (
   git: Git,
   input: {
     readonly repoPath: string;
     readonly targetBranch: string;
     readonly worktreePath: string;
-    readonly branch: string;
     readonly exists: boolean;
   },
 ) {
@@ -89,43 +86,46 @@ export const ensureTaskWorktree = Effect.fn("BotWorktreeMerge.ensureTaskWorktree
       reason: `${input.worktreePath} exists but is not a git worktree; remove it and retry.`,
     };
   }
+  // `--detach` checks the tip out without creating a branch.
   const created = yield* run(git, input.repoPath, [
     "worktree",
     "add",
-    "-b",
-    input.branch,
+    "--detach",
     input.worktreePath,
     `refs/heads/${input.targetBranch}`,
   ]);
   if (created.ok) return { ok: true as const };
-  // The branch survives a removed folder; check it out again instead of starting over.
-  const reused = yield* run(git, input.repoPath, [
-    "worktree",
-    "add",
-    input.worktreePath,
-    input.branch,
-  ]);
-  if (reused.ok) return { ok: true as const };
   return {
     ok: false as const,
-    reason: `git worktree add failed: ${tail(created.stderr || reused.stderr)}`,
+    reason: `git worktree add failed: ${tail(created.stderr)}`,
   };
+});
+
+/** A rebase Git has not finished: its directory. `REBASE_HEAD` survives a finished rebase. */
+const rebaseInProgress = Effect.fn("BotWorktreeMerge.rebaseInProgress")(function* (
+  git: Git,
+  fs: FileSystem.FileSystem,
+  worktreePath: string,
+) {
+  for (const name of ["rebase-merge", "rebase-apply"]) {
+    const dir = yield* run(git, worktreePath, ["rev-parse", "--git-path", name]);
+    if (!dir.ok || dir.stdout === "") return null;
+    const present = yield* fs.exists(dir.stdout).pipe(Effect.orElseSucceed(() => false));
+    if (present) return "A rebase is still in progress; finish it (`git rebase --continue`).";
+  }
+  return null;
 });
 
 /** Uncommitted edits or an unfinished rebase block a merge; returns why, or null. */
 export const worktreeNotReady = Effect.fn("BotWorktreeMerge.worktreeNotReady")(function* (
   git: Git,
+  fs: FileSystem.FileSystem,
   worktreePath: string,
 ) {
   const status = yield* run(git, worktreePath, ["status", "--porcelain"]);
   if (!status.ok) return `Could not read git status in ${worktreePath}: ${tail(status.stderr)}`;
-  const rebasing = yield* run(git, worktreePath, [
-    "rev-parse",
-    "--verify",
-    "--quiet",
-    "REBASE_HEAD",
-  ]);
-  if (rebasing.ok) return "A rebase is still in progress; finish it (`git rebase --continue`).";
+  const rebasing = yield* rebaseInProgress(git, fs, worktreePath);
+  if (rebasing !== null) return rebasing;
   if (status.stdout !== "") {
     const files = status.stdout.split("\n").slice(0, 10).join(", ");
     return `The worktree has uncommitted changes (${files}). Commit them (hooks must pass) or discard them first; T3 merges commits only.`;
@@ -199,18 +199,15 @@ export const prepareTaskMerge = Effect.fn("BotWorktreeMerge.prepareTaskMerge")(f
     readonly repoPath: string;
     readonly targetBranch: string;
     readonly worktreePath: string;
+    readonly fs: FileSystem.FileSystem;
   },
 ) {
   const { repoPath, targetBranch, worktreePath } = input;
   const targetRef = `refs/heads/${targetBranch}`;
-  // A rebase left behind by a restart would block everything below.
-  const rebasing = yield* run(git, worktreePath, [
-    "rev-parse",
-    "--verify",
-    "--quiet",
-    "REBASE_HEAD",
-  ]);
-  if (rebasing.ok) {
+  // A rebase left behind by a restart would block everything below. Its directory is the
+  // signal: `REBASE_HEAD` stays after a rebase that already finished.
+  const rebaseDir = yield* rebaseInProgress(git, input.fs, worktreePath);
+  if (rebaseDir !== null) {
     const aborted = yield* run(git, worktreePath, ["rebase", "--abort"]);
     if (!aborted.ok) {
       return {
@@ -589,7 +586,9 @@ const localWorkKeepReason = Effect.fn("BotWorktreeMerge.localWorkKeepReason")(fu
   if (status.stdout !== "") {
     return `has uncommitted or untracked changes (${status.stdout.split("\n").slice(0, 10).join(", ")})`;
   }
-  for (const marker of ["REBASE_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+  // A merge is unfinished only while its file is there. A rebase is unfinished only while its
+  // directory is: `REBASE_HEAD` is left behind after one that already finished.
+  for (const marker of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
     const inProgress = yield* run(git, checkoutPath, ["rev-parse", "--verify", "--quiet", marker]);
     if (inProgress.ok) return `has an unfinished operation (${marker})`;
   }
@@ -947,18 +946,6 @@ function scopePrefix(entry: string): ReadonlyArray<string> {
 
 const isPrefixOf = (a: ReadonlyArray<string>, b: ReadonlyArray<string>) =>
   a.length <= b.length && a.every((segment, index) => segment === b[index]);
-
-/**
- * Two scopes overlap when one entry's literal part (before any glob) is a path prefix of the
- * other's: `apps/web/**` and `apps/web/src/a.ts` overlap, `apps/web/**` and `apps/server/**` do
- * not. Coarse on purpose: it may queue two tasks that would not collide, never the reverse.
- */
-export function scopesOverlap(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
-  if (a.length === 0 || b.length === 0) return false;
-  const prefixesA = a.map(scopePrefix);
-  const prefixesB = b.map(scopePrefix);
-  return prefixesA.some((pa) => prefixesB.some((pb) => isPrefixOf(pa, pb) || isPrefixOf(pb, pa)));
-}
 
 /** Trims scope entries and makes paths inside `repoPath` relative to it. */
 export function normalizeScope(
