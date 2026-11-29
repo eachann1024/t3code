@@ -1,7 +1,9 @@
-import { formatTokens } from "@t3tools/shared/usageFormat";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { formatPercent, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { useGT } from "gt-react";
 
 import { cn } from "../lib/utils";
+import { formatDateTimeTimestamp } from "../timestampFormat";
 import type { BotCollabSnapshot, BotTaskRecord, BotTaskStats } from "./types";
 
 /** What a run hover card shows, summed across the worker runs behind it. */
@@ -12,6 +14,9 @@ export interface BotRunInfo {
   readonly efforts: ReadonlyArray<string>;
   readonly totalTokens: number | null;
   readonly tokensPerSecond: number | null;
+  readonly cacheHitRate: number | null;
+  readonly costUsd: number | null;
+  readonly costEstimated: boolean;
 }
 
 export interface BotRunHoverMeta {
@@ -20,14 +25,18 @@ export interface BotRunHoverMeta {
   readonly idle?: string | null;
 }
 
-const sumKnown = (values: ReadonlyArray<number | null>) => {
-  const known = values.filter((value): value is number => value !== null);
+const sumKnown = (values: ReadonlyArray<number | null | undefined>) => {
+  const known = values.filter((value): value is number => value != null);
   return known.length > 0 ? known.reduce((sum, value) => sum + value, 0) : null;
 };
 
 const distinct = (values: ReadonlyArray<string | null>) => [
   ...new Set(values.filter((value): value is string => value !== null && value.length > 0)),
 ];
+
+function formatCostValue(costUsd: number): string {
+  return costUsd > 0 && costUsd < 0.01 ? `<${formatUsd(0.01)}` : formatUsd(costUsd);
+}
 
 const isTaskFinished = (task: BotTaskRecord) =>
   task.status === "completed" || task.status === "failed" || task.status === "cancelled";
@@ -65,10 +74,17 @@ export function botRunInfoForTasks(
       efforts: [],
       totalTokens: null,
       tokensPerSecond: null,
+      cacheHitRate: null,
+      costUsd: null,
+      costEstimated: false,
     };
   }
   const outputTokens = sumKnown(runs.map((run) => run.outputTokens));
   const activeMs = sumKnown(runs.map((run) => run.activeMs));
+  const cachedInputTokens = sumKnown(runs.map((run) => run.cachedInputTokens));
+  const cacheInputTokens = sumKnown(runs.map((run) => run.cacheInputTokens));
+  const allHaveCost = runs.every((run) => run.costUsd != null);
+  const costUsd = allHaveCost ? runs.reduce((sum, run) => sum + (run.costUsd ?? 0), 0) : null;
   const ends = runs.map((run) => run.endedAt);
   return {
     startedAt: runs.map((run) => run.startedAt).toSorted()[0] ?? fallback.startedAt,
@@ -80,27 +96,27 @@ export function botRunInfoForTasks(
       outputTokens !== null && activeMs !== null && activeMs > 0
         ? outputTokens / (activeMs / 1000)
         : null,
+    cacheHitRate:
+      cachedInputTokens !== null && cacheInputTokens !== null && cacheInputTokens > 0
+        ? cachedInputTokens / cacheInputTokens
+        : null,
+    costUsd,
+    costEstimated: costUsd !== null && runs.some((run) => run.costEstimated === true),
   };
-}
-
-const pad2 = (value: number) => String(value).padStart(2, "0");
-
-/** Local time as 2026-11-29 03:01. */
-function formatMinute(iso: string): string | null {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
 export function BotRunCard({
   info,
   meta,
+  timestampFormat = "locale",
 }: {
   readonly info: BotRunInfo;
   readonly meta?: BotRunHoverMeta | undefined;
+  readonly timestampFormat?: TimestampFormat | undefined;
 }) {
   const gt = useGT();
   const speed = info.tokensPerSecond;
+  const formatTime = (iso: string) => formatDateTimeTimestamp(iso, timestampFormat) || null;
   const rows: ReadonlyArray<{
     readonly label: string;
     readonly value: string | null;
@@ -109,13 +125,13 @@ export function BotRunCard({
     { label: gt("Source"), value: meta?.source ?? null },
     { label: gt("Waiting"), value: meta?.waiting ?? null, wrap: true },
     { label: gt("Idle"), value: meta?.idle ?? null },
-    { label: gt("Started"), value: formatMinute(info.startedAt) },
+    { label: gt("Started"), value: formatTime(info.startedAt) },
     {
       label: gt("Ended"),
       value:
         info.endedAt === null
           ? gt("In progress", { $context: "an item that has not ended yet" })
-          : formatMinute(info.endedAt),
+          : formatTime(info.endedAt),
     },
     { label: gt("Model"), value: info.models.length > 0 ? info.models.join(", ") : null },
     {
@@ -127,7 +143,22 @@ export function BotRunCard({
       value:
         speed === null
           ? null
-          : gt("{speed} tokens/s", { speed: speed >= 100 ? Math.round(speed) : speed.toFixed(1) }),
+          : gt("{speed} tokens/s (incl. tool wait)", {
+              speed: speed >= 100 ? Math.round(speed) : speed.toFixed(1),
+            }),
+    },
+    {
+      label: gt("Cache hit rate"),
+      value: info.cacheHitRate === null ? null : formatPercent(info.cacheHitRate),
+    },
+    {
+      label: gt("Session cost"),
+      value:
+        info.costUsd === null
+          ? null
+          : info.costEstimated
+            ? gt("{cost} (est.)", { cost: formatCostValue(info.costUsd) })
+            : formatCostValue(info.costUsd),
     },
     {
       label: gt("Thinking effort"),

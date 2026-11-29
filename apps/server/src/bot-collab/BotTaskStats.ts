@@ -1,20 +1,61 @@
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
+import { lookupRate, priceUsage, type RateTable } from "../usage/usagePricing.ts";
 import type { BotTaskRecord, BotTaskStats } from "./types.ts";
+
+export interface BotTaskStatsPricing {
+  readonly rates: RateTable;
+  readonly overrides?: RateTable | undefined;
+}
+
+function resolvePricedModel(
+  pricing: BotTaskStatsPricing,
+  candidates: ReadonlyArray<string | null | undefined>,
+): string | null {
+  for (const raw of candidates) {
+    const candidate = raw?.trim();
+    if (!candidate) continue;
+    if (pricing.overrides?.has(candidate) || lookupRate(pricing.rates, candidate) !== null) {
+      return candidate;
+    }
+    const slash = candidate.lastIndexOf("/");
+    if (slash !== -1) {
+      const bare = candidate.slice(slash + 1).trim();
+      if (bare && (pricing.overrides?.has(bare) || lookupRate(pricing.rates, bare) !== null)) {
+        return bare;
+      }
+    }
+  }
+  return null;
+}
 
 /** A worker task's run as its thread recorded it: when, which model, and what it spent. */
 export function botTaskStatsFrom(
   task: BotTaskRecord,
   records: Pick<OrchestrationV2ThreadProjection, "thread" | "providerTurns">,
+  pricing?: BotTaskStatsPricing | undefined,
 ): BotTaskStats {
   const selection = records.thread.modelSelection;
+  const speed = selection.options?.some(
+    (option) => option.id === "fastMode" && option.value === true,
+  )
+    ? "fast"
+    : "standard";
+
   let started: DateTime.Utc | null = null;
   let ended: DateTime.Utc | null = null;
   let totalTokens = 0;
   let outputTokens = 0;
   let activeMs = 0;
   let reported = false;
+  let cachedInputTokens = 0;
+  let cacheInputTokens = 0;
+  let hasCacheData = false;
+  let estimatedCostUsd = 0;
+  let canEstimateCost = pricing !== undefined;
+  let pricedTurns = 0;
+
   for (const turn of records.providerTurns) {
     const start = turn.startedAt ? DateTime.toEpochMillis(turn.startedAt) : null;
     const end = turn.completedAt ? DateTime.toEpochMillis(turn.completedAt) : null;
@@ -25,30 +66,70 @@ export function botTaskStatsFrom(
       ended = turn.completedAt;
     }
     const turnUsage = turn.turnTokenUsage;
-    const fallbackUsage = turn.tokenUsage;
-    if (turnUsage !== undefined) {
-      if (turnUsage.inputTokens === undefined && turnUsage.outputTokens === undefined) continue;
-      const output = (turnUsage.outputTokens ?? 0) + (turnUsage.otherUsage?.outputTokens ?? 0);
-      const input = (turnUsage.inputTokens ?? 0) + (turnUsage.otherUsage?.inputTokens ?? 0);
-      reported = true;
-      totalTokens += input + output;
-      outputTokens += output;
-      if (start !== null && end !== null) activeMs += Math.max(0, end - start);
-    } else if (fallbackUsage !== undefined) {
-      const output = fallbackUsage.outputTokens ?? 0;
-      const input = fallbackUsage.inputTokens ?? 0;
-      const turnTotal = input + output > 0 ? input + output : fallbackUsage.usedTokens;
+    if (turnUsage === undefined) continue;
+    if (turnUsage.inputTokens === undefined && turnUsage.outputTokens === undefined) continue;
+    const otherInput = turnUsage.otherUsage?.inputTokens ?? 0;
+    const otherOutput = turnUsage.otherUsage?.outputTokens ?? 0;
+    const output = (turnUsage.outputTokens ?? 0) + otherOutput;
+    const input = (turnUsage.inputTokens ?? 0) + otherInput;
+    reported = true;
+    totalTokens += input + output;
+    outputTokens += output;
+    if (start !== null && end !== null) activeMs += Math.max(0, end - start);
+
+    if (
+      turnUsage.inputTokens !== undefined &&
+      turnUsage.cachedInputTokens !== undefined &&
+      turnUsage.inputTokens > 0
+    ) {
+      // otherUsage has no cache breakdown, so keep the hit rate scoped to main-agent input.
+      cachedInputTokens += Math.min(turnUsage.cachedInputTokens, turnUsage.inputTokens);
+      cacheInputTokens += turnUsage.inputTokens;
+      hasCacheData = true;
+    }
+
+    if (canEstimateCost && pricing !== undefined) {
       if (
-        fallbackUsage.inputTokens === undefined &&
-        fallbackUsage.outputTokens === undefined &&
-        turnTotal === 0
+        turnUsage.inputTokens === undefined ||
+        turnUsage.outputTokens === undefined ||
+        turnUsage.cachedInputTokens === undefined ||
+        otherInput > 0 ||
+        otherOutput > 0
       ) {
-        continue;
+        canEstimateCost = false;
+      } else {
+        const turnModel = turnUsage.models?.length === 1 ? turnUsage.models[0] : null;
+        const pricedModel = resolvePricedModel(pricing, [turnModel, selection.model, task.model]);
+        if (pricedModel === null) {
+          canEstimateCost = false;
+        } else {
+          const cached = Math.min(turnUsage.cachedInputTokens, turnUsage.inputTokens);
+          const cacheCreation = turnUsage.cacheCreationTokens ?? 0;
+          const uncached = Math.max(0, turnUsage.inputTokens - cached - cacheCreation);
+          const priced = priceUsage(
+            pricing.rates,
+            {
+              model: pricedModel,
+              totals: {
+                uncachedInputTokens: uncached,
+                cachedInputTokens: cached,
+                cacheCreationTokens: cacheCreation,
+                outputTokens: turnUsage.outputTokens,
+                reasoningTokens: turnUsage.reasoningTokens ?? 0,
+              },
+              speed,
+              reportedCostUsd: null,
+            },
+            pricing.overrides,
+          );
+          if (priced.costSource === "unpriced") {
+            canEstimateCost = false;
+          } else {
+            estimatedCostUsd += priced.costUsd;
+            pricedTurns += 1;
+          }
+        }
       }
-      reported = true;
-      totalTokens += turnTotal;
-      outputTokens += output;
-      if (start !== null && end !== null) activeMs += Math.max(0, end - start);
     }
   }
   const finished = task.status === "completed" || task.status === "failed";
@@ -59,6 +140,7 @@ export function botTaskStatsFrom(
     getModelSelectionStringOptionValue(selection, "thought_level") ??
     getModelSelectionStringOptionValue(selection, "variant") ??
     null;
+  const costUsd = canEstimateCost && pricedTurns > 0 ? estimatedCostUsd : null;
   return {
     startedAt: started ? DateTime.formatIso(started) : task.createdAt,
     endedAt: finished
@@ -71,5 +153,9 @@ export function botTaskStatsFrom(
     totalTokens: reported ? totalTokens : null,
     outputTokens: reported ? outputTokens : null,
     activeMs: reported && activeMs > 0 ? activeMs : null,
+    cachedInputTokens: hasCacheData && cacheInputTokens > 0 ? cachedInputTokens : null,
+    cacheInputTokens: hasCacheData && cacheInputTokens > 0 ? cacheInputTokens : null,
+    costUsd,
+    costEstimated: costUsd !== null,
   };
 }

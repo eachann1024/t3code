@@ -163,11 +163,17 @@ const decodeCachedSources = Schema.decodeUnknownOption(
   }),
 );
 
+export interface UsagePricingRates {
+  readonly rates: RateTable;
+  readonly overrides: RateTable;
+}
+
 export class UsageService extends Context.Service<
   UsageService,
   {
     readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
+    readonly readPricingRates: Effect.Effect<UsagePricingRates>;
   }
 >()("t3/usage/UsageService") {}
 
@@ -1309,7 +1315,16 @@ export const make = Effect.gen(function* () {
     return yield* Deferred.await(deferred);
   });
 
-  return { readSummary, refreshRates, awaitPersisted } as const;
+  const readPricingRates: Effect.Effect<UsagePricingRates> = Effect.gen(function* () {
+    yield* loadSavedRates;
+    const overrides = yield* settingsService.getSettings.pipe(
+      Effect.map((settings) => createOverrideRateTable(settings.usagePriceOverrides)),
+      Effect.orElseSucceed((): RateTable => new Map()),
+    );
+    return { rates, overrides };
+  });
+
+  return { readSummary, refreshRates, readPricingRates, awaitPersisted } as const;
 });
 
 export const layer = Layer.effect(UsageService, make);

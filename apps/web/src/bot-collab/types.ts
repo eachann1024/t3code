@@ -332,4 +332,8 @@ export interface BotTaskStats {
   readonly totalTokens: number | null;
   readonly outputTokens: number | null;
   readonly activeMs: number | null;
+  readonly cachedInputTokens?: number | null;
+  readonly cacheInputTokens?: number | null;
+  readonly costUsd?: number | null;
+  readonly costEstimated?: boolean;
 }

@@ -120,7 +120,8 @@ import type {
   BotTidySettings,
   BotTimelineRecord,
 } from "./types.ts";
-import { botTaskStatsFrom } from "./BotTaskStats.ts";
+import { botTaskStatsFrom, type BotTaskStatsPricing } from "./BotTaskStats.ts";
+import * as UsageService from "../usage/UsageService.ts";
 
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
@@ -922,6 +923,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const random = yield* SecureRandom.SecureRandom;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
+  const usageServiceOption = yield* Effect.serviceOption(UsageService.UsageService);
   const botPaths = BotHome.botPaths({
     stateDir: serverConfig.stateDir,
     secretsDir: serverConfig.secretsDir,
@@ -1081,8 +1083,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
-  // Finished tasks no longer change, so their stats are read once.
-  const finishedTaskStats = new Map<string, BotTaskStats>();
+  // Cache finished task stats keyed by the worker thread's last projection update so late usage writes invalidate it.
+  const finishedTaskStats = new Map<
+    string,
+    { readonly threadUpdatedAtMs: number; readonly stats: BotTaskStats }
+  >();
   const readTaskStats = Effect.fn("BotCollabService.readTaskStats")(function* (
     raw: BotCollabSnapshot,
   ) {
@@ -1096,22 +1101,41 @@ const make = Effect.fn("BotCollabService.make")(function* (
       latestRunIds.add(run.id);
     }
     const stats: Record<string, BotTaskStats> = {};
+    let pricing: BotTaskStatsPricing | undefined;
+    let pricingLoaded = false;
     for (const task of raw.tasks) {
       if (task.workerThreadId === null) continue;
       const live =
         task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled";
       if (!linked.has(task.id) && !live && !latestRunIds.has(task.runId)) continue;
+      const workerThreadId = ThreadId.make(task.workerThreadId);
       const cached = finishedTaskStats.get(task.id);
       if (cached) {
-        stats[task.id] = cached;
-        continue;
+        const shell = yield* threadManagement
+          .getThreadRecords(workerThreadId, [])
+          .pipe(Effect.orElseSucceed(() => null));
+        if (shell && DateTime.toEpochMillis(shell.thread.updatedAt) === cached.threadUpdatedAtMs) {
+          stats[task.id] = cached.stats;
+          continue;
+        }
+      }
+      if (!pricingLoaded) {
+        pricingLoaded = true;
+        if (Option.isSome(usageServiceOption)) {
+          pricing = yield* usageServiceOption.value.readPricingRates;
+        }
       }
       const records = yield* threadManagement
-        .getThreadRecords(ThreadId.make(task.workerThreadId), ["providerTurns"])
+        .getThreadRecords(workerThreadId, ["providerTurns"])
         .pipe(Effect.orElseSucceed(() => null));
       if (!records) continue;
-      const next = botTaskStatsFrom(task, records);
-      if (next.endedAt !== null) finishedTaskStats.set(task.id, next);
+      const next = botTaskStatsFrom(task, records, pricing);
+      if (next.endedAt !== null && (next.costUsd !== null || !pricing || pricing.rates.size > 0)) {
+        finishedTaskStats.set(task.id, {
+          threadUpdatedAtMs: DateTime.toEpochMillis(records.thread.updatedAt),
+          stats: next,
+        });
+      }
       stats[task.id] = next;
     }
     return stats;

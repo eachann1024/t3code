@@ -398,4 +398,12 @@ export interface BotTaskStats {
   readonly outputTokens: number | null;
   /** Summed turn time, for an average output speed. */
   readonly activeMs: number | null;
+  /** Cached input tokens summed over turns that reported cache usage. */
+  readonly cachedInputTokens: number | null;
+  /** Total input tokens summed over the same cache-reporting turns. */
+  readonly cacheInputTokens: number | null;
+  /** Session cost in USD; null when unavailable or incomplete across turns. */
+  readonly costUsd: number | null;
+  /** True when costUsd was estimated from the pricing table rather than provider-reported. */
+  readonly costEstimated: boolean;
 }
