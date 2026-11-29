@@ -523,7 +523,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 : [...prev, bot.id],
                             );
                           }}
-                          className="mt-1 inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
+                          className="inline-flex size-4 shrink-0 cursor-pointer self-center items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
                         >
                           <ChevronDownIcon
                             aria-hidden="true"
