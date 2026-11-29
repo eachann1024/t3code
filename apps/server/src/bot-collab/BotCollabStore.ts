@@ -1097,6 +1097,16 @@ export class BotCollabStore extends Context.Service<
       readonly createdAt: string;
     }) => Effect.Effect<void>;
     readonly enqueueOutbox: (input: NewOutboxInput) => Effect.Effect<void>;
+    /**
+     * Queues a coordinator wake, or folds its text into a wake for the same thread and task that
+     * has not been delivered yet, so the coordinator is woken once. A repeated key is ignored.
+     */
+    readonly enqueueWakeMerging: (input: NewOutboxInput) => Effect.Effect<void>;
+    /** Adds a line to the first undelivered wake with one of these keys. False when none is waiting. */
+    readonly appendLineToPendingWake: (input: {
+      readonly dedupeKeys: ReadonlyArray<string>;
+      readonly line: string;
+    }) => Effect.Effect<boolean>;
     readonly listPendingOutbox: (nowMs: number) => Effect.Effect<ReadonlyArray<BotOutboxRecord>>;
     readonly markOutboxDelivered: (id: string, now: string) => Effect.Effect<void>;
     readonly markOutboxRetry: (
@@ -4036,6 +4046,53 @@ const make = Effect.gen(function* () {
   const enqueueOutbox: BotCollabStore["Service"]["enqueueOutbox"] = (input) =>
     insertOutboxRow(input).pipe(Effect.orDie);
 
+  const enqueueWakeMerging: BotCollabStore["Service"]["enqueueWakeMerging"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const same = yield* sql<{ readonly id: string }>`
+            SELECT id FROM bot_collab_outbox WHERE dedupe_key = ${input.dedupeKey} LIMIT 1
+          `;
+          if (same.length > 0) return;
+          if (input.taskId !== null) {
+            const merged = yield* sql<{ readonly id: string }>`
+              UPDATE bot_collab_outbox
+              SET text = text || char(10) || char(10) || ${input.text}
+              WHERE id = (
+                SELECT id FROM bot_collab_outbox
+                WHERE kind = 'coordinator_wake'
+                  AND status = 'pending'
+                  AND target_thread_id = ${input.targetThreadId}
+                  AND task_id = ${input.taskId}
+                ORDER BY created_at ASC
+                LIMIT 1
+              )
+              RETURNING id
+            `;
+            if (merged.length > 0) return;
+          }
+          yield* insertOutboxRow(input);
+        }),
+      )
+      .pipe(Effect.orDie);
+
+  const appendLineToPendingWake: BotCollabStore["Service"]["appendLineToPendingWake"] = Effect.fn(
+    "BotCollabStore.appendLineToPendingWake",
+  )(function* (input) {
+    for (const dedupeKey of input.dedupeKeys) {
+      const rows = yield* sql<{ readonly id: string }>`
+        UPDATE bot_collab_outbox
+        SET text = text || char(10) || ${input.line}
+        WHERE dedupe_key = ${dedupeKey}
+          AND kind = 'coordinator_wake'
+          AND status = 'pending'
+        RETURNING id
+      `;
+      if (rows.length > 0) return true;
+    }
+    return false;
+  }, Effect.orDie);
+
   const listPendingOutbox: BotCollabStore["Service"]["listPendingOutbox"] = (nowMs) =>
     sql<RawOutboxRow>`
       SELECT * FROM bot_collab_outbox
@@ -4422,6 +4479,8 @@ const make = Effect.gen(function* () {
     resolveGateAndUpdateTasks,
     appendEvent,
     enqueueOutbox,
+    enqueueWakeMerging,
+    appendLineToPendingWake,
     listPendingOutbox,
     markOutboxDelivered,
     markOutboxRetry,

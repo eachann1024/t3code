@@ -1854,7 +1854,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }).pipe(Effect.ignoreCause({ log: true })),
   );
 
-  const enqueueAndFlushWake = Effect.fn("BotCollabService.enqueueAndFlushWake")(function* (input: {
+  const enqueueWake = Effect.fn("BotCollabService.enqueueWake")(function* (input: {
     readonly run: BotRunRecord;
     readonly taskId?: string | null;
     readonly text: string;
@@ -1873,7 +1873,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
       mode: "queue",
       createdAt: yield* nowIso,
     });
-    yield* store.enqueueOutbox(outbox);
+    yield* store.enqueueWakeMerging(outbox);
+  });
+
+  const enqueueAndFlushWake = Effect.fn("BotCollabService.enqueueAndFlushWake")(function* (
+    input: Parameters<typeof enqueueWake>[0],
+  ) {
+    yield* enqueueWake(input);
     yield* flushOutbox;
   });
 
@@ -3516,7 +3522,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const updatedTask = (yield* store.getTask(task.id)) ?? task;
     if (run) {
       const notify = (folder: ReadonlyArray<string>) =>
-        enqueueAndFlushWake({
+        enqueueWake({
           run,
           taskId: task.id,
           text: [
@@ -3539,7 +3545,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       // directory out from under the command the worker is still running.
       yield* notify([]);
     }
+    // Not delivered yet, so an Item this report closes can ride along in the same wake.
     yield* maybeAutoCloseItemsForTask(task.id);
+    yield* flushOutbox;
     yield* publishSnapshot;
     return { task: updatedTask, runStatus };
   });
@@ -3630,25 +3638,36 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (updated && updated.state === "done") closed.push(updated);
       }
       if (closed.length === 0) return;
+      const itemLines = closed.map(
+        (item) =>
+          `Item #${item.number} (${item.title}) was closed automatically. Do not close it again.`,
+      );
+      // This task's own report is usually still queued: say it there, and send nothing extra.
+      const attached = yield* store.appendLineToPendingWake({
+        dedupeKeys: [
+          `done:${task.id}:${task.dispatchId ?? ""}`,
+          `done:${task.id}:${task.dispatchId ?? ""}:merged`,
+        ],
+        line: itemLines.join("\n"),
+      });
+      if (!attached) {
+        yield* enqueueAndFlushWake({
+          run,
+          taskId: task.id,
+          text: [
+            `[Bot Item Closed]`,
+            ...itemLines,
+            `Task: ${task.id} (${task.title})`,
+            `Summary: ${(task.summary ?? "").trim()}`,
+          ].join("\n"),
+          dedupeKey: `auto-close:${task.id}:${task.dispatchId ?? ""}:${closed.map((item) => item.id).join(",")}`,
+          senderThreadId: task.workerThreadId,
+        });
+      }
       const remaining = yield* store.listItemsByBot(bot.id);
       if (remaining.every((item) => item.state === "done" || item.state === "dropped")) {
         yield* maybeRequestWrapUp(bot.id, "last_item_closed");
       }
-      yield* enqueueAndFlushWake({
-        run,
-        taskId: task.id,
-        text: [
-          `[Bot Item Closed]`,
-          ...closed.map(
-            (item) =>
-              `Item #${item.number} (${item.title}) was closed automatically from the worker summaries. Do not close it again.`,
-          ),
-          `Task: ${task.id} (${task.title})`,
-          `Summary: ${(task.summary ?? "").trim()}`,
-        ].join("\n"),
-        dedupeKey: `auto-close:${task.id}:${task.dispatchId ?? ""}:${closed.map((item) => item.id).join(",")}`,
-        senderThreadId: task.workerThreadId,
-      });
     },
   );
 
@@ -4006,6 +4025,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     run: BotRunRecord,
     commit: string | null,
   ) {
+    // First, while the merge notice is still undelivered, so a closed Item rides along in it.
+    yield* maybeAutoCloseItemsForTask(task.id);
     yield* scheduleReadyTasks(task.runId);
     yield* recomputeRunStatus(task.runId);
     if (commit !== null) {
@@ -4023,8 +4044,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
     }
     yield* maybeTriggerPostMergeForRepo(task.repoPath);
-    // A repo task only counts as landed here, so this is where its autoClose Item can close.
-    yield* maybeAutoCloseItemsForTask(task.id);
     yield* flushOutbox;
     yield* publishSnapshot;
   });
