@@ -158,6 +158,7 @@ import {
   BotWrapUpRow,
 } from "../../bot-collab/BotTimelineRows";
 import { BotChildThreadCard } from "../../bot-collab/BotChildThreads";
+import { BotWorkerMessage } from "../../bot-collab/BotWorkerMessage";
 import type {
   BotMemoryBatchRecord,
   BotMemoryLineRecord,
@@ -1962,6 +1963,17 @@ function BotChildThreadTimelineRow({
   row: Extract<TimelineRow, { kind: "bot-child-thread" }>;
 }) {
   const ctx = use(TimelineRowCtx);
+  if (row.task) {
+    return (
+      <BotWorkerMessage
+        environmentId={ctx.activeThreadEnvironmentId}
+        threadId={row.threadId}
+        task={row.task}
+        active={ctx.activeBotChildThreadId === row.threadId}
+        onOpen={ctx.onOpenBotChildThread}
+      />
+    );
+  }
   return (
     <BotChildThreadCard
       environmentId={ctx.activeThreadEnvironmentId}
