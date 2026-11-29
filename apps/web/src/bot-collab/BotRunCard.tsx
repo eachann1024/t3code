@@ -1,7 +1,9 @@
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { formatPercent, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { useGT } from "gt-react";
+import type { ReactElement } from "react";
 
+import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../components/ui/preview-card";
 import { cn } from "../lib/utils";
 import { formatDateTimeTimestamp } from "../timestampFormat";
 import type { BotCollabSnapshot, BotTaskRecord, BotTaskStats } from "./types";
@@ -105,7 +107,7 @@ export function botRunInfoForTasks(
   };
 }
 
-export function BotRunCard({
+function BotRunCard({
   info,
   meta,
   timestampFormat = "locale",
@@ -183,5 +185,41 @@ export function BotRunCard({
         ),
       )}
     </dl>
+  );
+}
+
+/**
+ * The one hover card for a worker run: the Items list (card opens left) and the sidebar worker
+ * rows (card opens right) share it, so delay, look and rows stay identical. A queued task has
+ * not started, so `waitingReason` replaces the stats and no second popup competes with it.
+ */
+export function BotRunHoverCard({
+  render,
+  side,
+  info,
+  meta,
+  waitingReason,
+  timestampFormat,
+}: {
+  readonly render: ReactElement;
+  readonly side: "left" | "right";
+  readonly info: BotRunInfo;
+  readonly meta?: BotRunHoverMeta | undefined;
+  readonly waitingReason?: string | null | undefined;
+  readonly timestampFormat?: TimestampFormat | undefined;
+}) {
+  return (
+    <PreviewCard>
+      <PreviewCardTrigger render={render} delay={500} />
+      <PreviewCardPopup side={side} align="start" className="max-w-72">
+        <div className="px-3 py-2">
+          {waitingReason ? (
+            <p className="m-0 text-xs break-words text-foreground/90">{waitingReason}</p>
+          ) : (
+            <BotRunCard info={info} meta={meta} timestampFormat={timestampFormat} />
+          )}
+        </div>
+      </PreviewCardPopup>
+    </PreviewCard>
   );
 }

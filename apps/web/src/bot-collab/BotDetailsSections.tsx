@@ -26,7 +26,6 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../components/ui/input-group";
-import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../components/ui/preview-card";
 import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
@@ -38,7 +37,7 @@ import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFo
 import { continueBotItem, dropBotItem, patrolBotNow, useBotCollabState } from "./botCollabClient";
 import { BotMiniTag } from "./BotChildThreads";
 import {
-  BotRunCard,
+  BotRunHoverCard,
   botRunInfoForTasks,
   type BotRunHoverMeta,
   type BotRunInfo,
@@ -300,14 +299,7 @@ function ItemRow({
   );
   return (
     <li className="flex flex-col">
-      <PreviewCard>
-        <PreviewCardTrigger render={row} delay={500} />
-        <PreviewCardPopup side="left" align="start" className="max-w-72">
-          <div className="px-3 py-2">
-            <BotRunCard info={runInfo} meta={hoverMeta} />
-          </div>
-        </PreviewCardPopup>
-      </PreviewCard>
+      <BotRunHoverCard render={row} side="left" info={runInfo} meta={hoverMeta} />
       {children ? <div className={THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS}>{children}</div> : null}
     </li>
   );

@@ -32,13 +32,12 @@ import { readLocalApi } from "../localApi";
 import { formatRelativeTimeLabel, formatUpcomingTimestamp } from "../timestampFormat";
 import { cn } from "~/lib/utils";
 import { Button } from "../components/ui/button";
-import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../components/ui/preview-card";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { toastManager } from "../components/ui/toast";
 import { BotAvatar } from "./BotAvatar";
 import { BotMiniTag, openBotChildThread } from "./BotChildThreads";
-import { BotQueuedTag, isQueuedBotTask } from "./BotQueuedTag";
-import { BotRunCard, botRunInfoForTasks } from "./BotRunCard";
+import { BotQueuedTag, botQueuedReason, isQueuedBotTask } from "./BotQueuedTag";
+import { BotRunHoverCard, botRunInfoForTasks } from "./BotRunCard";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
 import {
   getBotItems,
@@ -399,15 +398,21 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 const subtitleParts: Array<string> = [];
                 if (bot.paused && !homeRunning) subtitleParts.push(gt("Paused"));
                 if (homeRunning) subtitleParts.push(gt("Working"));
-                if (activeWorkerTasks.length > 0) {
+                // Queued tasks are not workers yet: count them apart so "on it" means running.
+                const queuedWorkerCount = activeWorkerTasks.filter(
+                  (task) => task.status === "queued",
+                ).length;
+                const liveWorkerCount = activeWorkerTasks.length - queuedWorkerCount;
+                if (liveWorkerCount > 0) {
                   subtitleParts.push(
                     gt(
                       "{count, plural, one {{count} worker on it} other {{count} workers on it}}",
-                      {
-                        count: activeWorkerTasks.length,
-                      },
+                      { count: liveWorkerCount },
                     ),
                   );
+                }
+                if (queuedWorkerCount > 0) {
+                  subtitleParts.push(gt("{count} queued", { count: queuedWorkerCount }));
                 }
                 if (subtitleParts.length === 0) {
                   subtitleParts.push(
@@ -557,22 +562,32 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           </button>
                         ) : null}
                         {recentWorkerTasks.map((task) => {
+                          const runInfo = botRunInfoForTasks([task.id], botState.snapshot, {
+                            startedAt: task.createdAt,
+                            endedAt: null,
+                          });
+                          const waitingReason = botQueuedReason(gt, task);
                           if (!task.workerThreadId) {
                             if (!isQueuedBotTask(task)) return null;
                             return (
-                              <div
+                              <BotRunHoverCard
                                 key={task.id}
-                                className="flex h-6 items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs text-sidebar-muted-foreground"
-                              >
-                                <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                  <span
-                                    aria-hidden="true"
-                                    className="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
-                                  />
-                                  <span className="truncate">{task.title}</span>
-                                </span>
-                                <BotQueuedTag task={task} />
-                              </div>
+                                side="right"
+                                info={runInfo}
+                                waitingReason={waitingReason}
+                                render={
+                                  <div className="flex h-6 items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs text-sidebar-muted-foreground">
+                                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                      <span
+                                        aria-hidden="true"
+                                        className="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
+                                      />
+                                      <span className="truncate">{task.title}</span>
+                                    </span>
+                                    <BotQueuedTag task={task} />
+                                  </div>
+                                }
+                              />
                             );
                           }
                           const workerThreadId = ThreadId.make(task.workerThreadId);
@@ -639,19 +654,13 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             </BotRevealRow>
                           );
                           return (
-                            <PreviewCard key={task.id}>
-                              <PreviewCardTrigger render={workerRow} delay={500} />
-                              <PreviewCardPopup side="right" align="start" className="max-w-72">
-                                <div className="px-3 py-2">
-                                  <BotRunCard
-                                    info={botRunInfoForTasks([task.id], botState.snapshot, {
-                                      startedAt: task.createdAt,
-                                      endedAt: null,
-                                    })}
-                                  />
-                                </div>
-                              </PreviewCardPopup>
-                            </PreviewCard>
+                            <BotRunHoverCard
+                              key={task.id}
+                              side="right"
+                              info={runInfo}
+                              waitingReason={waitingReason}
+                              render={workerRow}
+                            />
                           );
                         })}
                       </div>
