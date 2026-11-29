@@ -449,7 +449,7 @@ const BotProfileTool = Tool.make("bot_profile", {
 
 const BotWrapUpTool = Tool.make("bot_wrap_up", {
   description:
-    "Verify finished workers automatically from recorded merge commit SHAs and pre-commit hook exit status, check clean repos and Items, and fold your conversation by Item once this turn ends: closed Items become result cards, open Items and the latest turns stay word for word. Nothing is deleted from the thread.",
+    "Verify finished workers automatically from recorded merge commit SHAs and pre-commit hook exit status, check that every repo you or your workers touched is clean (`repos` adds others) and that Items are in order, and report every blocker at once; a check that cannot run is a blocker. Worker folders are cleaned only when nothing blocks. The conversation folds by Item once this turn and any queued messages end: closed Items become result cards, turns not linked to an Item and the latest turns stay word for word with references to their tools and attachments. Nothing is deleted from the thread.",
   parameters: Schema.Struct({
     mode: Schema.Literals(["full", "soft"]),
     accepted: Schema.optional(Schema.Boolean),

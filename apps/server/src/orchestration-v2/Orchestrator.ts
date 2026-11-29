@@ -92,6 +92,7 @@ import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCi
 import { modelSwitchSince } from "./modelSwitch.ts";
 import {
   contextBoundaryOrdinal,
+  isFailedFreshRun,
   isScheduledFreshRun,
   turnItemsSinceContextBoundary,
 } from "./contextBoundary.ts";
@@ -1522,11 +1523,11 @@ function conversationProviderThread(
     "thread" | "providerThreads" | "runs" | "turnItems"
   >,
 ): OrchestrationV2ProviderThread | undefined {
-  const startedByScheduledFreshRun = (providerThread: OrchestrationV2ProviderThread) =>
+  const startedBySideFreshRun = (providerThread: OrchestrationV2ProviderThread) =>
     projection.runs.some(
       (run) =>
         run.ordinal === providerThread.firstRunOrdinal &&
-        isScheduledFreshRun(run, projection.turnItems),
+        (isFailedFreshRun(run) || isScheduledFreshRun(run, projection.turnItems)),
     );
   const active = projection.providerThreads.find(
     (candidate) => candidate.id === projection.thread.activeProviderThreadId,
@@ -1534,7 +1535,7 @@ function conversationProviderThread(
   if (active === undefined) return active;
   const boundary = contextBoundaryOrdinal(projection);
   // A pre-clear session that is still alive (background work) can become active again on its updates.
-  if (!startedByScheduledFreshRun(active) && !providerThreadPredatesBoundary(active, boundary)) {
+  if (!startedBySideFreshRun(active) && !providerThreadPredatesBoundary(active, boundary)) {
     return active;
   }
   return (
@@ -1545,7 +1546,7 @@ function conversationProviderThread(
           candidate.ownerNodeId === null &&
           candidate.lastRunOrdinal !== null &&
           !providerThreadPredatesBoundary(candidate, boundary) &&
-          !startedByScheduledFreshRun(candidate),
+          !startedBySideFreshRun(candidate),
       )
       .toSorted((left, right) => (right.lastRunOrdinal ?? 0) - (left.lastRunOrdinal ?? 0))[0] ??
     active

@@ -22,7 +22,17 @@ export function isScheduledFreshRun(
   return prompt?.type === "user_message" && prompt.scheduledTaskId !== undefined;
 }
 
-/** Ordinal of the latest started fresh-context run. Runs before it never reach a provider again. */
+/**
+ * A fresh-context run that failed never became the conversation (a Bot's context rebuild retries
+ * it), so like a scheduled fresh run it moves no boundary and the earlier session continues.
+ */
+export function isFailedFreshRun(
+  run: Pick<OrchestrationV2Run, "freshContext" | "status">,
+): boolean {
+  return run.freshContext === true && run.status === "failed";
+}
+
+/** Ordinal of the latest started fresh-context run that did not fail. Runs before it never reach a provider again. */
 export function contextBoundaryOrdinal(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems">,
 ): number {
@@ -31,6 +41,7 @@ export function contextBoundaryOrdinal(
     if (
       run.freshContext === true &&
       run.status !== "queued" &&
+      !isFailedFreshRun(run) &&
       !cancelledBeforeStart(run) &&
       run.ordinal > boundary &&
       !isScheduledFreshRun(run, projection.turnItems)

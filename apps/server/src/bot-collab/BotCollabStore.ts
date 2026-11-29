@@ -691,6 +691,16 @@ export class BotCollabStore extends Context.Service<
     readonly getItem: (itemId: string) => Effect.Effect<BotItemRecord | null>;
     readonly getItemByWorkerTask: (workerTaskId: string) => Effect.Effect<BotItemRecord | null>;
     readonly listItemsByBot: (botId: string) => Effect.Effect<ReadonlyArray<BotItemRecord>>;
+    /** Records that a Bot turn worked on an Item, so a wrap-up folds that turn into it. */
+    readonly linkItemRun: (input: {
+      readonly botId: string;
+      readonly itemId: string;
+      readonly runId: string;
+      readonly now: string;
+    }) => Effect.Effect<void>;
+    readonly listItemRunsByBot: (
+      botId: string,
+    ) => Effect.Effect<ReadonlyArray<{ readonly itemId: string; readonly runId: string }>>;
     readonly markStaleItems: (input: {
       readonly botId: string;
       readonly cutoffIso: string;
@@ -1332,6 +1342,19 @@ const make = Effect.gen(function* () {
       ON bot_collab_items (worker_task_id)
     `;
     yield* ensureColumn("bot_collab_items", "worker_task_ids_json", "TEXT");
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_item_runs (
+        item_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (item_id, run_id)
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_item_runs_bot
+      ON bot_collab_item_runs (bot_id)
+    `;
 
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_memory_lines (
@@ -1837,6 +1860,20 @@ const make = Effect.gen(function* () {
       ORDER BY number ASC
     `.pipe(
       Effect.map((rows) => rows.map(decodeItem)),
+      Effect.orDie,
+    );
+
+  const linkItemRun: BotCollabStore["Service"]["linkItemRun"] = (input) =>
+    sql`
+      INSERT OR IGNORE INTO bot_collab_item_runs (item_id, run_id, bot_id, created_at)
+      VALUES (${input.itemId}, ${input.runId}, ${input.botId}, ${input.now})
+    `.pipe(Effect.asVoid, Effect.orDie);
+
+  const listItemRunsByBot: BotCollabStore["Service"]["listItemRunsByBot"] = (botId) =>
+    sql<{ readonly item_id: string; readonly run_id: string }>`
+      SELECT item_id, run_id FROM bot_collab_item_runs WHERE bot_id = ${botId}
+    `.pipe(
+      Effect.map((rows) => rows.map((row) => ({ itemId: row.item_id, runId: row.run_id }))),
       Effect.orDie,
     );
 
@@ -4066,6 +4103,8 @@ const make = Effect.gen(function* () {
     getItem,
     getItemByWorkerTask,
     listItemsByBot,
+    linkItemRun,
+    listItemRunsByBot,
     markStaleItems,
     listMemoryLines,
     getMemoryLine,

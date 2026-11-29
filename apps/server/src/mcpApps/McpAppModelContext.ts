@@ -128,6 +128,8 @@ export const layer = Layer.effect(
           WHERE b.thread_id = ${threadId}
             AND json_extract(b.payload_json, '$.freshContext') = 1
             AND b.status <> 'queued'
+            -- Mirrors isFailedFreshRun: a failed fresh run never became the conversation.
+            AND b.status <> 'failed'
             AND NOT (
               b.status = 'cancelled'
               AND json_extract(b.payload_json, '$.startedAt') IS NULL

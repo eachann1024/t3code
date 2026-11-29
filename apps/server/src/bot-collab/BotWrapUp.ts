@@ -1,3 +1,5 @@
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+
 import type { BotItemRecord, BotTaskRecord } from "./types.ts";
 
 /**
@@ -15,6 +17,9 @@ export const WRAP_UP_PROMPT_MESSAGE_PREFIX = "bot-msg:wrap-up:";
 export const WRAP_UP_REBUILD_MESSAGE_PREFIX = "bot-msg:wrap-up-rebuild:";
 const CONTINUE_ITEM_MESSAGE_PREFIX = "bot-msg:continue-item:";
 const MAX_VERBATIM_MESSAGE_CHARS = 6_000;
+/** An earlier handoff is already condensed, so it keeps far more before it points at the thread. */
+const MAX_HANDOFF_CHARS = 24_000;
+const MAX_ACTIVITY_REFS = 12;
 const MAX_CARD_LINE_CHARS = 400;
 
 export type WrapUpMode = "full" | "soft";
@@ -28,10 +33,17 @@ export type WrapUpReason =
 export interface WrapUpRunInput {
   readonly id: string;
   readonly ordinal: number;
-  readonly requestedAtMs: number;
   readonly userMessageId: string;
   readonly senderThreadId: string | null;
-  readonly messages: ReadonlyArray<{ readonly role: string; readonly text: string }>;
+  readonly messages: ReadonlyArray<{
+    readonly id: string;
+    readonly role: string;
+    readonly text: string;
+    /** Readable references (name, type, id) of the files and images the message carried. */
+    readonly attachments: ReadonlyArray<string>;
+  }>;
+  /** Readable references of the run's tool activity (commands, edits, searches) with item ids. */
+  readonly activity: ReadonlyArray<string>;
   /** Characters of everything the run put into context: messages and tool activity. */
   readonly chars: number;
 }
@@ -80,6 +92,33 @@ const clipLine = (text: string, max = MAX_CARD_LINE_CHARS) => {
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 };
 
+/** A readable reference to one tool step of a kept turn; messages and reasoning are not tools. */
+export function describeActivityItem(item: OrchestrationV2TurnItem): string | null {
+  const ref = (label: string) => `${clipLine(label, 120)} [item ${item.id}]`;
+  switch (item.type) {
+    case "user_message":
+    case "assistant_message":
+    case "reasoning":
+    case "notification":
+    case "checkpoint":
+      return null;
+    case "command_execution":
+      return ref(
+        `ran \`${item.input}\`${item.exitCode !== undefined && item.exitCode !== 0 ? ` (exit ${item.exitCode})` : ""}`,
+      );
+    case "file_change":
+      return ref(`edited ${item.fileName}`);
+    case "file_search":
+      return ref(`searched files${item.pattern ? ` for ${item.pattern}` : ""}`);
+    case "web_search":
+      return ref(
+        `searched the web${item.patterns?.length ? ` for ${item.patterns.join(", ")}` : ""}`,
+      );
+    default:
+      return ref(item.title ? `${item.type}: ${item.title}` : item.type);
+  }
+}
+
 /** Commit hashes a worker reported in its result, or the Bot wrote in the close note. */
 function extractCommitHashes(...texts: ReadonlyArray<string | null | undefined>) {
   const found = new Set<string>();
@@ -93,43 +132,49 @@ function extractCommitHashes(...texts: ReadonlyArray<string | null | undefined>)
   return [...found].slice(0, 12);
 }
 
-/** The Items a run belongs to, from structured links only. */
+/**
+ * The Items a run belongs to, from persisted links only: a continue-Item prompt, a recorded
+ * Item/run link (Item tools, dispatch), or a worker's message about a task linked to the Item.
+ * A run with none stays word for word; timing alone never folds it.
+ */
 function itemsForRun(input: {
   readonly run: WrapUpRunInput;
   readonly items: ReadonlyArray<BotItemRecord>;
   readonly taskByWorkerThreadId: ReadonlyMap<string, BotTaskRecord>;
+  readonly linkedItemIdsByRun: ReadonlyMap<string, ReadonlySet<string>>;
 }): ReadonlyArray<BotItemRecord> {
   const { run, items } = input;
+  const ids = new Set(input.linkedItemIdsByRun.get(run.id) ?? []);
   if (run.userMessageId.startsWith(CONTINUE_ITEM_MESSAGE_PREFIX)) {
     const itemId = run.userMessageId.slice(CONTINUE_ITEM_MESSAGE_PREFIX.length).split(":")[0];
-    const item = items.find((candidate) => candidate.id === itemId);
-    if (item) return [item];
+    if (itemId) ids.add(itemId);
   }
-  if (run.senderThreadId !== null) {
-    const task = input.taskByWorkerThreadId.get(run.senderThreadId);
-    if (task) {
-      const linked = items.filter(
-        (item) => item.workerTaskId === task.id || (item.workerTaskIds?.includes(task.id) ?? false),
-      );
-      if (linked.length > 0) return linked;
-    }
-  }
-  return items.filter((item) => {
-    const start = Date.parse(item.createdAt);
-    const end = item.closedAt === null ? Number.POSITIVE_INFINITY : Date.parse(item.closedAt);
-    return run.requestedAtMs >= start - 60_000 && run.requestedAtMs <= end;
-  });
+  const task =
+    run.senderThreadId === null ? undefined : input.taskByWorkerThreadId.get(run.senderThreadId);
+  return items.filter(
+    (item) =>
+      ids.has(item.id) ||
+      (task !== undefined &&
+        (item.workerTaskId === task.id || (item.workerTaskIds?.includes(task.id) ?? false))),
+  );
 }
 
 export function planFold(input: {
   readonly runs: ReadonlyArray<WrapUpRunInput>;
   readonly items: ReadonlyArray<BotItemRecord>;
   readonly tasks: ReadonlyArray<BotTaskRecord>;
+  readonly itemRunLinks: ReadonlyArray<{ readonly itemId: string; readonly runId: string }>;
   readonly cardInputs: ReadonlyArray<WrapUpCardInput>;
 }): WrapUpFoldPlan {
   const taskByWorkerThreadId = new Map<string, BotTaskRecord>();
   for (const task of input.tasks) {
     if (task.workerThreadId) taskByWorkerThreadId.set(task.workerThreadId, task);
+  }
+  const linkedItemIdsByRun = new Map<string, Set<string>>();
+  for (const link of input.itemRunLinks) {
+    const ids = linkedItemIdsByRun.get(link.runId) ?? new Set<string>();
+    ids.add(link.itemId);
+    linkedItemIdsByRun.set(link.runId, ids);
   }
   const ordered = input.runs.toSorted((a, b) => a.ordinal - b.ordinal);
   const recent = ordered.slice(-WRAP_UP_RECENT_RUNS);
@@ -139,7 +184,10 @@ export function planFold(input: {
   const openRuns = new Map<string, Array<WrapUpRunInput>>();
   const keptLoose: Array<WrapUpRunInput> = [];
   for (const run of older) {
-    const owners = itemsForRun({ run, items: input.items, taskByWorkerThreadId });
+    // An earlier handoff is the condensed past, never part of one Item.
+    const owners = run.userMessageId.startsWith(WRAP_UP_REBUILD_MESSAGE_PREFIX)
+      ? []
+      : itemsForRun({ run, items: input.items, taskByWorkerThreadId, linkedItemIdsByRun });
     const open = owners.filter(isOpen);
     if (open.length > 0) {
       // Open work keeps its whole trail, even where a closed Item overlaps it.
@@ -208,18 +256,34 @@ export function planFold(input: {
   };
 }
 
+const clipMessage = (text: string, max: number, messageId: string) =>
+  text.length > max
+    ? `${text.slice(0, max)}\n…(cut at ${max} of ${text.length} characters; read message ${messageId} in full with \`t3_thread_read\`)`
+    : text;
+
+/** A kept turn: its text plus references to everything the text alone does not carry. */
 function renderRun(run: WrapUpRunInput): string {
-  return run.messages
-    .filter((message) => message.text.trim().length > 0)
+  const head = `#### Turn ${run.ordinal} · run ${run.id}`;
+  if (run.userMessageId.startsWith(WRAP_UP_REBUILD_MESSAGE_PREFIX)) {
+    const prompt = run.messages.find((message) => message.id === run.userMessageId);
+    return `${head} (earlier handoff)\n\n${prompt ? clipMessage(prompt.text, MAX_HANDOFF_CHARS, prompt.id) : "(empty)"}`;
+  }
+  const parts = run.messages
+    .filter((message) => message.text.trim().length > 0 || message.attachments.length > 0)
     .map((message) => {
       const who = message.role === "assistant" ? "You" : "Owner/system";
-      const text =
-        message.text.length > MAX_VERBATIM_MESSAGE_CHARS
-          ? `${message.text.slice(0, MAX_VERBATIM_MESSAGE_CHARS)}\n…(cut; full text in the thread)`
-          : message.text;
-      return `**${who}:** ${text}`;
-    })
-    .join("\n\n");
+      const files =
+        message.attachments.length > 0 ? `\n(Attachments: ${message.attachments.join("; ")})` : "";
+      return `**${who}** (${message.id}): ${clipMessage(message.text, MAX_VERBATIM_MESSAGE_CHARS, message.id)}${files}`;
+    });
+  if (run.activity.length > 0) {
+    const shown = run.activity.slice(0, MAX_ACTIVITY_REFS);
+    const more = run.activity.length - shown.length;
+    parts.push(
+      `_Tool activity (full input and output in the thread): ${shown.join("; ")}${more > 0 ? `; +${more} more` : ""}_`,
+    );
+  }
+  return [head, ...parts].join("\n\n");
 }
 
 function renderCard(card: WrapUpResultCard): string {
@@ -251,7 +315,7 @@ export function buildRebuildPrompt(input: {
   const { plan } = input;
   const sections: Array<string> = [
     `[Context rebuilt · ${input.nowIso}]`,
-    `You are "${input.botName}". T3 folded the finished Items of this conversation into result cards to keep it small. Nothing was deleted: every earlier turn is still in this thread (threadId: ${input.threadId}); read it with \`t3_thread_read\` or search it when a card is not enough.`,
+    `You are "${input.botName}". T3 folded the finished Items of this conversation into result cards to keep it small. Nothing was deleted: every earlier turn, tool call and attachment is still in this thread (threadId: ${input.threadId}); read it with \`t3_thread_read\` by the run, message or item id shown below when a card or a cut message is not enough.`,
     "",
     "## Finished Items (result cards)",
     plan.cards.length === 0 ? "(none folded)" : plan.cards.map(renderCard).join("\n\n"),
@@ -309,15 +373,14 @@ export function buildWrapUpPrompt(input: {
   }
   return [
     head,
-    "Wrap up before your conversation is folded. Go in order and stop at the first step you cannot finish:",
+    "Wrap up before your conversation is folded. Go in order:",
     "1. Acceptance: `bot_wrap_up` automatically verifies every finished worker's recorded merge commit SHA on the target branch and pre-commit hook exit status (and post-merge check/install runs automatically per repo config when a repo's batch drains). Check `bot_status` only if you want to inspect the current desktop running/staged/main SHA or open failures.",
     "2. No patch may be left unapplied.",
-    "3. Each repository you are responsible for has no uncommitted change, or an Item in `waiting` whose reason names the repository and why.",
-    "4. Clean finished workers with `bot_cleanup`.",
-    "5. Close settled Items with a one- or two-line conclusion (`bot_item` close `note`); every open Item needs a running worker or a waiting reason.",
-    "6. Save your owner's new preferences and decisions with `bot_memory`.",
-    '7. Call `bot_wrap_up` with `{ mode: "full", memorySaved: true, repos: [<absolute repo paths you are responsible for>], cards: [{ itemId, leftovers?, keyResults? }] (only to add what the close note lacks), next: <what comes next> }`. It verifies steps 1–5 from recorded receipts in code and folds the conversation once this turn ends.',
-    "If it reports a failure, fix what you can and call it once more; otherwise tell your owner in one line what blocks the wrap-up.",
+    "3. Each repository you or your workers touched has no uncommitted change, or an Item in `waiting` whose reason names the repository (its absolute path or folder name) and a changed file or the worker task id that holds the change. Your workers' repositories are checked automatically.",
+    "4. Close settled Items with a one- or two-line conclusion (`bot_item` close `note`); every open Item needs a running worker or a waiting reason.",
+    "5. Save your owner's new preferences and decisions with `bot_memory`.",
+    '6. Call `bot_wrap_up` with `{ mode: "full", memorySaved: true, repos: [<absolute paths of other repos you are responsible for>], cards: [{ itemId, leftovers?, keyResults? }] (only to add what the close note lacks), next: <what comes next> }`. It verifies steps 1–5 from recorded receipts in code, reports every blocker at once (a check it cannot run counts as a blocker), cleans finished worker folders only when nothing blocks, and folds the conversation once this turn and any queued messages have ended.',
+    "If it reports blockers, fix what you can and call it once more; otherwise tell your owner in one line what blocks the wrap-up.",
   ].join("\n");
 }
 
