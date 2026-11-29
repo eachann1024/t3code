@@ -1,6 +1,41 @@
 // @effect-diagnostics nodeBuiltinImport:off - Called from request_secret, which has no FileSystem or process layer for the fork.
 // The sudo password an owner gave once is kept in the vault, so no agent asks for it twice.
 import * as NodeChildProcess from "node:child_process";
+
+export function runRepoCommand(
+  cwd: string,
+  command: string,
+  args: ReadonlyArray<string>,
+  timeoutMs: number,
+): Promise<{ readonly ok: boolean; readonly exitCode: number; readonly output: string }> {
+  return new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      command,
+      args,
+      {
+        cwd,
+        env: process.env,
+        timeout: timeoutMs,
+        maxBuffer: 10 * 1024 * 1024,
+      },
+      (error, stdout, stderr) => {
+        const combined = `${stdout ?? ""}${stderr ? `\n${stderr}` : ""}`.trim();
+        const trimmed = combined.length > 64_000 ? combined.slice(-64_000) : combined;
+        if (!error) {
+          resolve({ ok: true, exitCode: 0, output: trimmed });
+          return;
+        }
+        const rawCode = (error as NodeJS.ErrnoException & { readonly code?: unknown }).code;
+        const exitCode = typeof rawCode === "number" ? rawCode : -1;
+        resolve({
+          ok: false,
+          exitCode,
+          output: trimmed || error.message,
+        });
+      },
+    );
+  });
+}
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 

@@ -402,6 +402,8 @@ export const OrchestrationV2ContextCapabilities = Schema.Struct({
   supportsDeltaHandoff: Schema.Boolean,
   supportsFullThreadHandoff: Schema.Boolean,
   maxRecommendedHandoffChars: Schema.NullOr(PositiveInt),
+  // Absent defaults to true; adapters that drop Bot coordinator instructions set false.
+  supportsBotCoordinator: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2ContextCapabilities = typeof OrchestrationV2ContextCapabilities.Type;
 

@@ -209,6 +209,8 @@ const OpenCode2ProviderCapabilities = {
     supportsDeltaHandoff: true,
     supportsFullThreadHandoff: true,
     maxRecommendedHandoffChars: null,
+    // OpenCode drops per-turn Bot coordinator instructions on send.
+    supportsBotCoordinator: false,
   },
   checkpointing: {
     appCanCheckpointFilesystem: true,

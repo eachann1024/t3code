@@ -272,6 +272,14 @@ export interface BotTaskRecord {
   readonly mergeState: BotTaskMergeState | null;
   readonly mergeNote: string | null;
   readonly mergeAttempts: number;
+  /** Verified commit SHA landed on targetBranch when merged (acceptance receipt). */
+  readonly mergedCommitSha?: string | null | undefined;
+  /** Pre-commit hook exit code recorded during merge verification (0 = passed). */
+  readonly preCommitExitCode?: number | null | undefined;
+  /** Number of automatic model fallbacks already performed for this task (max 1). */
+  readonly modelFallbackCount?: number | undefined;
+  readonly modelFallbackFrom?: string | null | undefined;
+  readonly modelFallbackReason?: string | null | undefined;
   /** Why a ready task still waits; null once it starts. */
   readonly queue: BotTaskQueue | null;
   readonly sortOrder?: number | undefined;

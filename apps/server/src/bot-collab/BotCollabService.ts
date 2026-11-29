@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import {
   CommandId,
   DEFAULT_BOT_PATROL,
@@ -7,6 +8,7 @@ import {
   MessageId,
   ProjectId,
   ProviderDriverKind,
+  ProviderInstanceId,
   RuntimeRequestId,
   ScheduledTaskId,
   ScheduledTaskUpsertInput,
@@ -425,7 +427,7 @@ function buildWorkerPreamble(input: {
         `- Your git worktree is ${ws.worktreePath} (branch \`${ws.branch}\`, cut from the latest \`${ws.targetBranch}\` of ${ws.repoPath}). Other workers run in parallel in their own worktrees. Edit, build and commit ONLY in this worktree; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
         `- The worktree starts without installed dependencies or build output; install them in the worktree first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
         `- Commit on \`${ws.branch}\` (hooks must pass) and leave the worktree clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this worktree (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
-        `- Skip steps that must run from the merged \`${ws.targetBranch}\` checkout (such as a desktop install from ${ws.repoPath}); say in \`bot_worker_done\` that they are still to do.`,
+        `- Do NOT run \`desktop-install\` or other post-merge repo-wide install steps yourself when working in a \`repo\` worktree; T3 runs post-merge verification (\`check:changed\`) and \`desktop-install\` automatically on \`${ws.targetBranch}\` once the repo's batch finishes merging.`,
       ]
     : [
         `- Your working folder is yours alone: a git worktree for a git project, or a scratch folder for a Bot without one. When the spec names a repository and branch, work there directly, commit there, and leave its working tree clean; never leave changes only in your own folder or as a patch file.`,
@@ -477,9 +479,92 @@ function queueBlockers(
   return null;
 }
 
-// OpenCode drops the Bot's coordinator instructions on send, so it cannot run a Bot.
-function supportsBotCoordinator(driver: string): boolean {
-  return driver !== "opencode";
+interface RetryableModelError {
+  readonly category: "quota" | "auth" | "model_not_found";
+  readonly detail: string;
+}
+
+function classifyRetryableModelError(rawError: string): RetryableModelError | null {
+  const detail = rawError.replace(/\s+/g, " ").trim().slice(0, 300);
+  if (!detail) return null;
+  if (
+    /quota|rate[\s_-]?limit|\b429\b|usage[\s_-]?limit|billing|credit|capacity|exhausted|too many requests|limit reached|overloaded/i.test(
+      detail,
+    )
+  ) {
+    return { category: "quota", detail };
+  }
+  if (
+    /unauthenticated|not[\s_-]?signed[\s_-]?in|sign[\s_-]?in|login|expired[\s_-]?token|invalid[\s_-]?api[\s_-]?key|unauthorized|\b401\b|\b403\b|auth[\s_-]?failed|credential/i.test(
+      detail,
+    )
+  ) {
+    return { category: "auth", detail };
+  }
+  if (
+    /model_unavailable|model[\s_-]?not[\s_-]?found|not[\s_-]?advertised|no longer offers|unknown[\s_-]?model|unsupported[\s_-]?model|invalid[\s_-]?model|model.*does not exist|provider_unavailable/i.test(
+      detail,
+    )
+  ) {
+    return { category: "model_not_found", detail };
+  }
+  return null;
+}
+
+/** Fallback context window sizes when a provider (e.g. Antigravity) omits token capacity. */
+function knownModelContextWindowTokens(
+  model: string,
+  options?: ReadonlyArray<ProviderOptionSelection>,
+): number | null {
+  const ctxRaw = options?.find((opt) => opt.id === "contextWindow")?.value;
+  const ctxOpt = typeof ctxRaw === "string" ? ctxRaw.toLowerCase() : null;
+  if (ctxOpt === "1m" || ctxOpt === "expanded") return 1_000_000;
+  if (ctxOpt === "200k" || ctxOpt === "standard") return 200_000;
+  const slug = model.toLowerCase();
+  if (slug.includes("gemini")) return 1_000_000;
+  if (slug.includes("claude")) return 200_000;
+  if (slug.includes("gpt-5") || slug.includes("codex")) return 272_000;
+  if (slug.includes("gpt-4.1")) return 1_000_000;
+  if (slug.includes("gpt-4") || slug.includes("o3") || slug.includes("o4")) return 200_000;
+  if (slug.includes("grok")) return 256_000;
+  if (slug.includes("deepseek") || slug.includes("qwen") || slug.includes("kimi")) return 128_000;
+  return 200_000;
+}
+
+function resolveDesktopInstallReceiptPath(): string {
+  const override = process.env["T3CODE_INSTALL_RECEIPT_PATH"]?.trim();
+  if (override) return override;
+  return `${NodeOS.homedir()}/.t3-cooool-agent/desktop-install-receipt.json`;
+}
+
+export interface BotDesktopInstallStatus {
+  readonly receiptPath: string;
+  readonly runningSha: string | null;
+  readonly stagedSha: string | null;
+  readonly mainSha: string | null;
+  readonly status: string;
+  readonly artifactDigest: string | null;
+  readonly updatedAt: string | null;
+}
+
+export interface BotRepoStatus {
+  readonly repoPath: string;
+  readonly branch: string | null;
+  readonly headSha: string | null;
+  readonly dirty: boolean;
+  readonly postMergeEnabled: boolean;
+}
+
+export interface BotStatusExtras {
+  readonly desktopInstall: BotDesktopInstallStatus | null;
+  readonly repos: ReadonlyArray<BotRepoStatus>;
+  readonly wrapUpDiagnostic: {
+    readonly lastSkipReason: string | null;
+    readonly lastSkipDetail: string | null;
+    readonly lastSkipAt: string | null;
+    readonly contextPercent: number | null;
+    readonly contextEstimated: boolean;
+  } | null;
 }
 
 function makeBotCollabError(code: string, detail: string) {
@@ -640,6 +725,14 @@ export class BotCollabService extends Context.Service<
       readonly callerThreadId: ThreadId;
       readonly runId?: string | undefined;
     }) => Effect.Effect<BotCollabSnapshot, BotCollabError>;
+    readonly getStatusExtrasForCaller: (input: {
+      readonly callerThreadId: ThreadId;
+      readonly runId?: string | undefined;
+    }) => Effect.Effect<BotStatusExtras, BotCollabError>;
+    readonly setRepoPostMergeEnabled: (input: {
+      readonly repoPath: string;
+      readonly enabled: boolean;
+    }) => Effect.Effect<{ readonly repoPath: string; readonly postMergeEnabled: boolean }>;
     readonly subscribeChanges: Stream.Stream<BotCollabSnapshot>;
     readonly subscribeWithSnapshot: Stream.Stream<BotCollabSnapshot>;
     readonly dispatch: (
@@ -855,6 +948,25 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const isRunningTaskStatus = (status: BotTaskStatus): boolean =>
     status === "running" || status === "waiting_reply" || status === "stuck";
+
+  const adapterSupportsBotCoordinator = Effect.fn("BotCollabService.adapterSupportsBotCoordinator")(
+    function* (instanceId: ProviderInstanceId): Effect.fn.Return<boolean> {
+      if (providerAdapters.getMetadata) {
+        const meta = yield* providerAdapters
+          .getMetadata(instanceId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (meta !== null) {
+          return meta.capabilities.context.supportsBotCoordinator !== false;
+        }
+      }
+      const adapter = yield* providerAdapters
+        .get(instanceId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (adapter === null) return false;
+      const caps = yield* adapter.getCapabilities().pipe(Effect.orElseSucceed(() => null));
+      return caps === null ? true : caps.context.supportsBotCoordinator !== false;
+    },
+  );
 
   const pickPrimaryWorkerTask = (
     taskIds: ReadonlyArray<string>,
@@ -1759,16 +1871,70 @@ const make = Effect.fn("BotCollabService.make")(function* (
         saved: isBotOwner ? coordinatorBot.workerModelSelection : null,
         session: coordinatorShell.modelSelection,
       });
-      const resolved = yield* resolveTargetConfiguration({
-        projectId: ProjectId.make(run.projectId),
-        coordinatorSelection: workerDefault.selection,
-        parentRuntimeMode: effectiveParentRuntime,
-        parentInteractionMode: effectiveParentInteraction,
-        target:
-          isBotOwner && activeTask.target
+      const alreadyFellBack = (activeTask.modelFallbackCount ?? 0) > 0;
+      const effectiveTaskTarget =
+        alreadyFellBack && isBotOwner
+          ? activeTask.target
+            ? {
+                ...activeTask.target,
+                providerInstanceId: undefined,
+                driverKind: undefined,
+                model: undefined,
+                options: undefined,
+                runtimeMode: undefined,
+              }
+            : null
+          : isBotOwner && activeTask.target
             ? { ...activeTask.target, runtimeMode: undefined }
-            : activeTask.target,
-      });
+            : activeTask.target;
+
+      const resolveForTarget = (
+        coordinatorSelection: ModelSelection,
+        target: BotTaskTarget | null,
+      ) =>
+        resolveTargetConfiguration({
+          projectId: ProjectId.make(run.projectId),
+          coordinatorSelection,
+          parentRuntimeMode: effectiveParentRuntime,
+          parentInteractionMode: effectiveParentInteraction,
+          target,
+        });
+
+      let fallbackNotice: { readonly from: string; readonly reason: string } | null = null;
+      const initialResolved = yield* resolveForTarget(
+        alreadyFellBack ? coordinatorShell.modelSelection : workerDefault.selection,
+        effectiveTaskTarget,
+      ).pipe(Effect.result);
+
+      const resolved = Result.isSuccess(initialResolved)
+        ? initialResolved.success
+        : yield* Effect.gen(function* () {
+            const classified = classifyRetryableModelError(initialResolved.failure.detail);
+            const requestedFrom = effectiveTaskTarget?.model
+              ? `${effectiveTaskTarget.providerInstanceId ?? effectiveTaskTarget.driverKind ?? workerDefault.selection.instanceId} / ${effectiveTaskTarget.model}`
+              : `${workerDefault.selection.instanceId} / ${workerDefault.selection.model}`;
+            const canFallback =
+              isBotOwner &&
+              !alreadyFellBack &&
+              classified !== null &&
+              requestedFrom !==
+                `${coordinatorShell.modelSelection.instanceId} / ${coordinatorShell.modelSelection.model}`;
+            if (!canFallback) {
+              return yield* initialResolved.failure;
+            }
+            const reason = `${classified.category}: ${classified.detail}`;
+            const recorded = yield* store.recordTaskModelFallback({
+              taskId: activeTask.id,
+              from: requestedFrom,
+              reason,
+              now: yield* nowIso,
+            });
+            if (!recorded) {
+              return yield* initialResolved.failure;
+            }
+            fallbackNotice = { from: requestedFrom, reason };
+            return yield* resolveForTarget(coordinatorShell.modelSelection, null);
+          });
 
       const taskRuntimeMode = isBotOwner
         ? BOT_RUNTIME_MODE
@@ -1851,76 +2017,111 @@ const make = Effect.fn("BotCollabService.make")(function* (
         };
       }
 
-      const commandId = CommandId.make(`bot:launch:${activeTask.id}:${activeDispatchId}`);
-      const launchResult = yield* threadLaunch
-        .launch({
-          commandId,
-          projectId,
-          title: `[Bot] ${activeTask.title}`,
-          titleRenamed: true,
-          modelSelection: resolved.modelSelection,
-          runtimeMode: taskRuntimeMode,
-          interactionMode: taskInteractionMode,
-          ...(effectiveLinkOrigin !== undefined ? { linkOrigin: effectiveLinkOrigin } : {}),
-          workspaceStrategy,
-          createdBy: "agent",
-          creationSource: "mcp",
-          initialMessage: {
-            senderThreadId: coordinatorThreadId,
-            text: buildWorkerPreamble({
-              runId: run.id,
-              taskId: activeTask.id,
-              dispatchId: activeDispatchId,
-              coordinatorThreadId: run.coordinatorThreadId,
-              title: activeTask.title,
-              spec: activeTask.spec,
-              workspace: taskWorkspace,
-            }),
-            attachments: [],
-          },
-        })
-        .pipe(
-          Effect.provideService(DispatchModeLimit, {
+      const runLaunch = (selection: ModelSelection, cmdSuffix: string) =>
+        threadLaunch
+          .launch({
+            commandId: CommandId.make(
+              `bot:launch:${activeTask.id}:${activeDispatchId}${cmdSuffix}`,
+            ),
+            projectId,
+            title: `[Bot] ${activeTask.title}`,
+            titleRenamed: true,
+            modelSelection: selection,
             runtimeMode: taskRuntimeMode,
             interactionMode: taskInteractionMode,
-          }),
-          Effect.mapError((error) =>
-            makeBotCollabError(
-              "launch_failed",
-              `Failed to launch worker for ${activeTask.id}: ${error.message}`,
+            ...(effectiveLinkOrigin !== undefined ? { linkOrigin: effectiveLinkOrigin } : {}),
+            workspaceStrategy,
+            createdBy: "agent",
+            creationSource: "mcp",
+            initialMessage: {
+              senderThreadId: coordinatorThreadId,
+              text: buildWorkerPreamble({
+                runId: run.id,
+                taskId: activeTask.id,
+                dispatchId: activeDispatchId,
+                coordinatorThreadId: run.coordinatorThreadId,
+                title: activeTask.title,
+                spec: activeTask.spec,
+                workspace: taskWorkspace,
+              }),
+              attachments: [],
+            },
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              runtimeMode: taskRuntimeMode,
+              interactionMode: taskInteractionMode,
+            }),
+            Effect.mapError((error) =>
+              makeBotCollabError(
+                "launch_failed",
+                `Failed to launch worker for ${activeTask.id}: ${error.message}`,
+              ),
             ),
-          ),
-        );
+          );
+
+      let activeSelection = resolved.modelSelection;
+      const firstLaunch = yield* runLaunch(activeSelection, "").pipe(Effect.result);
+      let launchResult: ThreadLaunchService.ThreadLaunchResult;
+      if (Result.isSuccess(firstLaunch)) {
+        launchResult = firstLaunch.success;
+      } else {
+        const classified = classifyRetryableModelError(firstLaunch.failure.detail);
+        const sameAsBot = modelSelectionsEqual(activeSelection, coordinatorShell.modelSelection);
+        if (isBotOwner && !alreadyFellBack && fallbackNotice === null && classified && !sameAsBot) {
+          const from = `${activeSelection.instanceId} / ${activeSelection.model}`;
+          const reason = `${classified.category}: ${classified.detail}`;
+          const recorded = yield* store.recordTaskModelFallback({
+            taskId: activeTask.id,
+            from,
+            reason,
+            now: yield* nowIso,
+          });
+          if (!recorded) {
+            return yield* firstLaunch.failure;
+          }
+          fallbackNotice = { from, reason };
+          activeSelection = coordinatorShell.modelSelection;
+          launchResult = yield* runLaunch(activeSelection, ":fallback");
+        } else {
+          return yield* firstLaunch.failure;
+        }
+      }
 
       const attachNow = yield* nowIso;
       const attached = yield* store.attachWorkerThread({
         taskId: activeTask.id,
         dispatchId: activeDispatchId,
         workerThreadId: launchResult.threadId,
-        providerInstanceId: resolved.modelSelection.instanceId,
-        model: resolved.modelSelection.model,
+        providerInstanceId: activeSelection.instanceId,
+        model: activeSelection.model,
         worktreePath:
           launchResult.projection.thread.worktreePath ?? taskWorkspace?.worktreePath ?? null,
         branch: launchResult.projection.thread.branch ?? taskWorkspace?.branch ?? null,
         now: attachNow,
       });
-      const fallback = workerDefault.fallback;
-      if (
-        fallback !== null &&
+      const defaultFallback = workerDefault.fallback;
+      const effectiveFallback =
+        fallbackNotice ??
+        (defaultFallback !== null &&
         !activeTask.target?.model &&
         !activeTask.target?.providerInstanceId
-      ) {
-        const from = `${fallback.from.instanceId} / ${fallback.from.model}`;
-        const to = `${resolved.modelSelection.instanceId} / ${resolved.modelSelection.model}`;
+          ? {
+              from: `${defaultFallback.from.instanceId} / ${defaultFallback.from.model}`,
+              reason: defaultFallback.reason,
+            }
+          : null);
+      if (effectiveFallback !== null) {
+        const to = `${activeSelection.instanceId} / ${activeSelection.model}`;
         yield* makeOutboxInput({
-          dedupeKey: `worker-model-fallback:${run.id}:${from}`,
+          dedupeKey: `worker-model-fallback:${activeTask.id}:${effectiveFallback.from}`,
           kind: "coordinator_wake",
           runId: run.id,
           taskId: activeTask.id,
           projectId: run.projectId,
           targetThreadId: run.coordinatorThreadId,
           senderThreadId: null,
-          text: `[Bot Worker Model Fallback]\nYour default worker model (${from}) cannot be used: ${fallback.reason}. Task ${activeTask.id} (${activeTask.title}) runs on your own conversation model (${to}) instead, and later workers will too until it is fixed.\nTell your owner in one short line, and ask them to pick a working model under Bot settings → General → Default worker model. Do not stop or redo the task.`,
+          text: `[Bot Worker Model Fallback]\nTask ${activeTask.id} (${activeTask.title}) could not use ${effectiveFallback.from} (${effectiveFallback.reason}). T3 automatically fell back once to your own conversation model (${to}).\nTell your owner in one short line. Do not stop or redo the task.`,
           mode: "queue",
           createdAt: attachNow,
         }).pipe(Effect.flatMap(store.enqueueOutbox));
@@ -1945,6 +2146,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       eventType: "task.failed",
       payload: { reason: "launch_failed", error: reason },
     });
+    yield* maybeTriggerPostMergeForRepo(activeTask.repoPath);
     return { kind: "failed" as const, task: failed };
   });
 
@@ -2932,6 +3134,201 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return { task: updatedTask, runStatus };
   });
 
+  const pendingPostMergeByRepo = new Map<
+    string,
+    {
+      readonly run: BotRunRecord;
+      readonly targetBranch: string;
+      readonly mergedTaskIds: Set<string>;
+      latestSha: string;
+    }
+  >();
+  const postMergeRunningRepos = new Set<string>();
+
+  const isPostMergeEnabledForRepo = Effect.fn("BotCollabService.isPostMergeEnabledForRepo")(
+    function* (repoPath: string): Effect.fn.Return<boolean> {
+      const configured = yield* store.getRepoPostMergeEnabled(repoPath);
+      if (configured !== null) return configured;
+      // Default off globally, enabled automatically for repos with fork/fast-build.mjs (t3code).
+      return yield* fs
+        .exists(pathService.join(repoPath, "fork", "fast-build.mjs"))
+        .pipe(Effect.orElseSucceed(() => false));
+    },
+  );
+
+  const runShellCommand = (
+    cwd: string,
+    command: string,
+    args: ReadonlyArray<string>,
+    timeoutMs: number,
+  ) => Effect.promise(() => BotVault.runRepoCommand(cwd, command, args, timeoutMs));
+
+  const readDesktopInstallStatus = Effect.fn("BotCollabService.readDesktopInstallStatus")(
+    function* (
+      candidateRepos: ReadonlyArray<string>,
+    ): Effect.fn.Return<BotDesktopInstallStatus | null> {
+      const receiptPath = resolveDesktopInstallReceiptPath();
+      const rawText = yield* fs.readFileString(receiptPath).pipe(Effect.orElseSucceed(() => null));
+      const parsed = BotWrapUp.parseJsonObject(rawText);
+      const active =
+        parsed && typeof parsed.active === "object" && parsed.active !== null
+          ? (parsed.active as Record<string, unknown>)
+          : null;
+      const staged =
+        parsed && typeof parsed.staged === "object" && parsed.staged !== null
+          ? (parsed.staged as Record<string, unknown>)
+          : null;
+      const receiptRepo =
+        (typeof staged?.repoPath === "string" ? staged.repoPath : null) ??
+        (typeof active?.repoPath === "string" ? active.repoPath : null);
+      let mainRepo: string | null = receiptRepo;
+      if (!mainRepo) {
+        for (const repo of candidateRepos) {
+          const hasFastBuild = yield* fs
+            .exists(pathService.join(repo, "fork", "fast-build.mjs"))
+            .pipe(Effect.orElseSucceed(() => false));
+          if (hasFastBuild) {
+            mainRepo = repo;
+            break;
+          }
+        }
+      }
+      if (!parsed && !mainRepo) return null;
+      const mainSha = mainRepo ? yield* gitText(mainRepo, ["rev-parse", "HEAD"]) : null;
+      const runningSha = typeof active?.sourceSha === "string" ? active.sourceSha : null;
+      const stagedSha = typeof staged?.sourceSha === "string" ? staged.sourceSha : null;
+      const status = staged
+        ? "staged"
+        : typeof active?.status === "string"
+          ? active.status
+          : "unknown";
+      const artifactDigest =
+        (typeof staged?.artifactDigest === "string" ? staged.artifactDigest : null) ??
+        (typeof active?.artifactDigest === "string" ? active.artifactDigest : null);
+      return {
+        receiptPath,
+        runningSha,
+        stagedSha,
+        mainSha,
+        status,
+        artifactDigest,
+        updatedAt: typeof parsed?.updatedAt === "string" ? parsed.updatedAt : null,
+      };
+    },
+  );
+
+  const runPostMergeForRepo = Effect.fn("BotCollabService.runPostMergeForRepo")(
+    function* (repoPath: string) {
+      const batch = pendingPostMergeByRepo.get(repoPath);
+      if (!batch) return;
+      pendingPostMergeByRepo.delete(repoPath);
+      const taskIds = [...batch.mergedTaskIds];
+      const pkgText = yield* fs
+        .readFileString(pathService.join(repoPath, "package.json"))
+        .pipe(Effect.orElseSucceed(() => null));
+      const parsedPkg = BotWrapUp.parseJsonObject(pkgText);
+      const scripts =
+        parsedPkg && typeof parsedPkg.scripts === "object" && parsedPkg.scripts !== null
+          ? (parsedPkg.scripts as Record<string, unknown>)
+          : {};
+
+      const localVp = pathService.join(repoPath, "node_modules", ".bin", "vp");
+      const hasLocalVp = yield* fs.exists(localVp).pipe(Effect.orElseSucceed(() => false));
+      const runScript = (scriptName: string) =>
+        hasLocalVp
+          ? runShellCommand(repoPath, localVp, ["run", scriptName], 15 * 60_000)
+          : runShellCommand(repoPath, "corepack", ["pnpm", "run", scriptName], 15 * 60_000);
+
+      let checkSummary = "skipped (no check script)";
+      let checkOk = true;
+      if (typeof scripts["check:changed"] === "string") {
+        const res = yield* runScript("check:changed");
+        checkOk = res.ok;
+        checkSummary = res.ok
+          ? "check:changed passed"
+          : `check:changed failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
+      } else {
+        const fallbacks = ["typecheck", "lint"].filter((name) => typeof scripts[name] === "string");
+        if (fallbacks.length > 0) {
+          const parts: Array<string> = [];
+          for (const name of fallbacks) {
+            const res = yield* runScript(name);
+            if (!res.ok) {
+              checkOk = false;
+              parts.push(`${name} failed (exit ${res.exitCode}): ${res.output.slice(-400)}`);
+              break;
+            }
+            parts.push(`${name} passed`);
+          }
+          checkSummary = parts.join("; ");
+        }
+      }
+
+      const fastBuildPath = pathService.join(repoPath, "fork", "fast-build.mjs");
+      const hasFastBuild = yield* fs.exists(fastBuildPath).pipe(Effect.orElseSucceed(() => false));
+      let installSummary = "skipped";
+      if (!checkOk) {
+        installSummary = "skipped (checks failed)";
+      } else if (hasFastBuild) {
+        const res = yield* runShellCommand(
+          repoPath,
+          process.execPath,
+          [fastBuildPath, "--target", "desktop-install"],
+          20 * 60_000,
+        );
+        const lastLines = res.output.split("\n").filter(Boolean).slice(-4).join(" | ");
+        installSummary = res.ok
+          ? lastLines || "desktop-install completed"
+          : `desktop-install failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
+      }
+
+      const desktopInstall = yield* readDesktopInstallStatus([repoPath]);
+      const headSha = yield* gitText(repoPath, ["rev-parse", "HEAD"]);
+      const shaLine = desktopInstall
+        ? `Running SHA: ${desktopInstall.runningSha?.slice(0, 10) ?? "(unknown)"} | Staged SHA: ${desktopInstall.stagedSha?.slice(0, 10) ?? "(none)"} | Main SHA: ${(desktopInstall.mainSha ?? headSha)?.slice(0, 10) ?? "(unknown)"}`
+        : `Main SHA: ${headSha?.slice(0, 10) ?? "(unknown)"}`;
+
+      yield* enqueueAndFlushWake({
+        run: batch.run,
+        taskId: taskIds[0] ?? null,
+        text: [
+          `[Bot Post-Merge Check & Install]`,
+          `Repo: ${repoPath} (${batch.targetBranch})`,
+          `Merged Tasks: ${taskIds.join(", ")}`,
+          `Checks: ${checkSummary}`,
+          `Desktop Install: ${installSummary}`,
+          shaLine,
+        ].join("\n"),
+        dedupeKey: `post-merge:${repoPath}:${headSha ?? batch.latestSha}:${taskIds.join(",")}`,
+      });
+    },
+    (effect, repoPath) =>
+      effect.pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            postMergeRunningRepos.delete(repoPath);
+          }).pipe(Effect.andThen(maybeTriggerPostMergeForRepo(repoPath))),
+        ),
+        Effect.ignoreCause({ log: true }),
+      ),
+  );
+
+  const maybeTriggerPostMergeForRepo = Effect.fn("BotCollabService.maybeTriggerPostMergeForRepo")(
+    function* (repoPath: string | null): Effect.fn.Return<void> {
+      if (!repoPath) return;
+      if (!pendingPostMergeByRepo.has(repoPath) || postMergeRunningRepos.has(repoPath)) return;
+      const active = yield* store.listActiveTasks();
+      if (active.some((t) => t.repoPath === repoPath)) return;
+      const enabled = yield* isPostMergeEnabledForRepo(repoPath);
+      if (!enabled) {
+        pendingPostMergeByRepo.delete(repoPath);
+        return;
+      }
+      postMergeRunningRepos.add(repoPath);
+      yield* runPostMergeForRepo(repoPath).pipe(Effect.forkIn(serviceScope));
+    },
+  );
+
   /** Rebases a finished worker's commits onto its target branch and merges them, or hands back. */
   const runTaskMerge = (taskId: string) =>
     mergeSemaphore
@@ -2961,9 +3358,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
           if (outcome.kind === "merged" || outcome.kind === "nothing") {
             const note =
               outcome.kind === "merged"
-                ? `Merged ${outcome.commits} commit(s) into ${targetBranch} at ${outcome.commit.slice(0, 10)}.`
+                ? `Merged ${outcome.commits} commit(s) into ${targetBranch} at ${outcome.commit.slice(0, 10)} (pre-commit exit ${outcome.hookExitCode}).`
                 : `No new commits; nothing merged into ${targetBranch}.`;
-            const merged = yield* store.markTaskMerged({ taskId, note, now });
+            const merged = yield* store.markTaskMerged({
+              taskId,
+              note,
+              mergedCommitSha: outcome.kind === "merged" ? outcome.commit : null,
+              preCommitExitCode: outcome.kind === "merged" ? outcome.hookExitCode : null,
+              now,
+            });
             if (!merged) return;
             const removal = yield* BotWorktreeMerge.removeTaskWorktree(gitDriver, {
               repoPath,
@@ -2980,6 +3383,21 @@ const make = Effect.fn("BotCollabService.make")(function* (
             }
             yield* scheduleReadyTasks(task.runId);
             const runStatus = yield* recomputeRunStatus(task.runId);
+            if (outcome.kind === "merged") {
+              const existing = pendingPostMergeByRepo.get(repoPath);
+              if (existing) {
+                existing.mergedTaskIds.add(task.id);
+                existing.latestSha = outcome.commit;
+              } else {
+                pendingPostMergeByRepo.set(repoPath, {
+                  run,
+                  targetBranch,
+                  mergedTaskIds: new Set([task.id]),
+                  latestSha: outcome.commit,
+                });
+              }
+            }
+            yield* maybeTriggerPostMergeForRepo(repoPath);
             yield* enqueueAndFlushWake({
               run,
               taskId,
@@ -3052,6 +3470,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             taskId,
             status: giveUp ? "stuck" : "running",
             note: outcome.detail,
+            preCommitExitCode: outcome.kind === "hooks" ? (outcome.hookExitCode ?? 1) : null,
             now,
             outbox,
           });
@@ -4334,8 +4753,69 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const now = yield* nowIso;
       if (input.runStatus === "failed" || input.runStatus === "interrupted") {
-        const reason = `Worker run ended with status "${input.runStatus}".`;
+        let runtimeFailureText = "";
+        if (input.runStatus === "failed" && task.workerThreadId) {
+          const workerShell = yield* threadManagement
+            .getThreadShell(ThreadId.make(task.workerThreadId))
+            .pipe(Effect.orElseSucceed(() => null));
+          runtimeFailureText = [
+            workerShell?.lastErrorClass ?? "",
+            workerShell?.lastErrorCode ?? "",
+            workerShell?.lastError ?? "",
+          ]
+            .filter(Boolean)
+            .join(" | ");
+        }
+
         const run = yield* store.getRun(task.runId);
+        if (input.runStatus === "failed" && run && (task.modelFallbackCount ?? 0) === 0) {
+          const classified = classifyRetryableModelError(runtimeFailureText);
+          if (classified !== null) {
+            const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+            const coordinatorShell =
+              coordinatorBot && coordinatorBot.deletedAt === null
+                ? yield* threadManagement
+                    .getThreadShell(ThreadId.make(run.coordinatorThreadId))
+                    .pipe(Effect.orElseSucceed(() => null))
+                : null;
+            const currentModelKey = `${task.providerInstanceId ?? ""} / ${task.model ?? ""}`;
+            const botModelKey = coordinatorShell
+              ? `${coordinatorShell.modelSelection.instanceId} / ${coordinatorShell.modelSelection.model}`
+              : null;
+            if (coordinatorShell && botModelKey !== null && currentModelKey !== botModelKey) {
+              const fallbackReason = `${classified.category}: ${classified.detail}`;
+              const reset = yield* store.recordTaskModelFallback({
+                taskId: task.id,
+                from: currentModelKey,
+                reason: fallbackReason,
+                resetForRelaunch: true,
+                now,
+              });
+              if (reset) {
+                yield* makeOutboxInput({
+                  dedupeKey: `worker-model-fallback-runtime:${task.id}:${currentModelKey}`,
+                  kind: "coordinator_wake",
+                  runId: run.id,
+                  taskId: task.id,
+                  projectId: run.projectId,
+                  targetThreadId: run.coordinatorThreadId,
+                  senderThreadId: null,
+                  text: `[Bot Worker Model Fallback]\nTask ${task.id} (${task.title}) failed at runtime on ${currentModelKey} (${fallbackReason}). T3 automatically fell back once to your own conversation model (${botModelKey}) and re-launched the task.\nTell your owner in one short line. Do not stop or redo the task.`,
+                  mode: "queue",
+                  createdAt: now,
+                }).pipe(Effect.flatMap(store.enqueueOutbox));
+                yield* flushOutbox;
+                yield* scheduleReadyTasks(task.runId);
+                yield* publishSnapshot;
+                return;
+              }
+            }
+          }
+        }
+
+        const reason = runtimeFailureText
+          ? `Worker run ended with status "${input.runStatus}": ${runtimeFailureText.slice(0, 300)}`
+          : `Worker run ended with status "${input.runStatus}".`;
         const failOutbox = run
           ? yield* makeOutboxInput({
               dedupeKey: `fail:${task.id}:${input.runId}`,
@@ -4372,6 +4852,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             });
           }
           yield* scheduleReadyTasks(task.runId);
+          yield* maybeTriggerPostMergeForRepo(task.repoPath);
           yield* flushOutbox;
           yield* publishSnapshot;
         }
@@ -4403,6 +4884,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
     string,
     { atMs: number; reason: BotWrapUp.WrapUpReason }
   >();
+  const lastWrapUpSkipByBotId = new Map<
+    string,
+    { readonly at: string; readonly reason: string; readonly detail: string }
+  >();
   /** Rebuild prompts wait here until the Bot's turn ends; they are too big for the snapshot. */
   const pendingRebuildByRecordId = new Map<string, { readonly text: string; attempts: number }>();
 
@@ -4414,6 +4899,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     readonly beforeTokens: number | null;
     readonly afterTokens: number | null;
     readonly maxTokens: number | null;
+    readonly estimated?: boolean | undefined;
     readonly commits: ReadonlyArray<string>;
     readonly openItemIds: ReadonlyArray<string>;
     readonly heads: Readonly<Record<string, string>>;
@@ -4454,12 +4940,61 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const usage = (records?.providerTurns ?? [])
       .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
       .toSorted((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
-    if (!usage) return null;
-    const max = usage.maxTokens ?? null;
+    if (usage && usage.maxTokens !== undefined && usage.maxTokens !== null && usage.maxTokens > 0) {
+      return {
+        used: usage.usedTokens,
+        max: usage.maxTokens,
+        percent: (usage.usedTokens / usage.maxTokens) * 100,
+        estimated: false,
+      };
+    }
+
+    // Fallback when provider (e.g. Antigravity) omits tokenUsage or maxTokens: estimate from known model capacity.
+    const shell = yield* threadManagement
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const estimatedMax = shell
+      ? knownModelContextWindowTokens(shell.modelSelection.model, shell.modelSelection.options)
+      : null;
+    let used = usage?.usedTokens ?? null;
+    if (used === null) {
+      const fullRecords = yield* threadManagement
+        .getThreadRecords(ThreadId.make(threadId), ["runs", "messages", "turnItems"])
+        .pipe(Effect.orElseSucceed(() => null));
+      if (fullRecords) {
+        const boundary = contextBoundaryOrdinal({
+          runs: fullRecords.runs,
+          turnItems: fullRecords.turnItems,
+        });
+        const activeRunIds = new Set(
+          fullRecords.runs.filter((r) => r.ordinal >= boundary).map((r) => r.id),
+        );
+        let chars = 0;
+        for (const item of fullRecords.turnItems) {
+          if (item.runId !== null && activeRunIds.has(item.runId)) {
+            chars += BotWrapUp.jsonLength(item);
+          }
+        }
+        if (chars === 0) {
+          for (const msg of fullRecords.messages) {
+            if (msg.runId !== null && activeRunIds.has(msg.runId)) {
+              chars += msg.text.length;
+            }
+          }
+        }
+        if (chars > 0) used = Math.ceil(chars / 4);
+      }
+    }
+    if (used === null && estimatedMax === null) return null;
+    const percent =
+      used !== null && estimatedMax !== null && estimatedMax > 0
+        ? (used / estimatedMax) * 100
+        : null;
     return {
-      used: usage.usedTokens,
-      max,
-      percent: max !== null && max > 0 ? (usage.usedTokens / max) * 100 : null,
+      used: used ?? 0,
+      max: estimatedMax,
+      percent,
+      estimated: true,
     };
   });
 
@@ -4553,41 +5088,91 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
     const roots = yield* repoRootsFor(input.bot, input.repos);
 
-    // 1 (code part). A finished worker's branch must be on the main line it started from.
-    const unmerged: Array<string> = [];
-    for (const task of finished) {
-      if (task.resultStatus !== "completed" || !task.branch || !task.worktreePath) continue;
-      let repoRoot = task.repoPath;
-      if (!repoRoot) {
-        const commonDir = yield* gitText(task.worktreePath, [
-          "rev-parse",
-          "--path-format=absolute",
-          "--git-common-dir",
-        ]);
-        if (commonDir) {
-          repoRoot =
-            pathService.basename(commonDir) === ".git" ? pathService.dirname(commonDir) : commonDir;
-        }
+    // 1. Verify finished workers from recorded merge receipts (commit SHA on target branch + pre-commit exit status).
+    const sinceMsForAccept =
+      input.lastWrapUpAt !== null
+        ? Date.parse(input.lastWrapUpAt)
+        : DateTime.toEpochMillis(yield* DateTime.now) - 3 * 86_400_000;
+    const completedToVerify = tasks.filter(
+      (task) =>
+        task.status === "completed" &&
+        task.resultStatus === "completed" &&
+        ((task.worktreePath !== null && task.worktreeCleanedAt === null) ||
+          Date.parse(task.updatedAt) >= sinceMsForAccept),
+    );
+    const acceptFailures: Array<string> = [];
+    let verifiedCount = 0;
+    for (const task of completedToVerify) {
+      if (
+        task.preCommitExitCode !== null &&
+        task.preCommitExitCode !== undefined &&
+        task.preCommitExitCode !== 0
+      ) {
+        acceptFailures.push(`${task.id} (pre-commit exit ${task.preCommitExitCode})`);
+        continue;
       }
-      if (!repoRoot) continue;
-      const targetRef = task.targetBranch ? `refs/heads/${task.targetBranch}` : "HEAD";
-      const merged = yield* gitText(repoRoot, [
-        "merge-base",
-        "--is-ancestor",
-        task.branch,
-        targetRef,
+      if (task.repoPath && task.targetBranch) {
+        const targetRef = `refs/heads/${task.targetBranch}`;
+        if (task.mergedCommitSha) {
+          const onLine = yield* gitText(task.repoPath, [
+            "merge-base",
+            "--is-ancestor",
+            task.mergedCommitSha,
+            targetRef,
+          ]);
+          if (onLine === null) {
+            acceptFailures.push(
+              `${task.id} (commit ${task.mergedCommitSha.slice(0, 10)} not on ${task.targetBranch})`,
+            );
+            continue;
+          }
+          verifiedCount += 1;
+          continue;
+        }
+        if (task.mergeState === "merged") {
+          verifiedCount += 1;
+          continue;
+        }
+        if (task.branch) {
+          const merged = yield* gitText(task.repoPath, [
+            "merge-base",
+            "--is-ancestor",
+            task.branch,
+            targetRef,
+          ]);
+          if (merged === null) {
+            acceptFailures.push(`${task.id} (${task.branch} not merged into ${task.targetBranch})`);
+            continue;
+          }
+          verifiedCount += 1;
+        }
+        continue;
+      }
+      if (!task.branch || !task.worktreePath) continue;
+      const commonDir = yield* gitText(task.worktreePath, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
       ]);
-      if (merged === null) unmerged.push(`${task.id} (${task.branch})`);
+      const repoRoot = commonDir
+        ? pathService.basename(commonDir) === ".git"
+          ? pathService.dirname(commonDir)
+          : commonDir
+        : null;
+      if (!repoRoot) continue;
+      const merged = yield* gitText(repoRoot, ["merge-base", "--is-ancestor", task.branch, "HEAD"]);
+      if (merged === null) acceptFailures.push(`${task.id} (${task.branch})`);
+      else verifiedCount += 1;
     }
     steps.push({
       step: "accept",
-      ok: unmerged.length === 0,
+      ok: acceptFailures.length === 0,
       detail:
-        unmerged.length === 0
-          ? `${finished.length} finished worker(s) checked`
-          : `Not merged into the main line yet: ${unmerged.join(", ")}`,
+        acceptFailures.length === 0
+          ? `${verifiedCount} finished worker(s) verified from merge & hook receipts`
+          : `Acceptance check failed: ${acceptFailures.join(", ")}`,
     });
-    if (unmerged.length > 0) return steps;
+    if (acceptFailures.length > 0) return steps;
 
     // 2. No patch file may be waiting in a finished worker's folder.
     const patches: Array<string> = [];
@@ -4719,33 +5304,83 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return input.cards > 0 && input.foldableTokens >= BotWrapUp.WRAP_UP_FOLD_MIN_TOKENS;
   };
 
+  const recordWrapUpSkip = Effect.fn("BotCollabService.recordWrapUpSkip")(function* (
+    botId: string,
+    trigger: BotWrapUp.WrapUpReason,
+    skipReason: string,
+    detail: string,
+  ) {
+    const at = yield* nowIso;
+    lastWrapUpSkipByBotId.set(botId, { at, reason: skipReason, detail });
+    yield* Effect.logDebug("bot wrap-up not triggered", {
+      botId,
+      trigger,
+      skipReason,
+      detail,
+    });
+  });
+
   /** Sends the Bot the wrap-up prompt when a trigger fires and folding is worth it. */
   const maybeRequestWrapUp = Effect.fn("BotCollabService.maybeRequestWrapUp")(
     function* (botId: string, reason: BotWrapUp.WrapUpReason) {
+      const recordSkip = (skipReason: string, detail: string) =>
+        recordWrapUpSkip(botId, reason, skipReason, detail);
+
       const bot = yield* store.getBot(botId);
-      if (!bot || bot.deletedAt !== null || bot.paused) return;
+      if (!bot || bot.deletedAt !== null || bot.paused) {
+        yield* recordSkip("paused_or_missing", "Bot is paused or deleted.");
+        return;
+      }
       const settings = bot.wrapUp ?? DEFAULT_BOT_WRAP_UP;
-      if (!settings.on) return;
+      if (!settings.on) {
+        yield* recordSkip("disabled", "Auto wrap-up is disabled in Bot settings.");
+        return;
+      }
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const requested = wrapUpRequestedAtByBotId.get(bot.id);
-      if (requested && nowMs - requested.atMs < WRAP_UP_REQUEST_COOLDOWN_MS) return;
+      if (requested && nowMs - requested.atMs < WRAP_UP_REQUEST_COOLDOWN_MS) {
+        yield* recordSkip("cooldown", `Cooldown active after ${requested.reason}.`);
+        return;
+      }
       const running = yield* latestWrapUp(bot.id);
       if (
         running &&
         (running.status === "pending" || running.status === "rebuilding") &&
         nowMs - Date.parse(running.updatedAt) < WRAP_UP_REQUEST_COOLDOWN_MS
-      )
+      ) {
+        yield* recordSkip("in_progress", `Wrap-up ${running.id} is already ${running.status}.`);
         return;
+      }
       const usage = yield* readContextUsage(bot.homeThreadId);
       const percent = usage?.percent ?? null;
+      const estTag = usage?.estimated ? " (估算)" : "";
       const active = yield* activeTasksForBot(bot);
       let mode: BotWrapUp.WrapUpMode = "full";
       if (active.length > 0) {
         // Busy: only the near-full fallback, which keeps open work word for word.
-        if ((percent ?? 0) < BOT_WRAP_UP_BUSY_PERCENT) return;
+        if (percent === null || percent < BOT_WRAP_UP_BUSY_PERCENT) {
+          yield* recordSkip(
+            percent === null ? "no_context_capacity" : "busy_below_threshold",
+            percent === null
+              ? `Busy with ${active.length} active task(s) and context capacity unavailable.`
+              : `Busy with ${active.length} active task(s); context ${percent.toFixed(1)}%${estTag} < ${BOT_WRAP_UP_BUSY_PERCENT}%.`,
+          );
+          return;
+        }
         mode = "soft";
       } else {
-        if (reason === "context_threshold" && (percent ?? 0) < settings.thresholdPercent) return;
+        if (
+          reason === "context_threshold" &&
+          (percent === null || percent < settings.thresholdPercent)
+        ) {
+          yield* recordSkip(
+            percent === null ? "no_context_capacity" : "below_threshold",
+            percent === null
+              ? "Context usage/capacity unavailable."
+              : `Context ${percent.toFixed(1)}%${estTag} < ${settings.thresholdPercent}%.`,
+          );
+          return;
+        }
         const plan = BotWrapUp.planFold({
           runs: yield* readFoldRuns(bot),
           items: yield* store.listItemsByBot(bot.id),
@@ -4760,9 +5395,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
             percent,
             thresholdPercent: settings.thresholdPercent,
           })
-        )
+        ) {
+          yield* recordSkip(
+            "not_worth_folding",
+            `cards=${plan.cards.length}, foldableTokens=${plan.foldableTokens}, context=${percent === null ? "n/a" : `${percent.toFixed(1)}%${estTag}`}.`,
+          );
           return;
+        }
       }
+      lastWrapUpSkipByBotId.delete(bot.id);
       wrapUpRequestedAtByBotId.set(bot.id, { atMs: nowMs, reason });
       const uuid = yield* random.uuidV4();
       yield* threadManagement.sendToThread({
@@ -4808,15 +5449,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
             'Workers still run. Wait for them, or use mode "soft" if context is nearly full.',
           );
         }
-        steps.push({
-          step: "accept",
-          ok: input.accepted,
-          detail: input.accepted
-            ? "Bot accepted finished work"
-            : "Read every finished worker's result and confirm its commits first",
-        });
-        if (!input.accepted) return fail("Acceptance is not done.");
-        steps.pop();
         const checks = yield* runWrapUpChecks({
           bot,
           repos: input.repos,
@@ -4884,6 +5516,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         beforeTokens: usage?.used ?? null,
         afterTokens: null,
         maxTokens: usage?.max ?? null,
+        ...(usage?.estimated ? { estimated: true } : {}),
         commits: commits.lines,
         openItemIds: openItems.map((item) => item.id),
         heads: commits.heads,
@@ -6627,6 +7260,73 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return yield* hydrateSnapshot(raw);
   });
 
+  const getStatusExtrasForCaller: BotCollabService["Service"]["getStatusExtrasForCaller"] =
+    Effect.fn("BotCollabService.getStatusExtrasForCaller")(function* (input) {
+      const bot = yield* store.getBotByHomeThread(input.callerThreadId);
+      const tasks = yield* store.listTasksByCoordinator(input.callerThreadId);
+      const repoCandidates = new Set<string>();
+      for (const task of tasks) {
+        if (task.repoPath) repoCandidates.add(task.repoPath);
+      }
+      if (bot) {
+        const projectOpt = yield* projects
+          .getById(ProjectId.make(bot.projectId))
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.isSome(projectOpt)) {
+          const root = yield* gitText(projectOpt.value.workspaceRoot, [
+            "rev-parse",
+            "--show-toplevel",
+          ]);
+          if (root) repoCandidates.add(root);
+        }
+      }
+      const repos: Array<BotRepoStatus> = [];
+      for (const repoPath of repoCandidates) {
+        const [branch, headSha, porcelain, postMergeEnabled] = yield* Effect.all([
+          gitText(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+          gitText(repoPath, ["rev-parse", "HEAD"]),
+          gitText(repoPath, ["status", "--porcelain"]),
+          isPostMergeEnabledForRepo(repoPath),
+        ]);
+        repos.push({
+          repoPath,
+          branch,
+          headSha,
+          dirty: porcelain !== null && porcelain.length > 0,
+          postMergeEnabled,
+        });
+      }
+      const desktopInstall = yield* readDesktopInstallStatus([...repoCandidates]);
+      let wrapUpDiagnostic: BotStatusExtras["wrapUpDiagnostic"] = null;
+      if (bot && bot.deletedAt === null) {
+        const usage = yield* readContextUsage(bot.homeThreadId);
+        const skip = lastWrapUpSkipByBotId.get(bot.id) ?? null;
+        wrapUpDiagnostic = {
+          lastSkipReason: skip?.reason ?? null,
+          lastSkipDetail: skip?.detail ?? null,
+          lastSkipAt: skip?.at ?? null,
+          contextPercent:
+            usage?.percent !== null && usage?.percent !== undefined
+              ? Math.round(usage.percent * 10) / 10
+              : null,
+          contextEstimated: usage?.estimated ?? false,
+        };
+      }
+      return { desktopInstall, repos, wrapUpDiagnostic };
+    });
+
+  const setRepoPostMergeEnabled: BotCollabService["Service"]["setRepoPostMergeEnabled"] = Effect.fn(
+    "BotCollabService.setRepoPostMergeEnabled",
+  )(function* (input) {
+    const resolved = pathService.resolve(input.repoPath);
+    yield* store.setRepoPostMergeEnabled({
+      repoPath: resolved,
+      enabled: input.enabled,
+      now: yield* nowIso,
+    });
+    return { repoPath: resolved, postMergeEnabled: input.enabled };
+  });
+
   const resolveBotProjectId = Effect.fn("BotCollabService.resolveBotProjectId")(function* (
     requestedProjectId?: string,
   ): Effect.fn.Return<ProjectId, BotCollabError> {
@@ -6685,6 +7385,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       if (requested) {
         const provider = providers.find((entry) => entry.instanceId === requested.instanceId);
+        const coordinatorCapable = provider
+          ? yield* adapterSupportsBotCoordinator(provider.instanceId)
+          : false;
         if (
           !provider ||
           !provider.enabled ||
@@ -6692,7 +7395,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           provider.auth.status === "unauthenticated" ||
           !isProviderAvailable(provider) ||
           !capableIds.has(provider.instanceId) ||
-          !supportsBotCoordinator(provider.driver)
+          !coordinatorCapable
         ) {
           return yield* makeBotCollabError(
             "provider_unavailable",
@@ -6710,16 +7413,21 @@ const make = Effect.fn("BotCollabService.make")(function* (
         };
       }
 
-      const available = providers.filter(
+      const candidateProviders = providers.filter(
         (entry) =>
           entry.enabled &&
           entry.installed &&
           entry.auth.status !== "unauthenticated" &&
           isProviderAvailable(entry) &&
           capableIds.has(entry.instanceId) &&
-          supportsBotCoordinator(entry.driver) &&
           entry.models.length > 0,
       );
+      const available: Array<ServerProvider> = [];
+      for (const entry of candidateProviders) {
+        if (yield* adapterSupportsBotCoordinator(entry.instanceId)) {
+          available.push(entry);
+        }
+      }
 
       for (const candidate of available) {
         const enabledForProject = yield* threadManagement
@@ -8236,6 +8944,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
   return BotCollabService.of({
     getSnapshot,
     getSnapshotForCaller,
+    getStatusExtrasForCaller,
+    setRepoPostMergeEnabled,
     subscribeChanges: Stream.fromPubSub(updatesPubSub),
     subscribeWithSnapshot,
     dispatch,

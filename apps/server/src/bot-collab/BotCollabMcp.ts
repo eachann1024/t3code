@@ -92,6 +92,11 @@ const BotTaskSummarySchema = Schema.Struct({
   gateId: Schema.NullOr(Schema.String),
   summary: Schema.NullOr(Schema.String),
   changedFiles: Schema.Array(Schema.String),
+  mergedCommitSha: Schema.NullOr(Schema.String),
+  preCommitExitCode: Schema.NullOr(Schema.Int),
+  modelFallbackCount: Schema.Int,
+  modelFallbackFrom: Schema.NullOr(Schema.String),
+  modelFallbackReason: Schema.NullOr(Schema.String),
 });
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
@@ -216,7 +221,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect bot collaboration runs, worker statuses, pending questions, and decision gates for this coordinator thread. Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn; queued tasks can be amended/cancelled/merged/reordered with `bot_task`), merging, merge conflict, or cancelled.",
+    "Inspect bot collaboration runs, worker statuses (with merge commit SHA & pre-commit hook exit receipts), pending questions, decision gates, repo HEAD states, wrap-up diagnostics, and `desktopInstall` (current running bundle SHA, staged bundle SHA, and main SHA). Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn; queued tasks can be amended/cancelled/merged/reordered with `bot_task`), merging, merge conflict, or cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
   }),
@@ -240,6 +245,35 @@ const BotStatusTool = Tool.make("bot_status", {
       }),
     ),
     gates: Schema.Array(BotGateSchema),
+    desktopInstall: Schema.NullOr(
+      Schema.Struct({
+        receiptPath: Schema.String,
+        runningSha: Schema.NullOr(Schema.String),
+        stagedSha: Schema.NullOr(Schema.String),
+        mainSha: Schema.NullOr(Schema.String),
+        status: Schema.String,
+        artifactDigest: Schema.NullOr(Schema.String),
+        updatedAt: Schema.NullOr(Schema.String),
+      }),
+    ),
+    repos: Schema.Array(
+      Schema.Struct({
+        repoPath: Schema.String,
+        branch: Schema.NullOr(Schema.String),
+        headSha: Schema.NullOr(Schema.String),
+        dirty: Schema.Boolean,
+        postMergeEnabled: Schema.Boolean,
+      }),
+    ),
+    wrapUpDiagnostic: Schema.NullOr(
+      Schema.Struct({
+        lastSkipReason: Schema.NullOr(Schema.String),
+        lastSkipDetail: Schema.NullOr(Schema.String),
+        lastSkipAt: Schema.NullOr(Schema.String),
+        contextPercent: Schema.NullOr(Schema.Number),
+        contextEstimated: Schema.Boolean,
+      }),
+    ),
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
@@ -415,7 +449,7 @@ const BotProfileTool = Tool.make("bot_profile", {
 
 const BotWrapUpTool = Tool.make("bot_wrap_up", {
   description:
-    "After you finished the wrap-up steps (acceptance, memory), re-check the rest in code and fold your conversation by Item once this turn ends: closed Items become result cards, open Items and the latest turns stay word for word. Nothing is deleted from the thread.",
+    "Verify finished workers automatically from recorded merge commit SHAs and pre-commit hook exit status, check clean repos and Items, and fold your conversation by Item once this turn ends: closed Items become result cards, open Items and the latest turns stay word for word. Nothing is deleted from the thread.",
   parameters: Schema.Struct({
     mode: Schema.Literals(["full", "soft"]),
     accepted: Schema.optional(Schema.Boolean),
@@ -543,6 +577,11 @@ function toTaskSummary(task: {
   readonly scope: ReadonlyArray<string>;
   readonly mergeState: BotTaskMergeState | null;
   readonly mergeNote: string | null;
+  readonly mergedCommitSha?: string | null | undefined;
+  readonly preCommitExitCode?: number | null | undefined;
+  readonly modelFallbackCount?: number | undefined;
+  readonly modelFallbackFrom?: string | null | undefined;
+  readonly modelFallbackReason?: string | null | undefined;
   readonly queue: BotTaskQueue | null;
 }) {
   return {
@@ -564,6 +603,11 @@ function toTaskSummary(task: {
     gateId: task.gateId,
     summary: task.summary,
     changedFiles: [...task.changedFiles],
+    mergedCommitSha: task.mergedCommitSha ?? null,
+    preCommitExitCode: task.preCommitExitCode ?? null,
+    modelFallbackCount: task.modelFallbackCount ?? 0,
+    modelFallbackFrom: task.modelFallbackFrom ?? null,
+    modelFallbackReason: task.modelFallbackReason ?? null,
   };
 }
 
@@ -921,12 +965,20 @@ export const handlersLayer = McpToolAccess.toLayer(
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_status");
           const service = yield* requireService();
-          const snapshot = yield* service
-            .getSnapshotForCaller({
-              callerThreadId: threadScope.thread.threadId,
-              runId: input.runId,
-            })
-            .pipe(Effect.mapError(mapCollabError));
+          const [snapshot, extras] = yield* Effect.all([
+            service
+              .getSnapshotForCaller({
+                callerThreadId: threadScope.thread.threadId,
+                runId: input.runId,
+              })
+              .pipe(Effect.mapError(mapCollabError)),
+            service
+              .getStatusExtrasForCaller({
+                callerThreadId: threadScope.thread.threadId,
+                runId: input.runId,
+              })
+              .pipe(Effect.mapError(mapCollabError)),
+          ]);
           return {
             runs: snapshot.runs.map((run) => ({
               id: run.id,
@@ -951,6 +1003,9 @@ export const handlersLayer = McpToolAccess.toLayer(
               status: gate.status,
               resolutionNote: gate.resolutionNote,
             })),
+            desktopInstall: extras.desktopInstall,
+            repos: [...extras.repos],
+            wrapUpDiagnostic: extras.wrapUpDiagnostic,
           };
         }),
       ),

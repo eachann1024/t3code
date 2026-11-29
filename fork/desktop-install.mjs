@@ -1081,6 +1081,111 @@ function clearPendingSwapForTarget(destAppPath) {
   NodeFS.rmSync(paths.pendingDir, { recursive: true, force: true });
 }
 
+export function resolveInstallReceiptPath() {
+  const override = process.env.T3CODE_INSTALL_RECEIPT_PATH?.trim();
+  if (override) return NodePath.resolve(override);
+  return NodePath.join(NodeOS.homedir(), ".t3-cooool-agent", "desktop-install-receipt.json");
+}
+
+function resolveGitHeadSha(repoRoot) {
+  if (!repoRoot) return null;
+  try {
+    const res = NodeChildProcess.spawnSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const sha = (res.stdout ?? "").trim();
+    return res.status === 0 && /^[0-9a-f]{7,40}$/i.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+export function computeBundleArtifactDigest(bundlePath, executableName) {
+  const hash = NodeCrypto.createHash("sha256");
+  const candidates = [
+    "Contents/Info.plist",
+    "Contents/Resources/app.asar",
+    ...(executableName ? [`Contents/MacOS/${executableName}`] : []),
+  ];
+  let hashedAny = false;
+  for (const rel of candidates) {
+    const abs = NodePath.join(bundlePath, rel);
+    if (!pathExists(abs)) continue;
+    hash.update(rel);
+    hash.update("\0");
+    hash.update(NodeFS.readFileSync(abs));
+    hash.update("\0");
+    hashedAny = true;
+  }
+  return hashedAny ? hash.digest("hex") : null;
+}
+
+function writeInstallReceipt({
+  destAppPath,
+  status,
+  sourceSha = null,
+  repoPath = null,
+  artifactDigest = null,
+  appVersion = null,
+  watcherPid = null,
+  generation = null,
+  clearStaged = true,
+}) {
+  const receiptPath = resolveInstallReceiptPath();
+  const existing = readJsonFile(receiptPath);
+  const nowIso = new Date().toISOString();
+  const shortSha =
+    typeof sourceSha === "string" && sourceSha.length > 0 ? sourceSha.slice(0, 10) : null;
+  const entry = {
+    sourceSha: sourceSha ?? null,
+    sourceShortSha: shortSha,
+    repoPath: repoPath ? NodePath.resolve(repoPath) : null,
+    artifactDigest: artifactDigest ?? null,
+    appVersion: appVersion ?? null,
+  };
+  const sameDest = existing && existing.destAppPath === destAppPath;
+  let nextActive = sameDest ? (existing.active ?? null) : null;
+  let nextStaged = sameDest ? (existing.staged ?? null) : null;
+  if (status === "staged") {
+    nextStaged = {
+      ...entry,
+      stagedAt: nowIso,
+      watcherPid: watcherPid ?? null,
+      generation: generation ?? null,
+    };
+  } else {
+    nextActive = {
+      ...entry,
+      status,
+      installedAt: nowIso,
+    };
+    if (clearStaged) {
+      nextStaged = null;
+    }
+  }
+  const receipt = {
+    version: 1,
+    updatedAt: nowIso,
+    destAppPath,
+    active: nextActive,
+    staged: nextStaged,
+  };
+  try {
+    NodeFS.mkdirSync(NodePath.dirname(receiptPath), { recursive: true });
+    writeJsonAtomic(receiptPath, receipt);
+  } catch {}
+  if (repoPath) {
+    try {
+      const releaseDir = NodePath.join(NodePath.resolve(repoPath), "release");
+      if (pathExists(releaseDir)) {
+        writeJsonAtomic(NodePath.join(releaseDir, "desktop-install-receipt.json"), receipt);
+      }
+    } catch {}
+  }
+  return { receiptPath, receipt };
+}
+
 /**
  * Stage, strip quarantine, and verify the packaged .app on the same filesystem as destAppPath
  * before touching any running app instance.
@@ -1287,6 +1392,9 @@ async function stagePendingInstallAndWatch(plan, options) {
     extraStalePaths = [],
     waitReadyMs = DEFAULT_LAUNCH_WAIT_MS,
     runningPids = [],
+    sourceSha = null,
+    repoPath = null,
+    artifactDigest = null,
   } = options;
 
   const paths = resolvePendingStatePaths(plan.destAppPath);
@@ -1339,6 +1447,9 @@ async function stagePendingInstallAndWatch(plan, options) {
     relaunch: Boolean(relaunch),
     extraStalePaths: [...extraStalePaths],
     srcBundle: plan.srcBundle,
+    sourceSha,
+    repoPath,
+    artifactDigest,
     waitReadyMs,
     createdAt: new Date().toISOString(),
   };
@@ -1404,11 +1515,25 @@ async function stagePendingInstallAndWatch(plan, options) {
       } catch {}
     }
 
+    const { receiptPath } = writeInstallReceipt({
+      destAppPath: plan.destAppPath,
+      status: "staged",
+      sourceSha,
+      repoPath,
+      artifactDigest,
+      appVersion: plan.srcMeta.version,
+      watcherPid: child.pid ?? null,
+      generation,
+    });
+
     return {
       status: "staged",
       installedPath: plan.destAppPath,
       destAppPath: plan.destAppPath,
       version: plan.srcMeta.version,
+      sourceSha,
+      artifactDigest,
+      receiptPath,
       pendingDir: paths.pendingDir,
       stagedBundle: paths.stagedBundle,
       pendingJsonPath: paths.pendingJsonPath,
@@ -1564,6 +1689,21 @@ async function watchPendingMacInstall({ pendingJsonPath, generation, readyFile }
 
           cleanStaleInstallStaging(NodePath.dirname(lockedPending.destAppPath), "");
           NodeFS.rmSync(lockedPending.pendingDir, { recursive: true, force: true });
+          writeInstallReceipt({
+            destAppPath: lockedPending.destAppPath,
+            status: "installed",
+            sourceSha: typeof lockedPending.sourceSha === "string" ? lockedPending.sourceSha : null,
+            repoPath: typeof lockedPending.repoPath === "string" ? lockedPending.repoPath : null,
+            artifactDigest:
+              typeof lockedPending.artifactDigest === "string"
+                ? lockedPending.artifactDigest
+                : computeBundleArtifactDigest(
+                    lockedPending.destAppPath,
+                    installedMeta.executableName,
+                  ),
+            appVersion: installedMeta.version,
+            clearStaged: true,
+          });
 
           if (lockedPending.relaunch) {
             await openInstalledMacApp({
@@ -1621,6 +1761,9 @@ async function executeCommitPlan(plan, options) {
     waitReadyMs = DEFAULT_LAUNCH_WAIT_MS,
     verifyLaunch = false,
     fullPruneLs = false,
+    sourceSha = null,
+    repoPath = null,
+    artifactDigest = null,
   } = options;
 
   const running = resolveBundleProcesses(plan.destAppPath, plan.srcMeta.executableName);
@@ -1631,6 +1774,9 @@ async function executeCommitPlan(plan, options) {
       extraStalePaths,
       waitReadyMs,
       runningPids: running.allPids,
+      sourceSha,
+      repoPath,
+      artifactDigest,
     });
   }
 
@@ -1679,11 +1825,26 @@ async function executeCommitPlan(plan, options) {
     });
   }
 
+  const resolvedArtifactDigest =
+    artifactDigest ?? computeBundleArtifactDigest(plan.destAppPath, installedMeta.executableName);
+  const { receiptPath } = writeInstallReceipt({
+    destAppPath: plan.destAppPath,
+    status: "installed",
+    sourceSha,
+    repoPath,
+    artifactDigest: resolvedArtifactDigest,
+    appVersion: installedMeta.version,
+    clearStaged: true,
+  });
+
   return {
     status: "installed",
     installedPath: plan.destAppPath,
     destAppPath: plan.destAppPath,
     version: installedMeta.version,
+    sourceSha,
+    artifactDigest: resolvedArtifactDigest,
+    receiptPath,
     quitPids,
     relaunchedPids,
     handedOff: false,
@@ -1761,6 +1922,9 @@ export async function installMacDesktopApp({
   waitReadyMs = DEFAULT_LAUNCH_WAIT_MS,
   verifyLaunch = false,
   fullPruneLs = false,
+  sourceSha = null,
+  repoPath = null,
+  artifactDigest = null,
 }) {
   if (HOST_PLATFORM !== "darwin") {
     throw new Error("macOS desktop installation requires macOS");
@@ -1768,6 +1932,8 @@ export async function installMacDesktopApp({
   const srcMeta = inspectMacBundle(srcBundle);
   const resolvedDest = NodePath.resolve(destAppPath);
   const pendingPaths = resolvePendingStatePaths(resolvedDest);
+  const resolvedArtifactDigest =
+    artifactDigest ?? computeBundleArtifactDigest(srcMeta.bundlePath, srcMeta.executableName);
 
   if (
     !quit &&
@@ -1782,19 +1948,33 @@ export async function installMacDesktopApp({
       destValid = true;
     } catch {}
     if (destValid) {
-      if (pathExists(pendingPaths.pendingDir)) {
+      let clearedPending = !pathExists(pendingPaths.pendingDir);
+      if (!clearedPending) {
         await acquireInstallLock(resolvedDest, async () => {
           const running = resolveBundleProcesses(resolvedDest, srcMeta.executableName);
           if (running.allPids.length === 0) {
             clearPendingSwapForTarget(resolvedDest);
+            clearedPending = true;
           }
         });
       }
+      const { receiptPath } = writeInstallReceipt({
+        destAppPath: resolvedDest,
+        status: "up-to-date",
+        sourceSha,
+        repoPath,
+        artifactDigest: resolvedArtifactDigest,
+        appVersion: srcMeta.version,
+        clearStaged: clearedPending,
+      });
       return {
         status: "up-to-date",
         installedPath: resolvedDest,
         destAppPath: resolvedDest,
         version: srcMeta.version,
+        sourceSha,
+        artifactDigest: resolvedArtifactDigest,
+        receiptPath,
         quitPids: [],
         relaunchedPids: [],
         handedOff: false,
@@ -1806,53 +1986,75 @@ export async function installMacDesktopApp({
     !quit &&
     !verifyLaunch &&
     pathExists(pendingPaths.stagedBundle) &&
-    pathExists(pendingPaths.pendingJsonPath) &&
-    bundlesMatchFast(srcMeta.bundlePath, pendingPaths.stagedBundle, srcMeta.executableName)
+    pathExists(pendingPaths.pendingJsonPath)
   ) {
-    let stagedValid = false;
-    try {
-      verifyMacBundleSignature(pendingPaths.stagedBundle);
-      stagedValid = true;
-    } catch {}
-    if (stagedValid) {
-      const reused = await acquireInstallLock(resolvedDest, async () => {
-        const pending = readJsonFile(pendingPaths.pendingJsonPath);
-        let watcherPid = null;
-        try {
-          watcherPid = Number.parseInt(
-            NodeFS.readFileSync(pendingPaths.watcherPidPath, "utf8").trim(),
-            10,
-          );
-        } catch {}
-        const running = resolveBundleProcesses(resolvedDest, srcMeta.executableName);
-        if (
-          pending &&
-          running.allPids.length > 0 &&
-          Number.isInteger(watcherPid) &&
-          isProcessAlive(watcherPid) &&
-          Boolean(pending.relaunch) === Boolean(relaunch) &&
-          Boolean(pending.register) === Boolean(register)
-        ) {
-          return {
-            status: "staged",
-            installedPath: resolvedDest,
-            destAppPath: resolvedDest,
-            version: srcMeta.version,
-            pendingDir: pendingPaths.pendingDir,
-            stagedBundle: pendingPaths.stagedBundle,
-            pendingJsonPath: pendingPaths.pendingJsonPath,
-            watcherPid,
-            logPath: pendingPaths.logPath,
-            runningPids: running.allPids,
-            quitPids: [],
-            relaunchedPids: [],
-            handedOff: false,
-          };
-        }
+    // Re-check bundle match and signature inside the install lock to avoid racing parallel installs.
+    const reused = await acquireInstallLock(resolvedDest, async () => {
+      if (
+        !pathExists(pendingPaths.stagedBundle) ||
+        !pathExists(pendingPaths.pendingJsonPath) ||
+        !bundlesMatchFast(srcMeta.bundlePath, pendingPaths.stagedBundle, srcMeta.executableName)
+      ) {
         return null;
-      });
-      if (reused) return reused;
-    }
+      }
+      try {
+        verifyMacBundleSignature(pendingPaths.stagedBundle);
+      } catch {
+        return null;
+      }
+      const pending = readJsonFile(pendingPaths.pendingJsonPath);
+      let watcherPid = null;
+      try {
+        watcherPid = Number.parseInt(
+          NodeFS.readFileSync(pendingPaths.watcherPidPath, "utf8").trim(),
+          10,
+        );
+      } catch {}
+      const running = resolveBundleProcesses(resolvedDest, srcMeta.executableName);
+      if (
+        pending &&
+        running.allPids.length > 0 &&
+        Number.isInteger(watcherPid) &&
+        isProcessAlive(watcherPid) &&
+        Boolean(pending.relaunch) === Boolean(relaunch) &&
+        Boolean(pending.register) === Boolean(register)
+      ) {
+        const effectiveSha =
+          sourceSha ?? (typeof pending.sourceSha === "string" ? pending.sourceSha : null);
+        const effectiveRepo =
+          repoPath ?? (typeof pending.repoPath === "string" ? pending.repoPath : null);
+        const { receiptPath } = writeInstallReceipt({
+          destAppPath: resolvedDest,
+          status: "staged",
+          sourceSha: effectiveSha,
+          repoPath: effectiveRepo,
+          artifactDigest: resolvedArtifactDigest,
+          appVersion: srcMeta.version,
+          watcherPid,
+          generation: typeof pending.generation === "string" ? pending.generation : null,
+        });
+        return {
+          status: "staged",
+          installedPath: resolvedDest,
+          destAppPath: resolvedDest,
+          version: srcMeta.version,
+          sourceSha: effectiveSha,
+          artifactDigest: resolvedArtifactDigest,
+          receiptPath,
+          pendingDir: pendingPaths.pendingDir,
+          stagedBundle: pendingPaths.stagedBundle,
+          pendingJsonPath: pendingPaths.pendingJsonPath,
+          watcherPid,
+          logPath: pendingPaths.logPath,
+          runningPids: running.allPids,
+          quitPids: [],
+          relaunchedPids: [],
+          handedOff: false,
+        };
+      }
+      return null;
+    });
+    if (reused) return reused;
   }
 
   const plan = prepareMacInstall({ srcBundle, destAppPath, verifyLaunch });
@@ -1866,6 +2068,9 @@ export async function installMacDesktopApp({
       waitReadyMs,
       verifyLaunch,
       fullPruneLs,
+      sourceSha,
+      repoPath,
+      artifactDigest: resolvedArtifactDigest,
     });
   } catch (error) {
     if (!plan.keep) {
@@ -1964,6 +2169,7 @@ Options:
 
   const quit = Boolean(values.quit) && !values["no-quit"];
   const relaunch = Boolean(values.relaunch) && !values["no-relaunch"];
+  const sourceSha = resolveGitHeadSha(repoRoot);
   const result = await installMacDesktopApp({
     srcBundle,
     destAppPath,
@@ -1972,21 +2178,31 @@ Options:
     register: values["no-register"] ? false : isApplicationsPath(destAppPath),
     verifyLaunch: Boolean(values["verify-launch"]),
     fullPruneLs: Boolean(values["prune-ls"]),
+    sourceSha,
+    repoPath: repoRoot,
   });
+  const receiptTag = [
+    result.sourceSha ? `sha=${result.sourceSha.slice(0, 10)}` : null,
+    result.artifactDigest ? `digest=${result.artifactDigest.slice(0, 12)}` : null,
+    result.receiptPath ? `receipt=${result.receiptPath}` : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const suffix = receiptTag ? ` [${receiptTag}]` : "";
   if (result.status === "up-to-date") {
     process.stdout.write(
-      `[desktop-install] up-to-date ${result.installedPath} (v${result.version})\n`,
+      `[desktop-install] up-to-date ${result.installedPath} (v${result.version})${suffix}\n`,
     );
     return;
   }
   if (result.status === "staged") {
     process.stdout.write(
-      `[desktop-install] staged v${result.version} for ${result.destAppPath} at ${result.stagedBundle} (waiting for exit of PIDs ${result.runningPids.join(", ")}; watcher pid=${result.watcherPid}, log=${result.logPath})\n`,
+      `[desktop-install] staged v${result.version} for ${result.destAppPath} at ${result.stagedBundle} (waiting for exit of PIDs ${result.runningPids.join(", ")}; watcher pid=${result.watcherPid}, log=${result.logPath})${suffix}\n`,
     );
     return;
   }
   process.stdout.write(
-    `[desktop-install] ${result.handedOff ? `handed off swap (${result.logPath})` : `installed ${result.installedPath} (v${result.version})`}\n`,
+    `[desktop-install] ${result.handedOff ? `handed off swap (${result.logPath})` : `installed ${result.installedPath} (v${result.version})`}${suffix}\n`,
   );
 }
 

@@ -150,6 +150,10 @@ const MemoryBatchIdBody = Schema.Struct({
   botId: TrimmedNonEmptyString,
   batchId: TrimmedNonEmptyString,
 });
+const RepoPostMergeBody = Schema.Struct({
+  repoPath: TrimmedNonEmptyString,
+  enabled: Schema.Boolean,
+});
 
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);
 const decodeGateResolveBody = Schema.decodeUnknownEffect(GateResolveBody);
@@ -571,6 +575,8 @@ const layerMemoryRestoreRoute = HttpRouter.add(
   ),
 );
 
+const decodeRepoPostMergeBody = Schema.decodeUnknownEffect(RepoPostMergeBody);
+
 const layerMemoryUndoRoute = HttpRouter.add(
   "POST",
   "/api/bot/memory/undo",
@@ -580,6 +586,19 @@ const layerMemoryUndoRoute = HttpRouter.add(
       const body = yield* readJsonBody(decodeMemoryBatchIdBody);
       const service = yield* BotCollabService;
       return HttpServerResponse.jsonUnsafe(yield* service.undoMemoryBatch(body));
+    }),
+  ),
+);
+
+const layerRepoPostMergeRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/repo-post-merge",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeRepoPostMergeBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.setRepoPostMergeEnabled(body));
     }),
   ),
 );
@@ -606,6 +625,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerMemoryForgetRoute,
   layerMemoryRestoreRoute,
   layerMemoryUndoRoute,
+  layerRepoPostMergeRoute,
 );
 
 export const layer = BotCollabServiceModule.layer.pipe(

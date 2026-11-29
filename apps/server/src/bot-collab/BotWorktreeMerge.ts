@@ -16,6 +16,7 @@ const OUTPUT_TAIL_CHARS = 1_500;
 
 interface GitRun {
   readonly ok: boolean;
+  readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
 }
@@ -34,11 +35,12 @@ const run = (git: Git, cwd: string, args: ReadonlyArray<string>, timeoutMs?: num
     .pipe(
       Effect.map((result): GitRun => ({
         ok: result.exitCode === 0,
+        exitCode: result.exitCode,
         stdout: result.stdout.trim(),
         stderr: result.stderr.trim(),
       })),
       Effect.catch((error) =>
-        Effect.succeed<GitRun>({ ok: false, stdout: "", stderr: error.message }),
+        Effect.succeed<GitRun>({ ok: false, exitCode: -1, stdout: "", stderr: error.message }),
       ),
     );
 
@@ -144,12 +146,18 @@ export const changedFilesVsTarget = Effect.fn("BotWorktreeMerge.changedFilesVsTa
 });
 
 export type MergeOutcome =
-  | { readonly kind: "merged"; readonly commit: string; readonly commits: number }
+  | {
+      readonly kind: "merged";
+      readonly commit: string;
+      readonly commits: number;
+      readonly hookExitCode: number;
+    }
   | { readonly kind: "nothing" }
   | {
       /** conflict and hooks are the worker's to fix; target means the main checkout blocked it. */
       readonly kind: "conflict" | "hooks" | "target";
       readonly detail: string;
+      readonly hookExitCode?: number | undefined;
     };
 
 /** Rebases the worktree onto the target's latest tip, runs pre-commit, fast-forwards the target. */
@@ -215,12 +223,14 @@ export const mergeTaskBranch = Effect.fn("BotWorktreeMerge.mergeTaskBranch")(fun
       return {
         kind: "hooks",
         detail: `The pre-commit hook failed on the rebased change:\n${tail(hook.stderr || hook.stdout)}`,
+        hookExitCode: hook.exitCode === 0 ? 1 : hook.exitCode,
       } as const;
     }
     if (after.stdout !== "") {
       return {
         kind: "hooks",
         detail: `The pre-commit hook rewrote files on the rebased change (${after.stdout.split("\n").slice(0, 10).join(", ")}); run it, commit the result and finish again.`,
+        hookExitCode: 1,
       } as const;
     }
 
@@ -251,6 +261,7 @@ export const mergeTaskBranch = Effect.fn("BotWorktreeMerge.mergeTaskBranch")(fun
       kind: "merged",
       commit: head.stdout,
       commits: Number.isFinite(commits) ? commits : 0,
+      hookExitCode: hook.exitCode,
     } as const;
   }
   return {

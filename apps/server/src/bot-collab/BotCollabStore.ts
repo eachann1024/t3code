@@ -223,6 +223,11 @@ interface RawTaskRow {
   readonly merge_state: BotTaskMergeState | null;
   readonly merge_note: string | null;
   readonly merge_attempts: number | null;
+  readonly merged_commit_sha?: string | null;
+  readonly pre_commit_exit_code?: number | null;
+  readonly model_fallback_count?: number | null;
+  readonly model_fallback_from?: string | null;
+  readonly model_fallback_reason?: string | null;
   readonly queue_json: string | null;
   readonly sort_order?: number | null;
   readonly created_at: string;
@@ -521,6 +526,11 @@ function decodeTask(row: RawTaskRow): BotTaskRecord {
     mergeState: row.merge_state ?? null,
     mergeNote: row.merge_note ?? null,
     mergeAttempts: row.merge_attempts ?? 0,
+    mergedCommitSha: row.merged_commit_sha ?? null,
+    preCommitExitCode: row.pre_commit_exit_code ?? null,
+    modelFallbackCount: row.model_fallback_count ?? 0,
+    modelFallbackFrom: row.model_fallback_from ?? null,
+    modelFallbackReason: row.model_fallback_reason ?? null,
     queue: parseJson<BotTaskQueue | null>(row.queue_json, null),
     sortOrder: row.sort_order ?? 0,
     createdAt: row.created_at,
@@ -930,14 +940,30 @@ export class BotCollabStore extends Context.Service<
       readonly taskId: string;
       readonly status: "running" | "stuck";
       readonly note: string;
+      readonly preCommitExitCode?: number | null | undefined;
       readonly now: string;
       readonly outbox: NewOutboxInput | null;
     }) => Effect.Effect<BotTaskRecord | null>;
     readonly markTaskMerged: (input: {
       readonly taskId: string;
       readonly note: string;
+      readonly mergedCommitSha?: string | null | undefined;
+      readonly preCommitExitCode?: number | null | undefined;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
+    readonly recordTaskModelFallback: (input: {
+      readonly taskId: string;
+      readonly from: string;
+      readonly reason: string;
+      readonly resetForRelaunch?: boolean | undefined;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    readonly getRepoPostMergeEnabled: (repoPath: string) => Effect.Effect<boolean | null>;
+    readonly setRepoPostMergeEnabled: (input: {
+      readonly repoPath: string;
+      readonly enabled: boolean;
+      readonly now: string;
+    }) => Effect.Effect<void>;
     readonly listMergingTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly getQuestion: (questionId: string) => Effect.Effect<BotQuestionRecord | null>;
     readonly askQuestionAtomically: (input: {
@@ -1116,8 +1142,20 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_tasks", "merge_state", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "merge_note", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "merge_attempts", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_tasks", "merged_commit_sha", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "pre_commit_exit_code", "INTEGER");
+    yield* ensureColumn("bot_collab_tasks", "model_fallback_count", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_tasks", "model_fallback_from", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "model_fallback_reason", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "queue_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_repo_settings (
+        repo_path TEXT PRIMARY KEY,
+        post_merge_enabled INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      )
+    `;
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_tasks_run
       ON bot_collab_tasks (run_id, created_at ASC)
@@ -3276,6 +3314,7 @@ const make = Effect.gen(function* () {
               merge_state = 'conflict',
               merge_note = ${input.note},
               merge_attempts = COALESCE(merge_attempts, 0) + 1,
+              pre_commit_exit_code = COALESCE(${input.preCommitExitCode ?? null}, pre_commit_exit_code),
               last_activity_at = ${input.now},
               stuck_notified_at = ${input.status === "stuck" ? input.now : null},
               updated_at = ${input.now}
@@ -3290,7 +3329,11 @@ const make = Effect.gen(function* () {
             runId: row.run_id,
             taskId: row.id,
             eventType: "task.merge_conflict",
-            payload: { note: input.note, status: input.status },
+            payload: {
+              note: input.note,
+              status: input.status,
+              preCommitExitCode: input.preCommitExitCode ?? null,
+            },
             createdAt: input.now,
           });
           if (input.outbox) yield* insertOutboxRow(input.outbox);
@@ -3309,6 +3352,8 @@ const make = Effect.gen(function* () {
               status = 'completed',
               merge_state = 'merged',
               merge_note = ${input.note},
+              merged_commit_sha = ${input.mergedCommitSha ?? null},
+              pre_commit_exit_code = ${input.preCommitExitCode ?? null},
               last_activity_at = ${input.now},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
@@ -3322,13 +3367,84 @@ const make = Effect.gen(function* () {
             runId: row.run_id,
             taskId: row.id,
             eventType: "task.merged",
-            payload: { note: input.note },
+            payload: {
+              note: input.note,
+              mergedCommitSha: input.mergedCommitSha ?? null,
+              preCommitExitCode: input.preCommitExitCode ?? null,
+            },
             createdAt: input.now,
           });
           return decodeTask(row);
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const recordTaskModelFallback: BotCollabStore["Service"]["recordTaskModelFallback"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = input.resetForRelaunch
+            ? yield* sql<RawTaskRow>`
+                UPDATE bot_collab_tasks
+                SET
+                  model_fallback_count = COALESCE(model_fallback_count, 0) + 1,
+                  model_fallback_from = ${input.from},
+                  model_fallback_reason = ${input.reason},
+                  status = 'queued',
+                  dispatch_id = NULL,
+                  worker_thread_id = NULL,
+                  worker_done_submitted_at = NULL,
+                  error_message = NULL,
+                  stuck_notified_at = NULL,
+                  last_activity_at = ${input.now},
+                  updated_at = ${input.now}
+                WHERE id = ${input.taskId}
+                  AND COALESCE(model_fallback_count, 0) = 0
+                RETURNING *
+              `
+            : yield* sql<RawTaskRow>`
+                UPDATE bot_collab_tasks
+                SET
+                  model_fallback_count = COALESCE(model_fallback_count, 0) + 1,
+                  model_fallback_from = ${input.from},
+                  model_fallback_reason = ${input.reason},
+                  updated_at = ${input.now}
+                WHERE id = ${input.taskId}
+                  AND COALESCE(model_fallback_count, 0) = 0
+                RETURNING *
+              `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.model_fallback",
+            payload: { from: input.from, reason: input.reason },
+            createdAt: input.now,
+          });
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const getRepoPostMergeEnabled: BotCollabStore["Service"]["getRepoPostMergeEnabled"] = (
+    repoPath,
+  ) =>
+    sql<{ readonly post_merge_enabled: number }>`
+      SELECT post_merge_enabled FROM bot_collab_repo_settings WHERE repo_path = ${repoPath} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? rows[0].post_merge_enabled === 1 : null)),
+      Effect.orDie,
+    );
+
+  const setRepoPostMergeEnabled: BotCollabStore["Service"]["setRepoPostMergeEnabled"] = (input) =>
+    sql`
+      INSERT INTO bot_collab_repo_settings (repo_path, post_merge_enabled, updated_at)
+      VALUES (${input.repoPath}, ${input.enabled ? 1 : 0}, ${input.now})
+      ON CONFLICT(repo_path) DO UPDATE SET
+        post_merge_enabled = excluded.post_merge_enabled,
+        updated_at = excluded.updated_at
+    `.pipe(Effect.asVoid, Effect.orDie);
 
   const listMergingTasks: BotCollabStore["Service"]["listMergingTasks"] = () =>
     sql<RawTaskRow>`
@@ -3995,6 +4111,9 @@ const make = Effect.gen(function* () {
     setTaskQueue,
     markTaskMergeFailed,
     markTaskMerged,
+    recordTaskModelFallback,
+    getRepoPostMergeEnabled,
+    setRepoPostMergeEnabled,
     listMergingTasks,
     getQuestion,
     askQuestionAtomically,

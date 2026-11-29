@@ -1298,6 +1298,17 @@ async function main() {
         );
     const quitRequested = Boolean(values.quit) && !values["no-quit"];
     const relaunchRequested = Boolean(values.relaunch) && !values["no-relaunch"];
+    let sourceSha = null;
+    try {
+      const shaRes = NodeChildProcess.spawnSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], {
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      const candidate = (shaRes.stdout ?? "").trim();
+      if (shaRes.status === 0 && /^[0-9a-f]{7,40}$/i.test(candidate)) {
+        sourceSha = candidate;
+      }
+    } catch {}
     // Sign the release bundle itself so the installed copy matches it byte-for-byte.
     signMacBundleStable(packagedBundlePath);
     const installResult = await installMacDesktopApp({
@@ -1308,8 +1319,16 @@ async function main() {
       register: values["no-register"] ? false : undefined,
       extraStalePaths: [packagedBundlePath],
       verifyLaunch: Boolean(values["verify-launch"]),
+      sourceSha,
+      repoPath: repoRoot,
     });
-    const status = installResult.handedOff
+    const metaTag = [
+      installResult.sourceSha ? `sha=${installResult.sourceSha.slice(0, 10)}` : null,
+      installResult.artifactDigest ? `digest=${installResult.artifactDigest.slice(0, 12)}` : null,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const baseStatus = installResult.handedOff
       ? `handed-off (${installResult.logPath})`
       : installResult.status === "up-to-date"
         ? `up-to-date -> ${installResult.installedPath}`
@@ -1318,6 +1337,7 @@ async function main() {
           : installResult.relaunchedPids.length > 0
             ? `installed & relaunched -> ${installResult.installedPath}`
             : `installed -> ${installResult.installedPath}`;
+    const status = metaTag ? `${baseStatus} [${metaTag}]` : baseStatus;
     reports.push({
       unit: "desktop-install",
       status,

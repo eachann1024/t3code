@@ -181,6 +181,7 @@ export function planFold(input: {
       state: item.state === "dropped" ? "dropped" : "done",
       conclusion: clipLine(conclusion, 600),
       commits: extractCommitHashes(
+        ...tasks.map((task) => task.mergedCommitSha ?? null),
         item.closeNote,
         ...tasks.flatMap((task) => [task.summary, task.result]),
       ),
@@ -309,13 +310,13 @@ export function buildWrapUpPrompt(input: {
   return [
     head,
     "Wrap up before your conversation is folded. Go in order and stop at the first step you cannot finish:",
-    "1. Acceptance: read the result of every finished worker (`bot_status`) and make sure its commits are on the main branch. If the repository's AGENTS.md asks for an install/build after changes (for t3code: `node fork/fast-build.mjs --target desktop-install`), make sure the worker ran it and reported the outcome; if not, dispatch a worker for it.",
+    "1. Acceptance: `bot_wrap_up` automatically verifies every finished worker's recorded merge commit SHA on the target branch and pre-commit hook exit status (and post-merge check/install runs automatically per repo config when a repo's batch drains). Check `bot_status` only if you want to inspect the current desktop running/staged/main SHA or open failures.",
     "2. No patch may be left unapplied.",
     "3. Each repository you are responsible for has no uncommitted change, or an Item in `waiting` whose reason names the repository and why.",
     "4. Clean finished workers with `bot_cleanup`.",
     "5. Close settled Items with a one- or two-line conclusion (`bot_item` close `note`); every open Item needs a running worker or a waiting reason.",
     "6. Save your owner's new preferences and decisions with `bot_memory`.",
-    '7. Call `bot_wrap_up` with `{ mode: "full", accepted: true, memorySaved: true, repos: [<absolute repo paths you are responsible for>], cards: [{ itemId, leftovers?, keyResults? }] (only to add what the close note lacks), next: <what comes next> }`. It re-checks steps 2–5 in code and folds the conversation once this turn ends.',
+    '7. Call `bot_wrap_up` with `{ mode: "full", memorySaved: true, repos: [<absolute repo paths you are responsible for>], cards: [{ itemId, leftovers?, keyResults? }] (only to add what the close note lacks), next: <what comes next> }`. It verifies steps 1–5 from recorded receipts in code and folds the conversation once this turn ends.',
     "If it reports a failure, fix what you can and call it once more; otherwise tell your owner in one line what blocks the wrap-up.",
   ].join("\n");
 }
@@ -330,3 +331,15 @@ export const jsonLength = (value: unknown): number => {
 };
 
 export const encodePayload = (value: unknown): string => JSON.stringify(value);
+
+export const parseJsonObject = (raw: string | null): Record<string, unknown> | null => {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+};
