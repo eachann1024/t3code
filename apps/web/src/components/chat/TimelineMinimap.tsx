@@ -50,7 +50,7 @@ export function TimelineMinimap({
   items: ReadonlyArray<TimelineMinimapItem>;
   stripMap: Map<string, HTMLSpanElement>;
   onWheel: (event: WheelEvent) => void;
-  onSelect: (item: TimelineMinimapItem) => void;
+  onSelect: (item: TimelineMinimapItem, source?: "strip" | "nav") => void;
 }) {
   const gt = useGT();
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -170,20 +170,27 @@ export function TimelineMinimap({
             disabled={previousItem === null}
             interactive={navigationInteractive}
             onClick={() => {
-              if (previousItem) onSelect(previousItem);
+              if (previousItem) onSelect(previousItem, "nav");
             }}
           />
           <button
-            aria-label={gt("Jump to message: {text}", {
-              text: activeItem?.userText ?? gt("User message"),
-            })}
+            aria-label={
+              activeItem?.wrapUpFold
+                ? gt(
+                    "Jump to wrapped-up summary ({count, plural, one {{count} folded turn} other {{count} folded turns}})",
+                    { count: activeItem.wrapUpFold.turnCount },
+                  )
+                : gt("Jump to message: {text}", {
+                    text: activeItem?.userText ?? gt("User message"),
+                  })
+            }
             className="absolute inset-y-0 left-0 w-full cursor-pointer bg-transparent before:absolute before:inset-x-0 before:-inset-y-1 before:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
             onBlur={() => setActiveIndex(null)}
             onClick={(event) => {
               const nextIndex = resolveActiveIndexFromPointer(event);
               const selectedItem = nextIndex === null ? null : (items[nextIndex] ?? null);
               if (selectedItem) {
-                onSelect(selectedItem);
+                onSelect(selectedItem, "strip");
               }
               event.currentTarget.blur();
             }}
@@ -204,7 +211,7 @@ export function TimelineMinimap({
               } else if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
                 if (activeItem) {
-                  onSelect(activeItem);
+                  onSelect(activeItem, "strip");
                 }
               }
             }}
@@ -220,6 +227,7 @@ export function TimelineMinimap({
               const top = `${resolveTimelineMinimapTopPercent(index, markCount)}%`;
               const activeDistance =
                 activeMarkIndex === null ? null : Math.abs(index - activeMarkIndex);
+              const hasWrapUpFold = markItems.some((item) => item.wrapUpFold !== undefined);
               return (
                 // Compositor-friendly on purpose: in-view state and the hover
                 // fisheye animate constantly (every scroll tick and streaming
@@ -228,17 +236,35 @@ export function TimelineMinimap({
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "pointer-events-none absolute left-0 h-0.5 w-6 origin-left -translate-y-1/2 rounded-full transition-transform duration-150 after:absolute after:inset-0 after:rounded-full after:bg-foreground/55 after:opacity-0 after:transition-opacity after:duration-150 data-[in-view=true]:after:opacity-100",
-                    activeDistance === 0 ? "bg-muted-foreground/60" : "bg-muted-foreground/25",
-                    activeDistance === 0
-                      ? "scale-x-100"
-                      : activeDistance === 1
-                        ? "scale-x-[0.667]"
-                        : activeDistance === 2
-                          ? "scale-x-[0.417]"
-                          : "scale-x-[0.333]",
+                    "pointer-events-none absolute left-0 w-6 origin-left -translate-y-1/2 rounded-full transition-transform duration-150 after:absolute after:inset-0 after:rounded-full after:opacity-0 after:transition-opacity after:duration-150 data-[in-view=true]:after:opacity-100",
+                    hasWrapUpFold
+                      ? cn(
+                          "h-1 after:bg-primary/80",
+                          activeDistance === 0 ? "bg-primary/75" : "bg-primary/40",
+                          activeDistance === 0
+                            ? "scale-x-100"
+                            : activeDistance === 1
+                              ? "scale-x-[0.75]"
+                              : activeDistance === 2
+                                ? "scale-x-[0.583]"
+                                : "scale-x-[0.5]",
+                        )
+                      : cn(
+                          "h-0.5 after:bg-foreground/55",
+                          activeDistance === 0
+                            ? "bg-muted-foreground/60"
+                            : "bg-muted-foreground/25",
+                          activeDistance === 0
+                            ? "scale-x-100"
+                            : activeDistance === 1
+                              ? "scale-x-[0.667]"
+                              : activeDistance === 2
+                                ? "scale-x-[0.417]"
+                                : "scale-x-[0.333]",
+                        ),
                   )}
                   data-in-view="false"
+                  data-minimap-fold={hasWrapUpFold ? "true" : undefined}
                   data-minimap-strip
                   key={markItems[0]?.id ?? index}
                   ref={(node) => {
@@ -261,21 +287,52 @@ export function TimelineMinimap({
                 style={{ top: `${activeTopPercent}%` }}
               >
                 <span className="dropdown-glass block rounded-xl p-3 text-left text-popover-foreground shadow-xl shadow-black/25">
-                  <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap text-sm font-medium leading-5">
-                    {activeItem.userText ?? <T>User message</T>}
-                  </span>
-                  {activeItem.assistantText ? (
-                    <span
-                      className="mt-1 max-h-[3.75rem] overflow-hidden text-muted-foreground text-sm leading-5"
-                      style={{
-                        display: "-webkit-box",
-                        WebkitBoxOrient: "vertical",
-                        WebkitLineClamp: 3,
-                      }}
-                    >
-                      {activeItem.assistantText}
-                    </span>
-                  ) : null}
+                  {activeItem.wrapUpFold ? (
+                    <>
+                      <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap text-sm font-medium leading-5">
+                        {gt("Folded {count, plural, one {{count} turn} other {{count} turns}}", {
+                          count: activeItem.wrapUpFold.turnCount,
+                        })}
+                      </span>
+                      {activeItem.wrapUpFold.cards.length > 0 ? (
+                        <span className="mt-1 flex flex-col gap-0.5 text-muted-foreground text-xs leading-4">
+                          {activeItem.wrapUpFold.cards.slice(0, 4).map((card) => (
+                            <span
+                              key={card.itemId}
+                              className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap"
+                            >
+                              #{card.number} {card.title}
+                            </span>
+                          ))}
+                          {activeItem.wrapUpFold.cards.length > 4 ? (
+                            <span>
+                              {gt("+{count} more", {
+                                count: activeItem.wrapUpFold.cards.length - 4,
+                              })}
+                            </span>
+                          ) : null}
+                        </span>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap text-sm font-medium leading-5">
+                        {activeItem.userText ?? <T>User message</T>}
+                      </span>
+                      {activeItem.assistantText ? (
+                        <span
+                          className="mt-1 max-h-[3.75rem] overflow-hidden text-muted-foreground text-sm leading-5"
+                          style={{
+                            display: "-webkit-box",
+                            WebkitBoxOrient: "vertical",
+                            WebkitLineClamp: 3,
+                          }}
+                        >
+                          {activeItem.assistantText}
+                        </span>
+                      ) : null}
+                    </>
+                  )}
                 </span>
               </span>
             ) : null}
@@ -285,7 +342,7 @@ export function TimelineMinimap({
             disabled={nextItem === null}
             interactive={navigationInteractive}
             onClick={() => {
-              if (nextItem) onSelect(nextItem);
+              if (nextItem) onSelect(nextItem, "nav");
             }}
           />
         </div>

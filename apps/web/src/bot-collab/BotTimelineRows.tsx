@@ -1,4 +1,10 @@
-import { AlignLeftIcon, ChevronRightIcon, FoldVerticalIcon, LockIcon } from "lucide-react";
+import {
+  AlignLeftIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  FoldVerticalIcon,
+  LockIcon,
+} from "lucide-react";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { cn } from "~/lib/utils";
@@ -698,51 +704,69 @@ export function BotMemoryDiffDialog({
   );
 }
 
-interface WrapUpCardView {
-  readonly itemId: string;
-  readonly number: number;
-  readonly title: string;
-  readonly state: "done" | "dropped";
-  readonly conclusion: string;
-  readonly commits: ReadonlyArray<string>;
-  readonly changedFiles: ReadonlyArray<string>;
-  readonly leftovers: string | null;
-  readonly keyResults: ReadonlyArray<string>;
-  readonly fromOrdinal: number | null;
-  readonly toOrdinal: number | null;
-  readonly foldedTokens: number;
-}
-
-interface WrapUpView {
-  readonly cards: ReadonlyArray<WrapUpCardView>;
-  readonly commits: number;
-  readonly beforeTokens: number | null;
-  readonly afterTokens: number | null;
-}
-
-function parseWrapUp(detail: string | null): WrapUpView {
-  const empty = { cards: [], commits: 0, beforeTokens: null, afterTokens: null };
-  if (!detail) return empty;
-  try {
-    const parsed = JSON.parse(detail) as {
-      readonly cards?: unknown;
-      readonly commits?: unknown;
-      readonly beforeTokens?: unknown;
-      readonly afterTokens?: unknown;
-    };
-    return {
-      cards: Array.isArray(parsed.cards) ? (parsed.cards as ReadonlyArray<WrapUpCardView>) : [],
-      commits: Array.isArray(parsed.commits) ? parsed.commits.length : 0,
-      beforeTokens: typeof parsed.beforeTokens === "number" ? parsed.beforeTokens : null,
-      afterTokens: typeof parsed.afterTokens === "number" ? parsed.afterTokens : null,
-    };
-  } catch {
-    return empty;
-  }
-}
+import { parseBotWrapUpDetail, type BotWrapUpCardSummary } from "./botWrapUp";
 
 function formatTokens(tokens: number): string {
   return tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens);
+}
+
+/**
+ * Single-line disclosure bar for turns folded by a Bot wrap-up. Collapsed by default so the thread
+ * stays compact, expandable on demand so every original turn remains readable and searchable.
+ */
+export function BotWrapUpFoldRow({
+  turnCount,
+  cards,
+  expanded,
+  onToggle,
+}: {
+  readonly turnCount: number;
+  readonly cards: ReadonlyArray<BotWrapUpCardSummary>;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}) {
+  const gt = useGT();
+  const cardPreview = cards
+    .slice(0, 3)
+    .map((card) => `#${card.number} ${card.title}`)
+    .join(" · ");
+  const extraCardCount = Math.max(0, cards.length - 3);
+
+  return (
+    <div className="my-1">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        data-scroll-anchor-ignore
+        onClick={onToggle}
+        className="flex w-full cursor-pointer select-none items-center gap-2 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/45 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+      >
+        <FoldVerticalIcon aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="shrink-0 font-medium text-foreground/85 tabular-nums">
+          {gt("Folded {count, plural, one {{count} turn} other {{count} turns}}", {
+            count: turnCount,
+          })}
+        </span>
+        {cardPreview ? (
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">
+            {extraCardCount > 0
+              ? gt("{preview} +{count} more", { preview: cardPreview, count: extraCardCount })
+              : cardPreview}
+          </span>
+        ) : (
+          <span className="flex-1" />
+        )}
+        <span className="shrink-0 text-muted-foreground">
+          {expanded ? gt("Collapse") : gt("Expand")}
+        </span>
+        {expanded ? (
+          <ChevronDownIcon aria-hidden="true" className="size-3.5 shrink-0" />
+        ) : (
+          <ChevronRightIcon aria-hidden="true" className="size-3.5 shrink-0" />
+        )}
+      </button>
+    </div>
+  );
 }
 
 /**
@@ -753,7 +777,7 @@ export function BotWrapUpRow({ record }: { readonly record: BotTimelineRecord })
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const [openCardId, setOpenCardId] = useState<string | null>(null);
-  const { cards, commits, beforeTokens, afterTokens } = parseWrapUp(record.detail);
+  const { cards, commits, beforeTokens, afterTokens } = parseBotWrapUpDetail(record.detail);
   if (cards.length === 0) return null;
   const folded = cards.reduce((sum, card) => sum + (card.foldedTokens ?? 0), 0);
   const contextText =

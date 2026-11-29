@@ -76,6 +76,7 @@ import type {
   BotTaskRecord,
   BotTimelineRecord,
 } from "../../bot-collab/types";
+import { parseBotWrapUpDetail, type BotWrapUpCardSummary } from "../../bot-collab/botWrapUp";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import { resolveT3McpToolDefinition } from "@t3tools/shared/t3McpToolPresentation";
 import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
@@ -745,6 +746,18 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       record: BotTimelineRecord;
+    }
+  | {
+      kind: "bot-wrap-up-fold";
+      id: string;
+      createdAt: string | null;
+      foldKey: string;
+      wrapUpRecordId: string;
+      rebuildMessageId: string | null;
+      turnCount: number;
+      cards: ReadonlyArray<BotWrapUpCardSummary>;
+      runIds: ReadonlyArray<string>;
+      expanded: boolean;
     }
   | {
       kind: "bot-memory-note";
@@ -1724,6 +1737,7 @@ export function deriveMessagesTimelineRows(
     expandedRunIds?: ReadonlySet<RunId>;
     expandedAttemptIds?: ReadonlySet<RunAttemptId>;
     expandedWorkGroupIds?: ReadonlySet<string>;
+    expandedBotWrapUpFoldIds?: ReadonlySet<string>;
     isWorking: boolean;
     /** Native subagent work has no app run; runless entries form the live response. */
     runlessWorkActive?: boolean;
@@ -2685,6 +2699,7 @@ function attachBotTimelineRows(
     | "bots"
     | "botTasks"
     | "botRuns"
+    | "expandedBotWrapUpFoldIds"
   >,
 ): MessagesTimelineRow[] {
   const botId = input.botId;
@@ -2998,7 +3013,139 @@ function attachBotTimelineRows(
     const row = rows[index];
     if (row) result.push(row);
   }
-  return result;
+  return collapseBotWrapUpFoldedRows(result, records, input.expandedBotWrapUpFoldIds);
+}
+
+function collapseBotWrapUpFoldedRows(
+  rows: MessagesTimelineRow[],
+  records: ReadonlyArray<BotTimelineRecord>,
+  expandedBotWrapUpFoldIds: ReadonlySet<string> | undefined,
+): MessagesTimelineRow[] {
+  const completedWrapUps = records
+    .filter((record) => record.kind === "wrap_up" && record.status === "completed")
+    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
+  if (completedWrapUps.length === 0) return rows;
+
+  const foldedRunByRunId = new Map<
+    string,
+    { readonly wrapUpRecord: BotTimelineRecord; readonly card: BotWrapUpCardSummary }
+  >();
+  for (const wrapUpRecord of completedWrapUps) {
+    const { cards } = parseBotWrapUpDetail(wrapUpRecord.detail);
+    for (const card of cards) {
+      const summary: BotWrapUpCardSummary = {
+        itemId: card.itemId,
+        number: card.number,
+        title: card.title,
+        state: card.state,
+      };
+      for (const runId of card.runIds) {
+        if (!foldedRunByRunId.has(runId)) {
+          foldedRunByRunId.set(runId, { wrapUpRecord, card: summary });
+        }
+      }
+    }
+  }
+  if (foldedRunByRunId.size === 0) return rows;
+
+  const blocks: Array<{ readonly standalone: boolean; readonly rows: MessagesTimelineRow[] }> = [];
+  let currentBlock: MessagesTimelineRow[] = [];
+  const flushBlock = () => {
+    if (currentBlock.length > 0) {
+      blocks.push({ standalone: false, rows: currentBlock });
+      currentBlock = [];
+    }
+  };
+  for (const row of rows) {
+    if (row.kind === "bot-wrap-up") {
+      flushBlock();
+      blocks.push({ standalone: true, rows: [row] });
+      continue;
+    }
+    if (row.kind === "message" && row.message.role === "user") {
+      flushBlock();
+      currentBlock.push(row);
+      continue;
+    }
+    currentBlock.push(row);
+  }
+  flushBlock();
+
+  interface FoldedTurnBlock {
+    readonly wrapUpRecord: BotTimelineRecord;
+    readonly card: BotWrapUpCardSummary;
+    readonly runId: string;
+    readonly rows: MessagesTimelineRow[];
+  }
+
+  const collapsed: MessagesTimelineRow[] = [];
+  let pendingGroup: FoldedTurnBlock[] = [];
+  const flushPendingGroup = () => {
+    if (pendingGroup.length === 0) return;
+    const first = pendingGroup[0]!;
+    const wrapUpRecord = first.wrapUpRecord;
+    const foldKey = `${wrapUpRecord.id}:${first.runId}`;
+    const expanded = expandedBotWrapUpFoldIds?.has(foldKey) === true;
+    const cardByItemId = new Map<string, BotWrapUpCardSummary>();
+    const runIdSet = new Set<string>();
+    for (const block of pendingGroup) {
+      cardByItemId.set(block.card.itemId, block.card);
+      runIdSet.add(block.runId);
+    }
+    const cards = [...cardByItemId.values()].toSorted((a, b) => a.number - b.number);
+    collapsed.push({
+      kind: "bot-wrap-up-fold",
+      id: `bot-wrap-up-fold:${foldKey}`,
+      createdAt: first.rows[0]?.createdAt ?? wrapUpRecord.createdAt,
+      foldKey,
+      wrapUpRecordId: wrapUpRecord.id,
+      rebuildMessageId: wrapUpRecord.secondaryDetail,
+      turnCount: pendingGroup.length,
+      cards,
+      runIds: [...runIdSet],
+      expanded,
+    });
+    if (expanded) {
+      for (const block of pendingGroup) {
+        collapsed.push(...block.rows);
+      }
+    }
+    pendingGroup = [];
+  };
+
+  for (const block of blocks) {
+    if (block.standalone) {
+      flushPendingGroup();
+      collapsed.push(...block.rows);
+      continue;
+    }
+    let blockRunId: string | null = null;
+    for (const row of block.rows) {
+      const candidate = rowRunId(row);
+      if (candidate !== null) {
+        blockRunId = candidate;
+        break;
+      }
+    }
+    const folded = blockRunId !== null ? foldedRunByRunId.get(blockRunId) : undefined;
+    if (!folded || blockRunId === null) {
+      flushPendingGroup();
+      collapsed.push(...block.rows);
+      continue;
+    }
+    if (pendingGroup.length > 0 && pendingGroup[0]!.wrapUpRecord.id !== folded.wrapUpRecord.id) {
+      flushPendingGroup();
+    }
+    pendingGroup.push({
+      wrapUpRecord: folded.wrapUpRecord,
+      card: folded.card,
+      runId: blockRunId,
+      rows: block.rows,
+    });
+  }
+  flushPendingGroup();
+
+  return collapsed;
 }
 
 const WORKTREE_SETUP_ROW_ID = "worktree-setup-row";
@@ -3058,6 +3205,7 @@ function replaceStreamingMessageRows(
     expandedRunIds: previousExpandedRuns,
     expandedAttemptIds: previousExpandedAttempts,
     expandedWorkGroupIds: previousExpandedGroups,
+    expandedBotWrapUpFoldIds: previousExpandedBotWrapUpFolds,
     pendingApprovalRequestIds: previousPendingApprovalRequestIds,
     availableRevertTurnCounts: previousAvailableRevertTurnCounts,
     ...previousContext
@@ -3069,6 +3217,7 @@ function replaceStreamingMessageRows(
     expandedRunIds,
     expandedAttemptIds,
     expandedWorkGroupIds,
+    expandedBotWrapUpFoldIds,
     pendingApprovalRequestIds,
     availableRevertTurnCounts,
     ...context
@@ -3081,6 +3230,7 @@ function replaceStreamingMessageRows(
     !shallow(previousExpandedRuns, expandedRunIds) ||
     !shallow(previousExpandedAttempts, expandedAttemptIds) ||
     !shallow(previousExpandedGroups, expandedWorkGroupIds) ||
+    !shallow(previousExpandedBotWrapUpFolds, expandedBotWrapUpFoldIds) ||
     !shallow(previousPendingApprovalRequestIds, pendingApprovalRequestIds) ||
     !shallow(previousAvailableRevertTurnCounts, availableRevertTurnCounts) ||
     !sameCheckpointSummaries(previousCheckpoints, turnDiffSummaries)
@@ -3326,6 +3476,21 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
     case "bot-wrap-up": {
       const bw = b as typeof a;
       return a.createdAt === bw.createdAt && shallow(a.record, bw.record);
+    }
+    case "bot-wrap-up-fold": {
+      const bf = b as typeof a;
+      return (
+        a.createdAt === bf.createdAt &&
+        a.foldKey === bf.foldKey &&
+        a.wrapUpRecordId === bf.wrapUpRecordId &&
+        a.rebuildMessageId === bf.rebuildMessageId &&
+        a.turnCount === bf.turnCount &&
+        a.expanded === bf.expanded &&
+        a.runIds.length === bf.runIds.length &&
+        a.runIds.every((id, index) => id === bf.runIds[index]) &&
+        a.cards.length === bf.cards.length &&
+        a.cards.every((card, index) => shallow(card, bf.cards[index]))
+      );
     }
     case "bot-memory-note": {
       const bm = b as typeof a;
