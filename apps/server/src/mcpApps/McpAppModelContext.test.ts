@@ -150,8 +150,9 @@ layer("McpAppModelContext", (it) => {
       `;
 
         const initialEntries = yield* McpAppModelContext.forProvider(store, botHomeThread);
-        assert.equal(initialEntries.length, 1);
-        const initialText = initialEntries[0]!.text;
+        assert.equal(initialEntries.length, 2);
+        assert.isTrue(initialEntries[0]!.system);
+        const initialText = initialEntries.map((entry) => entry.text).join("\n");
         assert.include(initialText, 'name "专业团队"');
         assert.include(initialText, "default bot icon (color: indigo)");
         assert.include(initialText, "Handles code reviews and releases");
@@ -168,12 +169,12 @@ layer("McpAppModelContext", (it) => {
       `;
 
         const updatedEntries = yield* McpAppModelContext.forProvider(store, botHomeThread);
-        assert.equal(updatedEntries.length, 1);
-        const updatedText = updatedEntries[0]!.text;
+        assert.equal(updatedEntries.length, 2);
+        const updatedText = updatedEntries.map((entry) => entry.text).join("\n");
         assert.include(updatedText, "custom PNG picture uploaded (color: rose)");
         assert.include(updatedText, "Handles owl-themed releases");
         assert.isFalse(updatedText.includes("iVBORw0KGgo"));
-        assert.equal(updatedEntries[0]!.updatedAt, "2026-01-02T00:00:00.000Z");
+        assert.equal(updatedEntries[1]!.updatedAt, "2026-01-02T00:00:00.000Z");
 
         // Ordinary threads receive no bot identity context even when bots exist.
         const ordinaryEntries = yield* McpAppModelContext.forProvider(

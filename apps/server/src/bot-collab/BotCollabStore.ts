@@ -316,6 +316,8 @@ interface RawCheckpointRow {
 
 /** The answer T3 records for a question still open when its worker finishes. */
 export const SETTLED_BEFORE_REPLY_ANSWER = "[worker settled before reply]";
+/** Archive reason of a Bot memory line its owner has not confirmed yet. */
+const MEMORY_SUGGESTED_REASON = "Suggested";
 
 export interface NewOutboxInput {
   readonly id: string;
@@ -2085,7 +2087,7 @@ const make = Effect.gen(function* () {
       source === "upkeep" ? "upkeep" : source === "chat" ? "chat" : "manual";
     if (change.op === "add") {
       const topic = change.topic ?? null;
-      const kind: BotMemoryKind = topic ? "topic" : "always";
+      const kind: BotMemoryKind = change.suggested ? "archived" : topic ? "topic" : "always";
       const date = change.date === undefined ? null : change.date;
       const protectedFlag = isStandingRuleText(change.text) || date === null;
       yield* sql`
@@ -2096,7 +2098,8 @@ const make = Effect.gen(function* () {
           ) VALUES (
             ${change.lineId}, ${botId}, ${kind}, ${topic}, ${change.reason ?? topic},
             ${change.text}, ${date}, ${lineSource}, ${protectedFlag ? 1 : 0},
-            ${change.sourceQuote ?? null}, ${batchId}, ${now}, ${now}, NULL, NULL, NULL
+            ${change.sourceQuote ?? null}, ${batchId}, ${now}, ${now},
+            ${change.suggested ? now : null}, ${change.suggested ? MEMORY_SUGGESTED_REASON : null}, NULL
           )
         `;
       return;
@@ -2164,13 +2167,15 @@ const make = Effect.gen(function* () {
       const row = existingRows[0];
       if (!row) return;
       const restoreKind: BotMemoryKind = row.topic ? "topic" : "always";
+      // A kept suggestion stays owned by its suggesting batch, so that card's undo still removes it.
+      const keepsBatch = row.archive_reason === MEMORY_SUGGESTED_REASON;
       yield* sql`
           UPDATE bot_collab_memory_lines
           SET kind = ${restoreKind},
               text = COALESCE(archived_from_text, text),
               archived_at = NULL,
               archive_reason = NULL,
-              batch_id = ${batchId},
+              batch_id = ${keepsBatch ? row.batch_id : batchId},
               updated_at = ${now}
           WHERE id = ${change.lineId} AND bot_id = ${botId}
         `;

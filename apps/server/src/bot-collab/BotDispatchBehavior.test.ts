@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 
-import { botPersonaText } from "./BotHome.ts";
+import { botPersonaText, botRulesText } from "./BotHome.ts";
 
 export interface RecordedBotToolCall {
   readonly name: string;
@@ -100,18 +100,20 @@ export function gradeBotCodeDispatchTurn(
 }
 
 function buildLivePersona(): string {
-  return botPersonaText({
+  const identity = {
     id: "bot_eval_demo",
     name: "条总",
     threadId: "thread_eval_demo",
     homeDir: "/tmp/bot-eval-demo",
+  };
+  return `${botRulesText({ ...identity, vaultBin: null })}\n\n${botPersonaText({
+    ...identity,
     paused: false,
     soul: "条总 是主人的常驻 Bot。\n\n## 我怎么做事\n- 始终用简体中文和主人交流。\n- 先说结果，再只说主人需要知道的部分。",
     memory: "# 记忆\n",
-    vaultBin: null,
     items: [],
     peers: [],
-  });
+  })}`;
 }
 
 async function runLiveBotCodeTaskViaAnthropicGateway(

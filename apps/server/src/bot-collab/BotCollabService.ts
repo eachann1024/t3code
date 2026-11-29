@@ -831,10 +831,12 @@ export class BotCollabService extends Context.Service<
       readonly itemId: string;
       readonly note?: string | undefined;
     }) => Effect.Effect<BotItemRecord, BotCollabError>;
-    readonly memoryAddFromBot: (
-      input: BotMemoryAddFromBotInput,
-    ) => Effect.Effect<
-      { readonly lineId: string; readonly batchId: string; readonly kind: BotMemoryKind },
+    readonly memoryAddFromBot: (input: BotMemoryAddFromBotInput) => Effect.Effect<
+      {
+        readonly lineId: string;
+        readonly batchId: string;
+        readonly kind: BotMemoryKind | "suggested";
+      },
       BotCollabError
     >;
     readonly addMemoryLine: (input: {
@@ -9623,6 +9625,24 @@ const make = Effect.fn("BotCollabService.make")(function* (
           Effect.ignoreCause({ log: true }),
         );
 
+  const latestOwnerText = Effect.fn("BotCollabService.latestOwnerText")(function* (
+    homeThreadId: string,
+  ) {
+    const records = yield* threadManagement
+      .getThreadRecords(ThreadId.make(homeThreadId), ["messages"])
+      .pipe(Effect.orElseSucceed(() => null));
+    const owned = (records?.messages ?? []).filter(
+      (msg) =>
+        msg.role === "user" &&
+        msg.createdBy === "user" &&
+        msg.creationSource !== "server" &&
+        msg.creationSource !== "mcp" &&
+        msg.scheduledTaskId === undefined &&
+        msg.senderThreadId === undefined,
+    );
+    return owned.at(-1)?.text ?? "";
+  });
+
   const memoryAddFromBot: BotCollabService["Service"]["memoryAddFromBot"] = Effect.fn(
     "BotCollabService.memoryAddFromBot",
   )(function* (input) {
@@ -9709,6 +9729,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const homeShell = yield* threadManagement
       .getThreadShell(ThreadId.make(bot.homeThreadId))
       .pipe(Effect.orElseSucceed(() => null));
+    // The model's own judgement misfiles questions and complaints, so the owner's words decide.
+    const suggested = !BotHome.ownerAskedToRemember(yield* latestOwnerText(bot.homeThreadId));
     const now = yield* nowIso;
     const today = yield* todayYmd;
     const lineId = yield* newId("botmem");
@@ -9720,7 +9742,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         id: batchId,
         botId: bot.id,
         source: "chat",
-        summary: `Remembered: ${text.slice(0, 60)}`,
+        summary: `${suggested ? "Suggested" : "Remembered"}: ${text.slice(0, 60)}`,
         threadId: bot.homeThreadId,
         runId: homeShell?.activeRunId ?? null,
         messageId: null,
@@ -9732,6 +9754,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             topic: topicSlug,
             date: role === "rule" ? null : today,
             reason: input.topicTitle?.trim() || topicSlug || undefined,
+            ...(suggested ? { suggested: true } : {}),
           },
         ],
         revertsBatchId: null,
@@ -9741,7 +9764,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
     yield* publishMemoryLines(ensured);
     yield* publishSnapshot;
-    return { lineId, batchId: applied.batch.id, kind };
+    return { lineId, batchId: applied.batch.id, kind: suggested ? "suggested" : kind };
   });
 
   const addMemoryLine: BotCollabService["Service"]["addMemoryLine"] = Effect.fn(

@@ -53,6 +53,8 @@ export interface McpAppModelContextEntry {
   readonly text: string;
   /** ISO time the app last set the note. */
   readonly updatedAt: string;
+  /** T3's own standing instructions, which a provider may keep in its system prompt. */
+  readonly system?: true;
 }
 
 export class McpAppModelContext extends Context.Service<
@@ -93,6 +95,7 @@ export const forProvider = Effect.fn("McpAppModelContext.forProvider")(function*
     key: `mcp_app_${entry.itemId.replace(/[^\w.-]/g, "_")}`,
     text: entry.text,
     updatedAt: entry.updatedAt,
+    ...(entry.system ? { system: true as const } : {}),
   }));
 });
 
@@ -357,6 +360,20 @@ export const layer = Layer.effect(
       return [
         ...appEntries,
         {
+          itemId: `bot_rules_${selfBot.id}`,
+          server: "t3-bot-collab",
+          tool: "bot_rules",
+          text: BotHome.botRulesText({
+            id: selfBot.id,
+            name: selfBot.name,
+            threadId: selfBot.home_thread_id,
+            homeDir: selfBot.home_dir,
+            vaultBin: BotVault.configuredPaths()?.vaultBin ?? null,
+          }),
+          updatedAt: selfBot.updated_at,
+          system: true as const,
+        },
+        {
           itemId: `bot_coordinator_${selfBot.id}`,
           server: "t3-bot-collab",
           tool: "bot_coordinator",
@@ -370,7 +387,6 @@ export const layer = Layer.effect(
             paused: selfBot.paused === 1,
             soul: files.soul,
             memory,
-            vaultBin: BotVault.configuredPaths()?.vaultBin ?? null,
             items: openItems,
             peers,
           }),

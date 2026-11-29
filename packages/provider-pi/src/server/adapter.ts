@@ -80,7 +80,11 @@ import {
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_FILE_CHANGE_TOOLS,
+  PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_SYSTEM_CONTEXT_COMMAND,
+} from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
@@ -695,6 +699,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Pi reloads extensions (resetting the tier) on paths the adapter cannot see, so a chosen tier
       // is resent every turn; Standard sends a clear only when an earlier tier may still be set.
       let serviceTierMayBeSet = false;
+      // Same for T3's standing instructions, which the extension keeps in the system prompt.
+      let systemContextMayBeSet = false;
       let appliedSessionName: string | null = null;
       // App context (such as a Bot's soul and memory) already sent, per native thread, by entry key.
       const sentAppContext = new Map<string, Map<string, string>>();
@@ -704,7 +710,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
       ) => {
         const unsent = ProviderAdapter.unseenAppContextEntries(
-          appContext,
+          appContext?.filter((entry) => entry.system !== true),
           sentAppContext.get(state.providerThread.id),
           message.trimStart().startsWith("/"),
         );
@@ -3428,6 +3434,29 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
       });
 
+      const applySystemContext = Effect.fnUntraced(function* (
+        appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
+      ) {
+        const text = (appContext ?? [])
+          .filter((entry) => entry.system === true)
+          .map((entry) => entry.text)
+          .join("\n\n");
+        if (text === "" && !systemContextMayBeSet) return;
+        systemContextMayBeSet = true;
+        const result = yield* request({
+          type: "prompt",
+          message:
+            `/${PI_T3_SYSTEM_CONTEXT_COMMAND} ${Buffer.from(text, "utf8").toString("base64")}`.trimEnd(),
+        });
+        const disposition = recordString(result, "disposition");
+        if (disposition !== undefined && disposition !== "handled") {
+          return yield* protocolError(
+            "T3 Code's Pi extension did not apply its standing instructions",
+          );
+        }
+        systemContextMayBeSet = text !== "";
+      });
+
       const resolvePromptPayload = Effect.fnUntraced(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
@@ -3548,7 +3577,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const continuation =
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
-            if (!continuation) yield* applySelection(turnInput.modelSelection);
+            if (!continuation) {
+              yield* applySelection(turnInput.modelSelection);
+              yield* applySystemContext(turnInput.appContext);
+            }
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",

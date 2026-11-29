@@ -609,6 +609,8 @@ export interface ProviderAdapterV2TurnInput {
     readonly text: string;
     /** ISO time the note was last set, so a resent note reads as earlier state, not news. */
     readonly updatedAt?: string;
+    /** T3's standing instructions: an adapter that can puts them in its system prompt every turn instead. */
+    readonly system?: true;
   }>;
 }
 

@@ -149,6 +149,8 @@ export interface BotMemoryChangeItem {
   readonly date?: string | null | undefined;
   readonly sourceQuote?: string | null | undefined;
   readonly reason?: string | null | undefined;
+  /** An add the owner has not confirmed: filed archived until they keep it. */
+  readonly suggested?: boolean | undefined;
 }
 
 export interface BotMemoryBatchRecord {

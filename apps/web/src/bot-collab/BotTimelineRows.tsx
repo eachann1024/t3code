@@ -16,7 +16,7 @@ import { Button } from "../components/ui/button";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { Textarea } from "../components/ui/textarea";
 import { toastManager } from "../components/ui/toast";
-import { editBotMemoryLine } from "./botCollabClient";
+import { editBotMemoryLine, restoreBotMemoryLine } from "./botCollabClient";
 import {
   Dialog,
   DialogDescription,
@@ -457,7 +457,29 @@ export function BotMemoryNoteRow({
   const [draft, setDraft] = useState("");
   const [baseUpdatedAt, setBaseUpdatedAt] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
+  const [keeping, setKeeping] = useState(false);
   if (batch.undoneByBatchId !== null || batch.changes.length === 0) return null;
+
+  // Lines the Bot offered without being asked; they stay archived until the owner keeps them.
+  const pendingSuggestions = batch.changes.filter(
+    (change) => change.suggested === true && linesById?.get(change.lineId)?.archivedAt != null,
+  );
+  const keepSuggestions = async () => {
+    if (keeping) return;
+    setKeeping(true);
+    try {
+      for (const change of pendingSuggestions) {
+        await restoreBotMemoryLine(environmentId, { botId: batch.botId, lineId: change.lineId });
+      }
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt("Could not save the memory"),
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+    setKeeping(false);
+  };
 
   // A line edited since shows its current words; one archived or forgotten since is read-only.
   const liveLine = (change: BotMemoryChangeItem) => {
@@ -515,10 +537,36 @@ export function BotMemoryNoteRow({
   return (
     <div className="mt-1 flex flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2 text-xs">
       <div className="flex items-center justify-between gap-2">
-        <span className="inline-flex items-center rounded-full bg-success/12 px-2 py-0.5 text-2xs font-medium text-success-foreground">
-          {gt("Memory +{count}", { count: batch.changes.length })}
-        </span>
-        {editingChange !== null ? (
+        {pendingSuggestions.length > 0 ? (
+          <span className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-2xs font-medium text-muted-foreground">
+            {gt("Remember this?")}
+          </span>
+        ) : (
+          <span className="inline-flex items-center rounded-full bg-success/12 px-2 py-0.5 text-2xs font-medium text-success-foreground">
+            {gt("Memory +{count}", { count: batch.changes.length })}
+          </span>
+        )}
+        {pendingSuggestions.length > 0 ? (
+          <span className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              variant="ghost-muted"
+              size="xs"
+              disabled={undoing || keeping}
+              onClick={() => onUndo(batch.id)}
+            >
+              {gt("Dismiss")}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              disabled={undoing || keeping}
+              onClick={() => void keepSuggestions()}
+            >
+              {gt("Remember")}
+            </Button>
+          </span>
+        ) : editingChange !== null ? (
           <span className="flex shrink-0 items-center gap-1">
             <Button type="button" variant="ghost" size="xs" disabled={saving} onClick={cancelEdit}>
               {gt("Cancel")}
