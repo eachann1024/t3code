@@ -110,6 +110,8 @@ export interface BotPatrolSettings {
   readonly days: ReadonlyArray<BotWeekday>;
   readonly focus: string;
   readonly taskId: string | null;
+  /** True while an idle patrol has paused the schedule; any new activity clears it. */
+  readonly parked: boolean;
   readonly lastPatrolAt: string | null;
   readonly lastPatrolLookedAt: number | null;
   readonly lastPatrolFound: number | null;
@@ -126,6 +128,7 @@ export const DEFAULT_BOT_PATROL: BotPatrolSettings = {
   days: BOT_EVERY_DAY,
   focus: "",
   taskId: null,
+  parked: false,
   lastPatrolAt: null,
   lastPatrolLookedAt: null,
   lastPatrolFound: null,
@@ -293,6 +296,7 @@ export function decodeBotPatrolSettings(raw: unknown): BotPatrolSettings {
     days: decodeDaysValue(raw.days, DEFAULT_BOT_PATROL.days),
     focus: typeof raw.focus === "string" ? raw.focus : DEFAULT_BOT_PATROL.focus,
     taskId: typeof raw.taskId === "string" ? raw.taskId : null,
+    parked: raw.parked === true,
     lastPatrolAt: typeof raw.lastPatrolAt === "string" ? raw.lastPatrolAt : null,
     lastPatrolLookedAt: typeof raw.lastPatrolLookedAt === "number" ? raw.lastPatrolLookedAt : null,
     lastPatrolFound: typeof raw.lastPatrolFound === "number" ? raw.lastPatrolFound : null,

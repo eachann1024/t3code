@@ -5338,6 +5338,7 @@ describe("Bot timeline records and memory batches", () => {
       lastPatrolLookedAt: null,
       lastPatrolFound: null,
       lastPatrolSummary: null,
+      parked: false,
     },
     workerModelSelection: null,
     staleAfterDays: 5,

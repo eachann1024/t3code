@@ -398,6 +398,13 @@ function tidyTaskId(botId: string): ScheduledTaskId {
   return ScheduledTaskId.make(`bot-tidy:${botId}`);
 }
 
+function isWrapUpMessageId(messageId: string): boolean {
+  return (
+    messageId.startsWith(BotWrapUp.WRAP_UP_PROMPT_MESSAGE_PREFIX) ||
+    messageId.startsWith(BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX)
+  );
+}
+
 function patrolTaskId(botId: string): ScheduledTaskId {
   return ScheduledTaskId.make(`bot-patrol:${botId}`);
 }
@@ -969,6 +976,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
 
   const activePatrolTimelineByBotId = new Map<string, string>();
+  /** Bots whose last patrol reported nothing found; cleared by any later activity. */
+  const emptyPatrolBotIds = new Set<string>();
   const pendingUpkeepByThreadId = new Map<string, PendingUpkeepRun>();
   const pendingNativeQuestionsByRequestId = new Map<string, PendingNativeQuestion>();
   const handledRuntimeRequestIds = new Set<string>();
@@ -7361,6 +7370,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 .pipe(Effect.ignoreCause({ log: true }));
             }
             yield* publishSnapshot;
+          } else if (!isWrapUpMessageId(String(event.payload.userMessageId))) {
+            yield* wakePatrol(homeBot.id).pipe(Effect.ignoreCause({ log: true }));
           }
         } else if (
           event.payload.status === "completed" ||
@@ -7418,6 +7429,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
               activePatrolTimelineByBotId.delete(homeBot.id);
             }
             yield* publishSnapshot;
+          }
+          if (event.payload.status === "completed") {
+            yield* parkPatrolIfIdle(homeBot.id).pipe(Effect.ignoreCause({ log: true }));
+          } else {
+            emptyPatrolBotIds.delete(homeBot.id);
           }
         }
       }
@@ -7967,7 +7983,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const timesOfDay = computePatrolTimesOfDay(live.patrol);
     const patrolDays = normalizeBotWeekdays(live.patrol.days);
     const enabled =
-      live.patrol.on && !live.paused && patrolDays.length > 0 && timesOfDay.length > 0;
+      live.patrol.on &&
+      !live.paused &&
+      !live.patrol.parked &&
+      patrolDays.length > 0 &&
+      timesOfDay.length > 0;
     const decoded = yield* decodeScheduledTaskInput({
       id: targetId,
       title: `${live.name} · Patrol`,
@@ -8032,6 +8052,45 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return stored ?? live;
   });
 
+  const setPatrolParked = Effect.fn("BotCollabService.setPatrolParked")(function* (
+    bot: BotRecord,
+    parked: boolean,
+  ) {
+    if (bot.patrol.parked === parked) return;
+    const stored = yield* store.updateBot({
+      botId: bot.id,
+      patrol: { ...bot.patrol, parked },
+      updatedAt: yield* nowIso,
+    });
+    if (!stored) return;
+    yield* syncPatrolTask(stored);
+    yield* publishSnapshot;
+  });
+
+  /** Anything new for the Bot puts a parked patrol schedule back. */
+  const wakePatrol = Effect.fn("BotCollabService.wakePatrol")(function* (botId: string) {
+    emptyPatrolBotIds.delete(botId);
+    const bot = yield* store.getBot(botId);
+    if (!bot || bot.deletedAt !== null || !bot.patrol.parked) return;
+    yield* setPatrolParked(bot, false);
+  });
+
+  /** After a patrol that found nothing: park the schedule if no open Item, worker or ask is left. */
+  const parkPatrolIfIdle = Effect.fn("BotCollabService.parkPatrolIfIdle")(function* (
+    botId: string,
+  ) {
+    if (!emptyPatrolBotIds.delete(botId)) return;
+    const bot = yield* store.getBot(botId);
+    if (!bot || bot.deletedAt !== null || bot.paused || !bot.patrol.on || bot.patrol.parked) return;
+    const items = yield* store.listItemsByBot(botId);
+    if (items.some((item) => item.state !== "done" && item.state !== "dropped")) return;
+    const tasks = yield* store.listTasksByCoordinator(bot.homeThreadId);
+    if (tasks.some((task) => ACTIVE_TASK_STATUSES.has(task.status))) return;
+    const peerRequests = yield* store.listPendingPeerRequests();
+    if (peerRequests.some((req) => req.fromBotId === botId || req.toBotId === botId)) return;
+    yield* setPatrolParked(bot, true);
+  });
+
   // Register live prompt resolvers on ScheduledTaskService BEFORE scheduler loop starts.
   if (scheduledTasks.registerPromptResolver) {
     yield* scheduledTasks.registerPromptResolver("bot-patrol:", (task, context) =>
@@ -8048,6 +8107,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (context.trigger === "scheduled") {
           const patrolDays = normalizeBotWeekdays(bot.patrol.days);
           const timesOfDay = computePatrolTimesOfDay(bot.patrol);
+          if (bot.patrol.parked) {
+            yield* syncPatrolTask(bot).pipe(Effect.ignoreCause({ log: true }));
+            return {
+              prompt: task.prompt,
+              skip: true,
+              skipReason: "Patrol is parked until something new comes up.",
+            };
+          }
           if (!bot.patrol.on || patrolDays.length === 0 || timesOfDay.length === 0) {
             yield* syncPatrolTask(bot).pipe(Effect.ignoreCause({ log: true }));
             return {
@@ -8907,8 +8974,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const now = yield* nowIso;
     const nextTidy: BotTidySettings | undefined =
       input.tidy === undefined ? undefined : applyBotTidyPatch(existing.tidy, input.tidy);
-    const nextPatrol: BotPatrolSettings | undefined =
+    // Editing the schedule or switching the Bot back on starts patrols again.
+    const resumesPatrol =
+      existing.patrol.parked && (input.patrol !== undefined || input.paused === false);
+    const patchedPatrol =
       input.patrol === undefined ? undefined : applyBotPatrolPatch(existing.patrol, input.patrol);
+    const nextPatrol: BotPatrolSettings | undefined = resumesPatrol
+      ? { ...(patchedPatrol ?? existing.patrol), parked: false }
+      : patchedPatrol;
     const existingStaleItems =
       existing.staleItems ?? decodeBotStaleItemsSettings(undefined, existing.staleAfterDays);
     const nextStaleItems =
@@ -9296,6 +9369,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const lookedAt = Math.max(0, Math.round(input.lookedAt));
     const found = Math.max(0, Math.round(input.found));
     const summary = input.summary?.trim() || null;
+    if (found === 0) emptyPatrolBotIds.add(bot.id);
+    else emptyPatrolBotIds.delete(bot.id);
     const timelineId =
       activePatrolTimelineByBotId.get(bot.id) ??
       (yield* store.getLatestRunningPatrolTimeline(bot.id))?.id ??
@@ -10290,6 +10365,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       createdAt: now,
       resolvedAt: input.action === "handover" ? now : null,
     });
+    yield* wakePatrol(targetBot.id).pipe(Effect.ignoreCause({ log: true }));
 
     const targetShell = yield* threadManagement
       .getThreadShell(ThreadId.make(targetBot.homeThreadId))

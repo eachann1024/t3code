@@ -114,9 +114,11 @@ export function BotStatusSection({
     !bot.paused && bot.patrol.on && patrolNextRunAt ? time.upcoming(patrolNextRunAt) : null;
   const patrolLine = !bot.patrol.on
     ? gt("Patrol off")
-    : nextPatrol
-      ? gt("Next patrol {next}", { next: nextPatrol })
-      : null;
+    : !bot.paused && bot.patrol.parked
+      ? gt("Patrol paused")
+      : nextPatrol
+        ? gt("Next patrol {next}", { next: nextPatrol })
+        : null;
 
   const handlePatrolNow = async () => {
     if (patrolling || bot.paused) return;

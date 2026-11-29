@@ -402,7 +402,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 if (staleCount > 0) {
                   subtitleParts.push(gt("{count} stale", { count: staleCount }));
                 }
-                if (!bot.paused && !isWorking && bot.patrol.on && nextPatrolAt) {
+                if (!bot.paused && !isWorking && bot.patrol.on && bot.patrol.parked) {
+                  subtitleParts.push(gt("Patrol paused"));
+                } else if (!bot.paused && !isWorking && bot.patrol.on && nextPatrolAt) {
                   const formattedNextPatrol = formatUpcomingTimestamp(
                     nextPatrolAt,
                     timestampFormat,
