@@ -234,7 +234,7 @@ export function BotMemoryTab({
             ? gt("No archived lines.")
             : filter === "topic"
               ? gt("No lines in this topic yet.")
-              : gt("Nothing carried yet. Add a note above or tell the Bot in chat.")}
+              : gt("Nothing carried yet.")}
         </div>
       );
     }
@@ -506,11 +506,9 @@ export function BotMemoryTab({
                 : gt("{when}: {summary}", { when, summary: batch.summary });
             const subNote = isUndone
               ? gt("Undone")
-              : batch.source === "upkeep"
-                ? gt("Original phrasing preserved in archive")
-                : batch.changes.some((c) => c.op === "forget" || c.op === "archive")
-                  ? gt("Moved to archive")
-                  : null;
+              : batch.changes.some((c) => c.op === "forget" || c.op === "archive")
+                ? gt("Moved to archive")
+                : null;
             return (
               <div
                 key={batch.id}
@@ -551,12 +549,6 @@ export function BotMemoryTab({
           })}
         </section>
       ) : null}
-
-      <p className="text-xs text-muted-foreground">
-        {gt(
-          "Passwords are never written to memory; they live separately in the vault, where the Bot fetches them on its own.",
-        )}
-      </p>
     </div>
   );
 }

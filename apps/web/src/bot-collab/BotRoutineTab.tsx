@@ -733,10 +733,6 @@ export function BotRoutineTab({
 
           <CollapsiblePanel>
             <div className="flex flex-col gap-3.5 px-4 pt-1 pb-4 pl-10.5">
-              <p className="text-xs text-muted-foreground">
-                {gt("Looks around on a schedule and acts on what needs doing without asking you.")}
-              </p>
-
               <div className="flex flex-col gap-2">
                 <span className="text-xs text-muted-foreground">
                   {gt("When", { $context: "when a schedule runs" })}
@@ -829,7 +825,7 @@ export function BotRoutineTab({
 
               <div className="flex flex-col gap-1.5">
                 <label htmlFor="bot-patrol-focus" className="text-xs text-muted-foreground">
-                  {gt("What to focus on (optional, otherwise it decides from its role)")}
+                  {gt("Focus (optional)")}
                 </label>
                 <Textarea
                   id="bot-patrol-focus"
@@ -895,12 +891,6 @@ export function BotRoutineTab({
 
           <CollapsiblePanel>
             <div className="flex flex-col gap-3.5 px-4 pt-1 pb-4 pl-10.5">
-              <p className="text-xs text-muted-foreground">
-                {gt(
-                  "Only adopts what you said directly; changes at most a fifth at a time, and every change can be undone.",
-                )}
-              </p>
-
               <div className="flex flex-wrap items-end gap-3">
                 <div className="flex flex-col gap-1.5">
                   <label htmlFor="bot-tidy-time" className="text-xs text-muted-foreground">

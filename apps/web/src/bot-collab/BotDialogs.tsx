@@ -295,11 +295,7 @@ export function NewBotDialog({
       <DialogPopup className="max-w-md">
         <DialogHeader>
           <DialogTitle>{gt("New bot")}</DialogTitle>
-          <DialogDescription>
-            {gt(
-              "A resident Bot keeps one conversation, its own soul and memory, and always works with full access.",
-            )}
-          </DialogDescription>
+          <DialogDescription>{gt("Bots always run with full access.")}</DialogDescription>
         </DialogHeader>
         <DialogPanel>
           <form
@@ -320,7 +316,7 @@ export function NewBotDialog({
 
             <div className="flex flex-col gap-1">
               <label htmlFor="bot-create-desc" className="text-xs font-medium text-foreground">
-                {gt("What it is for (optional)")}
+                {gt("Description (optional)")}
               </label>
               <Input
                 id="bot-create-desc"
@@ -656,7 +652,6 @@ function BotSettingsForm({
       toastManager.add({
         type: "success",
         title: gt("Memory upkeep started"),
-        description: gt("It runs in a thread of its own and updates this Bot's memory files."),
       });
     } catch (error) {
       setTidying(false);
@@ -766,12 +761,7 @@ function BotSettingsForm({
                   placeholder={gt("Looks after releases and reports what shipped")}
                 />
               </div>
-              <SettingLine
-                label={gt("Enabled", { $context: "Bot is switched on" })}
-                description={gt(
-                  "When off, it starts no workers and patrol and memory upkeep stop. It still answers you.",
-                )}
-              >
+              <SettingLine label={gt("Enabled", { $context: "Bot is switched on" })}>
                 <Switch
                   aria-label={gt("Enabled", { $context: "Bot is switched on" })}
                   checked={enabled}
@@ -780,32 +770,21 @@ function BotSettingsForm({
               </SettingLine>
               <SettingLine
                 label={gt("Access", { $context: "what a Bot is allowed to do" })}
-                description={gt(
-                  "Never stops to ask you for approval, and reuses passwords you gave once.",
-                )}
+                description={gt("Never asks for approval and reuses passwords you gave once.")}
               >
                 <span className="text-sm text-muted-foreground">{gt("Full access, always")}</span>
               </SettingLine>
               <div className="flex flex-col gap-1.5">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-sm font-medium text-foreground">
-                    {gt("Default worker model")}
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    {gt(
-                      "Workers use this model unless you name another when assigning a task. If it stops working, workers switch to the Bot's own model and the Bot tells you.",
-                    )}
-                  </span>
-                </div>
+                <span className="text-sm font-medium text-foreground">
+                  {gt("Default worker model")}
+                </span>
                 <BotModelSelectionControl
                   environmentId={environmentId}
                   projectId={bot.projectId}
                   botModelSelection={botModelSelection}
                   value={workerModel}
                   onChange={setWorkerModel}
-                  unavailableHint={gt(
-                    "This model can't be used right now, so workers use the Bot's own model. Pick another one.",
-                  )}
+                  unavailableHint={gt("Unavailable, using the Bot's own model.")}
                 />
               </div>
               <div className="flex flex-col gap-0.5">
@@ -863,13 +842,9 @@ function BotSettingsForm({
 
           {tab === "soul" ? (
             <div className="flex flex-col gap-1.5">
-              <label htmlFor="bot-edit-soul" className="text-xs text-muted-foreground">
-                {gt(
-                  "Who this Bot is and how it works. It reads this every turn, and other Bots read the first paragraph to know what it is for.",
-                )}
-              </label>
               <Textarea
                 id="bot-edit-soul"
+                aria-label={gt("Soul", { $context: "a Bot's character file" })}
                 rows={22}
                 disabled={files === null}
                 value={soul}

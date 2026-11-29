@@ -444,9 +444,7 @@ export function BotItemsSection({
                 THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
               )}
             >
-              {gt(
-                "No items yet. Ask this Bot to handle something or run a patrol to track work here.",
-              )}
+              {gt("No items yet.")}
             </p>
           ) : (
             <ul className="m-0 list-none p-0">
