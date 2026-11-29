@@ -3016,6 +3016,29 @@ function attachBotTimelineRows(
   return collapseBotWrapUpFoldedRows(result, records, input.expandedBotWrapUpFoldIds);
 }
 
+function foldedRowRunId(row: MessagesTimelineRow): string | null {
+  switch (row.kind) {
+    case "message":
+    case "assistant-meta":
+      return row.message.runId ?? null;
+    case "turn-fold":
+    case "attempt-fold":
+      return row.runId;
+    case "work-toggle":
+      return row.runId ?? null;
+    case "work":
+    case "work-live": {
+      const firstRunId = row.groupedEntries[0]?.runId ?? null;
+      if (firstRunId === null) return null;
+      return row.groupedEntries.every((entry) => entry.runId === firstRunId) ? firstRunId : null;
+    }
+    case "event":
+      return row.projectedItem.item.runId ?? null;
+    default:
+      return null;
+  }
+}
+
 function collapseBotWrapUpFoldedRows(
   rows: MessagesTimelineRow[],
   records: ReadonlyArray<BotTimelineRecord>,
@@ -3048,89 +3071,61 @@ function collapseBotWrapUpFoldedRows(
   }
   if (foldedRunByRunId.size === 0) return rows;
 
-  const blocks: Array<{ readonly standalone: boolean; readonly rows: MessagesTimelineRow[] }> = [];
-  let currentBlock: MessagesTimelineRow[] = [];
-  const flushBlock = () => {
-    if (currentBlock.length > 0) {
-      blocks.push({ standalone: false, rows: currentBlock });
-      currentBlock = [];
-    }
-  };
-  for (const row of rows) {
-    if (row.kind === "bot-wrap-up") {
-      flushBlock();
-      blocks.push({ standalone: true, rows: [row] });
-      continue;
-    }
-    if (row.kind === "message" && row.message.role === "user") {
-      flushBlock();
-      currentBlock.push(row);
-      continue;
-    }
-    currentBlock.push(row);
-  }
-  flushBlock();
-
-  interface FoldedTurnBlock {
+  interface FoldedRowEntry {
     readonly wrapUpRecord: BotTimelineRecord;
     readonly card: BotWrapUpCardSummary;
     readonly runId: string;
-    readonly rows: MessagesTimelineRow[];
+    readonly row: MessagesTimelineRow;
   }
 
   const collapsed: MessagesTimelineRow[] = [];
-  let pendingGroup: FoldedTurnBlock[] = [];
+  const usedFoldKeys = new Set<string>();
+  let pendingGroup: FoldedRowEntry[] = [];
   const flushPendingGroup = () => {
     if (pendingGroup.length === 0) return;
     const first = pendingGroup[0]!;
     const wrapUpRecord = first.wrapUpRecord;
-    const foldKey = `${wrapUpRecord.id}:${first.runId}`;
+    const baseFoldKey = `${wrapUpRecord.id}:${first.runId}`;
+    const foldKey = usedFoldKeys.has(baseFoldKey) ? `${baseFoldKey}:${first.row.id}` : baseFoldKey;
+    usedFoldKeys.add(foldKey);
     const expanded = expandedBotWrapUpFoldIds?.has(foldKey) === true;
     const cardByItemId = new Map<string, BotWrapUpCardSummary>();
     const runIdSet = new Set<string>();
-    for (const block of pendingGroup) {
-      cardByItemId.set(block.card.itemId, block.card);
-      runIdSet.add(block.runId);
+    let userMessageCount = 0;
+    for (const entry of pendingGroup) {
+      cardByItemId.set(entry.card.itemId, entry.card);
+      runIdSet.add(entry.runId);
+      if (entry.row.kind === "message" && entry.row.message.role === "user") {
+        userMessageCount += 1;
+      }
     }
     const cards = [...cardByItemId.values()].toSorted((a, b) => a.number - b.number);
     collapsed.push({
       kind: "bot-wrap-up-fold",
       id: `bot-wrap-up-fold:${foldKey}`,
-      createdAt: first.rows[0]?.createdAt ?? wrapUpRecord.createdAt,
+      createdAt: first.row.createdAt ?? wrapUpRecord.createdAt,
       foldKey,
       wrapUpRecordId: wrapUpRecord.id,
       rebuildMessageId: wrapUpRecord.secondaryDetail,
-      turnCount: pendingGroup.length,
+      turnCount: userMessageCount > 0 ? userMessageCount : runIdSet.size,
       cards,
       runIds: [...runIdSet],
       expanded,
     });
     if (expanded) {
-      for (const block of pendingGroup) {
-        collapsed.push(...block.rows);
+      for (const entry of pendingGroup) {
+        collapsed.push(entry.row);
       }
     }
     pendingGroup = [];
   };
 
-  for (const block of blocks) {
-    if (block.standalone) {
+  for (const row of rows) {
+    const runId = foldedRowRunId(row);
+    const folded = runId !== null ? foldedRunByRunId.get(runId) : undefined;
+    if (!folded || runId === null) {
       flushPendingGroup();
-      collapsed.push(...block.rows);
-      continue;
-    }
-    let blockRunId: string | null = null;
-    for (const row of block.rows) {
-      const candidate = rowRunId(row);
-      if (candidate !== null) {
-        blockRunId = candidate;
-        break;
-      }
-    }
-    const folded = blockRunId !== null ? foldedRunByRunId.get(blockRunId) : undefined;
-    if (!folded || blockRunId === null) {
-      flushPendingGroup();
-      collapsed.push(...block.rows);
+      collapsed.push(row);
       continue;
     }
     if (pendingGroup.length > 0 && pendingGroup[0]!.wrapUpRecord.id !== folded.wrapUpRecord.id) {
@@ -3139,8 +3134,8 @@ function collapseBotWrapUpFoldedRows(
     pendingGroup.push({
       wrapUpRecord: folded.wrapUpRecord,
       card: folded.card,
-      runId: blockRunId,
-      rows: block.rows,
+      runId,
+      row,
     });
   }
   flushPendingGroup();

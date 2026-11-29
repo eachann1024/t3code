@@ -583,7 +583,11 @@ it.effect(
         ),
       );
       yield* Effect.yieldNow;
-      yield* service.resetBotHomeChat({ botId: "bot_a" });
+      yield* store.updateBot({
+        botId: "bot_a",
+        homeThreadId: ThreadId.make("thread_home_a_new"),
+        updatedAt: "2026-10-01T00:01:00.000Z",
+      });
       resolveDownloadA("data:image/png;base64,AAAA");
       const exitA = yield* Fiber.join(pendingA);
       assert.equal(exitA._tag, "Failure");

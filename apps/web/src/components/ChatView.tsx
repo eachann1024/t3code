@@ -8,6 +8,7 @@ import { BotSettingsDialog } from "../bot-collab/BotDialogs";
 import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
 import { undoBotMemoryBatch, useBotCollabState } from "../bot-collab/botCollabClient";
 import {
+  getBotChildThreadOwner,
   getBotForHomeThread,
   getBotWorkerTasks,
   getBotItems,
@@ -1205,33 +1206,93 @@ export default function ChatView(props: ChatViewProps) {
       return typeof value === "string" && value.length > 0 ? value : null;
     },
   });
+  const botCollabSettled =
+    botCollab.connected || (botCollab.snapshot.version ?? 0) > 0 || botCollab.error !== null;
+  const allowedChildThreadParam =
+    childThreadParam !== null &&
+    activeBot !== null &&
+    getBotChildThreadOwner(botCollab.snapshot, childThreadParam)?.bot.id === activeBot.id
+      ? childThreadParam
+      : null;
   const sidePaneThreadId =
     rightPanelState.isOpen && activeRightPanelSurface?.kind === "thread"
       ? String(activeRightPanelSurface.threadId)
       : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the side pane the router's `?child=` names
+  const sidePaneBotChildThreadId =
+    sidePaneThreadId !== null &&
+    activeBot !== null &&
+    getBotChildThreadOwner(botCollab.snapshot, sidePaneThreadId)?.bot.id === activeBot.id
+      ? sidePaneThreadId
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens a verified Bot child thread named by `?child=` and clears invalid params
   useEffect(() => {
     if (embedded || activeThreadRef === null || childThreadParam === null) return;
-    useRightPanelStore.getState().openThread(activeThreadRef, ThreadId.make(childThreadParam));
-    // Closing the pane clears `?child=` below, so this never reopens a pane the owner closed.
-  }, [embedded, activeThreadRef, childThreadParam]);
-  const lastSidePaneThreadIdRef = useRef<string | null | undefined>(undefined);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes the pane's child thread back to the router URL
-  useEffect(() => {
-    const previous = lastSidePaneThreadIdRef.current;
-    lastSidePaneThreadIdRef.current = sidePaneThreadId;
-    if (embedded || activeThreadRef === null || previous === undefined) return;
-    if (previous === sidePaneThreadId || childThreadParam === sidePaneThreadId) return;
+    if (allowedChildThreadParam !== null) {
+      useRightPanelStore
+        .getState()
+        .openThread(activeThreadRef, ThreadId.make(allowedChildThreadParam));
+      return;
+    }
+    if (!botCollabSettled) return;
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(activeThreadRef),
       search: (prev: Record<string, unknown>) => {
         const { child: _child, ...rest } = prev;
-        return sidePaneThreadId === null ? rest : { ...rest, child: sidePaneThreadId };
+        return rest;
       },
       replace: true,
     } as never);
-  }, [embedded, activeThreadRef, childThreadParam, navigate, sidePaneThreadId]);
+    // Closing the pane clears `?child=` below, so this never reopens a pane the owner closed.
+  }, [
+    embedded,
+    activeThreadRef,
+    childThreadParam,
+    allowedChildThreadParam,
+    botCollabSettled,
+    navigate,
+  ]);
+  const lastSyncedSidePaneRef = useRef<{
+    readonly threadKey: string;
+    readonly childThreadId: string | null;
+  } | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes the active parent's Bot child pane back to the router URL
+  useEffect(() => {
+    if (embedded || activeThreadRef === null || activeThreadKey === null) {
+      lastSyncedSidePaneRef.current = null;
+      return;
+    }
+    const previous = lastSyncedSidePaneRef.current;
+    lastSyncedSidePaneRef.current = {
+      threadKey: activeThreadKey,
+      childThreadId: sidePaneBotChildThreadId,
+    };
+    if (previous === null || previous.threadKey !== activeThreadKey) return;
+    if (
+      previous.childThreadId === sidePaneBotChildThreadId ||
+      childThreadParam === sidePaneBotChildThreadId
+    ) {
+      return;
+    }
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(activeThreadRef),
+      search: (prev: Record<string, unknown>) => {
+        const { child: _child, ...rest } = prev;
+        return sidePaneBotChildThreadId === null
+          ? rest
+          : { ...rest, child: sidePaneBotChildThreadId };
+      },
+      replace: true,
+    } as never);
+  }, [
+    embedded,
+    activeThreadRef,
+    activeThreadKey,
+    childThreadParam,
+    navigate,
+    sidePaneBotChildThreadId,
+  ]);
   const activePreviewState = useThreadPreviewState(activeThreadRef);
   const activePreviewServerEpoch = activePreviewState.serverEpoch;
   const resolvePreviewRuntimeTabId = activeThreadRef

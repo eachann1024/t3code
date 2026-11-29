@@ -381,10 +381,6 @@ function patrolTaskId(botId: string): ScheduledTaskId {
   return ScheduledTaskId.make(`bot-patrol:${botId}`);
 }
 
-export interface BotResetHomeChatInput {
-  readonly botId: string;
-}
-
 export interface BotDeleteInput {
   readonly botId: string;
   readonly deleteHomeThread?: boolean | undefined;
@@ -690,9 +686,6 @@ export class BotCollabService extends Context.Service<
     readonly updateSelfProfile: (
       input: BotSelfProfileUpdateInput,
     ) => Effect.Effect<BotSelfProfileResult, BotCollabError>;
-    readonly resetBotHomeChat: (
-      input: BotResetHomeChatInput,
-    ) => Effect.Effect<BotRecord, BotCollabError>;
     readonly deleteBot: (
       input: BotDeleteInput,
     ) => Effect.Effect<{ readonly deleted: boolean }, BotCollabError>;
@@ -7184,71 +7177,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     };
   });
 
-  const resetBotHomeChat: BotCollabService["Service"]["resetBotHomeChat"] = Effect.fn(
-    "BotCollabService.resetBotHomeChat",
-  )(function* (input) {
-    const existing = yield* store.getBot(input.botId);
-    if (!existing) {
-      return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
-    }
-    if (yield* hasUnfinishedWork(existing.homeThreadId)) {
-      return yield* makeBotCollabError(
-        "bot_busy",
-        "This Bot still has unfinished worker tasks. Wait for them or cancel them first.",
-      );
-    }
-    const projectId = ProjectId.make(existing.projectId);
-    const prevShell = yield* threadManagement
-      .getThreadShell(ThreadId.make(existing.homeThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    const modelSelection =
-      prevShell?.modelSelection ?? (yield* resolveBotModelSelection(projectId));
-    const uuid = yield* random.uuidV4();
-    const now = yield* nowIso;
-    const homeThreadId = yield* launchBotHomeThread({
-      botId: existing.id,
-      suffix: uuid.replaceAll("-", "").slice(0, 10),
-      name: existing.name,
-      projectId,
-      modelSelection,
-      runtimeMode: BOT_RUNTIME_MODE,
-    });
-    const stored = yield* store.updateBot({
-      botId: existing.id,
-      homeThreadId,
-      updatedAt: now,
-    });
-    if (!stored) {
-      return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
-    }
-    const oldThreadId = ThreadId.make(existing.homeThreadId);
-    yield* threadManagement
-      .dispatch({
-        type: "thread.stop",
-        commandId: CommandId.make(`bot:reset-stop:${existing.id}:${uuid}`),
-        threadId: oldThreadId,
-        reason: "The Bot moved to a fresh conversation.",
-      })
-      .pipe(Effect.ignoreCause({ log: true }));
-    yield* threadManagement
-      .dispatch({
-        type: "thread.archive",
-        commandId: CommandId.make(`bot:reset-archive:${existing.id}:${uuid}`),
-        threadId: oldThreadId,
-      })
-      .pipe(Effect.ignoreCause({ log: true }));
-    yield* ensureAllBotsPinnedAtTop;
-    const withTidy = yield* syncTidyTask(stored).pipe(Effect.orElseSucceed(() => stored));
-    const updated = yield* syncPatrolTask(withTidy).pipe(Effect.orElseSucceed(() => withTidy));
-    // The fresh conversation never saw these questions, so nobody would answer them.
-    yield* closePeerRequestsWhere(
-      (request) => request.toBotId === updated.id,
-      `${updated.name} started a fresh conversation.`,
-    );
-    yield* publishSnapshot;
-    return updated;
-  });
-
   const deleteBot: BotCollabService["Service"]["deleteBot"] = Effect.fn(
     "BotCollabService.deleteBot",
   )(function* (input) {
@@ -8323,7 +8251,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     createBot,
     updateBot,
     updateSelfProfile,
-    resetBotHomeChat,
     deleteBot,
     readBotFiles,
     writeBotFiles,

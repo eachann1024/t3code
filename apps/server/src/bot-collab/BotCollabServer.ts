@@ -420,20 +420,6 @@ const layerUpdateBotRoute = HttpRouter.add(
   ),
 );
 
-const layerResetBotChatRoute = HttpRouter.add(
-  "POST",
-  "/api/bot/bots/reset-chat",
-  mapRouteError(
-    Effect.gen(function* () {
-      yield* authenticate(AuthOrchestrationOperateScope);
-      const body = yield* readJsonBody(decodeBotIdBody);
-      const service = yield* BotCollabService;
-      const bot = yield* service.resetBotHomeChat({ botId: body.botId });
-      return HttpServerResponse.jsonUnsafe({ bot });
-    }),
-  ),
-);
-
 const layerDeleteBotRoute = HttpRouter.add(
   "POST",
   "/api/bot/bots/delete",
@@ -608,7 +594,6 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerCleanupTaskRoute,
   layerCreateBotRoute,
   layerUpdateBotRoute,
-  layerResetBotChatRoute,
   layerDeleteBotRoute,
   layerReadBotFilesRoute,
   layerWriteBotFilesRoute,
