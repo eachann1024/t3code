@@ -357,8 +357,34 @@ export const layer = Layer.effect(
         Effect.orElseSucceed(() => []),
       );
 
+      const quietRows = yield* sql<{
+        readonly text: string;
+        readonly created_at: string;
+      }>`
+        SELECT text, created_at FROM bot_collab_quiet_events
+        WHERE thread_id = ${threadId} AND delivered_at IS NULL AND text <> ''
+        ORDER BY created_at ASC
+        LIMIT 100
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => []),
+      );
+
       return [
         ...appEntries,
+        ...(quietRows.length > 0
+          ? [
+              {
+                itemId: `bot_since_${selfBot.id}`,
+                server: "t3-bot-collab",
+                tool: "bot_since_last",
+                text: BotHome.sinceLastTimeText(
+                  quietRows.map((row) => ({ text: row.text, createdAt: row.created_at })),
+                ),
+                updatedAt: quietRows[quietRows.length - 1]!.created_at,
+              },
+            ]
+          : []),
         {
           itemId: `bot_rules_${selfBot.id}`,
           server: "t3-bot-collab",

@@ -201,7 +201,8 @@ export type BotTimelineRecordKind =
   | "peer_request"
   | "upkeep_summary"
   | "upkeep_run"
-  | "wrap_up";
+  | "wrap_up"
+  | "notice";
 
 export interface BotTimelineRecord {
   readonly id: string;
@@ -306,6 +307,9 @@ export interface BotTaskRecord {
   /** Why a ready task still waits; null once it starts. */
   readonly queue: BotTaskQueue | null;
   readonly sortOrder?: number | undefined;
+  /** The worker asked to be reported to the coordinator even though it landed cleanly. */
+  readonly needsCoordinator?: boolean | undefined;
+  readonly needsCoordinatorReason?: string | null | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

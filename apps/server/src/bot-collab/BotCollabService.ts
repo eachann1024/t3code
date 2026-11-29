@@ -204,6 +204,9 @@ export interface BotWorkerDoneInput {
   readonly summary: string;
   readonly result?: string | undefined;
   readonly changedFiles?: ReadonlyArray<string> | undefined;
+  /** Wake the coordinator for this report even though the work landed cleanly. */
+  readonly needsCoordinator?: boolean | undefined;
+  readonly needsCoordinatorReason?: string | undefined;
 }
 
 export interface BotGateCreateInput {
@@ -484,7 +487,7 @@ function buildWorkerPreamble(input: {
     `- Never bypass git hooks (no \`--no-verify\`, no \`-n\`, no \`HUSKY=0\` or similar). If a pre-commit or other hook fails, fix the cause and commit again; if you cannot, call \`bot_ask\`.`,
     `- Do not start subagents unless explicitly asked.`,
     `- If you need a decision or clarification before continuing, call \`bot_ask\` (if MCP tools are deferred, run \`tool_search("bot")\` then \`tool_call\`) with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, and \`question\`, then END YOUR TURN IMMEDIATELY. You will be automatically woken up when answered.`,
-    `- When finished (whether succeeded or failed), you MUST call \`bot_worker_done\` ONCE with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, \`status: "completed" | "failed"\`, \`summary\`, \`result\`, and \`changedFiles\`.`,
+    `- When finished (whether succeeded or failed), you MUST call \`bot_worker_done\` ONCE with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, \`status: "completed" | "failed"\`, \`summary\`, \`result\`, and \`changedFiles\`. The \`summary\` is shown to the owner exactly as written: plain everyday words, at most 3 lines, no commit ids, file paths or jargon. The coordinator is not woken by a clean finish; set \`needsCoordinator: true\` with a one-line \`needsCoordinatorReason\` only when it must act on your report.`,
     ``,
     `Task Spec:`,
     input.spec,
@@ -1908,6 +1911,63 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* flushOutbox;
   });
 
+  /**
+   * An event the owner already sees on screen and the Bot need not act on: one line kept for the
+   * Bot's next turn instead of a wake, plus an optional notice row in its conversation. A repeated
+   * key records nothing and returns false.
+   */
+  const recordQuiet = Effect.fn("BotCollabService.recordQuiet")(function* (input: {
+    readonly threadId: string;
+    readonly dedupeKey: string;
+    readonly line: string;
+    readonly notice?:
+      | {
+          readonly title: string;
+          readonly detail?: string | null | undefined;
+          readonly status: "info" | "failed";
+          readonly taskId?: string | null | undefined;
+        }
+      | undefined;
+  }) {
+    const now = yield* nowIso;
+    const inserted = yield* store.addQuietEvent({
+      id: yield* newId("botq"),
+      threadId: input.threadId,
+      dedupeKey: input.dedupeKey,
+      text: clipText(input.line, 240),
+      createdAt: now,
+    });
+    if (!inserted) return false;
+    if (input.notice) {
+      const bot = yield* store.getBotByHomeThread(input.threadId);
+      if (bot && bot.deletedAt === null) {
+        yield* store.insertTimelineRecord({
+          id: yield* newId("bottl"),
+          botId: bot.id,
+          threadId: input.threadId,
+          kind: "notice",
+          anchorRunId: null,
+          anchorMessageId: null,
+          title: input.notice.title,
+          detail: input.notice.detail ?? null,
+          secondaryDetail: null,
+          status: input.notice.status,
+          noActionNeeded: true,
+          relatedTaskId: input.notice.taskId ?? null,
+          relatedPeerBotId: null,
+          relatedPeerRequestId: null,
+          relatedBatchId: null,
+          lookedAt: null,
+          found: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+    yield* publishSnapshot;
+    return true;
+  });
+
   const resolveTargetConfiguration = Effect.fn("BotCollabService.resolveTargetConfiguration")(
     function* (input: {
       readonly projectId: ProjectId;
@@ -2442,19 +2502,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
           : null);
       if (effectiveFallback !== null) {
         const to = `${activeSelection.instanceId} / ${activeSelection.model}`;
-        yield* makeOutboxInput({
+        yield* recordQuiet({
+          threadId: run.coordinatorThreadId,
           dedupeKey: `worker-model-fallback:${activeTask.id}:${effectiveFallback.from}`,
-          kind: "coordinator_wake",
-          runId: run.id,
-          taskId: activeTask.id,
-          projectId: run.projectId,
-          targetThreadId: run.coordinatorThreadId,
-          senderThreadId: null,
-          text: `[Bot Worker Model Fallback]\nTask ${activeTask.id} (${activeTask.title}) could not use ${effectiveFallback.from} (${effectiveFallback.reason}). T3 automatically fell back once to your own conversation model (${to}).\nTell your owner in one short line. Do not stop or redo the task.`,
-          mode: "queue",
-          createdAt: attachNow,
-        }).pipe(Effect.flatMap(store.enqueueOutbox));
-        yield* flushOutbox;
+          line: `Task ${activeTask.id} (${activeTask.title}) could not use ${effectiveFallback.from} (${effectiveFallback.reason}); T3 fell back once to your own model (${to}) and started it.`,
+        });
       }
       return attached;
     });
@@ -2714,7 +2766,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       // queued tasks behind that a later scheduling pass would launch.
       for (const taskInput of input.tasks) {
         if (taskInput.itemId === undefined) {
-          if (taskInput.autoClose === true) {
+          if (taskInput.autoClose === true && !coordinatorIsBot) {
             return yield* makeBotCollabError(
               "invalid_request",
               `\`autoClose\` for task "${taskInput.title}" needs an \`itemId\`: the Item it closes.`,
@@ -3013,17 +3065,42 @@ const make = Effect.fn("BotCollabService.make")(function* (
       // The Items are linked in the same transaction that creates their tasks.
       const itemLinks: Array<BotCollabStore.DispatchItemLink> = [];
       if (coordinatorIsBot) {
+        // A task that names no Item gets its own, titled like the task and closing by itself.
+        const autoItemIdByIndex = new Map<number, string>();
+        const runningPatrol = input.tasks.some((entry) => entry.itemId === undefined)
+          ? yield* store.getLatestRunningPatrolTimeline(coordinatorBot.id)
+          : null;
+        for (const [index, taskInput] of input.tasks.entries()) {
+          if (taskInput.itemId !== undefined) continue;
+          const opened = yield* store.openItem({
+            id: yield* newId("botitem"),
+            botId: coordinatorBot.id,
+            title: taskInput.title.trim(),
+            origin: runningPatrol ? "patrol" : "owner",
+            originDetail: null,
+            sourceBotId: null,
+            assigneeType: "worker",
+            assigneeLabel: taskInput.title.trim(),
+            workerTaskId: null,
+            autoClose: true,
+            state: "in_progress",
+            waitingReason: null,
+            now,
+          });
+          if (opened) autoItemIdByIndex.set(index, opened.id);
+        }
         const newTaskById = new Map(tasksToCreate.map((task) => [task.id, task]));
         const batchByItem = new Map<
           string,
           { readonly taskIds: Array<string>; autoClose: boolean }
         >();
         for (const [index, taskInput] of input.tasks.entries()) {
-          if (taskInput.itemId === undefined) continue;
-          const entry = batchByItem.get(taskInput.itemId) ?? { taskIds: [], autoClose: false };
+          const itemId = taskInput.itemId ?? autoItemIdByIndex.get(index);
+          if (itemId === undefined) continue;
+          const entry = batchByItem.get(itemId) ?? { taskIds: [], autoClose: false };
           entry.taskIds.push(preparedIds[index]!);
-          entry.autoClose ||= taskInput.autoClose === true;
-          batchByItem.set(taskInput.itemId, entry);
+          entry.autoClose ||= taskInput.itemId === undefined || taskInput.autoClose === true;
+          batchByItem.set(itemId, entry);
         }
         for (const [itemId, entry] of batchByItem) {
           const item = yield* store.getItem(itemId);
@@ -3515,6 +3592,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const safeSummary = redact(input.summary.trim());
     changedFiles = changedFiles.map(redact);
     const safeResult = input.result?.trim() ? redact(input.result.trim()) : null;
+    const needsCoordinator = input.needsCoordinator === true;
+    const safeNeedsReason =
+      needsCoordinator && input.needsCoordinatorReason?.trim()
+        ? redact(input.needsCoordinatorReason.trim()).slice(0, 500)
+        : null;
     const accepted = yield* store.submitWorkerDoneOnce({
       taskId: task.id,
       workerThreadId: input.callerThreadId,
@@ -3524,6 +3606,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       result: safeResult,
       changedFiles,
       holdForMerge: mergeInto !== null,
+      needsCoordinator,
+      needsCoordinatorReason: safeNeedsReason,
       now,
     });
     if (!accepted) {
@@ -3560,6 +3644,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
               ? [`Worktree: ${task.worktreePath} (${task.branch ?? "detached"})`]
               : []),
             ...folder,
+            ...(needsCoordinator
+              ? [`Worker asks you to act: ${safeNeedsReason ?? "(no reason given)"}`]
+              : []),
             `Changed Files: ${changedFiles.length > 0 ? changedFiles.join(", ") : "(none)"}`,
             `Summary: ${safeSummary}`,
             ...(safeResult ? [`Result:\n${safeResult}`] : []),
@@ -3678,18 +3765,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
         ],
         line: itemLines.join("\n"),
       });
-      if (!attached) {
-        yield* enqueueAndFlushWake({
-          run,
-          taskId: task.id,
-          text: [
-            `[Bot Item Closed]`,
-            ...itemLines,
-            `Task: ${task.id} (${task.title})`,
-            `Summary: ${(task.summary ?? "").trim()}`,
-          ].join("\n"),
+      // A landing already noted for the Bot's next turn says the same thing.
+      const alreadyNoted =
+        attached || (yield* store.hasQuietEvent(`done:${task.id}:${task.dispatchId ?? ""}:merged`));
+      if (!alreadyNoted) {
+        yield* recordQuiet({
+          threadId: run.coordinatorThreadId,
           dedupeKey: `auto-close:${task.id}:${task.dispatchId ?? ""}:${closed.map((item) => item.id).join(",")}`,
-          senderThreadId: task.workerThreadId,
+          line: closed
+            .map((item) => `Item #${item.number} (${item.title}) closed automatically.`)
+            .join(" "),
         });
       }
       yield* maybeRunPendingWrapUp(bot.id);
@@ -3779,6 +3864,108 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
+  const hasCjk = (...texts: ReadonlyArray<string | null | undefined>) =>
+    texts.some((text) => text !== null && text !== undefined && /[\u3400-\u9fff]/.test(text));
+
+  /**
+   * A check or install that failed after a merge gets one fix task on the same Item, with the
+   * failing step's log, at the default worker model. Once per batch; a failure of that fix is the
+   * Bot's. True when the fix was dispatched.
+   */
+  const autoFixPostMerge = Effect.fn("BotCollabService.autoFixPostMerge")(function* (input: {
+    readonly run: BotRunRecord;
+    readonly repoPath: string;
+    readonly targetBranch: string;
+    readonly taskIds: ReadonlyArray<string>;
+    readonly step: string;
+    readonly log: string;
+  }) {
+    const { run } = input;
+    const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+    if (!bot || bot.deletedAt !== null || bot.paused) return false;
+    for (const id of input.taskIds) {
+      if (yield* store.hasQuietEvent(`post-merge-fix-task:${id}`)) return false;
+    }
+    const merged: Array<BotTaskRecord> = [];
+    for (const id of input.taskIds) {
+      const task = yield* store.getTask(id);
+      if (task) merged.push(task);
+    }
+    const batchKey = `post-merge-autofix:${[...input.taskIds].toSorted().join(",")}`;
+    const now = yield* nowIso;
+    const claimed = yield* store.addQuietEvent({
+      id: yield* newId("botq"),
+      threadId: run.coordinatorThreadId,
+      dedupeKey: batchKey,
+      text: "",
+      createdAt: now,
+    });
+    if (!claimed) return false;
+
+    const mergedIds = new Set(input.taskIds);
+    const item = (yield* store.listItemsByBot(bot.id))
+      .filter((entry) => itemWorkerTaskIds(entry).some((id) => mergedIds.has(id)))
+      .toSorted((a, b) => b.number - a.number)[0];
+    if (item && !OPEN_ITEM_STATES.has(item.state)) {
+      yield* store.updateItem({
+        itemId: item.id,
+        state: "in_progress",
+        waitingReason: null,
+        bumpMovedAt: true,
+        now,
+      });
+    }
+    const titles = merged.map((task) => `- ${task.title}`).join("\n");
+    const dispatched = yield* dispatch({
+      coordinatorThreadId: ThreadId.make(run.coordinatorThreadId),
+      runId: run.id,
+      tasks: [
+        {
+          title: `Fix ${input.step} on ${input.targetBranch} after merge`,
+          spec: [
+            `After these tasks were merged into \`${input.targetBranch}\` of ${input.repoPath}, the post-merge step \`${input.step}\` failed:`,
+            titles || "(merged tasks unknown)",
+            ``,
+            `Last output of the failing step:`,
+            "```",
+            input.log.trim() || "(no output)",
+            "```",
+            ``,
+            `Find the cause and fix it so that step passes again. Keep the change small and do not undo the merged work. Put what you did in plain words in the \`bot_worker_done\` summary.`,
+          ].join("\n"),
+          repo: input.repoPath,
+          ...(item ? { itemId: item.id, autoClose: true } : {}),
+        },
+      ],
+    }).pipe(Effect.exit);
+    if (dispatched._tag !== "Success") return false;
+    const fixTask = dispatched.value.tasks.at(-1);
+    if (fixTask) {
+      yield* store.addQuietEvent({
+        id: yield* newId("botq"),
+        threadId: run.coordinatorThreadId,
+        dedupeKey: `post-merge-fix-task:${fixTask.id}`,
+        text: "",
+        createdAt: now,
+      });
+    }
+    const zh = hasCjk(...merged.map((task) => task.title));
+    yield* recordQuiet({
+      threadId: run.coordinatorThreadId,
+      dedupeKey: `post-merge-autofix-note:${batchKey}`,
+      line: `Post-merge ${input.step} failed on ${input.targetBranch}; T3 dispatched fix task ${fixTask?.id ?? "?"}${item ? ` on Item #${item.number}` : ""}.`,
+      notice: {
+        title: zh
+          ? `合入后检查没过（${input.step}），已自动派工人修复`
+          : `Post-merge ${input.step} failed; a worker was dispatched to fix it`,
+        detail: clipText(input.log, 400),
+        status: "failed",
+        taskId: fixTask?.id ?? null,
+      },
+    });
+    return true;
+  });
+
   const runPostMergeForRepo = Effect.fn("BotCollabService.runPostMergeForRepo")(
     function* (repoPath: string) {
       const batch = pendingPostMergeByRepo.get(repoPath);
@@ -3803,9 +3990,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       let checkSummary = "skipped (no check script)";
       let checkOk = true;
+      let failedStep: { readonly step: string; readonly log: string } | null = null;
       if (typeof scripts["check:changed"] === "string") {
         const res = yield* runScript("check:changed");
         checkOk = res.ok;
+        if (!res.ok) failedStep = { step: "check:changed", log: res.output.slice(-3000) };
         checkSummary = res.ok
           ? "check:changed passed"
           : `check:changed failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
@@ -3817,6 +4006,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             const res = yield* runScript(name);
             if (!res.ok) {
               checkOk = false;
+              failedStep = { step: name, log: res.output.slice(-3000) };
               parts.push(`${name} failed (exit ${res.exitCode}): ${res.output.slice(-400)}`);
               break;
             }
@@ -3842,6 +4032,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         installSummary = res.ok
           ? lastLines || "desktop-install completed"
           : `desktop-install failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
+        if (!res.ok) failedStep = { step: "desktop-install", log: res.output.slice(-3000) };
       }
 
       const desktopInstall = yield* readDesktopInstallStatus([repoPath]);
@@ -3849,6 +4040,44 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const shaLine = desktopInstall
         ? `Running SHA: ${desktopInstall.runningSha?.slice(0, 10) ?? "(unknown)"} | Staged SHA: ${desktopInstall.stagedSha?.slice(0, 10) ?? "(none)"} | Main SHA: ${(desktopInstall.mainSha ?? headSha)?.slice(0, 10) ?? "(unknown)"}`
         : `Main SHA: ${headSha?.slice(0, 10) ?? "(unknown)"}`;
+
+      const coordinatorIsBot =
+        (yield* store.getBotByHomeThread(batch.run.coordinatorThreadId))?.deletedAt === null;
+      if (coordinatorIsBot) {
+        const sha = (headSha ?? batch.latestSha).slice(0, 10);
+        if (failedStep === null) {
+          const zh = hasCjk(batch.run.objective);
+          const installed = hasFastBuild;
+          yield* recordQuiet({
+            threadId: batch.run.coordinatorThreadId,
+            dedupeKey: `post-merge:${repoPath}:${headSha ?? batch.latestSha}:${taskIds.join(",")}`,
+            line: installed
+              ? `New version ${sha} is installed; the owner reopens the app to use it.`
+              : `Post-merge checks passed at ${sha}; nothing to install.`,
+            notice: {
+              title: installed
+                ? zh
+                  ? `新版 ${sha} 已装好，重开生效`
+                  : `New version ${sha} installed. Reopen to use it.`
+                : zh
+                  ? `合入后检查通过（${sha}）`
+                  : `Post-merge checks passed (${sha}).`,
+              status: "info",
+              taskId: taskIds[0] ?? null,
+            },
+          });
+          return;
+        }
+        const fixing = yield* autoFixPostMerge({
+          run: batch.run,
+          repoPath,
+          targetBranch: batch.targetBranch,
+          taskIds,
+          step: failedStep.step,
+          log: failedStep.log,
+        }).pipe(Effect.orElseSucceed(() => false));
+        if (fixing) return;
+      }
 
       yield* enqueueAndFlushWake({
         run: batch.run,
@@ -3860,6 +4089,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
           `Checks: ${checkSummary}`,
           `Desktop Install: ${installSummary}`,
           shaLine,
+          ...(failedStep && coordinatorIsBot
+            ? [
+                `T3 has already tried an automatic fix for this batch, or could not start one: decide what to do.`,
+              ]
+            : []),
         ].join("\n"),
         dedupeKey: `post-merge:${repoPath}:${headSha ?? batch.latestSha}:${taskIds.join(",")}`,
       });
@@ -3995,6 +4229,36 @@ const make = Effect.fn("BotCollabService.make")(function* (
   });
 
   /**
+   * A clean landing the Bot has nothing to do about: its owner already sees the worker's own
+   * summary, and every Item it touches closes by itself. Anything else still wakes the Bot.
+   */
+  const isQuietCompletion = Effect.fn("BotCollabService.isQuietCompletion")(function* (
+    task: BotTaskRecord,
+    run: BotRunRecord,
+  ) {
+    if (task.needsCoordinator === true || task.resultStatus !== "completed") return false;
+    const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+    if (!bot || bot.deletedAt !== null) return false;
+    if (task.dispatchId) {
+      const questions = yield* store.listQuestionsByDispatch({
+        taskId: task.id,
+        dispatchId: task.dispatchId,
+      });
+      if (
+        questions.some(
+          (question) =>
+            question.status === "pending" ||
+            question.answer === BotCollabStore.SETTLED_BEFORE_REPLY_ANSWER,
+        )
+      ) {
+        return false;
+      }
+    }
+    const items = yield* store.listOpenItemsForTask({ botId: bot.id, taskId: task.id });
+    return items.every((item) => item.autoClose === true);
+  });
+
+  /**
    * Records a landed (or empty) merge: completes the task and queues the coordinator's notice in
    * one transaction. The folder stays until the worker's turn ends, so a command it is still
    * running keeps its directory. Runs under the repository's land lock, so a cancel can't get in
@@ -4011,6 +4275,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const { task, run } = input;
     const runStatus = yield* runStatusAfterCompleting(task.runId, task.id);
     const now = yield* nowIso;
+    const quiet = yield* isQuietCompletion(task, run);
     const outbox = yield* makeOutboxInput({
       dedupeKey: `done:${task.id}:${task.dispatchId ?? ""}:merged`,
       kind: "coordinator_wake",
@@ -4030,6 +4295,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
               `Outside scope: ${input.outsideScope.slice(0, 20).join(", ")}${input.outsideScope.length > 20 ? ` (+${input.outsideScope.length - 20} more)` : ""} (not in the task's scope ${task.scope.join(", ")}).`,
             ]
           : []),
+        ...(task.needsCoordinator === true
+          ? [`Worker asks you to act: ${task.needsCoordinatorReason ?? "(no reason given)"}`]
+          : []),
         `Changed Files: ${task.changedFiles.length > 0 ? task.changedFiles.join(", ") : "(none)"}`,
         `Summary: ${task.summary ?? ""}`,
         ...(task.result ? [`Result:\n${task.result}`] : []),
@@ -4038,15 +4306,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
       mode: "queue",
       createdAt: now,
     });
-    return yield* store.markTaskMerged({
+    const merged = yield* store.markTaskMerged({
       taskId: task.id,
       note: input.note,
       mergedCommitSha: input.commit,
       preCommitExitCode: input.hookExitCode,
       removedPaths: null,
-      outbox,
+      outbox: quiet ? null : outbox,
       now,
     });
+    if (merged && quiet) {
+      yield* recordQuiet({
+        threadId: run.coordinatorThreadId,
+        dedupeKey: `done:${task.id}:${task.dispatchId ?? ""}:merged`,
+        line: `Worker "${task.title}" (${task.id}) landed${input.commit ? ` as ${input.commit.slice(0, 10)}` : ""}: ${(task.summary ?? "").trim()}`,
+      });
+    }
+    return merged;
   });
 
   /** After a merge is recorded: wake queued tasks, batch post-merge checks, deliver the notice. */
@@ -5622,19 +5898,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 now,
               });
               if (reset) {
-                yield* makeOutboxInput({
+                yield* recordQuiet({
+                  threadId: run.coordinatorThreadId,
                   dedupeKey: `worker-model-fallback-runtime:${task.id}:${currentModelKey}`,
-                  kind: "coordinator_wake",
-                  runId: run.id,
-                  taskId: task.id,
-                  projectId: run.projectId,
-                  targetThreadId: run.coordinatorThreadId,
-                  senderThreadId: null,
-                  text: `[Bot Worker Model Fallback]\nTask ${task.id} (${task.title}) failed at runtime on ${currentModelKey} (${fallbackReason}). T3 automatically fell back once to your own conversation model (${botModelKey}) and re-launched the task.\nTell your owner in one short line. Do not stop or redo the task.`,
-                  mode: "queue",
-                  createdAt: now,
-                }).pipe(Effect.flatMap(store.enqueueOutbox));
-                yield* flushOutbox;
+                  line: `Task ${task.id} (${task.title}) failed at runtime on ${currentModelKey} (${fallbackReason}); T3 fell back once to your own model (${botModelKey}) and re-launched it.`,
+                });
                 yield* scheduleReadyTasks(task.runId);
                 yield* publishSnapshot;
                 return;
@@ -7369,6 +7637,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
           event.payload.status === "rolled_back"
         ) {
           yield* drainVaultLogPass;
+          // A turn that finished has been handed every line recorded before it started.
+          if (event.payload.status === "completed" && event.payload.startedAt) {
+            yield* store.markQuietEventsDelivered({
+              threadId: event.threadId,
+              uptoIso: DateTime.formatIso(event.payload.startedAt),
+              now,
+            });
+          }
           // Wrap-up: settle a rebuild, start one the Bot cleared, or see if context is filling up.
           const finishedMessageId = String(event.payload.userMessageId);
           if (finishedMessageId.startsWith(BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX)) {
@@ -8101,6 +8377,67 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* setPatrolParked(bot, true);
   });
 
+  /**
+   * The patrol's look around, done by code: open Items nobody is working on, stale ones,
+   * unanswered worker questions, dirty repositories and overdue schedules. One line per finding;
+   * no lines means the patrol needs no AI turn.
+   */
+  const patrolCheckup = Effect.fn("BotCollabService.patrolCheckup")(function* (bot: BotRecord) {
+    const lines: Array<string> = [];
+    const nowMs = yield* Clock.currentTimeMillis;
+    const tasks = yield* store.listTasksByCoordinator(bot.homeThreadId);
+    const liveTaskIds = new Set(
+      tasks.filter((task) => ACTIVE_TASK_STATUSES.has(task.status)).map((task) => task.id),
+    );
+    for (const item of yield* store.listItemsByBot(bot.id)) {
+      if (!OPEN_ITEM_STATES.has(item.state)) continue;
+      // A worker is on it and the watchdog covers that worker.
+      if (item.state !== "stale" && itemWorkerTaskIds(item).some((id) => liveTaskIds.has(id))) {
+        continue;
+      }
+      lines.push(
+        `Item #${item.number} "${clipText(item.title, 80)}" is ${item.state}${item.waitingReason ? ` (${clipText(item.waitingReason, 80)})` : ""}, last moved ${item.lastMovedAt.slice(0, 16)}Z`,
+      );
+    }
+    for (const question of yield* store.listPendingQuestionsForCoordinator(bot.homeThreadId)) {
+      lines.push(
+        `Worker question ${question.id} (task ${question.taskId}) is unanswered: ${clipText(question.question, 120)}`,
+      );
+    }
+    const repos = new Set(
+      tasks
+        .filter(
+          (task) => task.repoPath !== null && Date.parse(task.updatedAt) >= nowMs - 3 * 86_400_000,
+        )
+        .map((task) => task.repoPath!),
+    );
+    for (const repo of repos) {
+      const status = yield* gitText(repo, ["status", "--porcelain"]);
+      const dirty = status === null ? 0 : status.split("\n").filter(Boolean).length;
+      if (dirty > 0) lines.push(`Repository ${repo} has ${dirty} uncommitted change(s).`);
+    }
+    const schedules = yield* scheduledTasks.list().pipe(
+      Effect.map((res) => res.tasks),
+      Effect.orElseSucceed(() => []),
+    );
+    const routineIds = new Set<string>([patrolTaskId(bot.id), tidyTaskId(bot.id)]);
+    for (const scheduled of schedules) {
+      if (
+        scheduled.threadId !== bot.homeThreadId ||
+        !scheduled.enabled ||
+        routineIds.has(scheduled.id) ||
+        scheduled.nextRunAt === null ||
+        Date.parse(scheduled.nextRunAt) > nowMs
+      ) {
+        continue;
+      }
+      lines.push(
+        `Scheduled task "${clipText(scheduled.title, 80)}" was due at ${scheduled.nextRunAt.slice(0, 16)}Z and has not run.`,
+      );
+    }
+    return lines;
+  });
+
   // Register live prompt resolvers on ScheduledTaskService BEFORE scheduler loop starts.
   if (scheduledTasks.registerPromptResolver) {
     yield* scheduledTasks.registerPromptResolver("bot-patrol:", (task, context) =>
@@ -8160,12 +8497,37 @@ const make = Effect.fn("BotCollabService.make")(function* (
         // A wrap-up left pending by a restart folds now that the Bot is between turns.
         yield* dispatchPendingRebuild(bot, null).pipe(Effect.ignoreCause({ log: true }));
         yield* checkLastHandoff(bot).pipe(Effect.ignoreCause({ log: true }));
+        const checkup = yield* patrolCheckup(bot);
+        if (
+          context.trigger === "scheduled" &&
+          checkup.length === 0 &&
+          bot.patrol.focus.trim() === ""
+        ) {
+          // Nothing to look at and no custom focus: no AI turn. Park the schedule too when nothing is open at all.
+          yield* store.recordPatrolRunCompletion({
+            botId: bot.id,
+            lastPatrolAt: context.startedAtIso,
+            lastPatrolLookedAt: 0,
+            lastPatrolFound: 0,
+            updatedAt: context.startedAtIso,
+          });
+          emptyPatrolBotIds.add(bot.id);
+          yield* parkPatrolIfIdle(bot.id).pipe(Effect.ignoreCause({ log: true }));
+          emptyPatrolBotIds.delete(bot.id);
+          yield* publishSnapshot;
+          return {
+            prompt: task.prompt,
+            skip: true,
+            skipReason: "Checked by script: nothing needs a look.",
+          };
+        }
         const items = yield* store.listItemsByBot(bot.id);
         const prompt = BotHome.buildPatrolPrompt({
           botName: bot.name,
           focus: bot.patrol.focus,
           startedAtIso: context.startedAtIso,
           items,
+          checkup,
         });
         const resolution: ScheduledTaskService.ScheduledTaskPromptResolution = {
           prompt,

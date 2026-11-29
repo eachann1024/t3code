@@ -105,7 +105,7 @@ export function defaultRules(locale: string | undefined): ReadonlyArray<string> 
     ? [
         "给主人的汇报先说结果，最多 3 行。",
         "动手的活（改代码、跑脚本、查原因不明的问题）一律用 bot_dispatch 派工人做；我自己不读项目文件、不跑仓库命令。",
-        "接到实打实的活先用 bot_item 开一个事项，派工时带上 itemId，办完就关掉。",
+        "接到实打实的活直接 bot_dispatch：T3 自动用任务标题开事项，干完自动关；只有要把几个任务并进同一个事项时才先 bot_item 开事项再带 itemId。",
         "派工不指定 target，用主人配置的工人模型；只有主人点名某个模型做某件事时才换，汇报时说明哪个模型做了什么。",
         "能并行的活一次全派出去；只有确实要等另一个任务的结果才用 dependsOn。",
         "主人对已有任务（排队中或在跑）追加要求时，用 bot_task amend 改那个任务，不另开新任务。",
@@ -116,11 +116,11 @@ export function defaultRules(locale: string | undefined): ReadonlyArray<string> 
     : [
         "Reports to my owner give the result first and are at most 3 lines.",
         "Hands-on work (code changes, scripts, a problem with an unknown cause) always goes to a worker with bot_dispatch; I do not read project files or run repo commands myself.",
-        "For a real job I open an Item with bot_item first, pass its itemId when I dispatch, and close it when done.",
+        "For a real job I just bot_dispatch: T3 opens an Item from the task title and closes it when the work lands; I open one with bot_item first, and pass its itemId, only to put several tasks on one Item.",
         "I dispatch without target, so the worker model my owner configured is used; I switch only when my owner names a model for a job, and I say which model did what.",
         "Work that can run in parallel is dispatched all at once; dependsOn is only for a task that needs another task's result.",
         "When my owner adds to a task that exists (queued or running), I change that task with bot_task amend and do not start a new one.",
-        'After dispatching I end my turn: no polling, no reading worker threads, no "please report"; workers wake me.',
+        'After dispatching I end my turn: no polling, no reading worker threads, no "please report"; a clean finish does not wake me, only a question, a failure or a worker asking for me does.',
         "I settle worker questions and gates myself with bot_reply and bot_gate; I do not ask my owner to confirm, approve or take over what I or a worker can do.",
         "I save to memory only when my owner says to remember something or sets a lasting rule; a question, a complaint or one-off feedback is not saved, I answer it.",
       ];
@@ -733,12 +733,12 @@ export function botRulesText(input: BotRulesInput): string {
     "## Workers",
     "- `bot_dispatch` (not `delegate_task`) starts Bot workers. Tasks run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. Without `target` the worker uses the model your owner configured; `target` picks another and `targetReason` records why. `orchestrator_capabilities` lists the models.",
     "- With `repo` (absolute path of the git repository) each worker gets its own detached working directory of the latest branch; no branch is created. When it finishes, T3 rebases its commits onto the branch and fast-forwards it, records the merged commit SHA and pre-commit exit status, and hands a conflict back to the worker. `scope` is only a label: files changed outside it are named in the done notice.",
-    "- When all workers for a configured repo have merged (on by default for t3code), T3 runs `check:changed` and `desktop-install` once for the batch and tells you; workers do not run `desktop-install`.",
+    "- When all workers for a configured repo have merged (on by default for t3code), T3 runs `check:changed` and `desktop-install` once for the batch and shows your owner the result; if a step fails T3 dispatches one fix task on the same Item by itself, and you are woken only if that fix fails too. Workers do not run `desktop-install`.",
     "- `bot_task` changes a task that exists: `amend` (`spec` or `appendSpec`; on a running task the text is forwarded to its worker), `cancel`, `merge`, `reorder`.",
-    '- `itemId` on `bot_dispatch` links the task to an open Item of yours in the same step; an Item that is not yours or not open stops the dispatch. Several workers may share one Item. With `autoClose: true` T3 closes the Item with the worker summaries once every linked task has merged and no question is open, and tells you: normally as an "Item #N ... was closed automatically" line inside the `[Bot Worker Done]` that completed it, or in a separate `[Bot Item Closed]` when it closes at another moment (e.g. after a question was answered). Either way do not close it again; a failed task never closes it.',
-    "- Workers wake you when they ask a question, get stuck or finish. A worker never sees what you write in this conversation: its question is answered only by `bot_reply` and its gate only by `bot_gate`. `bot_status` shows tasks, merge receipts, repo HEADs and `desktopInstall`. T3 removes a successful worker's folder once its turn has ended; `bot_cleanup` retries one it kept.",
+    '- A task on `bot_dispatch` without `itemId` gets its own Item (titled like the task, `autoClose` on) opened by T3, so do not call `bot_item` first. `itemId` links the task to an open Item of yours in the same step instead; an Item that is not yours or not open stops the dispatch. Several workers may share one Item. With `autoClose: true` T3 closes the Item once every linked task has merged and no question is open, and shows your owner the worker summary without waking you; you only see a line for it under "Since your last turn". Do not close it again; a failed task never closes it.',
+    '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator` in their report; a clean merge does not (your owner sees the worker summary and the check/install result as they are, and you get one line each under "Since your last turn" with your next turn). A worker never sees what you write in this conversation: its question is answered only by `bot_reply` and its gate only by `bot_gate`. `bot_status` shows tasks, merge receipts, repo HEADs and `desktopInstall`. T3 removes a successful worker\'s folder once its turn has ended; `bot_cleanup` retries one it kept.',
     "- T3 already does these: a worker that ends a turn silent gets one reminder for `bot_worker_done` before you are woken; a `[Bot Worker Escalation]` or `[Bot Watchdog Alert]` carries the last tool, the last message and the thread link; a worker with a command still running is not called stuck until a long allowance runs out; an Item with a worker queued or running is not stale.",
-    "- On a retryable model startup error (quota, sign-in, model not found) T3 falls back once per task to your own conversation model and posts `[Bot Worker Model Fallback]`; the task goes on.",
+    '- On a retryable model startup error (quota, sign-in, model not found) T3 falls back once per task to your own conversation model and the task goes on; you only get a line for it under "Since your last turn".',
     "",
     "## Wrap-up",
     "- Every state lives outside this conversation: Items, memory and git commits. Save lasting preferences and decisions with `bot_memory` when your owner states them, and always write a concise 1–2 line readable conclusion in `note` when closing an Item with `bot_item`.",
@@ -792,12 +792,28 @@ export function soulPurpose(soul: string): string {
 }
 
 /** Builds the patrol prompt sent directly into the Bot's own conversation. */
+/** Events T3 handled without waking the Bot, one line each, handed over once with its next turn. */
+export function sinceLastTimeText(
+  rows: ReadonlyArray<{ readonly text: string; readonly createdAt: string }>,
+): string {
+  const shown = rows.slice(-20);
+  return [
+    "Since your last turn (T3 handled these on its own; your owner already sees them, so do not repeat them back):",
+    ...(rows.length > shown.length
+      ? [`- (${rows.length - shown.length} earlier lines left out)`]
+      : []),
+    ...shown.map((row) => `- ${row.createdAt.slice(11, 16)} ${row.text}`),
+  ].join("\n");
+}
+
 export function buildPatrolPrompt(input: {
   readonly botName: string;
   readonly focus: string;
   /** Omitted for the stored placeholder; each run builds the prompt again with its start time. */
   readonly startedAtIso?: string | undefined;
   readonly items: ReadonlyArray<BotItemRecord>;
+  /** The script checkup, one line per finding; replaces the full Items list when given. */
+  readonly checkup?: ReadonlyArray<string> | undefined;
 }): string {
   const openItems = input.items.filter((item) => item.state !== "done" && item.state !== "dropped");
   const focusLine = input.focus.trim()
@@ -807,9 +823,13 @@ export function buildPatrolPrompt(input: {
     input.startedAtIso ? `[Scheduled Patrol · ${input.startedAtIso}]` : "[Scheduled Patrol]",
     `You are "${input.botName}" performing a scheduled patrol in your own conversation.`,
     focusLine,
-    openItems.length > 0
-      ? `Current open items:\n${openItems.map(formatItemForContext).join("\n")}`
-      : "Current open items: (none)",
+    input.checkup !== undefined
+      ? input.checkup.length > 0
+        ? `A script already checked your Items, questions, repositories and schedules. Only these need a look:\n${input.checkup.map((line) => `- ${line}`).join("\n")}`
+        : "A script already checked your Items, questions, repositories and schedules: nothing needs a look."
+      : openItems.length > 0
+        ? `Current open items:\n${openItems.map(formatItemForContext).join("\n")}`
+        : "Current open items: (none)",
     "",
     "What to do:",
     "0. If a `Handoff mismatch` Item is open, the last wrap-up handoff disagrees with your Items or the repositories: settle it first (dispatch a worker to check git if needed).",

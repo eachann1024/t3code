@@ -107,7 +107,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start one or more new bot worker tasks. They run in parallel, also when their scopes overlap; only `dependsOn` makes a task wait for another. To change a task that exists use `bot_task`. `repo` (absolute path of the git repository) gives each worker its own detached working directory of the latest checkout (no branch is created); T3 rebases and fast-forwards it when the worker finishes (a conflict goes back to the worker, never forced). `scope` is only a label (a top-level `scope`/`repo` applies to every task in `tasks` that sets none); files changed outside it are named in the done notice. `itemId` links an open Item you own; `autoClose: true` closes that Item once every linked task has merged and nothing is unanswered. Without `target` the worker model configured in Bot settings is used; `target` picks another model and `targetReason` records why. Also supports `gateId`/`requiresGate`. The coordinator is woken when workers ask, finish (after the merge), or get stuck.",
+    "Start one or more new bot worker tasks. They run in parallel, also when their scopes overlap; only `dependsOn` makes a task wait for another. To change a task that exists use `bot_task`. `repo` (absolute path of the git repository) gives each worker its own detached working directory of the latest checkout (no branch is created); T3 rebases and fast-forwards it when the worker finishes (a conflict goes back to the worker, never forced). `scope` is only a label (a top-level `scope`/`repo` applies to every task in `tasks` that sets none); files changed outside it are named in the done notice. Each task without `itemId` gets its own Item, opened for you from the task title with `autoClose` on; `itemId` links an open Item you own instead, and `autoClose: true` closes it once every linked task has merged and nothing is unanswered. Without `target` the worker model configured in Bot settings is used; `target` picks another model and `targetReason` records why. Also supports `gateId`/`requiresGate`. The coordinator is woken only when workers ask, get stuck or fail, or ask for it; a clean merge is shown to the owner without waking you.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -169,7 +169,7 @@ const BotReplyTool = Tool.make("bot_reply", {
 
 const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   description:
-    "Worker action: submit final completion report (status, summary, result, changedFiles). Call once per worker dispatch, and again after T3 hands a merge back or refuses one that was not ready. With a T3-made directory, commit everything first (no branch): T3 then rebases your commits onto the branch, fast-forwards it, schedules downstream tasks and wakes the coordinator.",
+    "Worker action: submit final completion report (status, summary, result, changedFiles). Call once per worker dispatch, and again after T3 hands a merge back or refuses one that was not ready. `summary` is shown to the owner as is: plain everyday words, at most 3 lines, no commit ids, file paths or jargon. With a T3-made directory, commit everything first (no branch): T3 then rebases your commits onto the branch, fast-forwards it and schedules downstream tasks. The coordinator is only woken if something is wrong, or if you set `needsCoordinator: true` (with a one-line `needsCoordinatorReason`) because it must act on this.",
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -177,6 +177,8 @@ const BotWorkerDoneTool = Tool.make("bot_worker_done", {
     summary: TrimmedNonEmptyString,
     result: Schema.optional(Schema.String),
     changedFiles: Schema.optional(Schema.Array(Schema.String)),
+    needsCoordinator: Schema.optional(Schema.Boolean),
+    needsCoordinatorReason: Schema.optional(Schema.String),
   }),
   success: Schema.Struct({
     taskId: Schema.String,
@@ -887,6 +889,8 @@ export const handlersLayer = McpToolAccess.toLayer(
               summary: input.summary,
               result: input.result,
               changedFiles: input.changedFiles,
+              needsCoordinator: input.needsCoordinator,
+              needsCoordinatorReason: input.needsCoordinatorReason,
             })
             .pipe(Effect.mapError(mapCollabError));
           return {

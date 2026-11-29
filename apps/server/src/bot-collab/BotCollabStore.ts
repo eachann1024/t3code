@@ -237,6 +237,8 @@ interface RawTaskRow {
   readonly target_reason?: string | null;
   readonly queue_json: string | null;
   readonly sort_order?: number | null;
+  readonly needs_coordinator?: number | null;
+  readonly needs_coordinator_reason?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -571,6 +573,8 @@ function decodeTask(row: RawTaskRow): BotTaskRecord {
     targetReason: row.target_reason ?? null,
     queue: parseJson<BotTaskQueue | null>(row.queue_json, null),
     sortOrder: row.sort_order ?? 0,
+    needsCoordinator: row.needs_coordinator === 1,
+    needsCoordinatorReason: row.needs_coordinator_reason ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1000,6 +1004,9 @@ export class BotCollabStore extends Context.Service<
       readonly changedFiles: ReadonlyArray<string>;
       /** Keep the task running in `merging` until T3 merges its worktree branch. */
       readonly holdForMerge: boolean;
+      /** The worker asks to be reported to the coordinator even though it landed cleanly. */
+      readonly needsCoordinator?: boolean | undefined;
+      readonly needsCoordinatorReason?: string | null | undefined;
       readonly now: string;
     }) => Effect.Effect<boolean>;
     /** Records why a ready task still waits; returns whether anything changed. */
@@ -1066,6 +1073,14 @@ export class BotCollabStore extends Context.Service<
       coordinatorThreadId: string,
     ) => Effect.Effect<boolean>;
     readonly hasPendingGatesForCoordinator: (coordinatorThreadId: string) => Effect.Effect<boolean>;
+    readonly listPendingQuestionsForCoordinator: (coordinatorThreadId: string) => Effect.Effect<
+      ReadonlyArray<{
+        readonly id: string;
+        readonly taskId: string;
+        readonly question: string;
+        readonly createdAt: string;
+      }>
+    >;
     /** The outbox row with this key, whatever its delivery state. */
     readonly getOutboxByDedupeKey: (dedupeKey: string) => Effect.Effect<BotOutboxRecord | null>;
     readonly askQuestionAtomically: (input: {
@@ -1121,6 +1136,29 @@ export class BotCollabStore extends Context.Service<
      * has not been delivered yet, so the coordinator is woken once. A repeated key is ignored.
      */
     readonly enqueueWakeMerging: (input: NewOutboxInput) => Effect.Effect<void>;
+    /** Records an event that needs no wake; false when this key was already recorded. */
+    readonly addQuietEvent: (input: {
+      readonly id: string;
+      readonly threadId: string;
+      readonly dedupeKey: string;
+      readonly text: string;
+      readonly createdAt: string;
+    }) => Effect.Effect<boolean>;
+    readonly hasQuietEvent: (dedupeKey: string) => Effect.Effect<boolean>;
+    readonly hasQuietEventLike: (dedupeKeyPrefix: string) => Effect.Effect<boolean>;
+    /** Lines not yet handed to the Bot, oldest first. */
+    readonly listUndeliveredQuietEvents: (threadId: string) => Effect.Effect<
+      ReadonlyArray<{
+        readonly text: string;
+        readonly createdAt: string;
+      }>
+    >;
+    /** Marks lines created at or before `uptoIso` as handed over; the key stays as a marker. */
+    readonly markQuietEventsDelivered: (input: {
+      readonly threadId: string;
+      readonly uptoIso: string;
+      readonly now: string;
+    }) => Effect.Effect<void>;
     /** Adds a line to the first undelivered wake with one of these keys. False when none is waiting. */
     readonly appendLineToPendingWake: (input: {
       readonly dedupeKeys: ReadonlyArray<string>;
@@ -1266,6 +1304,8 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_tasks", "queue_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "target_reason", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_tasks", "needs_coordinator", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_tasks", "needs_coordinator_reason", "TEXT");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_repo_settings (
         repo_path TEXT PRIMARY KEY,
@@ -1571,6 +1611,22 @@ const make = Effect.gen(function* () {
       ON bot_collab_timeline (thread_id, created_at ASC)
     `;
     yield* ensureColumn("bot_collab_timeline", "related_thread_id", "TEXT");
+
+    // Events that did not wake the Bot: one line each, handed over with its next turn.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_quiet_events (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_quiet_events_thread
+      ON bot_collab_quiet_events (thread_id, delivered_at, created_at)
+    `;
 
     // Backfill normalized dependency rows for tasks created before bot_collab_task_deps existed.
     const existingTasks = yield* sql<Pick<RawTaskRow, "id" | "run_id" | "depends_on_json">>`
@@ -3617,6 +3673,8 @@ const make = Effect.gen(function* () {
               merge_stage = NULL,
               merge_expected_tip = NULL,
               merge_verified_sha = NULL,
+              needs_coordinator = ${input.needsCoordinator === true ? 1 : 0},
+              needs_coordinator_reason = ${input.needsCoordinator === true ? (input.needsCoordinatorReason ?? null) : null},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND worker_thread_id = ${input.workerThreadId}
@@ -3914,6 +3972,33 @@ const make = Effect.gen(function* () {
         LIMIT 1
       `.pipe(
         Effect.map((rows) => rows.length > 0),
+        Effect.orDie,
+      );
+
+  const listPendingQuestionsForCoordinator: BotCollabStore["Service"]["listPendingQuestionsForCoordinator"] =
+    (coordinatorThreadId) =>
+      sql<{
+        readonly id: string;
+        readonly task_id: string;
+        readonly question: string;
+        readonly created_at: string;
+      }>`
+        SELECT q.id, q.task_id, q.question, q.created_at
+        FROM bot_collab_questions q
+        JOIN bot_collab_runs r ON r.id = q.run_id
+        WHERE r.coordinator_thread_id = ${coordinatorThreadId}
+          AND q.status = 'pending'
+        ORDER BY q.created_at ASC
+        LIMIT 20
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            id: row.id,
+            taskId: row.task_id,
+            question: row.question,
+            createdAt: row.created_at,
+          })),
+        ),
         Effect.orDie,
       );
 
@@ -4252,6 +4337,56 @@ const make = Effect.gen(function* () {
         }),
       )
       .pipe(Effect.orDie);
+
+  const addQuietEvent: BotCollabStore["Service"]["addQuietEvent"] = (input) =>
+    sql<{ readonly id: string }>`
+      INSERT OR IGNORE INTO bot_collab_quiet_events (id, thread_id, dedupe_key, text, created_at)
+      VALUES (${input.id}, ${input.threadId}, ${input.dedupeKey}, ${input.text}, ${input.createdAt})
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
+
+  const hasQuietEvent: BotCollabStore["Service"]["hasQuietEvent"] = (dedupeKey) =>
+    sql<{ readonly hit: number }>`
+      SELECT 1 AS hit FROM bot_collab_quiet_events WHERE dedupe_key = ${dedupeKey} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
+
+  const hasQuietEventLike: BotCollabStore["Service"]["hasQuietEventLike"] = (prefix) =>
+    sql<{ readonly hit: number }>`
+      SELECT 1 AS hit FROM bot_collab_quiet_events
+      WHERE substr(dedupe_key, 1, ${prefix.length}) = ${prefix}
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
+
+  const listUndeliveredQuietEvents: BotCollabStore["Service"]["listUndeliveredQuietEvents"] = (
+    threadId,
+  ) =>
+    sql<{ readonly text: string; readonly created_at: string }>`
+      SELECT text, created_at FROM bot_collab_quiet_events
+      WHERE thread_id = ${threadId} AND delivered_at IS NULL AND text <> ''
+      ORDER BY created_at ASC
+      LIMIT 200
+    `.pipe(
+      Effect.map((rows) => rows.map((row) => ({ text: row.text, createdAt: row.created_at }))),
+      Effect.orDie,
+    );
+
+  const markQuietEventsDelivered: BotCollabStore["Service"]["markQuietEventsDelivered"] = (input) =>
+    sql`
+      UPDATE bot_collab_quiet_events
+      SET delivered_at = ${input.now}, text = ''
+      WHERE thread_id = ${input.threadId}
+        AND delivered_at IS NULL
+        AND created_at <= ${input.uptoIso}
+    `.pipe(Effect.asVoid, Effect.orDie);
 
   const appendLineToPendingWake: BotCollabStore["Service"]["appendLineToPendingWake"] = Effect.fn(
     "BotCollabStore.appendLineToPendingWake",
@@ -4663,6 +4798,7 @@ const make = Effect.gen(function* () {
     hasPendingCoordinatorWake,
     hasPendingQuestionsForCoordinator,
     hasPendingGatesForCoordinator,
+    listPendingQuestionsForCoordinator,
     getOutboxByDedupeKey,
     askQuestionAtomically,
     answerQuestionAtomically,
@@ -4673,6 +4809,11 @@ const make = Effect.gen(function* () {
     appendEvent,
     enqueueOutbox,
     enqueueWakeMerging,
+    addQuietEvent,
+    hasQuietEvent,
+    hasQuietEventLike,
+    listUndeliveredQuietEvents,
+    markQuietEventsDelivered,
     appendLineToPendingWake,
     listPendingOutbox,
     markOutboxDelivered,
