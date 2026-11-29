@@ -1692,6 +1692,52 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return stored;
   });
 
+  /**
+   * A Bot's working habits are memory lines it and its owner can change, not built-in text. They
+   * are added once; the batch marks that, so a default the owner dropped does not come back.
+   */
+  const ensureDefaultRules = Effect.fn("BotCollabService.ensureDefaultRules")(function* (
+    bot: BotRecord,
+    locale?: string,
+  ) {
+    const batchId = `botbatch_defaults_${bot.id}`;
+    if ((yield* store.getMemoryBatch(batchId)) !== null) return;
+    const soul =
+      locale !== undefined || !bot.homeDir
+        ? ""
+        : yield* Effect.tryPromise({
+            try: () => BotHome.readBotFiles(bot.homeDir),
+            catch: fileFailure("read"),
+          }).pipe(
+            Effect.map((files) => files.soul),
+            Effect.orElseSucceed(() => ""),
+          );
+    const now = yield* nowIso;
+    yield* store.applyMemoryChanges({
+      batch: {
+        id: batchId,
+        botId: bot.id,
+        source: "default",
+        summary: "Default rules",
+        threadId: bot.homeThreadId,
+        runId: null,
+        messageId: null,
+        changes: BotHome.defaultRules(locale ?? (/[\u4e00-\u9fff]/u.test(soul) ? "zh" : "en")).map(
+          (text, index) => ({
+            op: "add" as const,
+            lineId: `botmem_default${String(index).padStart(2, "0")}_${bot.id}`,
+            text,
+            date: null,
+          }),
+        ),
+        revertsBatchId: null,
+        createdAt: now,
+      },
+      now,
+    });
+    yield* publishMemoryLines(bot);
+  });
+
   const makeOutboxInput = Effect.fn("BotCollabService.makeOutboxInput")(function* (input: {
     readonly dedupeKey: string;
     readonly kind: BotOutboxRecord["kind"];
@@ -2588,21 +2634,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     right.model === left.model &&
     (right.providerInstanceId === undefined || right.providerInstanceId === left.instanceId);
 
-  /** A target that names a different model than the owner configured needs their words for it. */
-  const requireOwnerNamedReason = (
-    saved: ModelSelection | null,
-    target: BotTaskTarget | null | undefined,
-    reason: string | undefined,
-  ): string | null => {
-    if (!target?.model && !target?.providerInstanceId && !target?.driverKind) return null;
-    if (saved !== null && sameModel(saved, target)) return null;
-    const quote = reason?.trim() ?? "";
-    if (quote.length < 2) {
-      return "This task names a model (`target`) other than the worker model configured in Bot settings. Omit `target` to use that model, or pass `targetReason` quoting what the owner said.";
-    }
-    return null;
-  };
-
   /** The owner's quote is kept only for a model they named; the configured model has none. */
   const keptNamedReason = (
     saved: ModelSelection | null,
@@ -2774,19 +2805,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
           saved: coordinatorIsBot ? coordinatorBot.workerModelSelection : null,
           session: shell.modelSelection,
         });
-        if (coordinatorIsBot) {
-          const refused = requireOwnerNamedReason(
-            coordinatorBot.workerModelSelection,
-            taskInput.target ?? null,
-            taskInput.targetReason,
-          );
-          if (refused !== null) {
-            return yield* makeBotCollabError(
-              "invalid_request",
-              `Task "${taskInput.title}": ${refused}`,
-            );
-          }
-        }
         const resolvedConfig = yield* resolveTargetConfiguration({
           projectId: shell.projectId,
           coordinatorSelection: workerDefault.selection,
@@ -4629,16 +4647,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
               saved: coordinatorIsBot ? coordinatorBot.workerModelSelection : null,
               session: shell.modelSelection,
             });
-            if (coordinatorIsBot) {
-              const refused = requireOwnerNamedReason(
-                coordinatorBot.workerModelSelection,
-                input.target,
-                input.targetReason,
-              );
-              if (refused !== null) {
-                return yield* makeBotCollabError("invalid_request", refused);
-              }
-            }
             const resolvedConfig = yield* resolveTargetConfiguration({
               projectId: shell.projectId,
               coordinatorSelection: workerDefault.selection,
@@ -8355,7 +8363,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const adoptExistingBots = Effect.gen(function* () {
     for (const listed of yield* store.listBots()) {
       const bot = yield* ensureHome(listed).pipe(Effect.orElseSucceed(() => listed));
-      yield* ensureMemorySeeded(bot).pipe(Effect.ignoreCause({ log: true }));
+      yield* ensureMemorySeeded(bot).pipe(
+        Effect.andThen(ensureDefaultRules(bot)),
+        Effect.ignoreCause({ log: true }),
+      );
       const threadId = ThreadId.make(bot.homeThreadId);
       const shell = yield* threadManagement
         .getThreadShell(threadId)
@@ -8725,6 +8736,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       catch: fileFailure("create"),
     });
     yield* store.insertBot(record);
+    yield* ensureDefaultRules(record, input.locale ?? "en").pipe(Effect.ignoreCause({ log: true }));
     yield* ensureAllBotsPinnedAtTop;
     const withTidy = yield* syncTidyTask(record).pipe(Effect.orElseSucceed(() => record));
     const withPatrol = yield* syncPatrolTask(withTidy).pipe(Effect.orElseSucceed(() => withTidy));

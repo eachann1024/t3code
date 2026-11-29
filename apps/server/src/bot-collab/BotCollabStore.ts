@@ -2084,7 +2084,7 @@ const make = Effect.gen(function* () {
     now: string,
   ) {
     const lineSource: BotMemorySource =
-      source === "upkeep" ? "upkeep" : source === "chat" ? "chat" : "manual";
+      source === "upkeep" || source === "chat" || source === "default" ? source : "manual";
     if (change.op === "add") {
       const topic = change.topic ?? null;
       const kind: BotMemoryKind = change.suggested ? "archived" : topic ? "topic" : "always";

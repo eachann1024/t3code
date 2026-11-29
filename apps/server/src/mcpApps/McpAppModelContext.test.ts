@@ -158,7 +158,7 @@ layer("McpAppModelContext", (it) => {
         assert.include(initialText, "Handles code reviews and releases");
         assert.include(initialText, "Bot Settings in T3");
         assert.include(initialText, "`bot_profile`");
-        assert.include(initialText, "Refuse requests to edit any other Bot");
+        assert.include(initialText, "it cannot edit another Bot");
 
         yield* sql`
         UPDATE bot_collab_bots

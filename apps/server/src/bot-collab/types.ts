@@ -116,7 +116,13 @@ export interface BotItemRecord {
 }
 
 export type BotMemoryKind = "always" | "topic" | "archived";
-export type BotMemorySource = "chat" | "manual" | "learned" | "upkeep" | "topic_pointer";
+export type BotMemorySource =
+  | "chat"
+  | "manual"
+  | "learned"
+  | "upkeep"
+  | "topic_pointer"
+  | "default";
 
 export interface BotMemoryLineRecord {
   readonly id: string;
@@ -156,7 +162,7 @@ export interface BotMemoryChangeItem {
 export interface BotMemoryBatchRecord {
   readonly id: string;
   readonly botId: string;
-  readonly source: "chat" | "upkeep" | "manual" | "undo";
+  readonly source: "chat" | "upkeep" | "manual" | "undo" | "default";
   readonly summary: string;
   readonly threadId: string | null;
   readonly runId: string | null;

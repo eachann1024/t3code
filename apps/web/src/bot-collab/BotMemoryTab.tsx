@@ -62,6 +62,8 @@ function lineSubtitle(
     origin = gt("Said in chat");
   } else if (line.source === "manual") {
     origin = gt("You added here");
+  } else if (line.source === "default") {
+    origin = gt("Default rule");
   } else if (line.source === "learned") {
     origin = gt("Lesson it noted");
   } else {
