@@ -113,7 +113,7 @@ prune_tracked_deleted_paths() {
   fi
   git ls-files -z -- "${DELETED_PATHS[@]}" \
     | git rm -q --pathspec-from-file=- --pathspec-file-nul
-  git commit -q --no-verify -m "chore(fork): prune upstream files matching deleted-paths"
+  git commit -q -m "chore(fork): prune upstream files matching deleted-paths"
   echo "==> Pruned $count upstream file(s) under fork/deleted-paths.txt."
 }
 
@@ -132,6 +132,9 @@ if [[ "$MODE" == "merge" ]]; then
   MERGE_STATUS=$?
   set -e
   if [[ "$MERGE_STATUS" -ne 0 ]]; then
+    if ! git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+      exit "$MERGE_STATUS"
+    fi
     resolve_deleted_conflicts
     REMAINING_CONFLICTS="$(git diff --name-only --diff-filter=U)"
     if [[ -n "$REMAINING_CONFLICTS" ]]; then
@@ -140,7 +143,7 @@ if [[ "$MODE" == "merge" ]]; then
       echo "Resolve them, commit the merge, then rerun this script." >&2
       exit 1
     fi
-    git commit -q --no-verify --no-edit
+    git commit -q --no-edit
   fi
   prune_tracked_deleted_paths
 else
