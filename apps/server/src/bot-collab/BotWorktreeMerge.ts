@@ -2,7 +2,10 @@
 // When it finishes, T3 rebases that worktree's commits onto the branch's latest tip, runs the
 // pre-commit hook over the combined change and fast-forwards the branch. Nothing is ever forced:
 // a conflict or a failing hook goes back to the worker.
+import * as NodeModule from "node:module";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
+import type * as Path from "effect/Path";
 
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 
@@ -271,6 +274,391 @@ export const removeTaskWorktree = Effect.fn("BotWorktreeMerge.removeTaskWorktree
   if (input.branch) yield* run(git, input.repoPath, ["branch", "-d", input.branch]);
   return { removed: true as const };
 });
+
+export function formatErrorCause(error: unknown): string {
+  if (error && typeof error === "object") {
+    const record = error as {
+      readonly code?: unknown;
+      readonly syscall?: unknown;
+      readonly path?: unknown;
+      readonly description?: unknown;
+      readonly message?: unknown;
+      readonly cause?: unknown;
+    };
+    const parts: Array<string> = [];
+    const code = typeof record.code === "string" && record.code.length > 0 ? record.code : null;
+    const syscall =
+      typeof record.syscall === "string" && record.syscall.length > 0 ? record.syscall : null;
+    const desc =
+      typeof record.description === "string" && record.description.length > 0
+        ? record.description
+        : null;
+    const msg =
+      typeof record.message === "string" && record.message.length > 0 ? record.message : null;
+    if (code) parts.push(code);
+    if (syscall && !msg?.includes(syscall)) parts.push(syscall);
+    if (desc) parts.push(desc);
+    else if (msg) parts.push(msg);
+    if (
+      typeof record.path === "string" &&
+      record.path.length > 0 &&
+      !parts.some((p) => p.includes(record.path as string))
+    ) {
+      parts.push(`(${record.path})`);
+    }
+    if (record.cause && record.cause !== error) {
+      const causeDetail = formatErrorCause(record.cause);
+      if (causeDetail && !parts.some((p) => p.includes(causeDetail))) {
+        parts.push(`cause: ${causeDetail}`);
+      }
+    }
+    if (parts.length > 0) return parts.join(" ");
+  }
+  return String(error);
+}
+
+type FsRmFn = (
+  path: string,
+  options: { recursive: boolean; force: boolean; maxRetries: number; retryDelay: number },
+) => Promise<void>;
+
+let cachedBypassRm: FsRmFn | undefined;
+let cachedUsesOriginalFs = false;
+
+function getBypassAsarRm(): { readonly rm: FsRmFn; readonly usesOriginalFs: boolean } {
+  if (cachedBypassRm === undefined) {
+    const req = NodeModule.createRequire(import.meta.url);
+    if (typeof process.versions.electron === "string") {
+      try {
+        const orig = req("original-fs") as { promises?: { rm?: FsRmFn } };
+        if (typeof orig?.promises?.rm === "function") {
+          cachedBypassRm = orig.promises.rm.bind(orig.promises);
+          cachedUsesOriginalFs = true;
+        }
+      } catch {
+        // Fall back to node:fs/promises with process.noAsar toggle below.
+      }
+    }
+    if (cachedBypassRm === undefined) {
+      const fsp = req("node:fs/promises") as { rm: FsRmFn };
+      cachedBypassRm = fsp.rm.bind(fsp);
+    }
+  }
+  return { rm: cachedBypassRm, usesOriginalFs: cachedUsesOriginalFs };
+}
+
+/**
+ * Removes a file or directory without Electron's ASAR fs patch treating `.asar` files inside
+ * `node_modules` as virtual directories, and surfaces the underlying OS error instead of `Unknown`.
+ */
+export const removePathBypassAsar = Effect.fn("BotWorktreeMerge.removePathBypassAsar")(function* (
+  targetPath: string,
+) {
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const { rm, usesOriginalFs } = getBypassAsarRm();
+      const proc = process as NodeJS.Process & { noAsar?: boolean };
+      const shouldToggleNoAsar = !usesOriginalFs && typeof process.versions.electron === "string";
+      const prevNoAsar = proc.noAsar;
+      if (shouldToggleNoAsar) proc.noAsar = true;
+      try {
+        await rm(targetPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } finally {
+        if (shouldToggleNoAsar) proc.noAsar = prevNoAsar;
+      }
+    },
+    catch: (error) => formatErrorCause(error),
+  }).pipe(
+    Effect.map(() => ({ ok: true as const })),
+    Effect.catch((reason) => Effect.succeed({ ok: false as const, reason })),
+  );
+});
+
+interface RegisteredWorktreeEntry {
+  readonly path: string;
+  readonly head: string | null;
+  readonly branch: string | null;
+  readonly prunable: boolean;
+}
+
+function parseWorktreeListPorcelain(output: string): Array<RegisteredWorktreeEntry> {
+  const entries: Array<RegisteredWorktreeEntry> = [];
+  const blocks = output
+    .split(/\n\n+/)
+    .map((block) => block.trim())
+    .filter(Boolean);
+  for (const block of blocks) {
+    let wtPath: string | null = null;
+    let head: string | null = null;
+    let branch: string | null = null;
+    let prunable = false;
+    for (const line of block.split("\n")) {
+      if (line.startsWith("worktree ")) wtPath = line.slice("worktree ".length).trim();
+      else if (line.startsWith("HEAD ")) head = line.slice("HEAD ".length).trim();
+      else if (line.startsWith("branch refs/heads/")) {
+        branch = line.slice("branch refs/heads/".length).trim();
+      } else if (line.startsWith("prunable")) prunable = true;
+    }
+    if (wtPath) entries.push({ path: wtPath, head, branch, prunable });
+  }
+  return entries;
+}
+
+const findNestedGitWorktreeDirs = Effect.fn("BotWorktreeMerge.findNestedGitWorktreeDirs")(
+  function* (fs: FileSystem.FileSystem, pathService: Path.Path, rootDir: string, maxDepth = 3) {
+    const found: Array<string> = [];
+    const queue: Array<{ readonly dir: string; readonly depth: number }> = [
+      { dir: rootDir, depth: 1 },
+    ];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth > maxDepth) continue;
+      const entries = yield* fs
+        .readDirectory(current.dir)
+        .pipe(Effect.orElseSucceed(() => [] as Array<string>));
+      for (const name of entries) {
+        if (name === "node_modules" || name === ".git") continue;
+        const childPath = pathService.join(current.dir, name);
+        const childStat = yield* fs.stat(childPath).pipe(Effect.orElseSucceed(() => null));
+        if (!childStat || childStat.type !== "Directory") continue;
+        const gitStat = yield* fs
+          .stat(pathService.join(childPath, ".git"))
+          .pipe(Effect.orElseSucceed(() => null));
+        if (gitStat && gitStat.type === "File") {
+          found.push(childPath);
+          continue;
+        }
+        queue.push({ dir: childPath, depth: current.depth + 1 });
+      }
+    }
+    return found;
+  },
+);
+
+const resolveTargetBranch = Effect.fn("BotWorktreeMerge.resolveTargetBranch")(function* (
+  git: Git,
+  repoPath: string,
+) {
+  const checkedOut = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (checkedOut.ok && checkedOut.stdout !== "") return checkedOut.stdout;
+  for (const candidate of ["main", "master"]) {
+    const exists = yield* run(git, repoPath, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `refs/heads/${candidate}`,
+    ]);
+    if (exists.ok) return candidate;
+  }
+  return null;
+});
+
+const isCommitMergedInto = Effect.fn("BotWorktreeMerge.isCommitMergedInto")(function* (
+  git: Git,
+  repoPath: string,
+  commit: string,
+  targetBranch: string,
+) {
+  const ancestor = yield* run(git, repoPath, [
+    "merge-base",
+    "--is-ancestor",
+    commit,
+    `refs/heads/${targetBranch}`,
+  ]);
+  if (ancestor.ok) return { merged: true as const, ahead: 0 };
+  const count = yield* run(git, repoPath, [
+    "rev-list",
+    "--count",
+    `refs/heads/${targetBranch}..${commit}`,
+  ]);
+  const ahead = count.ok ? Number(count.stdout) : Number.NaN;
+  return { merged: false as const, ahead: Number.isFinite(ahead) ? ahead : null };
+});
+
+/**
+ * Finds and safely removes any registered git worktrees nested inside a scratch directory.
+ * A nested worktree is removed (via `git worktree remove` + `branch -d`, pruning if needed)
+ * only when its working tree is clean and its HEAD is already merged into the repo's target
+ * branch; otherwise it is kept with an explicit reason.
+ */
+export const cleanupNestedWorktrees = Effect.fn("BotWorktreeMerge.cleanupNestedWorktrees")(
+  function* (
+    git: Git,
+    input: {
+      readonly fs: FileSystem.FileSystem;
+      readonly pathService: Path.Path;
+      readonly scratchPath: string;
+      readonly fallbackRepoPaths?: ReadonlyArray<string> | undefined;
+    },
+  ) {
+    const { fs, pathService } = input;
+    const resolvedScratch = pathService.resolve(input.scratchPath);
+    const scratchPrefix = `${resolvedScratch}${pathService.sep}`;
+    const kept: Array<{ readonly path: string; readonly reason: string }> = [];
+    const removed: Array<string> = [];
+    const handledPaths = new Set<string>();
+    const reposToCheck = new Set<string>();
+
+    for (const candidate of input.fallbackRepoPaths ?? []) {
+      if (candidate) reposToCheck.add(pathService.resolve(candidate));
+    }
+
+    const nestedDirs = yield* findNestedGitWorktreeDirs(fs, pathService, resolvedScratch);
+
+    for (const wtDir of nestedDirs) {
+      const resolvedWt = pathService.resolve(wtDir);
+      handledPaths.add(resolvedWt);
+      const rel = pathService.relative(resolvedScratch, resolvedWt) || resolvedWt;
+
+      const commonDir = yield* run(git, resolvedWt, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+      ]);
+      if (!commonDir.ok || commonDir.stdout === "") {
+        kept.push({
+          path: resolvedWt,
+          reason: `Nested worktree ${rel} has an unreadable gitdir: ${tail(commonDir.stderr || "unknown git error")}`,
+        });
+        continue;
+      }
+      const repoRoot =
+        pathService.basename(commonDir.stdout) === ".git"
+          ? pathService.dirname(commonDir.stdout)
+          : commonDir.stdout;
+      reposToCheck.add(repoRoot);
+
+      const notReady = yield* worktreeNotReady(git, resolvedWt);
+      if (notReady !== null) {
+        kept.push({ path: resolvedWt, reason: `Nested worktree ${rel}: ${notReady}` });
+        continue;
+      }
+
+      const headRes = yield* run(git, resolvedWt, ["rev-parse", "HEAD"]);
+      if (!headRes.ok || headRes.stdout === "") {
+        kept.push({
+          path: resolvedWt,
+          reason: `Nested worktree ${rel}: could not resolve HEAD (${tail(headRes.stderr)}).`,
+        });
+        continue;
+      }
+      const branchRes = yield* run(git, resolvedWt, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+      const branch = branchRes.ok && branchRes.stdout !== "" ? branchRes.stdout : null;
+
+      const targetBranch = yield* resolveTargetBranch(git, repoRoot);
+      if (targetBranch === null) {
+        kept.push({
+          path: resolvedWt,
+          reason: `Nested worktree ${rel}: could not determine target branch of ${repoRoot}.`,
+        });
+        continue;
+      }
+
+      const mergeCheck = yield* isCommitMergedInto(git, repoRoot, headRes.stdout, targetBranch);
+      if (!mergeCheck.merged) {
+        const refLabel = branch ? `branch ${branch}` : `HEAD ${headRes.stdout.slice(0, 10)}`;
+        const countText =
+          mergeCheck.ahead !== null ? `${mergeCheck.ahead} unmerged commit(s)` : "unmerged commits";
+        kept.push({
+          path: resolvedWt,
+          reason: `Nested worktree ${rel} (${refLabel}) has ${countText} not in ${targetBranch}.`,
+        });
+        continue;
+      }
+
+      let removedWt = yield* run(git, repoRoot, ["worktree", "remove", resolvedWt]);
+      if (!removedWt.ok) {
+        // Working tree is already verified clean and merged; ignored files (e.g. node_modules)
+        // can block a plain remove, so retry with --force, then bypass-asar rm + prune.
+        removedWt = yield* run(git, repoRoot, ["worktree", "remove", "--force", resolvedWt]);
+      }
+      if (!removedWt.ok) {
+        const dirRm = yield* removePathBypassAsar(resolvedWt);
+        if (!dirRm.ok) {
+          kept.push({
+            path: resolvedWt,
+            reason: `Failed to remove nested worktree ${rel}: ${dirRm.reason}`,
+          });
+          continue;
+        }
+        yield* run(git, repoRoot, ["worktree", "prune"]);
+      }
+      if (branch && branch !== targetBranch) {
+        yield* run(git, repoRoot, ["branch", "-d", branch]);
+      }
+      removed.push(resolvedWt);
+    }
+
+    // Also catch registered-but-prunable worktrees under the scratch folder (e.g. `.git` was
+    // already deleted by an earlier failed cleanup while `node_modules` remained).
+    for (const repoRoot of reposToCheck) {
+      const listRes = yield* run(git, repoRoot, ["worktree", "list", "--porcelain"]);
+      if (!listRes.ok || listRes.stdout === "") continue;
+      const targetBranch = yield* resolveTargetBranch(git, repoRoot);
+      for (const entry of parseWorktreeListPorcelain(listRes.stdout)) {
+        const resolvedEntry = pathService.resolve(entry.path);
+        if (resolvedEntry !== resolvedScratch && !resolvedEntry.startsWith(scratchPrefix)) {
+          continue;
+        }
+        if (handledPaths.has(resolvedEntry)) continue;
+        handledPaths.add(resolvedEntry);
+
+        const rel = pathService.relative(resolvedScratch, resolvedEntry) || resolvedEntry;
+        if (entry.head && targetBranch) {
+          const mergeCheck = yield* isCommitMergedInto(git, repoRoot, entry.head, targetBranch);
+          if (!mergeCheck.merged) {
+            const refLabel = entry.branch
+              ? `branch ${entry.branch}`
+              : `HEAD ${entry.head.slice(0, 10)}`;
+            kept.push({
+              path: resolvedEntry,
+              reason: `Registered worktree ${rel} (${refLabel}) has unmerged commits not in ${targetBranch}.`,
+            });
+            continue;
+          }
+        }
+        if (entry.prunable) {
+          const dirRm = yield* removePathBypassAsar(resolvedEntry);
+          if (!dirRm.ok) {
+            kept.push({
+              path: resolvedEntry,
+              reason: `Failed to remove prunable worktree directory ${rel}: ${dirRm.reason}`,
+            });
+            continue;
+          }
+          yield* run(git, repoRoot, ["worktree", "prune"]);
+        } else {
+          const notReady = yield* worktreeNotReady(git, resolvedEntry);
+          if (notReady !== null) {
+            kept.push({ path: resolvedEntry, reason: `Registered worktree ${rel}: ${notReady}` });
+            continue;
+          }
+          let rmRes = yield* run(git, repoRoot, ["worktree", "remove", resolvedEntry]);
+          if (!rmRes.ok) {
+            rmRes = yield* run(git, repoRoot, ["worktree", "remove", "--force", resolvedEntry]);
+          }
+          if (!rmRes.ok) {
+            const dirRm = yield* removePathBypassAsar(resolvedEntry);
+            if (!dirRm.ok) {
+              kept.push({
+                path: resolvedEntry,
+                reason: `Failed to remove registered worktree ${rel}: ${dirRm.reason}`,
+              });
+              continue;
+            }
+            yield* run(git, repoRoot, ["worktree", "prune"]);
+          }
+        }
+        if (entry.branch && entry.branch !== targetBranch) {
+          yield* run(git, repoRoot, ["branch", "-d", entry.branch]);
+        }
+        removed.push(resolvedEntry);
+      }
+    }
+
+    return { removed, kept };
+  },
+);
 
 /** Splits a scope entry into path segments up to its first glob character. */
 function scopePrefix(entry: string): ReadonlyArray<string> {

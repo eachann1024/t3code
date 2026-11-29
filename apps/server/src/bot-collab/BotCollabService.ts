@@ -3246,7 +3246,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           Effect.mapError((err) =>
             makeBotCollabError(
               "cleanup_failed",
-              `Failed to inspect/remove task folder: ${err.message}`,
+              `Failed to inspect/remove task folder: ${BotWorktreeMerge.formatErrorCause(err)}`,
             ),
           ),
         );
@@ -3301,7 +3301,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
           })
           .pipe(
             Effect.mapError((err) =>
-              makeBotCollabError("cleanup_failed", `Failed to remove worktree: ${err.message}`),
+              makeBotCollabError(
+                "cleanup_failed",
+                `Failed to remove worktree: ${BotWorktreeMerge.formatErrorCause(err)}`,
+              ),
             ),
           );
         yield* store.markTaskWorktreeCleaned({
@@ -3345,24 +3348,43 @@ const make = Effect.fn("BotCollabService.make")(function* (
           reason: kept[0]!.reason,
         };
       }
-      yield* fs
-        .remove(resolvedPath, { recursive: true })
-        .pipe(
-          Effect.mapError((err) =>
-            makeBotCollabError("cleanup_failed", `Failed to remove scratch folder: ${err.message}`),
-          ),
+      const fallbackRepoPaths = [task.repoPath, projectRoot].filter(
+        (candidate): candidate is string => candidate !== null,
+      );
+      const nested = yield* BotWorktreeMerge.cleanupNestedWorktrees(gitDriver, {
+        fs,
+        pathService,
+        scratchPath: resolvedPath,
+        fallbackRepoPaths,
+      });
+      if (nested.kept.length > 0) {
+        return {
+          taskId: task.id,
+          cleaned: false,
+          removedPaths: nested.removed,
+          kept: nested.kept,
+          reason: nested.kept.map((item) => `${item.path}: ${item.reason}`).join("; "),
+        };
+      }
+      const scratchRemoval = yield* BotWorktreeMerge.removePathBypassAsar(resolvedPath);
+      if (!scratchRemoval.ok) {
+        return yield* makeBotCollabError(
+          "cleanup_failed",
+          `Failed to remove scratch folder ${resolvedPath}: ${scratchRemoval.reason}`,
         );
+      }
+      const removedPaths = [...nested.removed, resolvedPath];
       yield* store.markTaskWorktreeCleaned({
         taskId: task.id,
         runId: task.runId,
         now,
-        removedPaths: [resolvedPath],
+        removedPaths,
       });
       yield* publishSnapshot;
       return {
         taskId: task.id,
         cleaned: true,
-        removedPaths: [resolvedPath],
+        removedPaths,
         kept: [],
         reason: null,
       };
@@ -3609,9 +3631,26 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const unmerged: Array<string> = [];
     for (const task of finished) {
       if (task.resultStatus !== "completed" || !task.branch || !task.worktreePath) continue;
-      const root = yield* gitText(task.worktreePath, ["rev-parse", "--show-toplevel"]);
-      if (!root) continue;
-      const merged = yield* gitText(root, ["merge-base", "--is-ancestor", task.branch, "HEAD"]);
+      let repoRoot = task.repoPath;
+      if (!repoRoot) {
+        const commonDir = yield* gitText(task.worktreePath, [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-common-dir",
+        ]);
+        if (commonDir) {
+          repoRoot =
+            pathService.basename(commonDir) === ".git" ? pathService.dirname(commonDir) : commonDir;
+        }
+      }
+      if (!repoRoot) continue;
+      const targetRef = task.targetBranch ? `refs/heads/${task.targetBranch}` : "HEAD";
+      const merged = yield* gitText(repoRoot, [
+        "merge-base",
+        "--is-ancestor",
+        task.branch,
+        targetRef,
+      ]);
       if (merged === null) unmerged.push(`${task.id} (${task.branch})`);
     }
     steps.push({
@@ -3748,10 +3787,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
     readonly thresholdPercent: number;
   }) => {
     if ((input.percent ?? 0) >= BOT_WRAP_UP_BUSY_PERCENT) return true;
-    if (input.reason === "manual" || input.reason === "last_item_closed") return input.cards > 0;
+    if (input.reason === "manual") return input.cards > 0;
     if (input.reason === "context_threshold" && (input.percent ?? 0) < input.thresholdPercent)
       return false;
-    return input.foldableTokens >= BotWrapUp.WRAP_UP_FOLD_MIN_TOKENS;
+    return input.cards > 0 && input.foldableTokens >= BotWrapUp.WRAP_UP_FOLD_MIN_TOKENS;
   };
 
   /** Sends the Bot the wrap-up prompt when a trigger fires and folding is worth it. */
