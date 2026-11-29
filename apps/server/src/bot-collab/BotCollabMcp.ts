@@ -77,6 +77,8 @@ const BotDispatchInputSchema = Schema.Struct({
   scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 
+const STATUS_FINISHED_RUNS = 3;
+
 const BotTaskSummarySchema = Schema.Struct({
   id: Schema.String,
   runId: Schema.String,
@@ -229,11 +231,15 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect bot collaboration runs, worker statuses (with merge commit SHA & pre-commit hook exit receipts), pending questions, decision gates, repo HEAD states, wrap-up diagnostics, and `desktopInstall` (current running bundle SHA, staged bundle SHA, and main SHA). Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn; queued tasks can be amended/cancelled/merged/reordered with `bot_task`), merging, merge conflict, or cancelled.",
+    "Inspect bot collaboration runs (active and the latest few finished; `runId` or `taskId` narrows to one, and `taskId` also returns that task's full stored `result`), worker statuses (with merge commit SHA & pre-commit hook exit receipts), pending questions, decision gates, repo HEAD states, wrap-up diagnostics, and `desktopInstall` (current running bundle SHA, staged bundle SHA, and main SHA). Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn; queued tasks can be amended/cancelled/merged/reordered with `bot_task`), merging, merge conflict, or cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
+    /** Reads one task, including its full stored `result` that the wake message leaves out. */
+    taskId: Schema.optional(TrimmedNonEmptyString),
   }),
   success: Schema.Struct({
+    /** Runs left out of an unfiltered call: only active and the latest few finished ones are listed. */
+    omittedRuns: Schema.optional(Schema.Int),
     runs: Schema.Array(
       Schema.Struct({
         id: Schema.String,
@@ -242,7 +248,12 @@ const BotStatusTool = Tool.make("bot_status", {
         coordinatorThreadId: Schema.String,
       }),
     ),
-    tasks: Schema.Array(BotTaskSummarySchema),
+    tasks: Schema.Array(
+      Schema.Struct({
+        ...BotTaskSummarySchema.fields,
+        result: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
     questions: Schema.Array(
       Schema.Struct({
         id: Schema.String,
@@ -602,7 +613,7 @@ function toTaskSummary(task: {
     runId: task.runId,
     title: task.title,
     status: task.status,
-    state: describeTaskState(task),
+    state: clipStateLine(describeTaskState(task)),
     repo: task.repoPath,
     scope: [...task.scope],
     dispatchId: task.dispatchId,
@@ -624,6 +635,11 @@ function toTaskSummary(task: {
     modelSource: (task.targetReason ? "owner_named" : "owner_configured") as BotTaskModelSource,
   };
 }
+
+const clipStateLine = (text: string) => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= 300 ? flat : `${flat.slice(0, 299)}…`;
+};
 
 function describeTaskState(task: {
   readonly status: string;
@@ -986,7 +1002,7 @@ export const handlersLayer = McpToolAccess.toLayer(
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_status");
           const service = yield* requireService();
-          const [snapshot, extras] = yield* Effect.all([
+          const [fullSnapshot, extras] = yield* Effect.all([
             service
               .getSnapshotForCaller({
                 callerThreadId: threadScope.thread.threadId,
@@ -1000,14 +1016,49 @@ export const handlersLayer = McpToolAccess.toLayer(
               })
               .pipe(Effect.mapError(mapCollabError)),
           ]);
+          // History is not the status: unfiltered, list active runs and the latest few finished ones.
+          const wantedTask =
+            input.taskId === undefined
+              ? undefined
+              : fullSnapshot.tasks.find((task) => task.id === input.taskId);
+          const focused = input.runId !== undefined || input.taskId !== undefined;
+          const keptRunIds = new Set(
+            focused
+              ? wantedTask
+                ? [wantedTask.runId]
+                : fullSnapshot.runs.map((run) => run.id)
+              : [
+                  ...fullSnapshot.runs.filter((run) => run.status === "active"),
+                  ...fullSnapshot.runs
+                    .filter((run) => run.status !== "active")
+                    .toSorted((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+                    .slice(0, STATUS_FINISHED_RUNS),
+                ].map((run) => run.id),
+          );
+          const keptTasks = fullSnapshot.tasks.filter((task) =>
+            input.taskId === undefined ? keptRunIds.has(task.runId) : task.id === input.taskId,
+          );
+          const keptTaskIds = new Set(keptTasks.map((task) => task.id));
+          const snapshot = {
+            runs: fullSnapshot.runs.filter((run) => keptRunIds.has(run.id)),
+            tasks: keptTasks,
+            questions: fullSnapshot.questions.filter((q) => keptTaskIds.has(q.taskId)),
+            gates: fullSnapshot.gates.filter((gate) => keptRunIds.has(gate.runId)),
+          };
           return {
+            ...(snapshot.runs.length < fullSnapshot.runs.length && !focused
+              ? { omittedRuns: fullSnapshot.runs.length - snapshot.runs.length }
+              : {}),
             runs: snapshot.runs.map((run) => ({
               id: run.id,
               objective: run.objective,
               status: run.status,
               coordinatorThreadId: run.coordinatorThreadId,
             })),
-            tasks: snapshot.tasks.map(toTaskSummary),
+            tasks: snapshot.tasks.map((task) => ({
+              ...toTaskSummary(task),
+              ...(input.taskId === undefined ? {} : { result: task.result }),
+            })),
             questions: snapshot.questions.map((q) => ({
               id: q.id,
               taskId: q.taskId,

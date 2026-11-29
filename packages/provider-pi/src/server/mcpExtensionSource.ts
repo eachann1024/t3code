@@ -10,6 +10,8 @@ export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 export const PI_T3_SYSTEM_CONTEXT_COMMAND = "t3-system-context";
+/** Leads the standing instructions of a Bot thread, which gets only them and none of T3's general guidance. */
+export const PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX = "[t3-lean]\n";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
 export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
@@ -29,6 +31,7 @@ const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRU
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const SYSTEM_CONTEXT_COMMAND = ${JSON.stringify(PI_T3_SYSTEM_CONTEXT_COMMAND)};
+const LEAN_SYSTEM_CONTEXT_PREFIX = ${JSON.stringify(PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -600,11 +603,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
-    const instructions =
-      ORCHESTRATION_INSTRUCTIONS +
-      "\\n\\n" +
-      PULL_REQUEST_LINKING_INSTRUCTIONS +
-      (systemContext ? "\\n\\n" + systemContext : "");
+    const lean = systemContext.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX);
+    const instructions = lean
+      ? systemContext.slice(LEAN_SYSTEM_CONTEXT_PREFIX.length)
+      : ORCHESTRATION_INSTRUCTIONS +
+        "\\n\\n" +
+        PULL_REQUEST_LINKING_INSTRUCTIONS +
+        (systemContext ? "\\n\\n" + systemContext : "");
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.

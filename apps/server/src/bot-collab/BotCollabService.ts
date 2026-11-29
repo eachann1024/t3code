@@ -412,6 +412,38 @@ function isWrapUpMessageId(messageId: string): boolean {
   );
 }
 
+const WAKE_SUMMARY_CHARS = 300;
+const WAKE_FILES_LISTED = 5;
+
+const clipWake = (text: string, max: number) => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+};
+
+/** The lines of a worker's wake that cost context: files by count, summary clipped, result by pointer. */
+function workerDoneDetailLines(input: {
+  readonly taskId: string;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly summary: string;
+  readonly result: string | null;
+}): Array<string> {
+  return [
+    `Changed Files: ${
+      input.changedFiles.length === 0
+        ? "(none)"
+        : input.changedFiles.length > WAKE_FILES_LISTED
+          ? `${input.changedFiles.length} files`
+          : input.changedFiles.join(", ")
+    }`,
+    `Summary: ${clipWake(input.summary, WAKE_SUMMARY_CHARS)}`,
+    ...(input.result
+      ? [
+          `Result: ${input.result.length} characters stored; read with \`bot_status\` { taskId: "${input.taskId}" }.`,
+        ]
+      : []),
+  ];
+}
+
 function patrolTaskId(botId: string): ScheduledTaskId {
   return ScheduledTaskId.make(`bot-patrol:${botId}`);
 }
@@ -3640,16 +3672,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
             `[Bot Worker Done]`,
             `Task: ${task.id} (${task.title})`,
             `Status: ${input.status}`,
-            ...(task.worktreePath
-              ? [`Worktree: ${task.worktreePath} (${task.branch ?? "detached"})`]
-              : []),
+            ...(task.worktreePath ? [`Worktree: ${task.worktreePath}`] : []),
             ...folder,
             ...(needsCoordinator
               ? [`Worker asks you to act: ${safeNeedsReason ?? "(no reason given)"}`]
               : []),
-            `Changed Files: ${changedFiles.length > 0 ? changedFiles.join(", ") : "(none)"}`,
-            `Summary: ${safeSummary}`,
-            ...(safeResult ? [`Result:\n${safeResult}`] : []),
+            ...workerDoneDetailLines({
+              taskId: task.id,
+              changedFiles,
+              summary: safeSummary,
+              result: safeResult,
+            }),
             `Run Status: ${runStatus}`,
           ].join("\n"),
           dedupeKey: `done:${task.id}:${task.dispatchId!}`,
@@ -4209,7 +4242,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         text: [
           `[Bot Merge Conflict]`,
           `Task: ${task.id} (${task.title})`,
-          outcome.detail,
+          clipWake(outcome.detail, 500),
           `Nothing was forced into ${targetBranch}; the worktree ${worktreePath} keeps the commits. Have the worker (thread ${task.workerThreadId ?? "unknown"}) rebase onto ${targetBranch} and call \`bot_worker_done\` again, or cancel the task. Tasks waiting on its scope stay queued until then.`,
         ].join("\n"),
         mode: "queue",
@@ -4289,18 +4322,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
         `Task: ${task.id} (${task.title})`,
         `Status: completed`,
         `Merge: ${input.note}`,
-        `Folder: kept at ${task.worktreePath} until the worker's turn ends.`,
         ...(input.outsideScope.length > 0
           ? [
-              `Outside scope: ${input.outsideScope.slice(0, 20).join(", ")}${input.outsideScope.length > 20 ? ` (+${input.outsideScope.length - 20} more)` : ""} (not in the task's scope ${task.scope.join(", ")}).`,
+              `Outside scope: ${input.outsideScope.length > WAKE_FILES_LISTED ? `${input.outsideScope.length} files` : input.outsideScope.join(", ")} (not in the task's scope ${task.scope.join(", ")}).`,
             ]
           : []),
         ...(task.needsCoordinator === true
-          ? [`Worker asks you to act: ${task.needsCoordinatorReason ?? "(no reason given)"}`]
+          ? [
+              `Worker asks you to act: ${clipWake(task.needsCoordinatorReason ?? "(no reason given)", 300)}`,
+            ]
           : []),
-        `Changed Files: ${task.changedFiles.length > 0 ? task.changedFiles.join(", ") : "(none)"}`,
-        `Summary: ${task.summary ?? ""}`,
-        ...(task.result ? [`Result:\n${task.result}`] : []),
+        ...workerDoneDetailLines({
+          taskId: task.id,
+          changedFiles: task.changedFiles,
+          summary: task.summary ?? "",
+          result: task.result ?? null,
+        }),
         `Run Status: ${runStatus}`,
       ].join("\n"),
       mode: "queue",
@@ -6512,6 +6549,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       threadId: bot.homeThreadId,
       nowIso: yield* nowIso,
       plan,
+      items: fold.items,
+      tasks: fold.tasks,
+      cardInputs: request.cards,
       openItems,
       activeTasks: yield* activeTasksForBot(bot),
       recentCommits: commits.lines,

@@ -150,7 +150,7 @@ layer("McpAppModelContext", (it) => {
       `;
 
         const initialEntries = yield* McpAppModelContext.forProvider(store, botHomeThread);
-        assert.equal(initialEntries.length, 2);
+        assert.equal(initialEntries.length, 3);
         assert.isTrue(initialEntries[0]!.system);
         const initialText = initialEntries.map((entry) => entry.text).join("\n");
         assert.include(initialText, 'name "专业团队"');
@@ -169,7 +169,7 @@ layer("McpAppModelContext", (it) => {
       `;
 
         const updatedEntries = yield* McpAppModelContext.forProvider(store, botHomeThread);
-        assert.equal(updatedEntries.length, 2);
+        assert.equal(updatedEntries.length, 3);
         const updatedText = updatedEntries.map((entry) => entry.text).join("\n");
         assert.include(updatedText, "custom PNG picture uploaded (color: rose)");
         assert.include(updatedText, "Handles owl-themed releases");

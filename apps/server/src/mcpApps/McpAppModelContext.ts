@@ -55,6 +55,8 @@ export interface McpAppModelContextEntry {
   readonly updatedAt: string;
   /** T3's own standing instructions, which a provider may keep in its system prompt. */
   readonly system?: true;
+  /** With `system`: the thread is a Bot's, and gets only this text of T3's standing guidance. */
+  readonly lean?: true;
 }
 
 export class McpAppModelContext extends Context.Service<
@@ -96,6 +98,7 @@ export const forProvider = Effect.fn("McpAppModelContext.forProvider")(function*
     text: entry.text,
     updatedAt: entry.updatedAt,
     ...(entry.system ? { system: true as const } : {}),
+    ...(entry.lean ? { lean: true as const } : {}),
   }));
 });
 
@@ -210,7 +213,29 @@ export const layer = Layer.effect(
       );
 
       const selfBot = selfBotRows[0];
-      if (!selfBot) return appEntries;
+      if (!selfBot) {
+        // A Bot worker follows its assignment; it never delegates or coordinates.
+        const workerRows = yield* sql<{ readonly one: number }>`
+          SELECT 1 AS one FROM bot_collab_tasks WHERE worker_thread_id = ${threadId} LIMIT 1
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.orElseSucceed(() => []),
+        );
+        return workerRows.length === 0
+          ? appEntries
+          : [
+              ...appEntries,
+              {
+                itemId: `bot_worker_${threadId}`,
+                server: "t3-bot-collab",
+                tool: "bot_worker",
+                text: BotHome.botWorkerRulesText(),
+                updatedAt: "",
+                system: true as const,
+                lean: true as const,
+              },
+            ];
+      }
 
       const peerRows = yield* sql<{
         readonly id: string;
@@ -398,6 +423,7 @@ export const layer = Layer.effect(
           }),
           updatedAt: selfBot.updated_at,
           system: true as const,
+          lean: true as const,
         },
         {
           itemId: `bot_coordinator_${selfBot.id}`,
@@ -413,7 +439,6 @@ export const layer = Layer.effect(
             paused: selfBot.paused === 1,
             soul: files.soul,
             memory,
-            items: openItems,
             peers,
           }),
           // A saved memory line changes what the model is told, the same as an edit to SOUL.md.
@@ -421,6 +446,16 @@ export const layer = Layer.effect(
             filesChangedAt > recordChangedAt
               ? DateTime.formatIso(DateTime.makeUnsafe(filesChangedAt))
               : selfBot.updated_at,
+        },
+        {
+          itemId: `bot_items_${selfBot.id}`,
+          server: "t3-bot-collab",
+          tool: "bot_items",
+          text: BotHome.botItemsText(openItems),
+          updatedAt: openItems.reduce(
+            (latest, item) => (item.updatedAt > latest ? item.updatedAt : latest),
+            selfBot.updated_at,
+          ),
         },
       ];
     });

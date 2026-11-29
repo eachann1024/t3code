@@ -611,6 +611,8 @@ export interface ProviderAdapterV2TurnInput {
     readonly updatedAt?: string;
     /** T3's standing instructions: an adapter that can puts them in its system prompt every turn instead. */
     readonly system?: true;
+    /** With `system`: this thread needs none of T3's general orchestration guidance, only this text. */
+    readonly lean?: true;
   }>;
 }
 

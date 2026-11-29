@@ -83,6 +83,7 @@ import {
 import {
   PI_FILE_CHANGE_TOOLS,
   PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX,
   PI_T3_SYSTEM_CONTEXT_COMMAND,
 } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
@@ -3437,10 +3438,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const applySystemContext = Effect.fnUntraced(function* (
         appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"],
       ) {
-        const text = (appContext ?? [])
-          .filter((entry) => entry.system === true)
-          .map((entry) => entry.text)
-          .join("\n\n");
+        const systemEntries = (appContext ?? []).filter((entry) => entry.system === true);
+        const joined = systemEntries.map((entry) => entry.text).join("\n\n");
+        const text =
+          joined !== "" && systemEntries.some((entry) => entry.lean === true)
+            ? `${PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX}${joined}`
+            : joined;
         if (text === "" && !systemContextMayBeSet) return;
         systemContextMayBeSet = true;
         const result = yield* request({

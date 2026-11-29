@@ -111,7 +111,6 @@ function buildLivePersona(): string {
     paused: false,
     soul: "条总 是主人的常驻 Bot。\n\n## 我怎么做事\n- 始终用简体中文和主人交流。\n- 先说结果，再只说主人需要知道的部分。",
     memory: ["## 默认规矩", ...defaultRules("zh").map((rule) => `- ${rule}`)].join("\n"),
-    items: [],
     peers: [],
   })}`;
 }

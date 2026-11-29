@@ -6,7 +6,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { historicalMessage, renderHistory } from "@t3tools/provider-core/server/handoffBudget";
+import { historicalMessage } from "@t3tools/provider-core/server/handoffBudget";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 
 import type { BotItemRecord, BotRecord, BotTaskRecord } from "./types.ts";
@@ -34,10 +34,19 @@ export const wrapUpRecordId = (handoffId: ContextHandoffId | null): string | nul
     ? (handoffId.slice(WRAP_UP_HANDOFF_PREFIX.length).split(":", 1)[0] ?? null)
     : null;
 const CONTINUE_ITEM_MESSAGE_PREFIX = "bot-msg:continue-item:";
-const MAX_VERBATIM_MESSAGE_CHARS = 6_000;
-/** An earlier handoff is already condensed, so it keeps far more before it points at the thread. */
-const MAX_HANDOFF_CHARS = 24_000;
-const MAX_ACTIVITY_REFS = 12;
+const MAX_VERBATIM_MESSAGE_CHARS = 2_000;
+/** A rebuild or handoff stays flat: a few one-line cards, never an earlier handoff's text. */
+const MAX_REBUILD_CARDS = 8;
+const MAX_CARD_CONCLUSION_CHARS = 80;
+/** Word-for-word turns (latest, and open or unowned work) are each capped, newest first. */
+const MAX_RECENT_SECTION_CHARS = 6_000;
+const MAX_KEPT_SECTION_CHARS = 5_000;
+/** What a single turn is cut to when even the newest one alone would overspend its section. */
+const MAX_TIGHT_MESSAGE_CHARS = 700;
+const MAX_HANDOFF_HISTORY_CHARS = 9_000;
+const MAX_HANDOFF_ACTIVITY_ITEMS = 12;
+const MAX_RECENT_COMMIT_LINES = 6;
+const MAX_ACTIVITY_REFS = 6;
 const MAX_CARD_LINE_CHARS = 400;
 
 export type WrapUpMode = "full" | "soft";
@@ -195,7 +204,10 @@ export function planFold(input: {
     ids.add(link.itemId);
     linkedItemIdsByRun.set(link.runId, ids);
   }
-  const ordered = input.runs.toSorted((a, b) => a.ordinal - b.ordinal);
+  // An earlier rebuild is never carried: its cards are rebuilt from the Items, its turns are in the thread.
+  const ordered = input.runs
+    .filter((run) => !run.userMessageId.startsWith(WRAP_UP_REBUILD_MESSAGE_PREFIX))
+    .toSorted((a, b) => a.ordinal - b.ordinal);
   const recent = ordered.slice(-WRAP_UP_RECENT_RUNS);
   const older = ordered.slice(0, Math.max(0, ordered.length - WRAP_UP_RECENT_RUNS));
 
@@ -203,12 +215,12 @@ export function planFold(input: {
   const openRuns = new Map<string, Array<WrapUpRunInput>>();
   const keptLoose: Array<WrapUpRunInput> = [];
   for (const run of older) {
-    // An earlier handoff is the condensed past, never part of one Item.
-    const owners =
-      run.previousHandoff !== undefined ||
-      run.userMessageId.startsWith(WRAP_UP_REBUILD_MESSAGE_PREFIX)
-        ? []
-        : itemsForRun({ run, items: input.items, taskIdsByWorkerThreadId, linkedItemIdsByRun });
+    const owners = itemsForRun({
+      run,
+      items: input.items,
+      taskIdsByWorkerThreadId,
+      linkedItemIdsByRun,
+    });
     const open = owners.filter(isOpen);
     if (open.length > 0) {
       // Open work keeps its whole trail, even where a closed Item overlaps it.
@@ -283,19 +295,19 @@ const clipMessage = (text: string, max: number, messageId: string) =>
     : text;
 
 /** A kept turn: its text plus references to everything the text alone does not carry. */
-function renderRun(run: WrapUpRunInput): string {
+function renderRun(run: WrapUpRunInput, messageMax = MAX_VERBATIM_MESSAGE_CHARS): string {
   const head = `#### Turn ${run.ordinal} · run ${run.id}`;
-  if (run.userMessageId.startsWith(WRAP_UP_REBUILD_MESSAGE_PREFIX)) {
-    const prompt = run.messages.find((message) => message.id === run.userMessageId);
-    return `${head} (earlier handoff)\n\n${prompt ? clipMessage(prompt.text, MAX_HANDOFF_CHARS, prompt.id) : "(empty)"}`;
-  }
   const parts = run.messages
     .filter((message) => message.text.trim().length > 0 || message.attachments.length > 0)
     .map((message) => {
       const who = message.role === "assistant" ? "You" : "Owner/system";
       const files =
         message.attachments.length > 0 ? `\n(Attachments: ${message.attachments.join("; ")})` : "";
-      return `**${who}** (${message.id}): ${clipMessage(message.text, MAX_VERBATIM_MESSAGE_CHARS, message.id)}${files}`;
+      // A wrap-up prompt only repeats steps T3 already knows; its outcome is in the turn's reply.
+      const body = message.id.startsWith(WRAP_UP_PROMPT_MESSAGE_PREFIX)
+        ? `${message.text.split("\n")[0] ?? ""} (steps omitted)`
+        : clipMessage(message.text, messageMax, message.id);
+      return `**${who}**: ${body}${files}`;
     });
   if (run.activity.length > 0) {
     const shown = run.activity.slice(0, MAX_ACTIVITY_REFS);
@@ -304,11 +316,82 @@ function renderRun(run: WrapUpRunInput): string {
       `_Tool activity (full input and output in the thread): ${shown.join("; ")}${more > 0 ? `; +${more} more` : ""}_`,
     );
   }
-  if (run.previousHandoff !== undefined) {
-    parts.unshift(clipMessage(run.previousHandoff, MAX_HANDOFF_CHARS, run.id));
-  }
   return [head, ...parts].join("\n\n");
 }
+
+/** Turns newest first until the budget is spent; older ones are only counted, they stay in the thread. */
+function renderRunsWithin(runs: ReadonlyArray<WrapUpRunInput>, budget: number): Array<string> {
+  const shown: Array<string> = [];
+  let used = 0;
+  let index = runs.length;
+  while (index > 0) {
+    let text = renderRun(runs[index - 1]!);
+    if (shown.length === 0 && text.length > budget) {
+      text = renderRun(runs[index - 1]!, MAX_TIGHT_MESSAGE_CHARS);
+    }
+    if (shown.length > 0 && used + text.length > budget) break;
+    shown.unshift(text);
+    used += text.length;
+    index -= 1;
+  }
+  if (index > 0) {
+    shown.unshift(
+      `(${index} earlier turn${index === 1 ? "" : "s"} not shown: turns ${runs[0]!.ordinal}–${runs[index - 1]!.ordinal}; read with \`t3_thread_read\`)`,
+    );
+  }
+  return shown;
+}
+
+/** One line per finished Item: number, title, a short conclusion and at most one commit. */
+function renderCardLine(input: {
+  readonly item: BotItemRecord;
+  readonly tasks: ReadonlyArray<BotTaskRecord>;
+  readonly cardInput: WrapUpCardInput | undefined;
+}): string {
+  const { item, tasks } = input;
+  // T3's automatic close note only lists the worker summaries, which are the better line.
+  const closeNote = item.closeNote
+    ?.replace(/^Closed automatically: every linked worker finished\.\s*/, "")
+    .replace(/bottask_[0-9a-f]+ \w+: /g, "")
+    .trim();
+  const conclusion =
+    input.cardInput?.conclusion?.trim() ||
+    closeNote ||
+    tasks.map((task) => task.summary ?? "").find((summary) => summary.trim()) ||
+    (item.state === "dropped" ? "Dropped." : "Done.");
+  const commit = extractCommitHashes(
+    ...tasks.map((task) => task.mergedCommitSha ?? null),
+    item.closeNote,
+  )[0];
+  return `- #${item.number} ${clipLine(item.title, 60)}${item.state === "dropped" ? " (dropped)" : ""}: ${clipLine(conclusion, MAX_CARD_CONCLUSION_CHARS)}${commit ? ` (${commit})` : ""}`;
+}
+
+/** The newest finished Items as one-line cards, from the Items themselves; older ones are only counted. */
+function flatCardLines(input: {
+  readonly items: ReadonlyArray<BotItemRecord>;
+  readonly tasks: ReadonlyArray<BotTaskRecord>;
+  readonly cardInputs: ReadonlyArray<WrapUpCardInput>;
+}): { readonly lines: ReadonlyArray<string>; readonly older: number } {
+  const closed = input.items
+    .filter((item) => !isOpen(item))
+    .toSorted((a, b) => a.number - b.number);
+  const shown = closed.slice(-MAX_REBUILD_CARDS);
+  const cardInputById = new Map(input.cardInputs.map((card) => [card.itemId, card]));
+  return {
+    lines: shown.map((item) => {
+      const ids = new Set(itemWorkerTaskIds(item));
+      return renderCardLine({
+        item,
+        tasks: input.tasks.filter((task) => ids.has(task.id)),
+        cardInput: cardInputById.get(item.id),
+      });
+    }),
+    older: closed.length - shown.length,
+  };
+}
+
+const olderCardsLine = (older: number) =>
+  `(${older} earlier finished Item${older === 1 ? "" : "s"}: read with \`t3_thread_read\` or \`bot_item\` list)`;
 
 function renderCard(card: WrapUpResultCard): string {
   const lines = [
@@ -337,6 +420,41 @@ export function wrapUpUserText(
   return `${text}\nAttachments: ${files.join(", ")}`;
 }
 
+/** Thread, run and provider ids repeat on every line and cost more than the text; an item id shows only where it is needed. */
+const renderHandoffMessage = (message: OrchestrationV2HistoricalMessage) =>
+  `[Historical ${message.role === "user" ? "owner/system" : "you"}${message.kind === "user_message" || message.kind === "assistant_message" ? "" : `; ${message.kind}`}]\n${message.text}`;
+
+/** The newest items within a character budget; tool steps are the first to go. */
+function capHandoffHistory(history: ReadonlyArray<OrchestrationV2HistoricalMessage>) {
+  const activityIndexes = history.flatMap((message, index) =>
+    message.kind !== "user_message" &&
+    message.kind !== "assistant_message" &&
+    message.kind !== "proposed_plan" &&
+    message.kind !== "error"
+      ? [index]
+      : [],
+  );
+  const droppedActivity = new Set(activityIndexes.slice(0, -MAX_HANDOFF_ACTIVITY_ITEMS));
+  const kept: Array<OrchestrationV2HistoricalMessage> = [];
+  let used = 0;
+  let omitted = droppedActivity.size;
+  for (let index = history.length - 1; index >= 0; index--) {
+    const message = history[index]!;
+    if (droppedActivity.has(index)) continue;
+    const text =
+      message.text.length > MAX_VERBATIM_MESSAGE_CHARS
+        ? `${message.text.slice(0, MAX_VERBATIM_MESSAGE_CHARS)}\n…(cut at ${MAX_VERBATIM_MESSAGE_CHARS} of ${message.text.length} characters; read item ${message.itemId} in full with \`t3_thread_read\`)`
+        : message.text;
+    if (kept.length > 0 && used + text.length > MAX_HANDOFF_HISTORY_CHARS) {
+      omitted += index + 1 - [...droppedActivity].filter((dropped) => dropped <= index).length;
+      break;
+    }
+    kept.unshift({ ...message, text });
+    used += text.length;
+  }
+  return { messages: kept, omitted };
+}
+
 export function renderFoldedItemContext(
   payload: WrapUpPayload,
   items: ReadonlyArray<OrchestrationV2TurnItem>,
@@ -351,6 +469,8 @@ export function renderFoldedItemContext(
   );
   const history: Array<OrchestrationV2HistoricalMessage> = [];
   for (const item of items) {
+    // An earlier handoff is never carried: the cards are rebuilt from the Items.
+    if (item.type === "handoff") continue;
     if (
       item.type === "user_message" ||
       item.type === "assistant_message" ||
@@ -364,12 +484,7 @@ export function renderFoldedItemContext(
     }
     const prompt =
       item.type === "notification" && item.nodeId !== null ? prompts.get(item.nodeId) : undefined;
-    const text =
-      prompt !== undefined
-        ? wrapUpUserText(prompt)
-        : item.type === "handoff"
-          ? item.summary
-          : describeActivityItem(item);
+    const text = prompt !== undefined ? wrapUpUserText(prompt) : describeActivityItem(item);
     if (text == null) continue;
     history.push({
       role: prompt === undefined ? "assistant" : "user",
@@ -382,13 +497,30 @@ export function renderFoldedItemContext(
       kind: item.type,
     });
   }
+  const capped = capHandoffHistory(history);
   const cards = [
     "Finished Items (original turns are still available with `t3_thread_read`)",
-    ...payload.cards.map(renderCard),
-    ...(payload.commits.length > 0 ? ["Recent commits", ...payload.commits] : []),
-    ...(payload.request?.next ? [`Next: ${payload.request.next}`] : []),
+    payload.cardLines !== undefined
+      ? [
+          ...payload.cardLines,
+          ...((payload.olderCards ?? 0) > 0 ? [olderCardsLine(payload.olderCards ?? 0)] : []),
+        ].join("\n")
+      : payload.cards.map(renderCard).join("\n\n"),
+    ...(capped.omitted > 0
+      ? [`(${capped.omitted} earlier turn items not shown; read them with \`t3_thread_read\`)`]
+      : []),
+    ...(payload.commits.length > 0
+      ? [
+          "Recent commits",
+          payload.commits
+            .slice(0, MAX_RECENT_COMMIT_LINES)
+            .map((line) => clipLine(line, 120))
+            .join("\n"),
+        ]
+      : []),
+    ...(payload.request?.next ? [`Next: ${clipLine(payload.request.next, 600)}`] : []),
   ].join("\n\n");
-  return renderHistory(history, cards);
+  return [cards, ...capped.messages.map(renderHandoffMessage)].join("\n\n");
 }
 
 /** The prompt of the fresh-context run that replaces the Bot's conversation. */
@@ -397,30 +529,54 @@ export function buildRebuildPrompt(input: {
   readonly threadId: string;
   readonly nowIso: string;
   readonly plan: WrapUpFoldPlan;
+  /** Every Item the Bot has, so the cards come from the Items and never from an earlier rebuild. */
+  readonly items: ReadonlyArray<BotItemRecord>;
+  readonly tasks: ReadonlyArray<BotTaskRecord>;
+  readonly cardInputs: ReadonlyArray<WrapUpCardInput>;
   readonly openItems: ReadonlyArray<BotItemRecord>;
   readonly activeTasks: ReadonlyArray<BotTaskRecord>;
   readonly recentCommits: ReadonlyArray<string>;
   readonly next: string | null;
 }): string {
   const { plan } = input;
+  const cards = flatCardLines(input);
   const sections: Array<string> = [
     `[Context rebuilt · ${input.nowIso}]`,
-    `You are "${input.botName}". T3 folded the finished Items of this conversation into result cards to keep it small. Nothing was deleted: every earlier turn, tool call and attachment is still in this thread (threadId: ${input.threadId}); read it with \`t3_thread_read\` by the run, message or item id shown below when a card or a cut message is not enough.`,
+    `You are "${input.botName}". T3 folded the finished Items of this conversation. Nothing was deleted: every earlier turn, tool call and attachment is still in this thread (threadId: ${input.threadId}); read it with \`t3_thread_read\` when a line below is not enough.`,
     "",
-    "## Finished Items (result cards)",
-    plan.cards.length === 0 ? "(none folded)" : plan.cards.map(renderCard).join("\n\n"),
+    "## Finished Items",
+    cards.lines.length === 0 ? "(none)" : cards.lines.join("\n"),
+  ];
+  if (cards.older > 0) sections.push(olderCardsLine(cards.older));
+  sections.push(
     "",
     "## Open Items",
     input.openItems.length === 0
       ? "(none)"
       : input.openItems
-          .map((item) => {
-            const head = `### #${item.number} ${item.title} (${item.state}${item.waitingReason ? `; waiting on: ${item.waitingReason}` : ""}${item.workerTaskId ? `; worker task ${item.workerTaskId}` : ""})`;
-            const trail = plan.keptOpen.find((entry) => entry.item.id === item.id);
-            return trail ? `${head}\n\n${trail.runs.map(renderRun).join("\n\n")}` : head;
-          })
-          .join("\n\n"),
-  ];
+          .map(
+            (item) =>
+              `### #${item.number} ${item.title} (${item.state}${item.waitingReason ? `; waiting on: ${item.waitingReason}` : ""}${item.workerTaskId ? `; worker task ${item.workerTaskId}` : ""})`,
+          )
+          .join("\n"),
+  );
+  const keptRuns = [
+    ...new Map(
+      [...plan.keptOpen.flatMap((entry) => entry.runs), ...plan.keptLoose].map((run) => [
+        run.id,
+        run,
+      ]),
+    ).values(),
+  ]
+    .toSorted((a, b) => a.ordinal - b.ordinal)
+    .filter((run) => !plan.recent.some((recent) => recent.id === run.id));
+  if (keptRuns.length > 0) {
+    sections.push(
+      "",
+      "## Earlier turns of open or unfiled work (verbatim)",
+      ...renderRunsWithin(keptRuns, MAX_KEPT_SECTION_CHARS),
+    );
+  }
   if (input.activeTasks.length > 0) {
     sections.push(
       "",
@@ -428,17 +584,22 @@ export function buildRebuildPrompt(input: {
       ...input.activeTasks.map((task) => `- ${task.id} (${task.status}): ${task.title}`),
     );
   }
-  if (plan.keptLoose.length > 0) {
-    sections.push("", "## Other earlier conversation (verbatim)", ...plan.keptLoose.map(renderRun));
-  }
   if (input.recentCommits.length > 0) {
-    sections.push("", "## Recent commits", ...input.recentCommits.map((line) => `- ${line}`));
+    sections.push(
+      "",
+      "## Recent commits",
+      ...input.recentCommits
+        .slice(0, MAX_RECENT_COMMIT_LINES)
+        .map((line) => `- ${clipLine(line, 120)}`),
+    );
   }
-  if (input.next?.trim()) sections.push("", "## Next", input.next.trim());
+  if (input.next?.trim()) sections.push("", "## Next", clipLine(input.next, 600));
   sections.push(
     "",
     "## Latest turns (verbatim)",
-    plan.recent.length === 0 ? "(none)" : plan.recent.map(renderRun).join("\n\n"),
+    ...(plan.recent.length === 0
+      ? ["(none)"]
+      : renderRunsWithin(plan.recent, MAX_RECENT_SECTION_CHARS)),
     "",
     'Nothing to do now: reply only "OK" and wait for your owner.',
   );
@@ -542,6 +703,9 @@ export interface WrapUpPayload {
   /** The ref each head was read from, so the patrol checks that ref and not today's HEAD. */
   readonly headRefs?: Readonly<Record<string, string>> | undefined;
   readonly throughOrdinal?: number | undefined;
+  /** The flat one-line cards of the newest finished Items, as the handoff carries them. */
+  readonly cardLines?: ReadonlyArray<string> | undefined;
+  readonly olderCards?: number | undefined;
   readonly request?: WrapUpRebuildRequest | undefined;
   readonly error: string | null;
 }
@@ -1032,6 +1196,7 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
 
   const openItems = fold.items.filter(isOpen);
   const next = input.next === undefined ? (lastDone?.next ?? null) : input.next;
+  const flat = flatCardLines({ items: fold.items, tasks: fold.tasks, cardInputs });
   const payload: WrapUpPayload = {
     mode: input.mode,
     reason,
@@ -1046,6 +1211,8 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
     heads: commits.heads,
     headRefs: commits.headRefs,
     ...(throughOrdinal === undefined ? {} : { throughOrdinal }),
+    cardLines: flat.lines,
+    olderCards: flat.older,
     request: { cards: cardInputs, next, repos: input.repos, attempts: 0 },
     error: null,
   };

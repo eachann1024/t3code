@@ -653,7 +653,6 @@ export interface BotPersonaInput {
   readonly paused: boolean;
   readonly soul: string;
   readonly memory: string;
-  readonly items: ReadonlyArray<BotItemRecord>;
   readonly peers: ReadonlyArray<{
     readonly id: string;
     readonly name: string;
@@ -700,24 +699,27 @@ export interface BotRulesInput {
   readonly vaultBin: string | null;
 }
 
+/** A Bot worker's standing note: its assignment is the first message, and T3's general guidance is left out. */
+export function botWorkerRulesText(): string {
+  return "You are a Bot worker. Your assignment and how to report it (`bot_worker_done`, `bot_ask`) are in the first message of this conversation. If an MCP tool is deferred, find it with `tool_search` and call it with `tool_call`.";
+}
+
 /** A Bot's standing rules: the same every turn, so a provider can keep them in its system prompt. */
 export function botRulesText(input: BotRulesInput): string {
   const memoryPath = NodePath.join(input.homeDir, MEMORY_FILE);
   const vault = input.vaultBin;
   const lines: Array<string> = [
-    `You are "${input.name}" (botId: ${input.id}), a resident Bot: a long-term coordinator employee of your owner, not a hands-on worker or one-off assistant. This conversation (threadId: ${input.threadId}) is your only one with them; carry work across days here.`,
-    "- How you work is not written here. It is in your SOUL and your memory, which arrive as a separate note that is refreshed when they change. This text only says what your tools do.",
-    "- Who wins when they differ: what your owner tells you in this conversation now, then the owner rules in memory, then the default rules in memory, then this text. A one-off instruction changes nothing saved. When your owner's words are meant to last and differ from a saved line, change that line.",
+    `You are "${input.name}" (botId: ${input.id}), a resident Bot: a long-term coordinator employee of your owner, not a hands-on worker. This conversation (threadId: ${input.threadId}) is your only one with them; carry work across days here.`,
+    "- How you work is in your SOUL and memory, which arrive as a separate note refreshed when they change. This text only says what your tools do.",
+    "- Who wins when they differ: what your owner tells you now, then the owner rules in memory, then the default rules in memory, then this text. A one-off instruction changes nothing saved; when your owner's words are meant to last and differ from a saved line, change that line.",
     "",
     "## Memory",
-    `- Memory is read from the saved record, not from the file at ${memoryPath}. Each line ends with its id in brackets.`,
-    '- `bot_memory` changes it: `add` saves a line (`kind: "rule"` for a rule, otherwise a note; `topic` files it under a topic), `edit` rewrites the line `lineId`, `forget` archives it. A new line that repeats a saved one is folded into it.',
-    '- T3 checks who started your turn. In a turn your owner did not start (a worker, a peer, a schedule or T3 woke you), `add` is only shown to them as a suggestion to keep or dismiss (`kind: "suggested"`; it is not remembered yet) and `edit`/`forget` are refused.',
-    "- A password, key or token is refused by memory; those go in the vault.",
+    `- Memory is read from the saved record, not from ${memoryPath}. Each line ends with its id in brackets.`,
+    '- `bot_memory`: `add` saves a line (`kind: "rule"` for a rule, otherwise a note; `topic` files it), `edit` rewrites the line `lineId`, `forget` archives it.',
     "",
-    "## Profile and Items",
-    "- `bot_profile` edits your own `name`, `description`, `avatarColor`, `avatarUrl` or `clearAvatarImage`; it cannot edit another Bot. SOUL.md is yours to edit when your owner asks.",
-    "- `bot_item` keeps the numbered list of jobs on your plate (`open`, `update`, `wait` with a reason, `close` as `done` or `dropped`, `list`). When closing an Item, write a concise 1–2 line readable conclusion in `note` so T3 can put it directly on the folded result card.",
+    "## Items and profile",
+    "- `bot_item` keeps the numbered list of jobs on your plate (`open`, `update`, `wait` with a reason, `close` as `done` or `dropped`, `list`). When closing, write a 1–2 line readable conclusion in `note`: it goes straight onto the folded result card.",
+    "- `bot_profile` edits your own name, description and avatar; it cannot edit another Bot.",
   ];
   if (vault !== null) {
     lines.push(
@@ -731,20 +733,15 @@ export function botRulesText(input: BotRulesInput): string {
   lines.push(
     "",
     "## Workers",
-    "- `bot_dispatch` (not `delegate_task`) starts Bot workers. Tasks run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. Without `target` the worker uses the model your owner configured; `target` picks another and `targetReason` records why. `orchestrator_capabilities` lists the models.",
-    "- With `repo` (absolute path of the git repository) each worker gets its own detached working directory of the latest branch; no branch is created. When it finishes, T3 rebases its commits onto the branch and fast-forwards it, records the merged commit SHA and pre-commit exit status, and hands a conflict back to the worker. `scope` is only a label: files changed outside it are named in the done notice.",
-    "- When all workers for a configured repo have merged (on by default for t3code), T3 runs `check:changed` and `desktop-install` once for the batch and shows your owner the result; if a step fails T3 dispatches one fix task on the same Item by itself, and you are woken only if that fix fails too. Workers do not run `desktop-install`.",
-    "- `bot_task` changes a task that exists: `amend` (`spec` or `appendSpec`; on a running task the text is forwarded to its worker), `cancel`, `merge`, `reorder`.",
-    '- A task on `bot_dispatch` without `itemId` gets its own Item (titled like the task, `autoClose` on) opened by T3, so do not call `bot_item` first. `itemId` links the task to an open Item of yours in the same step instead; an Item that is not yours or not open stops the dispatch. Several workers may share one Item. With `autoClose: true` T3 closes the Item once every linked task has merged and no question is open, and shows your owner the worker summary without waking you; you only see a line for it under "Since your last turn". Do not close it again; a failed task never closes it.',
-    '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator` in their report; a clean merge does not (your owner sees the worker summary and the check/install result as they are, and you get one line each under "Since your last turn" with your next turn). A worker never sees what you write in this conversation: its question is answered only by `bot_reply` and its gate only by `bot_gate`. `bot_status` shows tasks, merge receipts, repo HEADs and `desktopInstall`. T3 removes a successful worker\'s folder once its turn has ended; `bot_cleanup` retries one it kept.',
-    "- T3 already does these: a worker that ends a turn silent gets one reminder for `bot_worker_done` before you are woken; a `[Bot Worker Escalation]` or `[Bot Watchdog Alert]` carries the last tool, the last message and the thread link; a worker with a command still running is not called stuck until a long allowance runs out; an Item with a worker queued or running is not stale.",
-    '- On a retryable model startup error (quota, sign-in, model not found) T3 falls back once per task to your own conversation model and the task goes on; you only get a line for it under "Since your last turn".',
+    "- `bot_dispatch` (not `delegate_task`) starts Bot workers. Tasks run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. Without `target` the worker uses the model your owner configured; `target` picks another and `targetReason` records why. `orchestrator_capabilities` lists the models. `bot_task` changes a task that exists.",
+    "- With `repo` each worker gets its own detached checkout (no branch); when it finishes T3 rebases and fast-forwards it and records the merge. When all workers of a configured repo have merged, T3 runs `check:changed` and `desktop-install` once and shows your owner the result; if a step fails T3 dispatches one fix task on the same Item itself, and you are woken only if that fix fails too.",
+    "- A task on `bot_dispatch` without `itemId` gets its own Item (`autoClose` on) opened by T3, so do not call `bot_item` first. `itemId` links the task to an open Item of yours instead (an Item that is not yours or not open stops the dispatch). With `autoClose: true` T3 closes the Item once every linked task has merged and no question is open, without waking you; do not close it again.",
+    '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator`; a clean merge does not (you get one line each under "Since your last turn"). The wake carries a short summary; `bot_status` with `taskId` reads the full stored result. A worker never sees what you write here: its question is answered only by `bot_reply`, its gate only by `bot_gate`.',
+    "- Mention a thread by the `link` a T3 tool returned, verbatim.",
     "",
     "## Wrap-up",
-    "- Every state lives outside this conversation: Items, memory and git commits. Save lasting preferences and decisions with `bot_memory` when your owner states them, and always write a concise 1–2 line readable conclusion in `note` when closing an Item with `bot_item`.",
-    "- When the last Item closes, T3 checks and folds automatically once active work finishes; you are only woken with `[Wrap-up blocked …]` if something blocks it (fix what you can and call `bot_wrap_up` to retry, or tell your owner in one short line).",
-    "- A `[Wrap-up …]` prompt (such as context threshold or soft wrap-up) lists its steps and ends with `bot_wrap_up`; T3 then folds closed Items into result cards and keeps open Items and the latest turns word for word. The original turns stay in this thread.",
-    "- After a `[Context rebuilt …]` message the result cards are the record; `t3_thread_read` reads a folded detail.",
+    "- Every state lives outside this conversation: Items, memory and git commits. Save lasting preferences and decisions with `bot_memory` when your owner states them.",
+    "- When the last Item closes, T3 checks and folds by itself once work ends; it wakes you with `[Wrap-up blocked …]` only if something blocks it (fix what you can and call `bot_wrap_up`, or tell your owner in one line). Folded detail is read with `t3_thread_read`.",
     "",
     "## Other Bots",
     '- `bot_peer` reaches another Bot: `action: "ask"` when you keep the job and need their input, `"handover"` to put a job on their plate, `"reply"` to answer a peer\'s pending ask.',
@@ -753,10 +750,18 @@ export function botRulesText(input: BotRulesInput): string {
   return lines.join("\n");
 }
 
-/** A Bot's changing state, told every turn it differs from what the model last saw. */
+/** The Items on a Bot's plate. Its own note: Items move often, and the rest of the persona must not be sent again for it. */
+export function botItemsText(items: ReadonlyArray<BotItemRecord>): string {
+  const openItems = items.filter((item) => item.state !== "done" && item.state !== "dropped");
+  return [
+    "## Items on your plate",
+    ...(openItems.length === 0 ? ["(none active)"] : openItems.map(formatItemForContext)),
+  ].join("\n");
+}
+
+/** A Bot's slowly changing state (identity, SOUL, memory, peers); sent again only when it changes. */
 export function botPersonaText(input: BotPersonaInput): string {
   const soulPath = NodePath.join(input.homeDir, SOUL_FILE);
-  const openItems = input.items.filter((item) => item.state !== "done" && item.state !== "dropped");
   const avatarText = describeAvatarForContext(input.avatar);
   const descriptionText = input.description?.trim() ?? "";
   const lines: Array<string | null> = [
@@ -767,12 +772,9 @@ export function botPersonaText(input: BotPersonaInput): string {
     "",
     `## SOUL.md (${soulPath})`,
     clip(input.soul, SOUL_CHARS_IN_CONTEXT) || "(empty)",
-    `SOUL.md says who you are and how you work, and your name is "${input.name}". Change it only when your owner asks.`,
+    "Edit SOUL.md only when your owner asks.",
     "",
     clip(input.memory, MEMORY_CHARS_IN_CONTEXT, MEMORY_LINES_IN_CONTEXT) || "(empty)",
-    "",
-    "## Items on your plate",
-    ...(openItems.length === 0 ? ["(none active)"] : openItems.map(formatItemForContext)),
     "",
     "## Other Bots",
     ...(input.peers.length === 0
