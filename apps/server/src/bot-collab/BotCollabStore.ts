@@ -18,7 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { isProtectedMemoryLine, isStandingRuleText } from "./BotHome.ts";
+import { isProtectedMemoryLine } from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
 import type {
   BotAvatarSpec,
@@ -2089,7 +2089,7 @@ const make = Effect.gen(function* () {
       const topic = change.topic ?? null;
       const kind: BotMemoryKind = change.suggested ? "archived" : topic ? "topic" : "always";
       const date = change.date === undefined ? null : change.date;
-      const protectedFlag = isStandingRuleText(change.text) || date === null;
+      const protectedFlag = date === null;
       yield* sql`
           INSERT INTO bot_collab_memory_lines (
             id, bot_id, kind, topic, topic_title, text, date, source, protected_rule,
@@ -2108,7 +2108,7 @@ const make = Effect.gen(function* () {
       const nextTopic = change.topic === undefined ? undefined : change.topic;
       const nextKind: BotMemoryKind | undefined =
         nextTopic === undefined ? undefined : nextTopic ? "topic" : "always";
-      const protectedFlag = isStandingRuleText(change.text) || change.date === null;
+      const protectedFlag = change.date === null;
       if (nextTopic === undefined) {
         yield* sql`
             UPDATE bot_collab_memory_lines
@@ -2269,7 +2269,7 @@ const make = Effect.gen(function* () {
                 change.previousKind ?? (change.previousTopic ? "topic" : "always");
               const restoredText = change.previousText ?? change.text;
               const date = change.date === undefined ? null : change.date;
-              const protectedFlag = isProtectedMemoryLine({ text: restoredText, date });
+              const protectedFlag = isProtectedMemoryLine({ date });
               yield* sql`
                 INSERT OR REPLACE INTO bot_collab_memory_lines (
                   id, bot_id, kind, topic, topic_title, text, date, source, protected_rule,

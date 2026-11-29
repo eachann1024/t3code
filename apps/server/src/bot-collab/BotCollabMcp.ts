@@ -380,15 +380,14 @@ const BotItemTool = Tool.make("bot_item", {
 
 const BotMemoryTool = Tool.make("bot_memory", {
   description:
-    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Unless the owner's latest message asks to remember or sets a future rule, a new line is only offered to them to confirm and kind comes back as suggested. Pass kind rule for anything the owner corrected or requires from now on (a rule outranks built-in instructions); otherwise it is saved as a note. A line that repeats one already saved is merged into it, but only when the owner asked; otherwise nothing changes and you get an error. If a similar one exists nothing is saved and you get its id: call again with mergeInto (the combined line as text) or separate. Rejects secrets.",
+    'Change your own memory. `add` saves one short line (`text`); `kind: "rule"` puts it under the owner\'s rules, anything else is a note; a line that repeats a saved one is merged into it. `edit` rewrites the saved line `lineId` to `text`; `forget` archives `lineId`. Each line\'s id is in brackets at its end. In a turn your owner did not start (a worker, a peer, a schedule or T3 woke you), `add` is only offered to them as a suggestion (`kind: "suggested"`) and `edit`/`forget` are refused. Rejects secrets.',
   parameters: Schema.Struct({
-    action: Schema.Literals(["add"]),
-    text: TrimmedNonEmptyString,
+    action: Schema.Literals(["add", "edit", "forget"]),
+    text: Schema.optional(TrimmedNonEmptyString),
+    lineId: Schema.optional(TrimmedNonEmptyString),
     topic: Schema.optional(TrimmedNonEmptyString),
     topicTitle: Schema.optional(TrimmedNonEmptyString),
     kind: Schema.optional(Schema.Literals(["rule", "note"])),
-    mergeInto: Schema.optional(TrimmedNonEmptyString),
-    separate: Schema.optional(Schema.Boolean),
   }),
   success: Schema.Struct({
     lineId: Schema.String,
@@ -400,7 +399,7 @@ const BotMemoryTool = Tool.make("bot_memory", {
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Save a concise Bot memory line")
+  .annotate(Tool.Title, "Change Bot memory")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -1161,12 +1160,12 @@ export const handlersLayer = McpToolAccess.toLayer(
           return yield* service
             .memoryAddFromBot({
               callerThreadId: threadScope.thread.threadId,
+              action: input.action,
+              lineId: input.lineId,
               text: input.text,
               topic: input.topic,
               topicTitle: input.topicTitle,
               kind: input.kind,
-              mergeInto: input.mergeInto,
-              separate: input.separate,
             })
             .pipe(Effect.mapError(mapCollabError));
         }),

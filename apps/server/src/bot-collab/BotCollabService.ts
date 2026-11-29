@@ -370,15 +370,14 @@ export interface BotWrapUpInput {
 
 export interface BotMemoryAddFromBotInput {
   readonly callerThreadId: ThreadId;
-  readonly text: string;
+  /** `add` when left out. `edit` and `forget` take `lineId`. */
+  readonly action?: "add" | "edit" | "forget" | undefined;
+  readonly lineId?: string | undefined;
+  readonly text?: string | undefined;
   readonly topic?: string | undefined;
   readonly topicTitle?: string | undefined;
-  /** `rule` for a rule the owner wants followed; omitted stays a note unless the wording is a standing rule. */
+  /** `rule` for a rule the owner wants followed; anything else is a note. */
   readonly kind?: "rule" | "note" | undefined;
-  /** Id of a saved line this one belongs with; the line becomes `text` instead of a second line being added. */
-  readonly mergeInto?: string | undefined;
-  /** Save as its own line although a similar one exists. */
-  readonly separate?: boolean | undefined;
 }
 
 export interface BotPeerActionInput {
@@ -835,7 +834,7 @@ export class BotCollabService extends Context.Service<
       {
         readonly lineId: string;
         readonly batchId: string;
-        readonly kind: BotMemoryKind | "suggested";
+        readonly kind: BotMemoryKind | "suggested" | "forgotten";
         readonly note?: string;
       },
       BotCollabError
@@ -861,6 +860,8 @@ export class BotCollabService extends Context.Service<
       readonly expectedUpdatedAt?: string | undefined;
       readonly topic?: string | null | undefined;
       readonly topicTitle?: string | null | undefined;
+      /** The Bot changed its own line in conversation, so the history says so. */
+      readonly fromChat?: boolean | undefined;
     }) => Effect.Effect<
       {
         readonly batch: BotMemoryBatchRecord;
@@ -871,6 +872,7 @@ export class BotCollabService extends Context.Service<
     readonly forgetMemoryLine: (input: {
       readonly botId: string;
       readonly lineId: string;
+      readonly fromChat?: boolean | undefined;
     }) => Effect.Effect<
       {
         readonly batch: BotMemoryBatchRecord;
@@ -1540,7 +1542,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     for (const line of active) {
       if (dropped.has(line.id)) continue;
       const cleaned = BotHome.stripMemoryDatePrefix(line.text);
-      const role = BotHome.resolveMemoryRole(line.protectedRule ? "rule" : null, cleaned);
+      const role = line.protectedRule ? "rule" : "note";
       const same = active.find(
         (other) =>
           other.id !== line.id &&
@@ -1572,10 +1574,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             previousText: same.text,
             topic: same.topic,
             previousTopic: same.topic,
-            date:
-              BotHome.resolveMemoryRole(same.protectedRule ? "rule" : null, merged) === "rule"
-                ? null
-                : same.date,
+            date: same.protectedRule ? null : same.date,
           });
         }
         continue;
@@ -9519,30 +9518,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return cover >= 0.8 && shared >= 4;
   };
 
-  /** Looser than overlap: the lines share a lot of wording or at least two named things (a model, a path). */
-  const memoryTextsSimilar = (left: string, right: string) => {
-    const words = (value: string) =>
-      new Set(
-        (value.toLowerCase().match(/[a-z0-9][a-z0-9.]*/g) ?? []).filter((w) => w.length >= 3),
-      );
-    const a = words(left);
-    let shared = 0;
-    for (const word of words(right)) if (a.has(word)) shared += 1;
-    if (shared >= 2) return true;
-    const grams = (value: string) => {
-      const chars = value.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
-      const out = new Set<string>();
-      for (let i = 0; i < chars.length - 1; i++) out.add(chars.slice(i, i + 2));
-      return out;
-    };
-    const x = grams(left);
-    const y = grams(right);
-    if (x.size === 0 || y.size === 0) return false;
-    let common = 0;
-    for (const gram of x) if (y.has(gram)) common += 1;
-    return common >= 6 && common / Math.min(x.size, y.size) >= 0.5;
-  };
-
   const memoryMirrorLocks = new Map<string, Semaphore.Semaphore>();
   const memoryEditLocks = new Map<string, Semaphore.Semaphore>();
   // Bots whose files are behind the saved record because the last write failed.
@@ -9626,22 +9601,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
           Effect.ignoreCause({ log: true }),
         );
 
-  const latestOwnerText = Effect.fn("BotCollabService.latestOwnerText")(function* (
+  /** Whether the Bot's latest turn was started by its owner typing, not by a worker, a peer, a schedule or T3. */
+  const ownerStartedLatestTurn = Effect.fn("BotCollabService.ownerStartedLatestTurn")(function* (
     homeThreadId: string,
   ) {
     const records = yield* threadManagement
       .getThreadRecords(ThreadId.make(homeThreadId), ["messages"])
       .pipe(Effect.orElseSucceed(() => null));
-    const owned = (records?.messages ?? []).filter(
-      (msg) =>
-        msg.role === "user" &&
-        msg.createdBy === "user" &&
-        msg.creationSource !== "server" &&
-        msg.creationSource !== "mcp" &&
-        msg.scheduledTaskId === undefined &&
-        msg.senderThreadId === undefined,
+    const latest = (records?.messages ?? []).filter((msg) => msg.role === "user").at(-1);
+    return (
+      latest !== undefined &&
+      latest.createdBy === "user" &&
+      latest.creationSource !== "server" &&
+      latest.creationSource !== "mcp" &&
+      latest.scheduledTaskId === undefined &&
+      latest.senderThreadId === undefined
     );
-    return owned.at(-1)?.text ?? "";
   });
 
   const memoryAddFromBot: BotCollabService["Service"]["memoryAddFromBot"] = Effect.fn(
@@ -9651,7 +9626,40 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (!bot || bot.deletedAt !== null) {
       return yield* makeBotCollabError("unauthorized", "Only a Bot may record its own memory.");
     }
-    const text = BotHome.stripMemoryDatePrefix(input.text);
+    // Text from a worker, a page, a peer or a schedule must not write the Bot's rules, so who
+    // started the turn decides, not what the text says.
+    const ownerTurn = yield* ownerStartedLatestTurn(bot.homeThreadId);
+    const action = input.action ?? "add";
+    if (action !== "add") {
+      if (!ownerTurn) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "Nothing changed: a saved memory line is edited or forgotten only in a turn your owner started.",
+        );
+      }
+      const line = input.lineId ? yield* store.getMemoryLine(input.lineId) : null;
+      if (!line || line.botId !== bot.id || line.kind === "archived") {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "lineId is not one of your saved memory lines. Each line's id is in brackets at its end.",
+        );
+      }
+      const changed =
+        action === "forget"
+          ? yield* forgetMemoryLine({ botId: bot.id, lineId: line.id, fromChat: true })
+          : yield* editMemoryLine({
+              botId: bot.id,
+              lineId: line.id,
+              text: input.text ?? "",
+              fromChat: true,
+            });
+      return {
+        lineId: line.id,
+        batchId: changed.batch.id,
+        kind: action === "forget" ? ("forgotten" as const) : line.kind,
+      };
+    }
+    const text = BotHome.stripMemoryDatePrefix(input.text ?? "");
     if (!text) {
       return yield* makeBotCollabError("invalid_request", "Memory line text cannot be empty.");
     }
@@ -9661,40 +9669,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "Secrets, keys, or tokens must NEVER be stored in memory. Use the vault instead.",
       );
     }
-    const role = BotHome.resolveMemoryRole(input.kind ?? null, text);
+    const role = input.kind === "rule" ? "rule" : "note";
     const ensured = yield* ensureHome(bot);
     const existing = yield* normalizeStoredMemory(ensured, yield* ensureMemorySeeded(ensured));
     const active = existing.filter((line) => line.kind !== "archived");
-    const chosen =
-      input.mergeInto === undefined
-        ? undefined
-        : (active.find((line) => line.id === input.mergeInto) ?? null);
-    if (chosen === null) {
-      return yield* makeBotCollabError(
-        "invalid_request",
-        `mergeInto ${input.mergeInto} is not one of your saved memory lines. Leave it out to save a new line.`,
-      );
-    }
-    const overlap = chosen ?? active.find((line) => memoryTextsOverlap(line.text, text));
-    if (!overlap && input.separate !== true) {
-      const similar = active.filter((line) => memoryTextsSimilar(line.text, text)).slice(0, 3);
-      if (similar.length > 0) {
-        return yield* makeBotCollabError(
-          "invalid_request",
-          `Nothing saved yet. A similar line is already saved:\n${similar
-            .map((line) => `- ${line.id}: ${line.text}`)
-            .join(
-              "\n",
-            )}\nIf it is the same matter, call again with mergeInto set to its id and text set to the one combined line. If it is a different matter, call again with separate: true.`,
-        );
-      }
-    }
-    // The model's own judgement misfiles questions and complaints, so the owner's words decide.
-    const suggested = !BotHome.ownerAskedToRemember(yield* latestOwnerText(bot.homeThreadId));
+    const overlap = active.find((line) => memoryTextsOverlap(line.text, text));
+    const suggested = !ownerTurn;
     if (overlap && suggested) {
       return yield* makeBotCollabError(
         "invalid_request",
-        "Nothing saved or changed: the owner's latest message did not ask to remember anything, so an existing memory line is not edited. Just answer the owner, and do not tell them it was remembered.",
+        "Nothing saved or changed: this turn was not started by your owner, so an existing memory line is not edited.",
       );
     }
     if (overlap) {
@@ -9776,7 +9760,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           lineId,
           batchId: applied.batch.id,
           kind: "suggested" as const,
-          note: "Not saved yet: the owner did not ask to remember this, so it was only offered to them to keep or dismiss. Do not tell them it was remembered.",
+          note: "Not saved yet: this turn was not started by your owner, so the line was only offered to them to keep or dismiss. Do not say it was remembered.",
         }
       : { lineId, batchId: applied.batch.id, kind };
   });
@@ -9805,7 +9789,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "That is already remembered. Edit the existing line instead of adding it again.",
       );
     }
-    const role = BotHome.resolveMemoryRole(input.kind ?? null, text);
+    // A line the owner types by hand outside a topic is something they want followed.
+    const role = (input.kind ?? (input.topic ? "note" : "rule")) === "rule" ? "rule" : "note";
     const now = yield* nowIso;
     const today = yield* todayYmd;
     const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : null;
@@ -9883,7 +9868,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           batch: {
             id: yield* newId("botbatch"),
             botId: bot.id,
-            source: "manual",
+            source: input.fromChat === true ? "chat" : "manual",
             summary: `Edited: ${text.slice(0, 60)}`,
             threadId: bot.homeThreadId,
             runId: null,
@@ -9926,7 +9911,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       batch: {
         id: batchId,
         botId: bot.id,
-        source: "manual",
+        source: input.fromChat === true ? "chat" : "manual",
         summary: `Forgot: ${existing.text.slice(0, 60)}`,
         threadId: bot.homeThreadId,
         runId: null,
