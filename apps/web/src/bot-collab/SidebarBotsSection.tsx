@@ -32,11 +32,13 @@ import { readLocalApi } from "../localApi";
 import { formatRelativeTimeLabel, formatUpcomingTimestamp } from "../timestampFormat";
 import { cn } from "~/lib/utils";
 import { Button } from "../components/ui/button";
+import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../components/ui/preview-card";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { toastManager } from "../components/ui/toast";
 import { BotAvatar } from "./BotAvatar";
 import { BotMiniTag, openBotChildThread } from "./BotChildThreads";
 import { BotQueuedTag, isQueuedBotTask } from "./BotQueuedTag";
+import { BotRunCard, botRunInfoForTasks } from "./BotRunCard";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
 import {
   getBotItems,
@@ -105,6 +107,7 @@ function BotRevealRow({
   isActive,
   threadKey,
   revealActiveRow,
+  ref,
   ...props
 }: ComponentProps<"div"> & {
   readonly isActive: boolean;
@@ -117,7 +120,16 @@ function BotRevealRow({
     if (!isActive || rowRef.current === null) return;
     return revealActiveRow(rowRef.current, threadKey);
   }, [isActive, revealActiveRow, threadKey]);
-  return <div ref={rowRef} {...props} />;
+  return (
+    <div
+      ref={(node) => {
+        rowRef.current = node;
+        if (typeof ref === "function") return ref(node);
+        if (ref) ref.current = node;
+      }}
+      {...props}
+    />
+  );
 }
 
 const FoldedBotIdsSchema = Schema.Array(Schema.String);
@@ -569,9 +581,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           const isWorkerActive = routeRowThreadKey === workerKey;
                           const workerStatus = workerStatusLabel(gt, task.status);
 
-                          return (
+                          const workerRow = (
                             <BotRevealRow
-                              key={task.id}
                               isActive={isWorkerActive}
                               threadKey={workerKey}
                               revealActiveRow={revealActiveRow}
@@ -626,6 +637,21 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 <BotMiniTag kind="worker" />
                               </span>
                             </BotRevealRow>
+                          );
+                          return (
+                            <PreviewCard key={task.id}>
+                              <PreviewCardTrigger render={workerRow} delay={500} />
+                              <PreviewCardPopup side="right" align="start" className="max-w-72">
+                                <div className="px-3 py-2">
+                                  <BotRunCard
+                                    info={botRunInfoForTasks([task.id], botState.snapshot, {
+                                      startedAt: task.createdAt,
+                                      endedAt: null,
+                                    })}
+                                  />
+                                </div>
+                              </PreviewCardPopup>
+                            </PreviewCard>
                           );
                         })}
                       </div>

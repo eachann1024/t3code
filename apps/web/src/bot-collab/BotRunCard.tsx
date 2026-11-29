@@ -1,0 +1,156 @@
+import { formatTokens } from "@t3tools/shared/usageFormat";
+import { useGT } from "gt-react";
+
+import { cn } from "../lib/utils";
+import type { BotCollabSnapshot, BotTaskRecord, BotTaskStats } from "./types";
+
+/** What a run hover card shows, summed across the worker runs behind it. */
+export interface BotRunInfo {
+  readonly startedAt: string;
+  readonly endedAt: string | null;
+  readonly models: ReadonlyArray<string>;
+  readonly efforts: ReadonlyArray<string>;
+  readonly totalTokens: number | null;
+  readonly tokensPerSecond: number | null;
+}
+
+export interface BotRunHoverMeta {
+  readonly source?: string | null;
+  readonly waiting?: string | null;
+  readonly idle?: string | null;
+}
+
+const sumKnown = (values: ReadonlyArray<number | null>) => {
+  const known = values.filter((value): value is number => value !== null);
+  return known.length > 0 ? known.reduce((sum, value) => sum + value, 0) : null;
+};
+
+const distinct = (values: ReadonlyArray<string | null>) => [
+  ...new Set(values.filter((value): value is string => value !== null && value.length > 0)),
+];
+
+const isTaskFinished = (task: BotTaskRecord) =>
+  task.status === "completed" || task.status === "failed" || task.status === "cancelled";
+
+/**
+ * Sums the worker runs behind `taskIds`. A task the server has not read stats for yet
+ * (a run that just started) still shows its own model and start time.
+ */
+export function botRunInfoForTasks(
+  taskIds: ReadonlyArray<string>,
+  snapshot: Pick<BotCollabSnapshot, "tasks" | "taskStatsByTaskId">,
+  fallback: { readonly startedAt: string; readonly endedAt: string | null },
+): BotRunInfo {
+  const runs = taskIds.flatMap((taskId): Array<BotTaskStats> => {
+    const stats = snapshot.taskStatsByTaskId?.[taskId];
+    if (stats) return [stats];
+    const task = snapshot.tasks.find((entry) => entry.id === taskId);
+    if (!task || task.status === "queued") return [];
+    return [
+      {
+        startedAt: task.createdAt,
+        endedAt: isTaskFinished(task) ? (task.workerDoneSubmittedAt ?? task.updatedAt) : null,
+        model: task.model,
+        effort: null,
+        totalTokens: null,
+        outputTokens: null,
+        activeMs: null,
+      },
+    ];
+  });
+  if (runs.length === 0) {
+    return {
+      ...fallback,
+      models: [],
+      efforts: [],
+      totalTokens: null,
+      tokensPerSecond: null,
+    };
+  }
+  const outputTokens = sumKnown(runs.map((run) => run.outputTokens));
+  const activeMs = sumKnown(runs.map((run) => run.activeMs));
+  const ends = runs.map((run) => run.endedAt);
+  return {
+    startedAt: runs.map((run) => run.startedAt).toSorted()[0] ?? fallback.startedAt,
+    endedAt: ends.includes(null) ? null : (ends.toSorted().at(-1) ?? null),
+    models: distinct(runs.map((run) => run.model)),
+    efforts: distinct(runs.map((run) => run.effort)),
+    totalTokens: sumKnown(runs.map((run) => run.totalTokens)),
+    tokensPerSecond:
+      outputTokens !== null && activeMs !== null && activeMs > 0
+        ? outputTokens / (activeMs / 1000)
+        : null,
+  };
+}
+
+const pad2 = (value: number) => String(value).padStart(2, "0");
+
+/** Local time as 2026-11-29 03:01. */
+function formatMinute(iso: string): string | null {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function BotRunCard({
+  info,
+  meta,
+}: {
+  readonly info: BotRunInfo;
+  readonly meta?: BotRunHoverMeta | undefined;
+}) {
+  const gt = useGT();
+  const speed = info.tokensPerSecond;
+  const rows: ReadonlyArray<{
+    readonly label: string;
+    readonly value: string | null;
+    readonly wrap?: boolean;
+  }> = [
+    { label: gt("Source"), value: meta?.source ?? null },
+    { label: gt("Waiting"), value: meta?.waiting ?? null, wrap: true },
+    { label: gt("Idle"), value: meta?.idle ?? null },
+    { label: gt("Started"), value: formatMinute(info.startedAt) },
+    {
+      label: gt("Ended"),
+      value:
+        info.endedAt === null
+          ? gt("In progress", { $context: "an item that has not ended yet" })
+          : formatMinute(info.endedAt),
+    },
+    { label: gt("Model"), value: info.models.length > 0 ? info.models.join(", ") : null },
+    {
+      label: gt("Tokens used"),
+      value: info.totalTokens === null ? null : formatTokens(info.totalTokens),
+    },
+    {
+      label: gt("Average speed"),
+      value:
+        speed === null
+          ? null
+          : gt("{speed} tokens/s", { speed: speed >= 100 ? Math.round(speed) : speed.toFixed(1) }),
+    },
+    {
+      label: gt("Thinking effort"),
+      value: info.efforts.length > 0 ? info.efforts.join(", ") : null,
+    },
+  ];
+  return (
+    <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+      {rows.map(({ label, value, wrap }) =>
+        value === null ? null : (
+          <div key={label} className="contents">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd
+              className={cn(
+                "m-0 text-foreground/90 tabular-nums",
+                wrap ? "break-words whitespace-normal" : "truncate",
+              )}
+            >
+              {value}
+            </dd>
+          </div>
+        ),
+      )}
+    </dl>
+  );
+}

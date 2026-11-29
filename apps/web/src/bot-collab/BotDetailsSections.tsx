@@ -1,5 +1,4 @@
 import type { EnvironmentId } from "@t3tools/contracts";
-import { formatTokens } from "@t3tools/shared/usageFormat";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
@@ -38,7 +37,13 @@ import { cn } from "../lib/utils";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFormat";
 import { continueBotItem, dropBotItem, patrolBotNow, useBotCollabState } from "./botCollabClient";
 import { BotMiniTag } from "./BotChildThreads";
-import type { BotItemRecord, BotRecord, BotTaskStats } from "./types";
+import {
+  BotRunCard,
+  botRunInfoForTasks,
+  type BotRunHoverMeta,
+  type BotRunInfo,
+} from "./BotRunCard";
+import type { BotCollabSnapshot, BotItemRecord, BotRecord } from "./types";
 
 const DAY_MS = 86_400_000;
 const WEEK_MS = 7 * DAY_MS;
@@ -206,28 +211,12 @@ export function BotStatusSection({
   );
 }
 
-/** What an Item's hover card shows, summed across the worker runs behind it. */
-interface ItemRunInfo {
-  readonly startedAt: string;
-  readonly endedAt: string | null;
-  readonly models: ReadonlyArray<string>;
-  readonly efforts: ReadonlyArray<string>;
-  readonly totalTokens: number | null;
-  readonly tokensPerSecond: number | null;
-}
-
-const sumKnown = (values: ReadonlyArray<number | null>) => {
-  const known = values.filter((value): value is number => value !== null);
-  return known.length > 0 ? known.reduce((sum, value) => sum + value, 0) : null;
-};
-
-const distinct = (values: ReadonlyArray<string | null>) => [
-  ...new Set(values.filter((value): value is string => value !== null && value.length > 0)),
-];
+type ItemRunInfo = BotRunInfo;
+type ItemHoverMeta = BotRunHoverMeta;
 
 function itemRunInfo(
   item: BotItemRecord,
-  taskStats: Readonly<Record<string, BotTaskStats>> | undefined,
+  snapshot: Pick<BotCollabSnapshot, "tasks" | "taskStatsByTaskId">,
 ): ItemRunInfo {
   const taskIds =
     item.workerTaskIds && item.workerTaskIds.length > 0
@@ -235,113 +224,11 @@ function itemRunInfo(
       : item.workerTaskId
         ? [item.workerTaskId]
         : [];
-  const runs = taskIds.flatMap((taskId) => {
-    const stats = taskStats?.[taskId];
-    return stats ? [stats] : [];
+  const closed = item.state === "done" || item.state === "dropped";
+  return botRunInfoForTasks(taskIds, snapshot, {
+    startedAt: item.createdAt,
+    endedAt: closed ? (item.closedAt ?? item.updatedAt) : null,
   });
-  if (runs.length === 0) {
-    const closed = item.state === "done" || item.state === "dropped";
-    return {
-      startedAt: item.createdAt,
-      endedAt: closed ? (item.closedAt ?? item.updatedAt) : null,
-      models: [],
-      efforts: [],
-      totalTokens: null,
-      tokensPerSecond: null,
-    };
-  }
-  const outputTokens = sumKnown(runs.map((run) => run.outputTokens));
-  const activeMs = sumKnown(runs.map((run) => run.activeMs));
-  const ends = runs.map((run) => run.endedAt);
-  return {
-    startedAt: runs.map((run) => run.startedAt).toSorted()[0] ?? item.createdAt,
-    endedAt: ends.includes(null) ? null : (ends.toSorted().at(-1) ?? null),
-    models: distinct(runs.map((run) => run.model)),
-    efforts: distinct(runs.map((run) => run.effort)),
-    totalTokens: sumKnown(runs.map((run) => run.totalTokens)),
-    tokensPerSecond:
-      outputTokens !== null && activeMs !== null && activeMs > 0
-        ? outputTokens / (activeMs / 1000)
-        : null,
-  };
-}
-
-const pad2 = (value: number) => String(value).padStart(2, "0");
-
-/** Local time as 2026-11-29 03:01. */
-function formatMinute(iso: string): string | null {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
-}
-
-interface ItemHoverMeta {
-  readonly source?: string | null;
-  readonly waiting?: string | null;
-  readonly idle?: string | null;
-}
-
-function ItemRunCard({
-  info,
-  meta,
-}: {
-  readonly info: ItemRunInfo;
-  readonly meta?: ItemHoverMeta | undefined;
-}) {
-  const gt = useGT();
-  const speed = info.tokensPerSecond;
-  const rows: ReadonlyArray<{
-    readonly label: string;
-    readonly value: string | null;
-    readonly wrap?: boolean;
-  }> = [
-    { label: gt("Source"), value: meta?.source ?? null },
-    { label: gt("Waiting"), value: meta?.waiting ?? null, wrap: true },
-    { label: gt("Idle"), value: meta?.idle ?? null },
-    { label: gt("Started"), value: formatMinute(info.startedAt) },
-    {
-      label: gt("Ended"),
-      value:
-        info.endedAt === null
-          ? gt("In progress", { $context: "an item that has not ended yet" })
-          : formatMinute(info.endedAt),
-    },
-    { label: gt("Model"), value: info.models.length > 0 ? info.models.join(", ") : null },
-    {
-      label: gt("Tokens used"),
-      value: info.totalTokens === null ? null : formatTokens(info.totalTokens),
-    },
-    {
-      label: gt("Average speed"),
-      value:
-        speed === null
-          ? null
-          : gt("{speed} tokens/s", { speed: speed >= 100 ? Math.round(speed) : speed.toFixed(1) }),
-    },
-    {
-      label: gt("Thinking effort"),
-      value: info.efforts.length > 0 ? info.efforts.join(", ") : null,
-    },
-  ];
-  return (
-    <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-      {rows.map(({ label, value, wrap }) =>
-        value === null ? null : (
-          <div key={label} className="contents">
-            <dt className="text-muted-foreground">{label}</dt>
-            <dd
-              className={cn(
-                "m-0 text-foreground/90 tabular-nums",
-                wrap ? "break-words whitespace-normal" : "truncate",
-              )}
-            >
-              {value}
-            </dd>
-          </div>
-        ),
-      )}
-    </dl>
-  );
 }
 
 function ItemRow({
@@ -417,7 +304,7 @@ function ItemRow({
         <PreviewCardTrigger render={row} delay={500} />
         <PreviewCardPopup side="left" align="start" className="max-w-72">
           <div className="px-3 py-2">
-            <ItemRunCard info={runInfo} meta={hoverMeta} />
+            <BotRunCard info={runInfo} meta={hoverMeta} />
           </div>
         </PreviewCardPopup>
       </PreviewCard>
@@ -470,7 +357,7 @@ export function BotItemsSection({
 
   const workerThreadOf = (item: BotItemRecord) =>
     item.workerTaskId ? (workerThreadIdByTaskId?.get(item.workerTaskId) ?? null) : null;
-  const taskStats = useBotCollabState(environmentId).snapshot.taskStatsByTaskId;
+  const botSnapshot = useBotCollabState(environmentId).snapshot;
 
   const itemHoverMeta = (item: BotItemRecord): ItemHoverMeta => {
     const source = item.origin !== "owner" ? originLabel(gt, item) : null;
@@ -580,7 +467,7 @@ export function BotItemsSection({
                   item={item}
                   workerThreadId={workerThreadOf(item)}
                   onOpenWorkerThread={onOpenWorkerThread}
-                  runInfo={itemRunInfo(item, taskStats)}
+                  runInfo={itemRunInfo(item, botSnapshot)}
                   hoverMeta={itemHoverMeta(item)}
                   trailing={
                     <BotMiniTag kind={item.assigneeType === "worker" ? "worker" : "self"} />
@@ -597,7 +484,7 @@ export function BotItemsSection({
                   item={item}
                   workerThreadId={workerThreadOf(item)}
                   onOpenWorkerThread={onOpenWorkerThread}
-                  runInfo={itemRunInfo(item, taskStats)}
+                  runInfo={itemRunInfo(item, botSnapshot)}
                   hoverMeta={itemHoverMeta(item)}
                 />
               ))}
@@ -613,7 +500,7 @@ export function BotItemsSection({
                     item={item}
                     workerThreadId={workerThreadOf(item)}
                     onOpenWorkerThread={onOpenWorkerThread}
-                    runInfo={itemRunInfo(item, taskStats)}
+                    runInfo={itemRunInfo(item, botSnapshot)}
                     hoverMeta={hoverMeta}
                     trailing={
                       hoverMeta.idle ? (
@@ -695,7 +582,7 @@ export function BotItemsSection({
                       item={item}
                       workerThreadId={workerThreadOf(item)}
                       onOpenWorkerThread={onOpenWorkerThread}
-                      runInfo={itemRunInfo(item, taskStats)}
+                      runInfo={itemRunInfo(item, botSnapshot)}
                       hoverMeta={itemHoverMeta(item)}
                       trailing={
                         <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">

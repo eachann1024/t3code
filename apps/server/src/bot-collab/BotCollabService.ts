@@ -1067,9 +1067,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
     raw: BotCollabSnapshot,
   ) {
     const linked = new Set(raw.items.flatMap((item) => itemWorkerTaskIds(item)));
+    // The sidebar's worker rows also show these cards: live workers and the latest run's.
+    const latestRunIds = new Set<string>();
+    const seenCoordinators = new Set<string>();
+    for (const run of raw.runs) {
+      if (seenCoordinators.has(run.coordinatorThreadId)) continue;
+      seenCoordinators.add(run.coordinatorThreadId);
+      latestRunIds.add(run.id);
+    }
     const stats: Record<string, BotTaskStats> = {};
     for (const task of raw.tasks) {
-      if (!linked.has(task.id) || task.workerThreadId === null) continue;
+      if (task.workerThreadId === null) continue;
+      const live =
+        task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled";
+      if (!linked.has(task.id) && !live && !latestRunIds.has(task.runId)) continue;
       const cached = finishedTaskStats.get(task.id);
       if (cached) {
         stats[task.id] = cached;
