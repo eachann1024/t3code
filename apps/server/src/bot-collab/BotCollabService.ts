@@ -1523,7 +1523,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return tasks.some((task) => task.status !== "completed" && task.status !== "failed");
   });
 
-  /** Seeds DB memory lines from disk Markdown files if empty, keeping DB as single source of truth. */
   /**
    * One tidy of lines saved before rules and notes were kept apart: a standing rule loses its date,
    * a repeated line is folded into the one it repeats, and a date stuck in the text moves onto the line.
@@ -1610,6 +1609,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return applied.lines;
   });
 
+  /** Seeds DB memory lines from disk Markdown files if empty, keeping DB as single source of truth. */
   const ensureMemorySeeded = Effect.fn("BotCollabService.ensureMemorySeeded")(function* (
     bot: BotRecord,
   ) {
