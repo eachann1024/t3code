@@ -1,12 +1,6 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { type EnvironmentId, ThreadId } from "@t3tools/contracts";
-import type {
-  BotCollabSnapshot,
-  BotItemRecord,
-  BotPeerRequestRecord,
-  BotRecord,
-  BotTaskRecord,
-} from "./types";
+import type { BotCollabSnapshot, BotItemRecord, BotRecord, BotTaskRecord } from "./types";
 import { parseBotWrapUpDetail } from "./botWrapUp";
 
 /**
@@ -163,22 +157,6 @@ export function getBotItems(
   botId: string,
 ): ReadonlyArray<BotItemRecord> {
   return (snapshot.items ?? []).filter((item) => item.botId === botId);
-}
-
-export function getBotPendingOutgoingPeerAsk(
-  snapshot: BotCollabSnapshot,
-  botId: string,
-): { readonly request: BotPeerRequestRecord; readonly targetBot: BotRecord | null } | null {
-  const bots = snapshot.bots ?? [];
-  const pending = (snapshot.peerRequests ?? []).filter(
-    (req) => req.fromBotId === botId && req.kind === "ask" && req.status === "pending",
-  );
-  if (pending.length === 0) return null;
-  const latest = pending.reduce((acc, candidate) =>
-    candidate.createdAt.localeCompare(acc.createdAt) > 0 ? candidate : acc,
-  );
-  const targetBot = bots.find((bot) => bot.deletedAt === null && bot.id === latest.toBotId) ?? null;
-  return { request: latest, targetBot };
 }
 
 /** The Bot a child thread (worker or upkeep) belongs to, and what kind of thread it is. */

@@ -3,7 +3,6 @@ import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
   CheckIcon,
-  ChevronRightIcon,
   CircleCheckIcon,
   CircleSlashIcon,
   CopyIcon,
@@ -35,7 +34,7 @@ import { useEnvironmentSettings } from "../hooks/useSettings";
 import { cn } from "../lib/utils";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFormat";
 import { continueBotItem, dropBotItem, patrolBotNow, useBotCollabState } from "./botCollabClient";
-import { BotMiniTag } from "./BotChildThreads";
+import { botStatusWordLabel } from "./botStatusWords";
 import {
   BotRunHoverCard,
   botRunInfoForTasks,
@@ -50,7 +49,7 @@ const OPEN_PREVIEW_LIMIT = 6;
 
 const ITEM_STATE_DOT_CLASS: Record<BotItemRecord["state"], string> = {
   in_progress: "bg-info",
-  waiting: "bg-muted-foreground/50",
+  waiting: "bg-warning",
   stale: "bg-warning",
   done: "bg-success",
   dropped: "bg-muted-foreground/40",
@@ -107,7 +106,11 @@ export function BotStatusSection({
   const [patrolling, setPatrolling] = useState(false);
   const state = bot.paused ? "paused" : isWorking ? "working" : "idle";
   const stateLabel =
-    state === "paused" ? gt("Paused") : state === "working" ? gt("Working") : gt("Idle");
+    state === "paused"
+      ? gt("Paused")
+      : state === "working"
+        ? botStatusWordLabel(gt, "working")
+        : gt("Idle");
 
   const lastPatrol = bot.patrol.lastPatrolAt ? time.past(bot.patrol.lastPatrolAt) : null;
   const nextPatrol =
@@ -326,28 +329,28 @@ export function BotItemsSection({
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [allClosedOpen, setAllClosedOpen] = useState(false);
   const [showAllOpen, setShowAllOpen] = useState(false);
-  const [doneExpanded, setDoneExpanded] = useState(false);
 
-  const inProgress = items.filter((item) => item.state === "in_progress");
-  const waiting = items.filter((item) => item.state === "waiting");
-  const stale = items.filter((item) => item.state === "stale");
+  const needsYou = items
+    .filter((item) => item.state === "stale" || item.state === "waiting")
+    .toSorted((left, right) => Number(right.state === "stale") - Number(left.state === "stale"));
+  const working = items.filter((item) => item.state === "in_progress");
   const done = items.filter((item) => item.state === "done");
   const closed = items.filter((item) => item.state === "done" || item.state === "dropped");
-  const openCount = inProgress.length + waiting.length + stale.length;
-  const doneThisWeek = done.filter((item) => {
-    const closedMs = Date.parse(item.closedAt ?? item.updatedAt);
-    return Number.isFinite(closedMs) && time.nowMs - closedMs <= WEEK_MS;
-  });
+  const openCount = needsYou.length + working.length;
+  const doneThisWeek = done
+    .filter((item) => {
+      const closedMs = Date.parse(item.closedAt ?? item.updatedAt);
+      return Number.isFinite(closedMs) && time.nowMs - closedMs <= WEEK_MS;
+    })
+    .toSorted(
+      (left, right) =>
+        Date.parse(right.closedAt ?? right.updatedAt) - Date.parse(left.closedAt ?? left.updatedAt),
+    );
 
-  const openLimit = showAllOpen ? openCount : OPEN_PREVIEW_LIMIT;
-  const visibleInProgress = inProgress.slice(0, openLimit);
-  const visibleWaiting = waiting.slice(0, Math.max(0, openLimit - visibleInProgress.length));
-  const visibleStale = stale.slice(
-    0,
-    Math.max(0, openLimit - visibleInProgress.length - visibleWaiting.length),
-  );
-  const hiddenOpenCount =
-    openCount - visibleInProgress.length - visibleWaiting.length - visibleStale.length;
+  const limited = <T,>(list: ReadonlyArray<T>) =>
+    showAllOpen ? list : list.slice(0, OPEN_PREVIEW_LIMIT);
+  const hiddenCount = (list: ReadonlyArray<unknown>) =>
+    showAllOpen ? 0 : Math.max(0, list.length - OPEN_PREVIEW_LIMIT);
 
   const workerThreadOf = (item: BotItemRecord) =>
     item.workerTaskId ? (workerThreadIdByTaskId?.get(item.workerTaskId) ?? null) : null;
@@ -403,10 +406,11 @@ export function BotItemsSection({
     }
   };
 
-  const groupHeading = (label: string) => (
+  const groupHeading = (label: string, urgent = false) => (
     <li
       className={cn(
-        "pt-1.5 pb-0.5 text-2xs font-medium text-muted-foreground select-none",
+        "pt-1.5 pb-0.5 text-2xs font-medium select-none",
+        urgent ? "text-warning-foreground" : "text-muted-foreground",
         THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
       )}
     >
@@ -450,42 +454,18 @@ export function BotItemsSection({
             </p>
           ) : (
             <ul className="m-0 list-none p-0">
-              {visibleInProgress.length > 0
-                ? groupHeading(gt("In progress · {count}", { count: inProgress.length }))
+              {needsYou.length > 0
+                ? groupHeading(
+                    gt("Needs you · {count}", {
+                      $context: "Bot item group heading",
+                      count: needsYou.length,
+                    }),
+                    true,
+                  )
                 : null}
-              {visibleInProgress.map((item) => (
-                <ItemRow
-                  key={item.id}
-                  item={item}
-                  workerThreadId={workerThreadOf(item)}
-                  onOpenWorkerThread={onOpenWorkerThread}
-                  runInfo={itemRunInfo(item, botSnapshot)}
-                  hoverMeta={itemHoverMeta(item)}
-                  trailing={
-                    <BotMiniTag kind={item.assigneeType === "worker" ? "worker" : "self"} />
-                  }
-                />
-              ))}
-
-              {visibleWaiting.length > 0
-                ? groupHeading(gt("Waiting · {count}", { count: waiting.length }))
-                : null}
-              {visibleWaiting.map((item) => (
-                <ItemRow
-                  key={item.id}
-                  item={item}
-                  workerThreadId={workerThreadOf(item)}
-                  onOpenWorkerThread={onOpenWorkerThread}
-                  runInfo={itemRunInfo(item, botSnapshot)}
-                  hoverMeta={itemHoverMeta(item)}
-                />
-              ))}
-
-              {visibleStale.length > 0
-                ? groupHeading(gt("Stale · {count}", { count: stale.length }))
-                : null}
-              {visibleStale.map((item) => {
+              {limited(needsYou).map((item) => {
                 const hoverMeta = itemHoverMeta(item);
+                const stale = item.state === "stale";
                 return (
                   <ItemRow
                     key={item.id}
@@ -495,42 +475,91 @@ export function BotItemsSection({
                     runInfo={itemRunInfo(item, botSnapshot)}
                     hoverMeta={hoverMeta}
                     trailing={
-                      hoverMeta.idle ? (
+                      stale && hoverMeta.idle ? (
                         <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
                           {hoverMeta.idle}
                         </span>
                       ) : null
                     }
                   >
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="compact"
-                        disabled={busyItemId === item.id || bot.paused}
-                        onClick={() =>
-                          void runItemAction(item.id, continueBotItem, gt("Could not resume item"))
-                        }
-                      >
-                        {gt("Let it continue")}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="compact"
-                        disabled={busyItemId === item.id}
-                        onClick={() =>
-                          void runItemAction(item.id, dropBotItem, gt("Could not drop item"))
-                        }
-                      >
-                        {gt("Drop it")}
-                      </Button>
-                    </div>
+                    {stale ? (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="compact"
+                          disabled={busyItemId === item.id || bot.paused}
+                          onClick={() =>
+                            void runItemAction(
+                              item.id,
+                              continueBotItem,
+                              gt("Could not resume item"),
+                            )
+                          }
+                        >
+                          {gt("Let it continue")}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="compact"
+                          disabled={busyItemId === item.id}
+                          onClick={() =>
+                            void runItemAction(item.id, dropBotItem, gt("Could not drop item"))
+                          }
+                        >
+                          {gt("Drop it")}
+                        </Button>
+                      </div>
+                    ) : null}
                   </ItemRow>
                 );
               })}
 
-              {hiddenOpenCount > 0 ? (
+              {working.length > 0
+                ? groupHeading(
+                    gt("Working · {count}", {
+                      $context: "Bot item group heading",
+                      count: working.length,
+                    }),
+                  )
+                : null}
+              {limited(working).map((item) => (
+                <ItemRow
+                  key={item.id}
+                  item={item}
+                  workerThreadId={workerThreadOf(item)}
+                  onOpenWorkerThread={onOpenWorkerThread}
+                  runInfo={itemRunInfo(item, botSnapshot)}
+                  hoverMeta={itemHoverMeta(item)}
+                />
+              ))}
+
+              {doneThisWeek.length > 0
+                ? groupHeading(
+                    gt("Done · {count}", {
+                      $context: "Bot item group heading",
+                      count: doneThisWeek.length,
+                    }),
+                  )
+                : null}
+              {limited(doneThisWeek).map((item) => (
+                <ItemRow
+                  key={item.id}
+                  item={item}
+                  workerThreadId={workerThreadOf(item)}
+                  onOpenWorkerThread={onOpenWorkerThread}
+                  runInfo={itemRunInfo(item, botSnapshot)}
+                  hoverMeta={itemHoverMeta(item)}
+                  trailing={
+                    <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                      {time.past(item.closedAt ?? item.updatedAt)}
+                    </span>
+                  }
+                />
+              ))}
+
+              {hiddenCount(needsYou) + hiddenCount(working) + hiddenCount(doneThisWeek) > 0 ? (
                 <li>
                   <button
                     type="button"
@@ -540,50 +569,13 @@ export function BotItemsSection({
                       THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
                     )}
                   >
-                    {gt("More {count}", { count: hiddenOpenCount })}
+                    {gt("More {count}", {
+                      count:
+                        hiddenCount(needsYou) + hiddenCount(working) + hiddenCount(doneThisWeek),
+                    })}
                   </button>
                 </li>
               ) : null}
-
-              {doneThisWeek.length > 0 ? (
-                <li>
-                  <button
-                    type="button"
-                    aria-expanded={doneExpanded}
-                    onClick={() => setDoneExpanded((value) => !value)}
-                    className={cn(
-                      "flex min-h-8 w-full cursor-pointer items-center gap-1.5 rounded-lg py-1 text-left text-2xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                      THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-                    )}
-                  >
-                    <ChevronRightIcon
-                      aria-hidden
-                      className={cn(
-                        "size-3 shrink-0 transition-transform",
-                        doneExpanded && "rotate-90",
-                      )}
-                    />
-                    <span>{gt("Done {count}", { count: doneThisWeek.length })}</span>
-                  </button>
-                </li>
-              ) : null}
-              {doneExpanded
-                ? doneThisWeek.map((item) => (
-                    <ItemRow
-                      key={item.id}
-                      item={item}
-                      workerThreadId={workerThreadOf(item)}
-                      onOpenWorkerThread={onOpenWorkerThread}
-                      runInfo={itemRunInfo(item, botSnapshot)}
-                      hoverMeta={itemHoverMeta(item)}
-                      trailing={
-                        <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-                          {time.past(item.closedAt ?? item.updatedAt)}
-                        </span>
-                      }
-                    />
-                  ))
-                : null}
             </ul>
           )}
         </div>

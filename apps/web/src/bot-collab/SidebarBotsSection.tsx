@@ -13,7 +13,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
-import { useGT, useMessages } from "gt-react";
+import { useGT } from "gt-react";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import {
   memo,
@@ -25,17 +25,15 @@ import {
 } from "react";
 
 import { contextMenuSourceOf } from "../contextMenuSource";
-import { useClientSettings } from "../hooks/useSettings";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { readLocalApi } from "../localApi";
-import { formatRelativeTimeLabel, formatUpcomingTimestamp } from "../timestampFormat";
 import { cn } from "~/lib/utils";
 import { Button } from "../components/ui/button";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { toastManager } from "../components/ui/toast";
 import { BotAvatar } from "./BotAvatar";
-import { BotMiniTag, openBotChildThread } from "./BotChildThreads";
+import { openBotChildThread } from "./BotChildThreads";
 import { botQueuedReason, isQueuedBotTask } from "./BotQueuedTag";
 import { BotRunHoverCard, botRunInfoForTasks } from "./BotRunCard";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
@@ -43,12 +41,15 @@ import { BotWorkerStatusTag } from "./BotWorkerStatusTag";
 import {
   finishedWorkerSettledAtMs,
   getBotItems,
-  getBotPendingOutgoingPeerAsk,
   getCompactedTaskIds,
   isFinishedWorkerListed,
-  isWorkerAwaitingMerge,
-  isWorkerMergeConflict,
 } from "./botSelectors";
+import {
+  botItemStatusWord,
+  botStatusWordLabel,
+  botTaskStatusWord,
+  type BotStatusWord,
+} from "./botStatusWords";
 import { deleteBot, patrolBotNow, updateBot, useBotCollabState } from "./botCollabClient";
 import type { BotRecord } from "./types";
 
@@ -101,6 +102,61 @@ function BotRevealRow({
   );
 }
 
+const STATUS_WORD_ORDER: Record<BotStatusWord, number> = {
+  needs_you: 0,
+  problem: 0,
+  working: 1,
+  done: 2,
+};
+
+/** One dot that says what a Bot needs from the owner; the most urgent state is the loudest. */
+function BotStatusDot({
+  status,
+  count,
+}: {
+  readonly status: "needs_you" | "working" | "idle" | "paused";
+  readonly count: number;
+}) {
+  const gt = useGT();
+  const label =
+    status === "needs_you"
+      ? botStatusWordLabel(gt, "needs_you")
+      : status === "working"
+        ? botStatusWordLabel(gt, "working")
+        : status === "paused"
+          ? gt("Paused")
+          : gt("Idle");
+  return (
+    <SharedTooltipTrigger
+      render={
+        <span
+          role="img"
+          aria-label={label}
+          className={cn(
+            "flex shrink-0 items-center gap-1 text-3xs leading-4 font-semibold tabular-nums",
+            status === "needs_you" &&
+              "rounded-full bg-warning/20 py-px pr-1.5 pl-1 text-warning-foreground",
+            status === "working" && "text-info-foreground",
+          )}
+        />
+      }
+      label={label}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "shrink-0 rounded-full",
+          status === "needs_you" && "size-2 bg-warning",
+          status === "working" && "size-1.5 bg-info",
+          status === "idle" && "size-1.5 bg-muted-foreground/40",
+          status === "paused" && "size-1.5 ring-1 ring-muted-foreground/50 ring-inset",
+        )}
+      />
+      {count > 0 ? <span>{count}</span> : null}
+    </SharedTooltipTrigger>
+  );
+}
+
 const FoldedBotIdsSchema = Schema.Array(Schema.String);
 
 export const SidebarBotsSection = memo(function SidebarBotsSection({
@@ -131,11 +187,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   readonly onBotDeleted?: (homeThreadKey: string) => void;
 }) {
   const gt = useGT();
-  const messages = useMessages();
   const nowIso = useNowMinute();
   // minuteTick is UTC ISO without the Z; unmarked it parses as local time and runs hours behind.
   const nowMs = Date.parse(`${nowIso}Z`);
-  const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const botState = useBotCollabState(environmentId);
   const bots = botState.snapshot.bots ?? [];
 
@@ -344,87 +398,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                 const botTasks = botState.snapshot.tasks.filter((task) =>
                   botRunIds.has(task.runId),
                 );
-                const activeWorkerTasks = botTasks.filter(
-                  (task) =>
-                    task.status === "queued" ||
-                    task.status === "running" ||
-                    task.status === "waiting_reply" ||
-                    task.status === "waiting_gate" ||
-                    task.status === "stuck",
-                );
                 // The Bot's own chat running a turn is the Bot itself at work.
                 const homeRunning = threadRuntimeIsActive(homeThread?.runtime);
-                const isWorking =
-                  homeRunning ||
-                  activeWorkerTasks.some((t) => t.status === "running" || t.status === "queued");
                 const unread = isBotThreadUnread(homeThread);
 
-                const avatarStatus = bot.paused ? "paused" : isWorking ? "working" : "idle";
-
                 const items = getBotItems(botState.snapshot, bot.id);
-                const inProgressCount = items.filter((item) => item.state === "in_progress").length;
-                const staleCount = items.filter((item) => item.state === "stale").length;
-                const pendingPeer = getBotPendingOutgoingPeerAsk(botState.snapshot, bot.id);
-                const nextPatrolAt = botState.snapshot.patrolNextRunByBotId?.[bot.id] ?? null;
-                const subtitleParts: Array<string> = [];
-                if (bot.paused && !homeRunning) subtitleParts.push(gt("Paused"));
-                if (homeRunning) subtitleParts.push(gt("Working"));
-                // Queued tasks are not workers yet: count them apart so "on it" means running.
-                const queuedWorkerCount = activeWorkerTasks.filter(
-                  (task) => task.status === "queued",
-                ).length;
-                const liveWorkerCount = activeWorkerTasks.length - queuedWorkerCount;
-                if (liveWorkerCount > 0) {
-                  subtitleParts.push(
-                    gt(
-                      "{count, plural, one {{count} worker on it} other {{count} workers on it}}",
-                      { count: liveWorkerCount },
-                    ),
-                  );
-                }
-                if (queuedWorkerCount > 0) {
-                  subtitleParts.push(gt("{count} queued", { count: queuedWorkerCount }));
-                }
-                if (subtitleParts.length === 0) {
-                  subtitleParts.push(
-                    inProgressCount > 0
-                      ? gt("{count} active", { count: inProgressCount })
-                      : gt("Idle"),
-                  );
-                }
-                if (pendingPeer) {
-                  subtitleParts.push(
-                    gt("Waiting on {name}", {
-                      name: pendingPeer.targetBot?.name ?? gt("peer"),
-                    }),
-                  );
-                }
-                if (staleCount > 0) {
-                  subtitleParts.push(gt("{count} stale", { count: staleCount }));
-                }
-                if (!bot.paused && !isWorking && bot.patrol.on && bot.patrol.parked) {
-                  subtitleParts.push(gt("Patrol paused"));
-                } else if (!bot.paused && !isWorking && bot.patrol.on && nextPatrolAt) {
-                  const formattedNextPatrol = formatUpcomingTimestamp(
-                    nextPatrolAt,
-                    timestampFormat,
-                    nowMs,
-                    undefined,
-                    messages,
-                  );
-                  if (formattedNextPatrol) {
-                    subtitleParts.push(gt("Next patrol {time}", { time: formattedNextPatrol }));
-                  }
-                }
-                const subtitleText = subtitleParts.join(" · ");
-
-                const latestVisible = homeThread?.source.latestVisibleMessage;
-                const activityIso =
-                  (latestVisible ? DateTime.formatIso(latestVisible.updatedAt) : null) ??
-                  homeThread?.latestUserMessageAt ??
-                  homeThread?.updatedAt ??
-                  bot.updatedAt;
-                const timeLabel = formatRelativeTimeLabel(activityIso, nowMs, messages);
 
                 const compactedTaskIds = getCompactedTaskIds(botState.snapshot, bot.id);
                 const listedTasks = botTasks.filter(
@@ -436,17 +414,13 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                       (task.status === "completed" || task.status === "cancelled")
                     ),
                 );
-                const openWorkerTasks = listedTasks.filter(
-                  (task) =>
-                    task.status === "queued" ||
-                    task.status === "running" ||
-                    task.status === "waiting_reply" ||
-                    task.status === "waiting_gate" ||
-                    task.status === "stuck" ||
-                    task.status === "failed" ||
-                    isWorkerAwaitingMerge(task) ||
-                    isWorkerMergeConflict(task),
-                );
+                const openWorkerTasks = listedTasks
+                  .filter((task) => task.status !== "completed" && task.status !== "cancelled")
+                  .toSorted(
+                    (left, right) =>
+                      STATUS_WORD_ORDER[botTaskStatusWord(left)] -
+                      STATUS_WORD_ORDER[botTaskStatusWord(right)],
+                  );
                 const archivedWorkerTasks = listedTasks
                   .filter(
                     (task) =>
@@ -458,6 +432,39 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                     const rightMs = finishedWorkerSettledAtMs(right) ?? 0;
                     return rightMs - leftMs;
                   });
+                // A task behind an item already waiting on the owner is one thing, not two.
+                const needsYouItems = items.filter(
+                  (item) => botItemStatusWord(item) === "needs_you",
+                );
+                const countedTaskIds = new Set(
+                  needsYouItems.flatMap(
+                    (item) => item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : []),
+                  ),
+                );
+                const needsYouCount =
+                  needsYouItems.length +
+                  openWorkerTasks.filter((task) => {
+                    const word = botTaskStatusWord(task);
+                    return (
+                      (word === "needs_you" || word === "problem") && !countedTaskIds.has(task.id)
+                    );
+                  }).length;
+                const workingCount =
+                  (homeRunning ? 1 : 0) +
+                  botTasks.filter((task) => botTaskStatusWord(task) === "working").length;
+                const statusWord = bot.paused
+                  ? "paused"
+                  : needsYouCount > 0
+                    ? "needs_you"
+                    : workingCount > 0
+                      ? "working"
+                      : "idle";
+                const statusCount =
+                  statusWord === "needs_you"
+                    ? needsYouCount
+                    : statusWord === "working"
+                      ? workingCount
+                      : 0;
                 const hasChildRows =
                   homeRunning || openWorkerTasks.length > 0 || archivedWorkerTasks.length > 0;
                 const openChild = (workerThreadId: string) => {
@@ -489,33 +496,18 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                           color={bot.avatar.color}
                           image={bot.avatar.image}
                           size="md"
-                          status={avatarStatus}
+                          status={bot.paused ? "paused" : "idle"}
                         />
                         <span
                           className={cn(
-                            "flex min-w-0 flex-1 flex-col gap-0.5",
+                            "min-w-0 flex-1 truncate text-sm leading-5 text-foreground",
+                            unread ? "font-bold" : "font-medium",
                             bot.paused && "opacity-70",
                           )}
                         >
-                          <span className="flex items-center justify-between gap-1.5">
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className={cn(
-                                  "truncate text-sm leading-5 text-foreground",
-                                  unread ? "font-bold" : "font-medium",
-                                )}
-                              >
-                                {bot.name}
-                              </span>
-                            </span>
-                            <span className="flex shrink-0 items-center gap-1 text-3xs leading-4 text-sidebar-muted-foreground tabular-nums">
-                              {timeLabel}
-                            </span>
-                          </span>
-                          <span className="truncate text-xs leading-4 text-sidebar-muted-foreground">
-                            {subtitleText}
-                          </span>
+                          {bot.name}
                         </span>
+                        <BotStatusDot status={statusWord} count={statusCount} />
                       </button>
 
                       {hasChildRows ? (
@@ -557,13 +549,12 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             <span className="flex min-w-0 flex-1 items-center gap-1.5">
                               <span
                                 aria-hidden="true"
-                                className="size-1.5 shrink-0 animate-pulse rounded-full bg-warning"
+                                className="size-1.5 shrink-0 rounded-full bg-info"
                               />
                               <span className="truncate">
                                 {gt("{name} is on it in this chat", { name: bot.name })}
                               </span>
                             </span>
-                            <BotMiniTag kind="self" />
                           </button>
                         ) : null}
                         {[...openWorkerTasks, ...archivedWorkerTasks].map((task) => {

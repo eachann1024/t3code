@@ -17,9 +17,11 @@ import {
   toLegacyBotTidyUpdate,
 } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react";
+import { ChevronRightIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { Button } from "../components/ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../components/ui/collapsible";
 import {
   Dialog,
   DialogDescription,
@@ -92,6 +94,7 @@ function BotIdentityFields({
   idPrefix,
   autoFocusName = false,
   name,
+  namePlaceholder,
   onNameChange,
   color,
   onColorChange,
@@ -101,6 +104,7 @@ function BotIdentityFields({
   readonly idPrefix: string;
   readonly autoFocusName?: boolean;
   readonly name: string;
+  readonly namePlaceholder?: string | undefined;
   readonly onNameChange: (name: string) => void;
   readonly color: BotAvatarColor;
   readonly onColorChange: (color: BotAvatarColor) => void;
@@ -154,7 +158,7 @@ function BotIdentityFields({
             maxLength={BOT_NAME_MAX_LENGTH}
             value={name}
             onChange={(event) => onNameChange(event.target.value)}
-            placeholder={gt("Bot name")}
+            placeholder={namePlaceholder ?? gt("Bot name")}
           />
         </div>
       </div>
@@ -275,6 +279,9 @@ export function NewBotDialog({
 }) {
   const gt = useGT();
   const locale = useLocale();
+  const existingBots = (useBotCollabState(environmentId).snapshot.bots ?? []).filter(
+    (bot) => bot.deletedAt === null,
+  );
   const envProjects = projects
     .filter(
       (project) =>
@@ -288,10 +295,15 @@ export function NewBotDialog({
       ? defaultProjectId
       : (envProjects[0]?.id ?? "");
 
-  const [name, setName] = useState("");
-  const [color, setColor] = useState<BotAvatarColor>("indigo");
-  const [image, setImage] = useState<string | undefined>(undefined);
+  const nextNumber = existingBots.length + 1;
+  const defaultName = gt("Bot {number}", { number: nextNumber });
+  const defaultColor =
+    BOT_AVATAR_COLORS[existingBots.length % BOT_AVATAR_COLORS.length] ?? "indigo";
+
   const [description, setDescription] = useState("");
+  const [name, setName] = useState("");
+  const [color, setColor] = useState<BotAvatarColor | null>(null);
+  const [image, setImage] = useState<string | undefined>(undefined);
   const [projectId, setProjectId] = useState<string>(resolveInitialProjectId);
   const [botModel, setBotModel] = useState<ModelSelection | null>(null);
   const [newWorkerModel, setNewWorkerModel] = useState<ModelSelection | null>(null);
@@ -302,10 +314,10 @@ export function NewBotDialog({
   if (open !== wasOpen) {
     setWasOpen(open);
     if (open) {
-      setName("");
-      setColor("indigo");
-      setImage(undefined);
       setDescription("");
+      setName("");
+      setColor(null);
+      setImage(undefined);
       setProjectId(resolveInitialProjectId());
       setBotModel(null);
       setNewWorkerModel(null);
@@ -314,14 +326,14 @@ export function NewBotDialog({
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    const trimmed = name.trim();
-    if (!trimmed || submitting) return;
+    const trimmedDescription = description.trim();
+    if (!trimmedDescription || submitting) return;
     setSubmitting(true);
     try {
       const bot = await createBot(environmentId, {
-        name: trimmed,
-        avatar: { color, ...(image ? { image } : {}) },
-        ...(description.trim() ? { description: description.trim() } : {}),
+        name: name.trim() || defaultName,
+        avatar: { color: color ?? defaultColor, ...(image ? { image } : {}) },
+        description: trimmedDescription,
         ...(projectId ? { projectId } : {}),
         ...(botModel
           ? { modelSelection: { instanceId: botModel.instanceId, model: botModel.model } }
@@ -353,25 +365,15 @@ export function NewBotDialog({
           <form
             id={CREATE_FORM_ID}
             onSubmit={(event) => void handleSubmit(event)}
-            className="flex flex-col gap-3.5"
+            className="flex flex-col gap-5"
           >
-            <BotIdentityFields
-              idPrefix="bot-create"
-              autoFocusName
-              name={name}
-              onNameChange={setName}
-              color={color}
-              onColorChange={setColor}
-              image={image}
-              onImageChange={setImage}
-            />
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="bot-create-desc" className="text-xs font-medium text-foreground">
-                {gt("Description (optional)")}
+            <div className="flex flex-col gap-2">
+              <label htmlFor="bot-create-desc" className="text-sm font-medium text-foreground">
+                {gt("What is it in charge of?")}
               </label>
               <Input
                 id="bot-create-desc"
+                autoFocus
                 maxLength={BOT_DESCRIPTION_MAX_LENGTH}
                 value={description}
                 onChange={(event) => setDescription(event.target.value)}
@@ -379,45 +381,68 @@ export function NewBotDialog({
               />
             </div>
 
-            {envProjects.length > 0 ? (
-              <BotProjectSelect
-                id="bot-create-project"
-                label={gt("Work folder")}
-                projects={envProjects}
-                value={projectId}
-                onChange={setProjectId}
-              />
-            ) : null}
+            <Collapsible>
+              <CollapsibleTrigger className="flex cursor-pointer items-center gap-1 rounded-md text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-panel-open:[&_svg]:rotate-90">
+                <ChevronRightIcon aria-hidden className="size-3.5 transition-transform" />
+                {gt("More settings")}
+              </CollapsibleTrigger>
+              <CollapsiblePanel>
+                <div className="flex flex-col gap-4 pt-4">
+                  <BotIdentityFields
+                    idPrefix="bot-create"
+                    name={name}
+                    namePlaceholder={defaultName}
+                    onNameChange={setName}
+                    color={color ?? defaultColor}
+                    onColorChange={setColor}
+                    image={image}
+                    onImageChange={setImage}
+                  />
 
-            {projectId && environmentId !== null ? (
-              <>
-                <div className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-foreground">{gt("Bot model")}</span>
-                  <BotModelSelectionControl
-                    environmentId={environmentId}
-                    projectId={projectId}
-                    botModelSelection={null}
-                    value={botModel}
-                    onChange={setBotModel}
-                    followLabel={gt("Use the default model")}
-                    resetLabel={gt("Use the default model")}
-                  />
+                  {envProjects.length > 0 ? (
+                    <BotProjectSelect
+                      id="bot-create-project"
+                      label={gt("Work folder")}
+                      projects={envProjects}
+                      value={projectId}
+                      onChange={setProjectId}
+                    />
+                  ) : null}
+
+                  {projectId && environmentId !== null ? (
+                    <>
+                      <div className="flex flex-col gap-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {gt("Bot model")}
+                        </span>
+                        <BotModelSelectionControl
+                          environmentId={environmentId}
+                          projectId={projectId}
+                          botModelSelection={null}
+                          value={botModel}
+                          onChange={setBotModel}
+                          followLabel={gt("Use the default model")}
+                          resetLabel={gt("Use the default model")}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <span className="text-xs font-medium text-foreground">
+                          {gt("Model for the tasks it hands out")}
+                        </span>
+                        <BotModelSelectionControl
+                          environmentId={environmentId}
+                          projectId={projectId}
+                          botModelSelection={botModel}
+                          value={newWorkerModel}
+                          onChange={setNewWorkerModel}
+                          followLabel={gt("Use the Bot's own model")}
+                        />
+                      </div>
+                    </>
+                  ) : null}
                 </div>
-                <div className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-foreground">
-                    {gt("Default worker model")}
-                  </span>
-                  <BotModelSelectionControl
-                    environmentId={environmentId}
-                    projectId={projectId}
-                    botModelSelection={botModel}
-                    value={newWorkerModel}
-                    onChange={setNewWorkerModel}
-                    followLabel={gt("Use the Bot's own model")}
-                  />
-                </div>
-              </>
-            ) : null}
+              </CollapsiblePanel>
+            </Collapsible>
           </form>
         </DialogPanel>
         <DialogFooter>
@@ -428,7 +453,7 @@ export function NewBotDialog({
             type="submit"
             form={CREATE_FORM_ID}
             size="sm"
-            disabled={!name.trim() || submitting}
+            disabled={!description.trim() || submitting}
           >
             {gt("Create bot")}
           </Button>
@@ -478,21 +503,17 @@ function parseLastTidy(line: string): LastTidy | null {
   };
 }
 
-type SettingsTab = "general" | "routine" | "soul" | "memory";
-
 const FORM_ID = "bot-settings-form";
 
 function BotSettingsForm({
   bot,
   botModelSelection,
   environmentId,
-  initialTab = "general",
   onClose,
 }: {
   readonly bot: BotRecord;
   readonly botModelSelection: ModelSelection | null;
   readonly environmentId: EnvironmentId;
-  readonly initialTab?: SettingsTab | undefined;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
@@ -503,7 +524,6 @@ function BotSettingsForm({
     serverConfig !== undefined
       ? serverConfig.environment.capabilities.botCustomRoutine === true
       : (readBotSupportsCustomRoutine(environmentId, bot) ?? true);
-  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description);
   const [color, setColor] = useState<BotAvatarColor>(bot.avatar.color);
@@ -758,12 +778,49 @@ function BotSettingsForm({
     </p>
   ) : null;
 
-  const tabs: ReadonlyArray<{ readonly id: SettingsTab; readonly label: string }> = [
-    { id: "general", label: gt("General", { $context: "settings tab" }) },
-    { id: "routine", label: gt("Routine", { $context: "settings tab" }) },
-    { id: "soul", label: gt("Soul", { $context: "a Bot's character file" }) },
-    { id: "memory", label: gt("Memory", { $context: "a Bot's notes file" }) },
-  ];
+  const routineProps = {
+    environmentId,
+    bot,
+    botModelSelection,
+    botDisabled: bot.paused || !enabled,
+    patrolOn,
+    onPatrolOnChange: setPatrolOn,
+    patrolMode,
+    onPatrolModeChange: setPatrolMode,
+    patrolIntervalHoursInput,
+    onPatrolIntervalHoursInputChange: setPatrolIntervalHoursInput,
+    patrolFrom,
+    onPatrolFromChange: setPatrolFrom,
+    patrolTo,
+    onPatrolToChange: setPatrolTo,
+    patrolTimes,
+    onPatrolTimesChange: setPatrolTimes,
+    patrolDays,
+    onPatrolDaysChange: setPatrolDays,
+    patrolFocus,
+    onPatrolFocusChange: setPatrolFocus,
+    patrolling,
+    onPatrolNow: () => void handlePatrolNow(),
+    tidyOn,
+    onTidyOnChange: setTidyOn,
+    tidyTimeOfDay,
+    onTidyTimeOfDayChange: setTidyTimeOfDay,
+    tidyDays,
+    onTidyDaysChange: setTidyDays,
+    tidyModel,
+    onTidyModelChange: setTidyModel,
+    lastTidyTextFallback: lastTidyText,
+    tidying,
+    onTidyNow: () => void handleTidyNow(),
+    staleOn,
+    onStaleOnChange: setStaleOn,
+    staleDaysInput,
+    onStaleDaysInputChange: setStaleDaysInput,
+    wrapUpOn,
+    onWrapUpOnChange: setWrapUpOn,
+    wrapUpThresholdInput,
+    onWrapUpThresholdInputChange: setWrapUpThresholdInput,
+  } as const;
 
   return (
     <>
@@ -778,164 +835,102 @@ function BotSettingsForm({
           </div>
         </div>
       </DialogHeader>
-      <div
-        role="tablist"
-        aria-label={gt("Bot settings")}
-        className="mx-6 mb-3 flex shrink-0 items-center gap-5 border-b border-border"
-      >
-        {tabs.map((item) => {
-          const active = tab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setTab(item.id)}
-              className={cn(
-                "-mb-px cursor-pointer border-b-2 px-0.5 py-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                active
-                  ? "border-foreground font-semibold text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {item.label}
-            </button>
-          );
-        })}
-      </div>
       <DialogPanel>
         <form
           id={FORM_ID}
           onSubmit={(event) => void handleSubmit(event)}
-          className="flex flex-col gap-4"
+          className="flex flex-col gap-8"
         >
-          {tab === "general" ? (
-            <>
-              <BotIdentityFields
-                idPrefix="bot-edit"
-                name={name}
-                onNameChange={setName}
-                color={color}
-                onColorChange={setColor}
-                image={image}
-                onImageChange={setImage}
-              />
-              <div className="flex flex-col gap-1">
-                <label htmlFor="bot-edit-desc" className="text-xs font-medium text-foreground">
-                  {gt("Description", { $context: "short summary of what a Bot is for" })}
-                </label>
-                <Input
-                  id="bot-edit-desc"
-                  maxLength={BOT_DESCRIPTION_MAX_LENGTH}
-                  value={description}
-                  onChange={(event) => setDescription(event.target.value)}
-                  placeholder={gt("Looks after releases and reports what shipped")}
-                />
-              </div>
-              <SettingLine label={gt("Enabled", { $context: "Bot is switched on" })}>
-                <Switch
-                  aria-label={gt("Enabled", { $context: "Bot is switched on" })}
-                  checked={enabled}
-                  onCheckedChange={setEnabled}
-                />
-              </SettingLine>
-              <SettingLine
-                label={gt("Access", { $context: "what a Bot is allowed to do" })}
-                description={gt("Never asks for approval and reuses passwords you gave once.")}
-              >
-                <span className="text-sm text-muted-foreground">{gt("Full access, always")}</span>
-              </SettingLine>
-              <div className="flex flex-col gap-1.5">
-                <span className="text-sm font-medium text-foreground">
-                  {gt("Default worker model")}
-                </span>
-                <BotModelSelectionControl
-                  environmentId={environmentId}
-                  projectId={bot.projectId}
-                  botModelSelection={botModelSelection}
-                  value={workerModel}
-                  onChange={setWorkerModel}
-                  unavailableHint={gt("Unavailable, using the Bot's own model.")}
-                />
-              </div>
-              {envProjects.length > 0 ? (
-                <BotProjectSelect
-                  id="bot-edit-project"
-                  label={gt("Work folder")}
-                  projects={envProjects}
-                  value={projectId}
-                  onChange={setProjectId}
-                />
-              ) : null}
-              <div className="flex flex-col gap-0.5">
-                <span className="text-sm font-medium text-foreground">{gt("Home folder")}</span>
-                <code className="break-all text-xs text-muted-foreground">{bot.homeDir}</code>
-              </div>
-            </>
-          ) : null}
-
-          {tab === "routine" ? (
-            <BotRoutineTab
-              environmentId={environmentId}
-              bot={bot}
-              botModelSelection={botModelSelection}
-              botDisabled={bot.paused || !enabled}
-              patrolOn={patrolOn}
-              onPatrolOnChange={setPatrolOn}
-              patrolMode={patrolMode}
-              onPatrolModeChange={setPatrolMode}
-              patrolIntervalHoursInput={patrolIntervalHoursInput}
-              onPatrolIntervalHoursInputChange={setPatrolIntervalHoursInput}
-              patrolFrom={patrolFrom}
-              onPatrolFromChange={setPatrolFrom}
-              patrolTo={patrolTo}
-              onPatrolToChange={setPatrolTo}
-              patrolTimes={patrolTimes}
-              onPatrolTimesChange={setPatrolTimes}
-              patrolDays={patrolDays}
-              onPatrolDaysChange={setPatrolDays}
-              patrolFocus={patrolFocus}
-              onPatrolFocusChange={setPatrolFocus}
-              patrolling={patrolling}
-              onPatrolNow={() => void handlePatrolNow()}
-              tidyOn={tidyOn}
-              onTidyOnChange={setTidyOn}
-              tidyTimeOfDay={tidyTimeOfDay}
-              onTidyTimeOfDayChange={setTidyTimeOfDay}
-              tidyDays={tidyDays}
-              onTidyDaysChange={setTidyDays}
-              tidyModel={tidyModel}
-              onTidyModelChange={setTidyModel}
-              lastTidyTextFallback={lastTidyText}
-              tidying={tidying}
-              onTidyNow={() => void handleTidyNow()}
-              staleOn={staleOn}
-              onStaleOnChange={setStaleOn}
-              staleDaysInput={staleDaysInput}
-              onStaleDaysInputChange={setStaleDaysInput}
-              wrapUpOn={wrapUpOn}
-              onWrapUpOnChange={setWrapUpOn}
-              wrapUpThresholdInput={wrapUpThresholdInput}
-              onWrapUpThresholdInputChange={setWrapUpThresholdInput}
+          <section aria-labelledby="bot-edit-who" className="flex flex-col gap-4">
+            <h3 id="bot-edit-who" className="text-base font-semibold text-foreground">
+              {gt("Who it is")}
+            </h3>
+            <BotIdentityFields
+              idPrefix="bot-edit"
+              name={name}
+              onNameChange={setName}
+              color={color}
+              onColorChange={setColor}
+              image={image}
+              onImageChange={setImage}
             />
-          ) : null}
+            <div className="flex flex-col gap-1">
+              <label htmlFor="bot-edit-desc" className="text-xs font-medium text-foreground">
+                {gt("Description", { $context: "short summary of what a Bot is for" })}
+              </label>
+              <Input
+                id="bot-edit-desc"
+                maxLength={BOT_DESCRIPTION_MAX_LENGTH}
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+                placeholder={gt("Looks after releases and reports what shipped")}
+              />
+            </div>
+            {envProjects.length > 0 ? (
+              <BotProjectSelect
+                id="bot-edit-project"
+                label={gt("Work folder")}
+                projects={envProjects}
+                value={projectId}
+                onChange={setProjectId}
+              />
+            ) : null}
+            <div className="flex flex-col gap-0.5">
+              <span className="text-xs font-medium text-foreground">{gt("Home folder")}</span>
+              <code className="break-all text-xs text-muted-foreground">{bot.homeDir}</code>
+            </div>
+            <SettingLine label={gt("Enabled", { $context: "Bot is switched on" })}>
+              <Switch
+                aria-label={gt("Enabled", { $context: "Bot is switched on" })}
+                checked={enabled}
+                onCheckedChange={setEnabled}
+              />
+            </SettingLine>
+            <SettingLine
+              label={gt("Access", { $context: "what a Bot is allowed to do" })}
+              description={gt("Never asks for approval and reuses passwords you gave once.")}
+            >
+              <span className="text-sm text-muted-foreground">{gt("Full access, always")}</span>
+            </SettingLine>
+          </section>
 
-          {tab === "soul" ? (
+          <section aria-labelledby="bot-edit-how" className="flex flex-col gap-4">
+            <h3 id="bot-edit-how" className="text-base font-semibold text-foreground">
+              {gt("How it works")}
+            </h3>
             <div className="flex flex-col gap-1.5">
+              <label htmlFor="bot-edit-soul" className="text-xs font-medium text-foreground">
+                {gt("Its character and rules")}
+              </label>
               <Textarea
                 id="bot-edit-soul"
-                aria-label={gt("Soul", { $context: "a Bot's character file" })}
-                rows={22}
+                rows={10}
                 disabled={files === null}
                 value={soul}
                 onChange={(event) => setSoul(event.target.value)}
               />
               {filesNotice}
             </div>
-          ) : null}
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-foreground">
+                {gt("Model for the tasks it hands out")}
+              </span>
+              <BotModelSelectionControl
+                environmentId={environmentId}
+                projectId={bot.projectId}
+                botModelSelection={botModelSelection}
+                value={workerModel}
+                onChange={setWorkerModel}
+                unavailableHint={gt("Unavailable, using the Bot's own model.")}
+              />
+            </div>
+            <BotRoutineTab part="behavior" {...routineProps} />
+          </section>
 
-          {tab === "memory" ? (
+          <section aria-labelledby="bot-edit-memory" className="flex flex-col gap-4">
+            <h3 id="bot-edit-memory" className="text-base font-semibold text-foreground">
+              {gt("What it remembers")}
+            </h3>
             <BotMemoryTab
               environmentId={environmentId}
               botId={bot.id}
@@ -943,7 +938,15 @@ function BotSettingsForm({
               batches={memoryBatches}
               onOpenDiffBatch={setDiffBatch}
             />
-          ) : null}
+            <BotRoutineTab part="tidy" {...routineProps} />
+          </section>
+
+          <section aria-labelledby="bot-edit-patrol" className="flex flex-col gap-4">
+            <h3 id="bot-edit-patrol" className="text-base font-semibold text-foreground">
+              {gt("How often it checks in")}
+            </h3>
+            <BotRoutineTab part="patrol" {...routineProps} />
+          </section>
         </form>
       </DialogPanel>
       {saveError ? (
@@ -964,20 +967,12 @@ function BotSettingsForm({
         </div>
       ) : null}
       <DialogFooter>
-        {tab === "memory" ? (
-          <Button type="button" size="sm" onClick={onClose}>
-            {gt("Done")}
-          </Button>
-        ) : (
-          <>
-            <Button type="button" variant="outline" size="sm" onClick={onClose}>
-              {gt("Cancel")}
-            </Button>
-            <Button type="submit" form={FORM_ID} size="sm" disabled={!name.trim() || submitting}>
-              {gt("Save changes")}
-            </Button>
-          </>
-        )}
+        <Button type="button" variant="outline" size="sm" onClick={onClose}>
+          {gt("Cancel")}
+        </Button>
+        <Button type="submit" form={FORM_ID} size="sm" disabled={!name.trim() || submitting}>
+          {gt("Save changes")}
+        </Button>
       </DialogFooter>
 
       <BotMemoryDiffDialog
@@ -998,13 +993,11 @@ export function BotSettingsDialog({
   botModelSelection,
   onOpenChange,
   environmentId,
-  initialTab,
 }: {
   readonly bot: BotRecord | null;
   readonly botModelSelection: ModelSelection | null;
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId: EnvironmentId;
-  readonly initialTab?: SettingsTab | undefined;
 }) {
   if (!bot) return null;
   return (
@@ -1015,7 +1008,6 @@ export function BotSettingsDialog({
           bot={bot}
           botModelSelection={botModelSelection}
           environmentId={environmentId}
-          initialTab={initialTab}
           onClose={() => onOpenChange(false)}
         />
       </DialogPopup>
