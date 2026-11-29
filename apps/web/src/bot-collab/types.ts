@@ -82,6 +82,8 @@ export interface BotItemRecord {
   readonly assigneeLabel: string | null;
   readonly workerTaskId: string | null;
   readonly workerTaskIds?: ReadonlyArray<string> | undefined;
+  /** Set by a dispatch that asked the server to close this Item when its workers finish. */
+  readonly autoClose?: boolean | undefined;
   readonly state: BotItemState;
   readonly waitingReason: string | null;
   readonly closeNote: string | null;

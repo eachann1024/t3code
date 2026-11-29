@@ -48,6 +48,7 @@ const BotTaskSpecInput = Schema.Struct({
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
+  autoClose: Schema.optional(Schema.Boolean),
   repo: Schema.optional(TrimmedNonEmptyString),
   scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
@@ -68,6 +69,7 @@ const BotDispatchInputSchema = Schema.Struct({
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
+  autoClose: Schema.optional(Schema.Boolean),
   repo: Schema.optional(TrimmedNonEmptyString),
   scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
@@ -101,7 +103,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Dispatch one or more new bot worker tasks; they run in parallel. Do NOT use this to add requirements to an existing queued or running task; use `bot_task` (`amend`) instead. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo; a top-level `scope`/`repo` applies to every task in `tasks` that sets none) so tasks with overlapping scopes in one repository (any checkout) queue automatically; without `scope` tasks run in parallel. Changes outside a task's scope are reported at merge and block it only when another running task's scope holds them. Use `dependsOn` only when a task needs another's result. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
+    "Dispatch one or more new bot worker tasks; they run in parallel. Do NOT use this to add requirements to an existing queued or running task; use `bot_task` (`amend`) instead. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo; a top-level `scope`/`repo` applies to every task in `tasks` that sets none) so tasks with overlapping scopes in one repository (any checkout) queue automatically; without `scope` tasks run in parallel. Changes outside a task's scope are reported at merge and block it only when another running task's scope holds them. Use `dependsOn` only when a task needs another's result. Pass `itemId` to link an open Item you own; `autoClose: true` closes that Item once every linked task has merged and nothing is unanswered. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -719,6 +721,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                 gateTitle: item.gateTitle,
                 gateQuestion: item.gateQuestion,
                 itemId: item.itemId ?? (index === 0 ? sharedItemId : undefined),
+                autoClose: item.autoClose ?? input.autoClose,
                 repo: item.repo ?? input.repo,
                 scope: item.scope ?? input.scope,
                 target: normalizeTarget(
@@ -738,6 +741,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               gateTitle: input.gateTitle,
               gateQuestion: input.gateQuestion,
               itemId: input.itemId,
+              autoClose: input.autoClose,
               repo: input.repo,
               scope: input.scope,
               target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),

@@ -94,6 +94,7 @@ interface RawItemRow {
   readonly assignee_label: string | null;
   readonly worker_task_id: string | null;
   readonly worker_task_ids_json?: string | null;
+  readonly auto_close?: number | null;
   readonly state: BotItemState;
   readonly waiting_reason: string | null;
   readonly close_note: string | null;
@@ -395,6 +396,7 @@ function decodeItem(row: RawItemRow): BotItemRecord {
     assigneeLabel: row.assignee_label,
     workerTaskId: row.worker_task_id,
     workerTaskIds,
+    autoClose: row.auto_close === 1 ? true : undefined,
     state: row.state,
     waitingReason: row.waiting_reason,
     closeNote: row.close_note,
@@ -681,6 +683,7 @@ export class BotCollabStore extends Context.Service<
       readonly assigneeLabel: string | null;
       readonly workerTaskId: string | null;
       readonly workerTaskIds?: ReadonlyArray<string> | undefined;
+      readonly autoClose?: boolean | undefined;
       readonly state: BotItemState;
       readonly waitingReason: string | null;
       readonly now: string;
@@ -692,6 +695,7 @@ export class BotCollabStore extends Context.Service<
       readonly assigneeLabel?: string | null | undefined;
       readonly workerTaskId?: string | null | undefined;
       readonly workerTaskIds?: ReadonlyArray<string> | undefined;
+      readonly autoClose?: boolean | undefined;
       readonly state?: BotItemState | undefined;
       readonly waitingReason?: string | null | undefined;
       readonly closeNote?: string | null | undefined;
@@ -711,6 +715,11 @@ export class BotCollabStore extends Context.Service<
     readonly listItemRunsByBot: (
       botId: string,
     ) => Effect.Effect<ReadonlyArray<{ readonly itemId: string; readonly runId: string }>>;
+    /** Items this Bot still has open, whose linked workers include this task. */
+    readonly listOpenItemsForTask: (input: {
+      readonly botId: string;
+      readonly taskId: string;
+    }) => Effect.Effect<ReadonlyArray<BotItemRecord>>;
     readonly markStaleItems: (input: {
       readonly botId: string;
       readonly cutoffIso: string;
@@ -1001,6 +1010,18 @@ export class BotCollabStore extends Context.Service<
     }) => Effect.Effect<void>;
     readonly listMergingTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly getQuestion: (questionId: string) => Effect.Effect<BotQuestionRecord | null>;
+    /** Questions this dispatch asked, newest first. */
+    readonly listQuestionsByDispatch: (input: {
+      readonly taskId: string;
+      readonly dispatchId: string;
+    }) => Effect.Effect<ReadonlyArray<BotQuestionRecord>>;
+    /** A reply queued for the worker that has not been delivered yet. */
+    readonly hasPendingWorkerReply: (input: {
+      readonly taskId: string;
+      readonly dispatchId: string;
+    }) => Effect.Effect<boolean>;
+    /** True once an outbox row with this key exists, whatever its delivery state. */
+    readonly hasOutboxDedupe: (dedupeKey: string) => Effect.Effect<boolean>;
     readonly askQuestionAtomically: (input: {
       readonly question: BotQuestionRecord;
       readonly now: string;
@@ -1371,6 +1392,7 @@ const make = Effect.gen(function* () {
       ON bot_collab_items (worker_task_id)
     `;
     yield* ensureColumn("bot_collab_items", "worker_task_ids_json", "TEXT");
+    yield* ensureColumn("bot_collab_items", "auto_close", "INTEGER NOT NULL DEFAULT 0");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_item_runs (
         item_id TEXT NOT NULL,
@@ -1787,13 +1809,14 @@ const make = Effect.gen(function* () {
           yield* sql`
             INSERT INTO bot_collab_items (
               id, bot_id, number, title, origin, origin_detail, source_bot_id,
-              assignee_type, assignee_label, worker_task_id, worker_task_ids_json, state, waiting_reason,
+              assignee_type, assignee_label, worker_task_id, worker_task_ids_json, auto_close, state, waiting_reason,
               close_note, last_moved_at, created_at, updated_at, closed_at
             ) VALUES (
               ${input.id}, ${input.botId}, ${number}, ${input.title}, ${input.origin},
               ${input.originDetail}, ${input.sourceBotId}, ${input.assigneeType},
               ${input.assigneeLabel}, ${input.workerTaskId},
-              ${initialTaskIds.length > 0 ? encodeJson(initialTaskIds) : null}, ${input.state},
+              ${initialTaskIds.length > 0 ? encodeJson(initialTaskIds) : null},
+              ${input.autoClose === true ? 1 : 0}, ${input.state},
               ${input.waitingReason}, NULL, ${input.now}, ${input.now}, ${input.now}, ${closedAt}
             )
           `;
@@ -1838,6 +1861,7 @@ const make = Effect.gen(function* () {
               input.assigneeLabel === undefined ? existing.assigneeLabel : input.assigneeLabel,
             workerTaskId: nextWorkerTaskId,
             workerTaskIds: nextWorkerTaskIds,
+            autoClose: input.autoClose === undefined ? existing.autoClose : input.autoClose,
             state: nextState,
             waitingReason:
               input.waitingReason === undefined ? existing.waitingReason : input.waitingReason,
@@ -1853,6 +1877,7 @@ const make = Effect.gen(function* () {
                 assignee_label = ${next.assigneeLabel},
                 worker_task_id = ${next.workerTaskId},
                 worker_task_ids_json = ${nextWorkerTaskIds.length > 0 ? encodeJson(nextWorkerTaskIds) : null},
+                auto_close = ${next.autoClose === true ? 1 : 0},
                 state = ${next.state},
                 waiting_reason = ${next.waitingReason},
                 close_note = ${next.closeNote},
@@ -1876,9 +1901,37 @@ const make = Effect.gen(function* () {
     sql<RawItemRow>`
       SELECT * FROM bot_collab_items
       WHERE worker_task_id = ${workerTaskId}
+         OR (
+           worker_task_ids_json IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM json_each(bot_collab_items.worker_task_ids_json)
+             WHERE json_each.value = ${workerTaskId}
+           )
+         )
       ORDER BY number DESC LIMIT 1
     `.pipe(
       Effect.map((rows) => (rows[0] ? decodeItem(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const listOpenItemsForTask: BotCollabStore["Service"]["listOpenItemsForTask"] = (input) =>
+    sql<RawItemRow>`
+      SELECT * FROM bot_collab_items
+      WHERE bot_id = ${input.botId}
+        AND state NOT IN ('done', 'dropped')
+        AND (
+          worker_task_id = ${input.taskId}
+          OR (
+            worker_task_ids_json IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM json_each(bot_collab_items.worker_task_ids_json)
+              WHERE json_each.value = ${input.taskId}
+            )
+          )
+        )
+      ORDER BY number ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeItem)),
       Effect.orDie,
     );
 
@@ -1913,6 +1966,23 @@ const make = Effect.gen(function* () {
       WHERE bot_id = ${input.botId}
         AND state = 'in_progress'
         AND last_moved_at <= ${input.cutoffIso}
+        AND NOT EXISTS (
+          SELECT 1 FROM bot_collab_tasks t
+          JOIN bot_collab_runs r ON r.id = t.run_id
+          JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
+          WHERE b.id = bot_collab_items.bot_id
+            AND t.status IN ('queued', 'running', 'waiting_reply', 'waiting_gate', 'stuck')
+            AND (
+              t.id = bot_collab_items.worker_task_id
+              OR (
+                bot_collab_items.worker_task_ids_json IS NOT NULL
+                AND EXISTS (
+                  SELECT 1 FROM json_each(bot_collab_items.worker_task_ids_json)
+                  WHERE json_each.value = t.id
+                )
+              )
+            )
+        )
       RETURNING id
     `.pipe(
       Effect.tap((rows) => bumpSnapshotIf(rows.length > 0)),
@@ -3599,6 +3669,36 @@ const make = Effect.gen(function* () {
       Effect.orDie,
     );
 
+  const listQuestionsByDispatch: BotCollabStore["Service"]["listQuestionsByDispatch"] = (input) =>
+    sql<RawQuestionRow>`
+      SELECT * FROM bot_collab_questions
+      WHERE task_id = ${input.taskId} AND dispatch_id = ${input.dispatchId}
+      ORDER BY created_at DESC, id DESC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeQuestion)),
+      Effect.orDie,
+    );
+
+  const hasPendingWorkerReply: BotCollabStore["Service"]["hasPendingWorkerReply"] = (input) =>
+    sql<{ readonly cnt: number }>`
+      SELECT COUNT(*) AS cnt FROM bot_collab_outbox
+      WHERE task_id = ${input.taskId}
+        AND kind = 'worker_reply'
+        AND status = 'pending'
+        AND dedupe_key LIKE ${`reply-batch:${input.taskId}:${input.dispatchId}:%`}
+    `.pipe(
+      Effect.map((rows) => (rows[0]?.cnt ?? 0) > 0),
+      Effect.orDie,
+    );
+
+  const hasOutboxDedupe: BotCollabStore["Service"]["hasOutboxDedupe"] = (dedupeKey) =>
+    sql<{ readonly cnt: number }>`
+      SELECT COUNT(*) AS cnt FROM bot_collab_outbox WHERE dedupe_key = ${dedupeKey}
+    `.pipe(
+      Effect.map((rows) => (rows[0]?.cnt ?? 0) > 0),
+      Effect.orDie,
+    );
+
   const askQuestionAtomically: BotCollabStore["Service"]["askQuestionAtomically"] = (input) =>
     sql
       .withTransaction(
@@ -4205,6 +4305,7 @@ const make = Effect.gen(function* () {
     listItemsByBot,
     linkItemRun,
     listItemRunsByBot,
+    listOpenItemsForTask,
     markStaleItems,
     listMemoryLines,
     getMemoryLine,
@@ -4256,6 +4357,9 @@ const make = Effect.gen(function* () {
     setRepoPostMergeEnabled,
     listMergingTasks,
     getQuestion,
+    listQuestionsByDispatch,
+    hasPendingWorkerReply,
+    hasOutboxDedupe,
     askQuestionAtomically,
     answerQuestionAtomically,
     getGate,

@@ -14,6 +14,7 @@ import {
   ScheduledTaskUpsertInput,
   ThreadId,
   TrimmedNonEmptyString,
+  type EnvironmentId,
   applyBotPatrolPatch,
   applyBotStaleItemsPatch,
   applyBotWrapUpPatch,
@@ -44,7 +45,9 @@ import {
 } from "@t3tools/contracts";
 import { modelSelectionsEqual, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { LEADING_ORDER_TIER, pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -152,6 +155,8 @@ export interface BotDispatchTaskInput {
   readonly gateQuestion?: string | undefined;
   readonly target?: BotTaskTarget | undefined;
   readonly itemId?: string | undefined;
+  /** Close the linked Item once every linked task has merged and nothing is unanswered. */
+  readonly autoClose?: boolean | undefined;
   /** A path in the git repository to work on; the worker gets its own worktree of it. */
   readonly repo?: string | undefined;
   /** Paths or globs the task will touch; tasks with overlapping scopes in one repo queue. */
@@ -924,6 +929,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const eventSink = yield* EventSink.EventSinkV2;
   const random = yield* SecureRandom.SecureRandom;
   const serverConfig = yield* ServerConfig.ServerConfig;
+  const environmentId = yield* fs.readFileString(serverConfig.environmentIdPath).pipe(
+    Effect.map((raw) => {
+      const trimmed = raw.trim();
+      return trimmed.length > 0 ? (trimmed as EnvironmentId) : null;
+    }),
+    Effect.orElseSucceed(() => null),
+  );
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const usageServiceOption = yield* Effect.serviceOption(UsageService.UsageService);
   const botPaths = BotHome.botPaths({
@@ -939,6 +951,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const deletedBotIds = new Set<string>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+
+  const workerThreadLink = (threadId: string | null, label: string) =>
+    threadId === null
+      ? "(no worker thread)"
+      : environmentId === null
+        ? threadId
+        : formatThreadLink({ environmentId, threadId: ThreadId.make(threadId) }, label);
   const todayYmd = Effect.map(DateTime.now, (dt) => DateTime.formatIsoDateUtc(dt));
   const newId = (prefix: string) =>
     random.uuidV4().pipe(Effect.map((uuid) => makeShortId(uuid, prefix)));
@@ -1010,15 +1029,29 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
   });
 
+  const OPEN_ITEM_STATES = new Set<BotItemRecord["state"]>(["in_progress", "waiting", "stale"]);
+
   const linkTaskToItem = Effect.fn("BotCollabService.linkTaskToItem")(function* (input: {
     readonly botId: string;
     readonly itemId: string;
     readonly taskId: string;
     readonly taskTitle: string;
+    readonly autoClose?: boolean | undefined;
     readonly now: string;
   }) {
     const existing = yield* store.getItem(input.itemId);
-    if (!existing || existing.botId !== input.botId) return null;
+    if (!existing || existing.botId !== input.botId) {
+      return yield* makeBotCollabError(
+        "item_not_found",
+        `Item ${input.itemId} was not found for this Bot.`,
+      );
+    }
+    if (!OPEN_ITEM_STATES.has(existing.state)) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Item #${existing.number} is already ${existing.state} and cannot take a new worker.`,
+      );
+    }
     yield* linkItemToActiveRun(existing.botId, existing.id);
     const nextIds = [...new Set([...itemWorkerTaskIds(existing), input.taskId])];
     const taskById = new Map<string, BotTaskRecord>();
@@ -1033,6 +1066,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       assigneeLabel: primary?.title ?? input.taskTitle,
       workerTaskId: primary?.id ?? input.taskId,
       workerTaskIds: nextIds,
+      autoClose: input.autoClose === true ? true : existing.autoClose,
       now: input.now,
     });
   });
@@ -1129,7 +1163,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
       const records = yield* threadManagement
         .getThreadRecords(workerThreadId, ["providerTurns"])
-        .pipe(Effect.orElseSucceed(() => null));
+        .pipe(
+          Effect.orElseSucceed(() => null),
+          Effect.catchCauseIf(
+            (cause) =>
+              Cause.prettyErrors(cause).some((error) => error.name === "UnimplementedError"),
+            () => Effect.succeed(null),
+          ),
+        );
       if (!records) continue;
       const next = botTaskStatsFrom(task, records, pricing);
       if (next.endedAt !== null && (next.costUsd !== null || !pricing || pricing.rates.size > 0)) {
@@ -2221,6 +2262,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       payload: { reason: "launch_failed", error: reason },
     });
     yield* maybeTriggerPostMergeForRepo(activeTask.repoPath);
+    yield* maybeAutoCloseItemsForTask(activeTask.id);
     return { kind: "failed" as const, task: failed };
   });
 
@@ -2715,6 +2757,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               itemId: taskInput.itemId,
               taskId,
               taskTitle: taskInput.title.trim(),
+              autoClose: taskInput.autoClose,
               now,
             });
           }
@@ -3236,9 +3279,104 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* notify([]);
       }
     }
+    yield* maybeAutoCloseItemsForTask(task.id);
     yield* publishSnapshot;
     return { task: updatedTask, runStatus };
   });
+
+  const SETTLED_TASK_STATUSES = new Set<BotTaskRecord["status"]>([
+    "completed",
+    "failed",
+    "cancelled",
+  ]);
+
+  /**
+   * A dispatch that asked for `autoClose` closes its Item once every linked task has landed
+   * (or failed) and no question is still waiting. The coordinator only hears about it.
+   */
+  const maybeAutoCloseItemsForTask = Effect.fn("BotCollabService.maybeAutoCloseItemsForTask")(
+    function* (taskId: string) {
+      const task = yield* store.getTask(taskId);
+      if (!task || task.mergeState === "merging" || task.mergeState === "conflict") return;
+      if (task.resultStatus === null && !SETTLED_TASK_STATUSES.has(task.status)) return;
+      const run = yield* store.getRun(task.runId);
+      if (!run) return;
+      const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+      if (!bot || bot.deletedAt !== null) return;
+      const items = yield* store.listOpenItemsForTask({ botId: bot.id, taskId });
+      const closed: Array<BotItemRecord> = [];
+      for (const item of items) {
+        if (item.autoClose !== true) continue;
+        const ids = itemWorkerTaskIds(item);
+        if (ids.length === 0) continue;
+        let blocked = false;
+        const summaries: Array<string> = [];
+        for (const id of ids) {
+          const linked = id === task.id ? task : yield* store.getTask(id);
+          if (!linked) {
+            blocked = true;
+            break;
+          }
+          const settling =
+            linked.mergeState === "merging" ||
+            linked.mergeState === "conflict" ||
+            (linked.resultStatus === null && !SETTLED_TASK_STATUSES.has(linked.status));
+          if (settling) {
+            blocked = true;
+            break;
+          }
+          if (linked.dispatchId) {
+            const questions = yield* store.listQuestionsByDispatch({
+              taskId: linked.id,
+              dispatchId: linked.dispatchId,
+            });
+            if (questions.some((question) => question.status === "pending")) {
+              blocked = true;
+              break;
+            }
+          }
+          summaries.push(
+            `${linked.id} ${linked.resultStatus ?? linked.status}: ${(linked.summary ?? "").trim().slice(0, 240)}`,
+          );
+        }
+        if (blocked) continue;
+        const note =
+          `Closed automatically: every linked worker finished. ${summaries.join(" | ")}`.slice(
+            0,
+            2000,
+          );
+        const updated = yield* store.updateItem({
+          itemId: item.id,
+          state: "done",
+          assigneeType: "bot",
+          assigneeLabel: null,
+          closeNote: note,
+          now: yield* nowIso,
+        });
+        if (updated && updated.state === "done") closed.push(updated);
+      }
+      if (closed.length === 0) return;
+      const remaining = yield* store.listItemsByBot(bot.id);
+      if (remaining.every((item) => item.state === "done" || item.state === "dropped")) {
+        yield* maybeRequestWrapUp(bot.id, "last_item_closed");
+      }
+      yield* enqueueAndFlushWake({
+        run,
+        taskId: task.id,
+        text: [
+          `[Bot Item Closed]`,
+          ...closed.map(
+            (item) =>
+              `Item #${item.number} (${item.title}) was closed automatically from the worker summaries. Do not close it again.`,
+          ),
+          `Task: ${task.id} (${task.title})`,
+          `Summary: ${(task.summary ?? "").trim()}`,
+        ].join("\n"),
+        dedupeKey: `auto-close:${task.id}:${task.dispatchId ?? ""}:${closed.map((item) => item.id).join(",")}`,
+        senderThreadId: task.workerThreadId,
+      });
+    },
+  );
 
   const pendingPostMergeByRepo = new Map<
     string,
@@ -4002,6 +4140,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       });
     }
     yield* scheduleReadyTasks(cancelled.task.runId);
+    yield* maybeAutoCloseItemsForTask(input.taskId);
     yield* publishSnapshot;
     return (yield* store.getTask(input.taskId)) ?? cancelled.task;
   });
@@ -4284,6 +4423,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 `Item ${input.itemId} was not found for this Bot.`,
               );
             }
+            if (item.state === "done" || item.state === "dropped") {
+              return yield* makeBotCollabError(
+                "invalid_state",
+                `Item #${item.number} is already ${item.state} and cannot take a new worker.`,
+              );
+            }
           }
 
           const amended = yield* store.amendQueuedTaskAtomically({
@@ -4500,6 +4645,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             affectedTaskId: current.id,
             now,
           });
+          yield* maybeAutoCloseItemsForTask(current.id);
           return {
             task: cancelled.task,
             updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
@@ -5150,6 +5296,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           }
           yield* scheduleReadyTasks(task.runId);
           yield* maybeTriggerPostMergeForRepo(task.repoPath);
+          yield* maybeAutoCloseItemsForTask(task.id);
           yield* flushOutbox;
           yield* publishSnapshot;
         }
@@ -5157,17 +5304,89 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
 
       const run = yield* store.getRun(task.runId);
-      if (run) {
-        yield* enqueueAndFlushWake({
-          run,
+      if (!run || task.dispatchId === null) return;
+
+      // A turn that asked a question ends on purpose. The answer, once delivered, starts the next one.
+      const questions = yield* store.listQuestionsByDispatch({
+        taskId: task.id,
+        dispatchId: task.dispatchId,
+      });
+      const askedThisTurn = questions.filter((question) => question.originRunId === input.runId);
+      if (askedThisTurn.length > 0) {
+        const stillOpen = questions.some((question) => question.status === "pending");
+        const replyWaiting = yield* store.hasPendingWorkerReply({
           taskId: task.id,
-          text: `[Bot Worker Escalation]\nTask ${task.id} (${task.title}) ended its turn without calling \`bot_ask\` or \`bot_worker_done\`. Inspect thread ${task.workerThreadId} or ask it to report completion.`,
-          dedupeKey: `escalate:${task.id}:${input.runId}`,
-          senderThreadId: task.workerThreadId,
+          dispatchId: task.dispatchId,
         });
+        const newerTurn = questions.some(
+          (question) =>
+            question.originRunId !== null &&
+            question.originRunId !== input.runId &&
+            question.createdAt > (askedThisTurn[0]?.createdAt ?? ""),
+        );
+        if (stillOpen || replyWaiting || newerTurn) return;
       }
+
+      const askedKey = `escalate-ask:${task.id}:${task.dispatchId}:${input.runId}`;
+      const alreadyAsked = yield* store.hasOutboxDedupe(askedKey);
+      if (!alreadyAsked) {
+        const wake = yield* makeOutboxInput({
+          dedupeKey: askedKey,
+          kind: "worker_reply",
+          runId: run.id,
+          taskId: task.id,
+          projectId: run.projectId,
+          targetThreadId: task.workerThreadId ?? run.coordinatorThreadId,
+          senderThreadId: run.coordinatorThreadId,
+          waitForRunId: input.runId,
+          text: "Your turn ended without calling `bot_worker_done` or `bot_ask`. Call `bot_worker_done` now with status, summary, result and changedFiles, or call `bot_ask` if you are blocked.",
+          mode: "queue",
+          createdAt: yield* nowIso,
+        });
+        yield* store.enqueueOutbox(wake);
+        yield* flushOutbox;
+        return;
+      }
+
+      const snapshot = yield* workerTurnSnapshot(task.workerThreadId);
+      yield* enqueueAndFlushWake({
+        run,
+        taskId: task.id,
+        text: [
+          `[Bot Worker Escalation]`,
+          `Task ${task.id} (${task.title}) ended its turn without calling \`bot_ask\` or \`bot_worker_done\`, and did not answer a reminder.`,
+          `Last tool: ${snapshot.lastTool}`,
+          `Last message: ${snapshot.lastMessage}`,
+          `Thread: ${workerThreadLink(task.workerThreadId, task.title)}`,
+        ].join("\n"),
+        dedupeKey: `escalate:${task.id}:${input.runId}`,
+        senderThreadId: task.workerThreadId,
+      });
     },
   );
+
+  const workerTurnSnapshot = Effect.fn("BotCollabService.workerTurnSnapshot")(function* (
+    threadId: string | null,
+  ) {
+    const empty = { lastTool: "(none)", lastMessage: "(none)" };
+    if (threadId === null) return empty;
+    const records = yield* threadManagement
+      .getThreadRecords(ThreadId.make(threadId), ["turnItems"], { latestRunLimit: 1 })
+      .pipe(Effect.orElseSucceed(() => null));
+    const items = records?.turnItems ?? [];
+    const tool = [...items]
+      .reverse()
+      .find((item) => item.type !== "assistant_message" && item.type !== "user_message");
+    const message = [...items].reverse().find((item) => item.type === "assistant_message");
+    const toolText = tool
+      ? `${tool.type}${tool.title ? ` ${tool.title}` : ""} (${tool.status})`.slice(0, 180)
+      : "(none)";
+    const messageText =
+      message && message.type === "assistant_message"
+        ? message.text.replace(/\s+/g, " ").trim().slice(0, 240) || "(empty)"
+        : "(none)";
+    return { lastTool: toolText, lastMessage: messageText };
+  });
 
   const ACTIVE_TASK_STATUSES = new Set<BotTaskRecord["status"]>([
     "queued",
@@ -6969,6 +7188,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         });
         if (failed) {
           yield* scheduleReadyTasks(task.runId);
+          yield* maybeAutoCloseItemsForTask(task.id);
           yield* publishSnapshot;
         }
         continue;
@@ -7014,6 +7234,34 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
       }
 
+      // A command still running, or a reply the worker is waiting on, is activity even when
+      // no new message has arrived. A long poll used to look idle after five minutes.
+      const liveItems = yield* threadManagement
+        .getThreadRecords(workerThreadId, ["turnItems"], {
+          turnItemStatuses: ["pending", "running", "waiting"],
+          ...(shell.activeRunId !== null ? { turnItemRunId: shell.activeRunId } : {}),
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      const busyItem = (liveItems?.turnItems ?? []).some(
+        (item) =>
+          item.status === "running" || item.status === "pending" || item.status === "waiting",
+      );
+      const replyWaiting =
+        task.dispatchId !== null &&
+        (yield* store.hasPendingWorkerReply({
+          taskId: task.id,
+          dispatchId: task.dispatchId,
+        }));
+      if (busyItem || replyWaiting) {
+        yield* store.touchTaskActivity({
+          taskId: task.id,
+          dispatchId: task.dispatchId,
+          allowResumeStuck: false,
+          now,
+        });
+        continue;
+      }
+
       const inPrepOrQueue =
         shell.activityRunStatus === "preparing" ||
         shell.activityRunStatus === "starting" ||
@@ -7032,6 +7280,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
         continue;
       }
       const latestAnchor = latestTask.lastActivityAt ?? latestTask.updatedAt;
+      const latestMs = Date.parse(latestAnchor);
+      // The first read can be stale by the time the row is re-read; judge the new anchor.
+      if (!Number.isFinite(latestMs) || nowMs - latestMs < deadlineMs) continue;
       const run = yield* store.getRun(latestTask.runId);
       const stuckOutbox = run
         ? yield* makeOutboxInput({
@@ -7042,7 +7293,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             projectId: run.projectId,
             targetThreadId: run.coordinatorThreadId,
             senderThreadId: latestTask.workerThreadId,
-            text: `[Bot Watchdog Alert]\nWorker task ${latestTask.id} (${latestTask.title}) has had no activity for ${Math.round((nowMs - lastMs) / 1000)}s and is marked stuck.`,
+            text: `[Bot Watchdog Alert]\nWorker task ${latestTask.id} (${latestTask.title}) has had no activity for ${Math.round((nowMs - latestMs) / 1000)}s and is marked stuck.`,
             mode: "queue",
             createdAt: now,
           })
@@ -7052,7 +7303,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         dispatchId: latestTask.dispatchId,
         expectedActivityAt: latestAnchor,
         now,
-        idleMs: nowMs - lastMs,
+        idleMs: nowMs - latestMs,
         outbox: stuckOutbox,
       });
       if (stuck) {
@@ -7096,7 +7347,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           .getThreadShell(workerThreadId)
           .pipe(Effect.orElseSucceed(() => null));
         if (shell === null || shell.deletedAt !== null) {
-          yield* store.failTaskFromNonTerminal({
+          const failed = yield* store.failTaskFromNonTerminal({
             taskId: task.id,
             expectedStatuses: ["running", "stuck", "waiting_reply"],
             ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
@@ -7104,6 +7355,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             errorMessage: "Worker thread deleted.",
             now,
           });
+          if (failed) yield* maybeAutoCloseItemsForTask(task.id);
           continue;
         }
         if (shell.activeRunId === null && task.workerDoneSubmittedAt === null) {
