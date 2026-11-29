@@ -155,7 +155,6 @@ import {
   BotPeerRequestRow,
   BotQuietGroupRow,
   BotUpkeepSummaryRow,
-  BotWrapUpFoldRow,
   BotWrapUpRow,
 } from "../../bot-collab/BotTimelineRows";
 import { BotChildThreadCard } from "../../bot-collab/BotChildThreads";
@@ -512,7 +511,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const [expandedAttemptIds, setExpandedAttemptIds] = useState<ReadonlySet<RunAttemptId>>(
     () => listState.rememberedPosition?.disclosures?.attempts ?? new Set(),
   );
-  const [expandedBotWrapUpFoldIds, setExpandedBotWrapUpFoldIds] = useState<ReadonlySet<string>>(
+  const [citedBotWrapUpRunIds, setCitedBotWrapUpRunIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   // A list that opens on a thread with find open takes the opening step below,
@@ -531,7 +530,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   let paintedExpandedRunIds = expandedRunIds;
   let paintedExpandedWorkGroupIds = expandedWorkGroupIds;
   let paintedExpandedAttemptIds = expandedAttemptIds;
-  let paintedExpandedBotWrapUpFoldIds = expandedBotWrapUpFoldIds;
+  let paintedCitedBotWrapUpRunIds = citedBotWrapUpRunIds;
   const identityChanged = listState.identity !== listIdentityKey;
   const { rememberedPosition, workGroupViewState } = identityChanged
     ? timelineListStateFor(listIdentityKey)
@@ -553,11 +552,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     paintedExpandedRunIds = rememberedPosition?.disclosures?.runs ?? new Set();
     paintedExpandedWorkGroupIds = rememberedPosition?.disclosures?.workGroups ?? new Set();
     paintedExpandedAttemptIds = rememberedPosition?.disclosures?.attempts ?? new Set();
-    paintedExpandedBotWrapUpFoldIds = new Set();
+    paintedCitedBotWrapUpRunIds = new Set();
     setExpandedRunIds(paintedExpandedRunIds);
     setExpandedWorkGroupIds(paintedExpandedWorkGroupIds);
     setExpandedAttemptIds(paintedExpandedAttemptIds);
-    setExpandedBotWrapUpFoldIds(paintedExpandedBotWrapUpFoldIds);
+    setCitedBotWrapUpRunIds(paintedCitedBotWrapUpRunIds);
   }
   const citationThreadRef = parseScopedThreadKey(routeThreadKey);
   const openPullRequest = useOpenPrLink(citationThreadRef ?? undefined);
@@ -678,18 +677,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
       return next;
     });
   };
-  const onToggleBotWrapUpFold = (foldKey: string) => {
-    preserveDisclosurePosition(`bot-wrap-up-fold:${foldKey}`);
-    setExpandedBotWrapUpFoldIds((existing) => {
-      const next = new Set(existing);
-      if (next.has(foldKey)) {
-        next.delete(foldKey);
-      } else {
-        next.add(foldKey);
-      }
-      return next;
-    });
-  };
 
   // An interrupted run opens its fold; a newer run closes the previous run's.
   const [observedLatestRun, setObservedLatestRun] = useState({
@@ -796,6 +783,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
       })
     ).get(citedEntry.id);
     setCitationExpandedFor(citationRequest.key);
+    const citedWrapUpRunId =
+      citedEntry.kind === "message" ? citedEntry.message.runId : timelineEntryRunId(citedEntry);
+    if (citedWrapUpRunId) {
+      setCitedBotWrapUpRunIds((previous) =>
+        previous.has(citedWrapUpRunId) ? previous : new Set(previous).add(citedWrapUpRunId),
+      );
+    }
     if (citedRunId) {
       setExpandedRunIds((previous) =>
         previous.has(citedRunId) ? previous : new Set(previous).add(citedRunId),
@@ -835,6 +829,21 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const pendingApprovalRequestIds = new Set(
     pendingApprovals.filter(isVisiblePendingApproval).map((approval) => approval.requestId),
   );
+  // Turns a Bot wrap-up folded away stay out of the list unless find or a citation lands on them.
+  const findWrapUpEntry =
+    findActive && activeFindMatch
+      ? timelineEntries.find((candidate) => candidate.id === activeFindMatch.entryId)
+      : undefined;
+  const findWrapUpRunId = findWrapUpEntry
+    ? findWrapUpEntry.kind === "message"
+      ? findWrapUpEntry.message.runId
+      : timelineEntryRunId(findWrapUpEntry)
+    : null;
+  const findRevealRunId = activeFindMatch?.runId ?? findWrapUpRunId;
+  const revealedBotWrapUpRunIds =
+    findActive && findRevealRunId && !paintedCitedBotWrapUpRunIds.has(findRevealRunId)
+      ? new Set(paintedCitedBotWrapUpRunIds).add(findRevealRunId)
+      : paintedCitedBotWrapUpRunIds;
   const rawRows = useIncrementalTimelineRows(`${listIdentityKey}\0${workspaceRoot ?? ""}`, {
     timelineEntries,
     pendingApprovalRequestIds,
@@ -844,7 +853,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     expandedRunIds: visibleExpandedRunIds,
     expandedAttemptIds: visibleExpandedAttemptIds,
     expandedWorkGroupIds,
-    expandedBotWrapUpFoldIds: paintedExpandedBotWrapUpFoldIds,
+    revealedBotWrapUpRunIds,
     isWorking,
     runlessWorkActive,
     activeTurnStartedAt,
@@ -865,59 +874,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
     botRuns,
   });
   const rows = useStableRows(rawRows, listIdentityKey);
-  const findWrapUpEntry =
-    findActive && activeFindMatch && activeFindMatch.runId === null
-      ? timelineEntries.find((candidate) => candidate.id === activeFindMatch.entryId)
-      : undefined;
-  const findWrapUpTargetRunId =
-    findActive && activeFindMatch
-      ? (activeFindMatch.runId ??
-        (findWrapUpEntry?.kind === "message"
-          ? findWrapUpEntry.message.runId
-          : findWrapUpEntry
-            ? timelineEntryRunId(findWrapUpEntry)
-            : null))
-      : null;
-  const activeFindWrapUpFoldKey =
-    findWrapUpTargetRunId !== null
-      ? rows.find(
-          (row): row is Extract<MessagesTimelineRow, { kind: "bot-wrap-up-fold" }> =>
-            row.kind === "bot-wrap-up-fold" &&
-            !row.expanded &&
-            row.runIds.includes(findWrapUpTargetRunId),
-        )?.foldKey
-      : undefined;
-  const [expandedFindWrapUpFoldKey, setExpandedFindWrapUpFoldKey] = useState<string | undefined>();
-  if (expandedFindWrapUpFoldKey !== activeFindWrapUpFoldKey) {
-    setExpandedFindWrapUpFoldKey(activeFindWrapUpFoldKey);
-    if (activeFindWrapUpFoldKey) {
-      setExpandedBotWrapUpFoldIds((previous) =>
-        previous.has(activeFindWrapUpFoldKey)
-          ? previous
-          : new Set(previous).add(activeFindWrapUpFoldKey),
-      );
-    }
-  }
-  const citedWrapUpRunId =
-    citationRequest && citedEntry
-      ? citedEntry.kind === "message"
-        ? citedEntry.message.runId
-        : timelineEntryRunId(citedEntry)
-      : null;
-  const citedWrapUpFoldKey =
-    citedWrapUpRunId !== null
-      ? rows.find(
-          (row): row is Extract<MessagesTimelineRow, { kind: "bot-wrap-up-fold" }> =>
-            row.kind === "bot-wrap-up-fold" &&
-            !row.expanded &&
-            row.runIds.includes(citedWrapUpRunId),
-        )?.foldKey
-      : undefined;
-  if (citedWrapUpFoldKey) {
-    setExpandedBotWrapUpFoldIds((previous) =>
-      previous.has(citedWrapUpFoldKey) ? previous : new Set(previous).add(citedWrapUpFoldKey),
-    );
-  }
   const matchedApprovalRequestIds = new Set<string>();
   for (const row of pendingApprovalRequestIds.size > 0 ? rows : []) {
     const entries =
@@ -1314,7 +1270,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onForkFromRun,
     onToggleTurnFold,
     onToggleAttemptFold,
-    onToggleBotWrapUpFold,
     onToggleWorkGroup,
     onToggleWorkEntry: (anchorKey, collapsed, entryId) =>
       preserveDisclosurePosition(anchorKey, collapsed ? undefined : { entryId }),
@@ -1711,14 +1666,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
               atEnd={minimapAtEnd}
               stripMap={minimapStripMap}
               onWheel={forwardMinimapWheel}
-              onSelect={(item, source) => {
+              onSelect={(item) => {
                 navigateTimeline();
-                const targetIndex =
-                  source === "nav"
-                    ? item.rowIndex
-                    : (item.wrapUpFold?.targetRowIndex ?? item.rowIndex);
                 void listRef.current?.scrollToIndex({
-                  index: targetIndex,
+                  index: item.rowIndex,
                   animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
                   viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
                 });
@@ -1878,7 +1829,6 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
                     row.kind === "bot-peer-request" ||
                     row.kind === "bot-upkeep-summary" ||
                     row.kind === "bot-wrap-up" ||
-                    row.kind === "bot-wrap-up-fold" ||
                     row.kind === "bot-child-thread"
                   ? "pb-2"
                   : "pb-4",
@@ -1939,7 +1889,6 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "bot-peer-request" ? <BotPeerRequestTimelineRow row={row} /> : null}
       {row.kind === "bot-upkeep-summary" ? <BotUpkeepSummaryTimelineRow row={row} /> : null}
       {row.kind === "bot-wrap-up" ? <BotWrapUpRow record={row.record} /> : null}
-      {row.kind === "bot-wrap-up-fold" ? <BotWrapUpFoldTimelineRow row={row} /> : null}
       {row.kind === "bot-memory-note" ? <BotMemoryNoteTimelineRow row={row} /> : null}
       {row.kind === "bot-child-thread" ? <BotChildThreadTimelineRow row={row} /> : null}
     </div>
@@ -1953,22 +1902,6 @@ function BotPatrolDividerTimelineRow({
 }) {
   const ctx = use(TimelineRowCtx);
   return <BotPatrolDividerRow environmentId={ctx.activeThreadEnvironmentId} record={row.record} />;
-}
-
-function BotWrapUpFoldTimelineRow({
-  row,
-}: {
-  row: Extract<TimelineRow, { kind: "bot-wrap-up-fold" }>;
-}) {
-  const ctx = use(TimelineRowCtx);
-  return (
-    <BotWrapUpFoldRow
-      turnCount={row.turnCount}
-      cards={row.cards}
-      expanded={row.expanded}
-      onToggle={() => ctx.onToggleBotWrapUpFold?.(row.foldKey)}
-    />
-  );
 }
 
 function BotQuietGroupTimelineRow({

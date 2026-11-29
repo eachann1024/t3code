@@ -1,10 +1,4 @@
-import {
-  AlignLeftIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
-  FoldVerticalIcon,
-  LockIcon,
-} from "lucide-react";
+import { AlignLeftIcon, ChevronRightIcon, FoldVerticalIcon, LockIcon } from "lucide-react";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { cn } from "~/lib/utils";
@@ -760,74 +754,15 @@ export function BotMemoryDiffDialog({
   );
 }
 
-import { parseBotWrapUpDetail, type BotWrapUpCardSummary } from "./botWrapUp";
+import { parseBotWrapUpDetail } from "./botWrapUp";
 
 function formatTokens(tokens: number): string {
   return tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens);
 }
 
 /**
- * Single-line disclosure bar for turns folded by a Bot wrap-up. Collapsed by default so the thread
- * stays compact, expandable on demand so every original turn remains readable and searchable.
- */
-export function BotWrapUpFoldRow({
-  turnCount,
-  cards,
-  expanded,
-  onToggle,
-}: {
-  readonly turnCount: number;
-  readonly cards: ReadonlyArray<BotWrapUpCardSummary>;
-  readonly expanded: boolean;
-  readonly onToggle: () => void;
-}) {
-  const gt = useGT();
-  const cardPreview = cards
-    .slice(0, 3)
-    .map((card) => `#${card.number} ${card.title}`)
-    .join(" · ");
-  const extraCardCount = Math.max(0, cards.length - 3);
-
-  return (
-    <div className="my-1">
-      <button
-        type="button"
-        aria-expanded={expanded}
-        data-scroll-anchor-ignore
-        onClick={onToggle}
-        className="flex w-full cursor-pointer select-none items-center gap-2 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/45 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
-      >
-        <FoldVerticalIcon aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="shrink-0 font-medium text-foreground/85 tabular-nums">
-          {gt("Folded {count, plural, one {{count} turn} other {{count} turns}}", {
-            count: turnCount,
-          })}
-        </span>
-        {cardPreview ? (
-          <span className="min-w-0 flex-1 truncate text-muted-foreground">
-            {extraCardCount > 0
-              ? gt("{preview} +{count} more", { preview: cardPreview, count: extraCardCount })
-              : cardPreview}
-          </span>
-        ) : (
-          <span className="flex-1" />
-        )}
-        <span className="shrink-0 text-muted-foreground">
-          {expanded ? gt("Collapse") : gt("Expand")}
-        </span>
-        {expanded ? (
-          <ChevronDownIcon aria-hidden="true" className="size-3.5 shrink-0" />
-        ) : (
-          <ChevronRightIcon aria-hidden="true" className="size-3.5 shrink-0" />
-        )}
-      </button>
-    </div>
-  );
-}
-
-/**
  * Where the Bot folded finished Items into result cards. Each card opens to its conclusion, commits,
- * files and leftovers; the folded turns stay in this thread above, so the card points at them.
+ * files and leftovers; the folded turns leave the timeline but stay in the thread for find.
  */
 export function BotWrapUpRow({ record }: { readonly record: BotTimelineRecord }) {
   const gt = useGT();

@@ -76,7 +76,7 @@ import type {
   BotTaskRecord,
   BotTimelineRecord,
 } from "../../bot-collab/types";
-import { parseBotWrapUpDetail, type BotWrapUpCardSummary } from "../../bot-collab/botWrapUp";
+import { parseBotWrapUpDetail } from "../../bot-collab/botWrapUp";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import { resolveT3McpToolDefinition } from "@t3tools/shared/t3McpToolPresentation";
 import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
@@ -746,18 +746,6 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       record: BotTimelineRecord;
-    }
-  | {
-      kind: "bot-wrap-up-fold";
-      id: string;
-      createdAt: string | null;
-      foldKey: string;
-      wrapUpRecordId: string;
-      rebuildMessageId: string | null;
-      turnCount: number;
-      cards: ReadonlyArray<BotWrapUpCardSummary>;
-      runIds: ReadonlyArray<string>;
-      expanded: boolean;
     }
   | {
       kind: "bot-memory-note";
@@ -1737,7 +1725,7 @@ export function deriveMessagesTimelineRows(
     expandedRunIds?: ReadonlySet<RunId>;
     expandedAttemptIds?: ReadonlySet<RunAttemptId>;
     expandedWorkGroupIds?: ReadonlySet<string>;
-    expandedBotWrapUpFoldIds?: ReadonlySet<string>;
+    revealedBotWrapUpRunIds?: ReadonlySet<string>;
     isWorking: boolean;
     /** Native subagent work has no app run; runless entries form the live response. */
     runlessWorkActive?: boolean;
@@ -2699,7 +2687,7 @@ function attachBotTimelineRows(
     | "bots"
     | "botTasks"
     | "botRuns"
-    | "expandedBotWrapUpFoldIds"
+    | "revealedBotWrapUpRunIds"
   >,
 ): MessagesTimelineRow[] {
   const botId = input.botId;
@@ -3013,7 +3001,7 @@ function attachBotTimelineRows(
     const row = rows[index];
     if (row) result.push(row);
   }
-  return collapseBotWrapUpFoldedRows(result, records, input.expandedBotWrapUpFoldIds);
+  return hideBotWrapUpFoldedRows(result, records, input.revealedBotWrapUpRunIds);
 }
 
 function foldedRowRunId(row: MessagesTimelineRow): string | null {
@@ -3039,108 +3027,39 @@ function foldedRowRunId(row: MessagesTimelineRow): string | null {
   }
 }
 
-function collapseBotWrapUpFoldedRows(
+/**
+ * A wrap-up result card replaces the turns it summarised, so those turns leave the timeline.
+ * Their records stay in the thread; find and citations pass their run ids in `revealedRunIds`
+ * to bring a turn back while it is the target.
+ */
+function hideBotWrapUpFoldedRows(
   rows: MessagesTimelineRow[],
   records: ReadonlyArray<BotTimelineRecord>,
-  expandedBotWrapUpFoldIds: ReadonlySet<string> | undefined,
+  revealedRunIds: ReadonlySet<string> | undefined,
 ): MessagesTimelineRow[] {
-  const completedWrapUps = records
-    .filter((record) => record.kind === "wrap_up" && record.status === "completed")
-    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
-  if (completedWrapUps.length === 0) return rows;
-
-  const foldedRunByRunId = new Map<
-    string,
-    { readonly wrapUpRecord: BotTimelineRecord; readonly card: BotWrapUpCardSummary }
-  >();
-  for (const wrapUpRecord of completedWrapUps) {
-    const { cards } = parseBotWrapUpDetail(wrapUpRecord.detail);
-    for (const card of cards) {
-      const summary: BotWrapUpCardSummary = {
-        itemId: card.itemId,
-        number: card.number,
-        title: card.title,
-        state: card.state,
-      };
-      for (const runId of card.runIds) {
-        if (!foldedRunByRunId.has(runId)) {
-          foldedRunByRunId.set(runId, { wrapUpRecord, card: summary });
-        }
-      }
+  const foldedRunIds = new Set<string>();
+  for (const record of records) {
+    if (record.kind !== "wrap_up" || record.status !== "completed") continue;
+    for (const card of parseBotWrapUpDetail(record.detail).cards) {
+      for (const runId of card.runIds) foldedRunIds.add(runId);
     }
   }
-  if (foldedRunByRunId.size === 0) return rows;
+  if (foldedRunIds.size === 0) return rows;
 
-  interface FoldedRowEntry {
-    readonly wrapUpRecord: BotTimelineRecord;
-    readonly card: BotWrapUpCardSummary;
-    readonly runId: string;
-    readonly row: MessagesTimelineRow;
-  }
-
-  const collapsed: MessagesTimelineRow[] = [];
-  const usedFoldKeys = new Set<string>();
-  let pendingGroup: FoldedRowEntry[] = [];
-  const flushPendingGroup = () => {
-    if (pendingGroup.length === 0) return;
-    const first = pendingGroup[0]!;
-    const wrapUpRecord = first.wrapUpRecord;
-    const baseFoldKey = `${wrapUpRecord.id}:${first.runId}`;
-    const foldKey = usedFoldKeys.has(baseFoldKey) ? `${baseFoldKey}:${first.row.id}` : baseFoldKey;
-    usedFoldKeys.add(foldKey);
-    const expanded = expandedBotWrapUpFoldIds?.has(foldKey) === true;
-    const cardByItemId = new Map<string, BotWrapUpCardSummary>();
-    const runIdSet = new Set<string>();
-    let userMessageCount = 0;
-    for (const entry of pendingGroup) {
-      cardByItemId.set(entry.card.itemId, entry.card);
-      runIdSet.add(entry.runId);
-      if (entry.row.kind === "message" && entry.row.message.role === "user") {
-        userMessageCount += 1;
-      }
-    }
-    const cards = [...cardByItemId.values()].toSorted((a, b) => a.number - b.number);
-    collapsed.push({
-      kind: "bot-wrap-up-fold",
-      id: `bot-wrap-up-fold:${foldKey}`,
-      createdAt: first.row.createdAt ?? wrapUpRecord.createdAt,
-      foldKey,
-      wrapUpRecordId: wrapUpRecord.id,
-      rebuildMessageId: wrapUpRecord.secondaryDetail,
-      turnCount: userMessageCount > 0 ? userMessageCount : runIdSet.size,
-      cards,
-      runIds: [...runIdSet],
-      expanded,
-    });
-    if (expanded) {
-      for (const entry of pendingGroup) {
-        collapsed.push(entry.row);
-      }
-    }
-    pendingGroup = [];
-  };
-
+  const visible: MessagesTimelineRow[] = [];
+  let previousHidden = false;
   for (const row of rows) {
     const runId = foldedRowRunId(row);
-    const folded = runId !== null ? foldedRunByRunId.get(runId) : undefined;
-    if (!folded || runId === null) {
-      flushPendingGroup();
-      collapsed.push(row);
-      continue;
-    }
-    if (pendingGroup.length > 0 && pendingGroup[0]!.wrapUpRecord.id !== folded.wrapUpRecord.id) {
-      flushPendingGroup();
-    }
-    pendingGroup.push({
-      wrapUpRecord: folded.wrapUpRecord,
-      card: folded.card,
-      runId,
-      row,
-    });
+    // These rows carry no run of their own; they trail the row they belong to.
+    const trailing = row.kind === "viewed-images" || row.kind === "thinking";
+    const hidden: boolean =
+      runId !== null
+        ? foldedRunIds.has(runId) && revealedRunIds?.has(runId) !== true
+        : trailing && previousHidden;
+    previousHidden = hidden;
+    if (!hidden) visible.push(row);
   }
-  flushPendingGroup();
-
-  return collapsed;
+  return visible;
 }
 
 const WORKTREE_SETUP_ROW_ID = "worktree-setup-row";
@@ -3200,7 +3119,7 @@ function replaceStreamingMessageRows(
     expandedRunIds: previousExpandedRuns,
     expandedAttemptIds: previousExpandedAttempts,
     expandedWorkGroupIds: previousExpandedGroups,
-    expandedBotWrapUpFoldIds: previousExpandedBotWrapUpFolds,
+    revealedBotWrapUpRunIds: previousRevealedBotWrapUpRuns,
     pendingApprovalRequestIds: previousPendingApprovalRequestIds,
     availableRevertTurnCounts: previousAvailableRevertTurnCounts,
     ...previousContext
@@ -3212,7 +3131,7 @@ function replaceStreamingMessageRows(
     expandedRunIds,
     expandedAttemptIds,
     expandedWorkGroupIds,
-    expandedBotWrapUpFoldIds,
+    revealedBotWrapUpRunIds,
     pendingApprovalRequestIds,
     availableRevertTurnCounts,
     ...context
@@ -3225,7 +3144,7 @@ function replaceStreamingMessageRows(
     !shallow(previousExpandedRuns, expandedRunIds) ||
     !shallow(previousExpandedAttempts, expandedAttemptIds) ||
     !shallow(previousExpandedGroups, expandedWorkGroupIds) ||
-    !shallow(previousExpandedBotWrapUpFolds, expandedBotWrapUpFoldIds) ||
+    !shallow(previousRevealedBotWrapUpRuns, revealedBotWrapUpRunIds) ||
     !shallow(previousPendingApprovalRequestIds, pendingApprovalRequestIds) ||
     !shallow(previousAvailableRevertTurnCounts, availableRevertTurnCounts) ||
     !sameCheckpointSummaries(previousCheckpoints, turnDiffSummaries)
@@ -3471,21 +3390,6 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
     case "bot-wrap-up": {
       const bw = b as typeof a;
       return a.createdAt === bw.createdAt && shallow(a.record, bw.record);
-    }
-    case "bot-wrap-up-fold": {
-      const bf = b as typeof a;
-      return (
-        a.createdAt === bf.createdAt &&
-        a.foldKey === bf.foldKey &&
-        a.wrapUpRecordId === bf.wrapUpRecordId &&
-        a.rebuildMessageId === bf.rebuildMessageId &&
-        a.turnCount === bf.turnCount &&
-        a.expanded === bf.expanded &&
-        a.runIds.length === bf.runIds.length &&
-        a.runIds.every((id, index) => id === bf.runIds[index]) &&
-        a.cards.length === bf.cards.length &&
-        a.cards.every((card, index) => shallow(card, bf.cards[index]))
-      );
     }
     case "bot-memory-note": {
       const bm = b as typeof a;

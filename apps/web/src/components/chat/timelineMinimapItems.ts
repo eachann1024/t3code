@@ -11,67 +11,21 @@ import type { Nodes } from "hast";
 
 import { markdownTree } from "~/markdown/wordsHast";
 
-import type { BotWrapUpCardSummary } from "~/bot-collab/botWrapUp";
-
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
-
-export interface TimelineMinimapFoldSummary {
-  readonly turnCount: number;
-  readonly cards: ReadonlyArray<BotWrapUpCardSummary>;
-  readonly targetRowIndex: number;
-}
 
 export interface TimelineMinimapItem {
   readonly id: string;
   readonly rowIndex: number;
   readonly userText: string | null;
   readonly assistantText: string | null;
-  readonly wrapUpFold?: TimelineMinimapFoldSummary | undefined;
 }
 
 export function deriveTimelineMinimapItems(
   rows: ReadonlyArray<MessagesTimelineRow>,
 ): TimelineMinimapItem[] {
-  const hasCollapsedWrapUpFold = rows.some(
-    (row) => row.kind === "bot-wrap-up-fold" && !row.expanded,
-  );
-  const wrapUpRowIndexByRecordId = hasCollapsedWrapUpFold ? new Map<string, number>() : null;
-  const messageRowIndexById = hasCollapsedWrapUpFold ? new Map<string, number>() : null;
-  if (wrapUpRowIndexByRecordId && messageRowIndexById) {
-    for (let index = 0; index < rows.length; index += 1) {
-      const row = rows[index];
-      if (!row) continue;
-      if (row.kind === "bot-wrap-up") {
-        wrapUpRowIndexByRecordId.set(row.record.id, index);
-      } else if (row.kind === "message") {
-        messageRowIndexById.set(row.message.id, index);
-      }
-    }
-  }
-
   const items: TimelineMinimapItem[] = [];
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
-    if (row?.kind === "bot-wrap-up-fold" && !row.expanded) {
-      const targetRowIndex =
-        wrapUpRowIndexByRecordId?.get(row.wrapUpRecordId) ??
-        (row.rebuildMessageId !== null
-          ? messageRowIndexById?.get(row.rebuildMessageId)
-          : undefined) ??
-        index;
-      items.push({
-        id: row.id,
-        rowIndex: index,
-        userText: null,
-        assistantText: null,
-        wrapUpFold: {
-          turnCount: row.turnCount,
-          cards: row.cards,
-          targetRowIndex,
-        },
-      });
-      continue;
-    }
     if (row?.kind !== "message" || row.message.role !== "user") {
       continue;
     }
