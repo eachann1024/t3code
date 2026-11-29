@@ -8,14 +8,32 @@ import type {
   BotTaskRecord,
 } from "./types";
 
-function isWorkerActiveStatus(status: BotTaskRecord["status"]): boolean {
+/** The worker said it was done, but the result is not in the target branch yet. */
+export function isWorkerAwaitingMerge(task: BotTaskRecord): boolean {
   return (
-    status === "queued" ||
-    status === "running" ||
-    status === "waiting_reply" ||
-    status === "waiting_gate" ||
-    status === "stuck"
+    task.workerDoneSubmittedAt !== null &&
+    task.mergeState !== "merged" &&
+    (task.status === "running" || task.status === "stuck" || task.status === "completed")
   );
+}
+
+/**
+ * When a finished worker leaves the open list. A worker that only reported done
+ * stays open until its commits are actually in the target branch.
+ */
+const FINISHED_WORKER_VISIBLE_MS = 60_000;
+
+export function finishedWorkerSettledAtMs(task: BotTaskRecord): number | null {
+  if (isWorkerAwaitingMerge(task)) return null;
+  if (task.status !== "completed" && task.status !== "cancelled") return null;
+  const settledMs = Date.parse(task.updatedAt);
+  return Number.isFinite(settledMs) ? settledMs : null;
+}
+
+/** True while a finished worker still belongs in the open list, about a minute after it settles. */
+export function isFinishedWorkerStillVisible(task: BotTaskRecord, nowMs: number): boolean {
+  const settledMs = finishedWorkerSettledAtMs(task);
+  return settledMs !== null && nowMs - settledMs < FINISHED_WORKER_VISIBLE_MS;
 }
 
 export interface ThreadHierarchyLike {
@@ -97,35 +115,6 @@ export function isBotOwnedThreadId(
   threadId: string,
 ): boolean {
   return getAllBotOwnedThreadIds(snapshot, threads).has(threadId);
-}
-
-/**
- * Selects the worker tasks to display directly beneath a Bot's row:
- * every currently active worker across its runs, plus up to 2 recent terminal
- * tasks from that Bot's latest run.
- */
-export function getVisibleWorkerTasksForBot(
-  bot: BotRecord,
-  snapshot: BotCollabSnapshot,
-): ReadonlyArray<BotTaskRecord> {
-  const botRuns = snapshot.runs.filter((run) => run.coordinatorThreadId === bot.homeThreadId);
-  if (botRuns.length === 0) return [];
-  const botRunIds = new Set(botRuns.map((run) => run.id));
-  const latestRunId = botRuns[0]!.id;
-  // A queued task has no thread yet; it shows so its "Queued" tag can say what it waits for.
-  const botTasks = snapshot.tasks.filter(
-    (task) =>
-      botRunIds.has(task.runId) &&
-      (task.workerThreadId !== null || (task.status === "queued" && task.queue != null)),
-  );
-  const activeTasks = botTasks.filter((task) => isWorkerActiveStatus(task.status));
-  const recentTerminalTasks = botTasks
-    .filter(
-      (task) =>
-        task.runId === latestRunId && (task.status === "completed" || task.status === "failed"),
-    )
-    .slice(0, 2);
-  return [...activeTasks, ...recentTerminalTasks];
 }
 
 /** Returns every scoped thread key owned by the Bots section (homes, workers, and descendants). */

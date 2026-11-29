@@ -18,14 +18,3 @@ export function botQueuedReason(gt: ReturnType<typeof useGT>, task: BotTaskRecor
       ? gt("Waiting for a free slot; running now: {names}", { names })
       : gt("Waiting for {names} to finish first", { names });
 }
-
-/** "Queued" mini tag. The row's hover card says why; renders nothing for other tasks. */
-export function BotQueuedTag(props: { readonly task: BotTaskRecord }) {
-  const gt = useGT();
-  if (!isQueuedBotTask(props.task)) return null;
-  return (
-    <span className="inline-flex h-4 shrink-0 items-center rounded-full border border-border bg-muted px-1.5 text-3xs leading-none font-medium text-muted-foreground">
-      {gt("Queued", { $context: "tag: a worker task waiting for another task" })}
-    </span>
-  );
-}

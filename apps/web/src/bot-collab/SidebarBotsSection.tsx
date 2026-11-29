@@ -14,7 +14,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, PlusIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, PlusIcon } from "lucide-react";
 import {
   memo,
   useLayoutEffect,
@@ -36,16 +36,19 @@ import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { toastManager } from "../components/ui/toast";
 import { BotAvatar } from "./BotAvatar";
 import { BotMiniTag, openBotChildThread } from "./BotChildThreads";
-import { BotQueuedTag, botQueuedReason, isQueuedBotTask } from "./BotQueuedTag";
+import { botQueuedReason, isQueuedBotTask } from "./BotQueuedTag";
 import { BotRunHoverCard, botRunInfoForTasks } from "./BotRunCard";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
+import { BotWorkerStatusTag } from "./BotWorkerStatusTag";
 import {
+  finishedWorkerSettledAtMs,
   getBotItems,
   getBotPendingOutgoingPeerAsk,
-  getVisibleWorkerTasksForBot,
+  isFinishedWorkerStillVisible,
+  isWorkerAwaitingMerge,
 } from "./botSelectors";
 import { deleteBot, patrolBotNow, updateBot, useBotCollabState } from "./botCollabClient";
-import type { BotRecord, BotTaskRecord } from "./types";
+import type { BotRecord } from "./types";
 
 function isBotThreadUnread(thread: EnvironmentThreadShell | undefined): boolean {
   if (!thread) return false;
@@ -65,41 +68,6 @@ function isBotThreadUnread(thread: EnvironmentThreadShell | undefined): boolean 
     return true;
   }
   return false;
-}
-
-function workerDotClass(status: BotTaskRecord["status"]): string {
-  switch (status) {
-    case "running":
-    case "queued":
-    case "waiting_reply":
-    case "waiting_gate":
-    case "stuck":
-      return "bg-info";
-    case "completed":
-      return "bg-success";
-    case "failed":
-      return "bg-destructive";
-    case "cancelled":
-      return "bg-muted-foreground/40";
-  }
-}
-
-function workerStatusLabel(
-  gt: ReturnType<typeof useGT>,
-  status: BotTaskRecord["status"],
-): string | null {
-  switch (status) {
-    case "completed":
-      return gt("Done");
-    case "failed":
-      return gt("Failed");
-    case "cancelled":
-      return gt("Cancelled");
-    case "stuck":
-      return gt("Stuck");
-    default:
-      return null;
-  }
 }
 
 function BotRevealRow({
@@ -180,6 +148,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   );
   const foldedBotIds = new Set(foldedBotIdList);
   const [newBotOpen, setNewBotOpen] = useState(false);
+  const [doneExpandedBotIds, setDoneExpandedBotIds] = useState<ReadonlySet<string>>(new Set());
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
 
   if (environmentId === null) return null;
@@ -453,8 +422,37 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   bot.updatedAt;
                 const timeLabel = formatRelativeTimeLabel(activityIso, nowMs, messages);
 
-                const recentWorkerTasks = getVisibleWorkerTasksForBot(bot, botState.snapshot);
-                const hasChildRows = homeRunning || recentWorkerTasks.length > 0;
+                const listedTasks = botTasks.filter(
+                  (task) =>
+                    task.workerThreadId !== null ||
+                    (task.status === "queued" && task.queue != null),
+                );
+                const openWorkerTasks = listedTasks.filter(
+                  (task) =>
+                    task.status === "queued" ||
+                    task.status === "running" ||
+                    task.status === "waiting_reply" ||
+                    task.status === "waiting_gate" ||
+                    task.status === "stuck" ||
+                    task.status === "failed" ||
+                    isWorkerAwaitingMerge(task) ||
+                    isFinishedWorkerStillVisible(task, nowMs),
+                );
+                const archivedWorkerTasks = listedTasks
+                  .filter(
+                    (task) =>
+                      (task.status === "completed" || task.status === "cancelled") &&
+                      !isWorkerAwaitingMerge(task) &&
+                      !isFinishedWorkerStillVisible(task, nowMs),
+                  )
+                  .toSorted((left, right) => {
+                    const leftMs = finishedWorkerSettledAtMs(left) ?? 0;
+                    const rightMs = finishedWorkerSettledAtMs(right) ?? 0;
+                    return rightMs - leftMs;
+                  });
+                const hasChildRows =
+                  homeRunning || openWorkerTasks.length > 0 || archivedWorkerTasks.length > 0;
+                const doneExpanded = doneExpandedBotIds.has(bot.id);
                 const openChild = (workerThreadId: string) => {
                   onThreadActivate(homeThreadRef);
                   openBotChildThread(homeThreadRef, workerThreadId);
@@ -561,108 +559,118 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             <BotMiniTag kind="self" />
                           </button>
                         ) : null}
-                        {recentWorkerTasks.map((task) => {
-                          const runInfo = botRunInfoForTasks([task.id], botState.snapshot, {
-                            startedAt: task.createdAt,
-                            endedAt: null,
-                          });
-                          const waitingReason = botQueuedReason(gt, task);
-                          if (!task.workerThreadId) {
-                            if (!isQueuedBotTask(task)) return null;
+                        {[...openWorkerTasks, ...(doneExpanded ? archivedWorkerTasks : [])].map(
+                          (task) => {
+                            const runInfo = botRunInfoForTasks([task.id], botState.snapshot, {
+                              startedAt: task.createdAt,
+                              endedAt: null,
+                            });
+                            const waitingReason = botQueuedReason(gt, task);
+                            const statusTag = <BotWorkerStatusTag task={task} />;
+                            if (!task.workerThreadId) {
+                              if (!isQueuedBotTask(task)) return null;
+                              return (
+                                <BotRunHoverCard
+                                  key={task.id}
+                                  side="right"
+                                  info={runInfo}
+                                  waitingReason={waitingReason}
+                                  render={
+                                    <div className="flex h-6 items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs text-sidebar-muted-foreground">
+                                      <span className="truncate">{task.title}</span>
+                                      {statusTag}
+                                    </div>
+                                  }
+                                />
+                              );
+                            }
+                            const workerThreadId = ThreadId.make(task.workerThreadId);
+                            const workerRef = scopeThreadRef(environmentId, workerThreadId);
+                            const workerKey = scopedThreadKey(workerRef);
+                            const isWorkerActive = routeRowThreadKey === workerKey;
+
+                            const workerRow = (
+                              <BotRevealRow
+                                isActive={isWorkerActive}
+                                threadKey={workerKey}
+                                revealActiveRow={revealActiveRow}
+                                role="button"
+                                tabIndex={0}
+                                onClick={(event) => {
+                                  // A modified click still opens the worker on its own.
+                                  if (event.metaKey || event.ctrlKey || event.shiftKey) {
+                                    onThreadClick(event, workerRef);
+                                    return;
+                                  }
+                                  openChild(workerThreadId);
+                                }}
+                                onContextMenu={(event) => {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  onContextMenu(
+                                    workerRef,
+                                    { x: event.clientX, y: event.clientY },
+                                    contextMenuSourceOf(event),
+                                  );
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" || event.key === " ") {
+                                    event.preventDefault();
+                                    openChild(workerThreadId);
+                                  }
+                                }}
+                                className={cn(
+                                  "flex h-6 cursor-pointer items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs transition-colors",
+                                  isWorkerActive
+                                    ? "bg-sidebar-row-active font-medium text-foreground"
+                                    : "text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground",
+                                )}
+                              >
+                                <span className="truncate">{task.title}</span>
+                                {statusTag}
+                              </BotRevealRow>
+                            );
                             return (
                               <BotRunHoverCard
                                 key={task.id}
                                 side="right"
                                 info={runInfo}
                                 waitingReason={waitingReason}
-                                render={
-                                  <div className="flex h-6 items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs text-sidebar-muted-foreground">
-                                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                      <span
-                                        aria-hidden="true"
-                                        className="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
-                                      />
-                                      <span className="truncate">{task.title}</span>
-                                    </span>
-                                    <BotQueuedTag task={task} />
-                                  </div>
-                                }
+                                render={workerRow}
                               />
                             );
-                          }
-                          const workerThreadId = ThreadId.make(task.workerThreadId);
-                          const workerRef = scopeThreadRef(environmentId, workerThreadId);
-                          const workerKey = scopedThreadKey(workerRef);
-                          const isWorkerActive = routeRowThreadKey === workerKey;
-                          const workerStatus = workerStatusLabel(gt, task.status);
-
-                          const workerRow = (
-                            <BotRevealRow
-                              isActive={isWorkerActive}
-                              threadKey={workerKey}
-                              revealActiveRow={revealActiveRow}
-                              role="button"
-                              tabIndex={0}
-                              onClick={(event) => {
-                                // A modified click still opens the worker on its own.
-                                if (event.metaKey || event.ctrlKey || event.shiftKey) {
-                                  onThreadClick(event, workerRef);
-                                  return;
-                                }
-                                openChild(workerThreadId);
-                              }}
-                              onContextMenu={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                onContextMenu(
-                                  workerRef,
-                                  { x: event.clientX, y: event.clientY },
-                                  contextMenuSourceOf(event),
-                                );
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter" || event.key === " ") {
-                                  event.preventDefault();
-                                  openChild(workerThreadId);
-                                }
-                              }}
+                          },
+                        )}
+                        {archivedWorkerTasks.length > 0 ? (
+                          <button
+                            type="button"
+                            aria-expanded={doneExpanded}
+                            onClick={() =>
+                              setDoneExpandedBotIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(bot.id)) next.delete(bot.id);
+                                else next.add(bot.id);
+                                return next;
+                              })
+                            }
+                            className="flex h-6 cursor-pointer items-center gap-1 rounded-md pr-1.5 pl-6 text-left text-2xs font-medium text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          >
+                            <ChevronRightIcon
+                              aria-hidden="true"
                               className={cn(
-                                "flex h-6 cursor-pointer items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs transition-colors",
-                                isWorkerActive
-                                  ? "bg-sidebar-row-active font-medium text-foreground"
-                                  : "text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground",
+                                "size-3 shrink-0 transition-transform",
+                                doneExpanded && "rotate-90",
                               )}
-                            >
-                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                <span
-                                  aria-hidden="true"
-                                  className={cn(
-                                    "size-1.5 shrink-0 rounded-full",
-                                    workerDotClass(task.status),
-                                  )}
-                                />
-                                <span className="truncate">{task.title}</span>
-                              </span>
-                              <span className="flex shrink-0 items-center gap-1">
-                                {workerStatus ? (
-                                  <span className="text-3xs text-sidebar-muted-foreground">
-                                    {workerStatus}
-                                  </span>
-                                ) : null}
-                                <BotMiniTag kind="worker" />
-                              </span>
-                            </BotRevealRow>
-                          );
-                          return (
-                            <BotRunHoverCard
-                              key={task.id}
-                              side="right"
-                              info={runInfo}
-                              waitingReason={waitingReason}
-                              render={workerRow}
                             />
-                          );
-                        })}
+                            <CheckIcon
+                              aria-hidden="true"
+                              className="size-3 shrink-0 text-success"
+                            />
+                            <span className="truncate">
+                              {gt("Done {count}", { count: archivedWorkerTasks.length })}
+                            </span>
+                          </button>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>
