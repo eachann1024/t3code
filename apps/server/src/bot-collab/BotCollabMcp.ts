@@ -101,7 +101,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Dispatch one or more new bot worker tasks; they run in parallel. Do NOT use this to add requirements to an existing queued or running task; use `bot_task` (`amend`) instead. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo) so tasks with overlapping scopes in one repo queue automatically; without `scope` tasks run in parallel. Use `dependsOn` only when a task needs another's result. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
+    "Dispatch one or more new bot worker tasks; they run in parallel. Do NOT use this to add requirements to an existing queued or running task; use `bot_task` (`amend`) instead. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo; a top-level `scope`/`repo` applies to every task in `tasks` that sets none) so tasks with overlapping scopes in one repository (any checkout) queue automatically; without `scope` tasks run in parallel. Changes outside a task's scope are reported at merge and block it only when another running task's scope holds them. Use `dependsOn` only when a task needs another's result. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -286,7 +286,7 @@ const BotStatusTool = Tool.make("bot_status", {
 
 const BotCleanupTool = Tool.make("bot_cleanup", {
   description:
-    "Safely reclaim the isolated worktree of a completed or failed bot worker task (preserves dirty worktrees with uncommitted changes).",
+    "Reclaim a finished worker task's folder. T3 already removes a successful task's folder itself and its done notice names any it kept and why; use this once that is fixed, or for failed/cancelled tasks. Never removes uncommitted, untracked, unmerged, locked or unreadable work or patch files.",
   parameters: Schema.Struct({
     taskId: TrimmedNonEmptyString,
   }),
@@ -720,7 +720,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                 gateQuestion: item.gateQuestion,
                 itemId: item.itemId ?? (index === 0 ? sharedItemId : undefined),
                 repo: item.repo ?? input.repo,
-                scope: item.scope,
+                scope: item.scope ?? input.scope,
                 target: normalizeTarget(
                   item.target,
                   item.runtimeMode ?? input.runtimeMode,

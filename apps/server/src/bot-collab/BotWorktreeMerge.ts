@@ -1,11 +1,13 @@
 // A Bot worker with a `repo` gets its own git worktree cut from the repo's checked-out branch.
 // When it finishes, T3 rebases that worktree's commits onto the branch's latest tip, runs the
-// pre-commit hook over the combined change and fast-forwards the branch. Nothing is ever forced:
-// a conflict or a failing hook goes back to the worker.
+// pre-commit hook over the combined change and fast-forwards the branch. Nothing is ever forced
+// or discarded: a conflict, a failing hook or a failing Git step goes back to the worker.
 import * as NodeModule from "node:module";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
+import * as Result from "effect/Result";
 
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 
@@ -145,23 +147,53 @@ export const changedFilesVsTarget = Effect.fn("BotWorktreeMerge.changedFilesVsTa
   return diff.ok && diff.stdout !== "" ? diff.stdout.split("\n") : [];
 });
 
-export type MergeOutcome =
+/** Exit 0: `commit` is in `ref`; 1: it is not; anything else: Git could not tell (null). */
+export const isAncestor = Effect.fn("BotWorktreeMerge.isAncestor")(function* (
+  git: Git,
+  cwd: string,
+  commit: string,
+  ref: string,
+) {
+  const result = yield* run(git, cwd, ["merge-base", "--is-ancestor", commit, ref]);
+  if (result.exitCode === 0) return true;
+  if (result.exitCode === 1) return false;
+  return null;
+});
+
+/** Files changed between two commits. */
+export const changedFilesBetween = Effect.fn("BotWorktreeMerge.changedFilesBetween")(function* (
+  git: Git,
+  cwd: string,
+  base: string,
+  head: string,
+) {
+  const diff = yield* run(git, cwd, ["diff", "--name-only", `${base}..${head}`]);
+  return diff.ok && diff.stdout !== "" ? diff.stdout.split("\n") : [];
+});
+
+export type PrepareOutcome =
   | {
-      readonly kind: "merged";
-      readonly commit: string;
+      readonly kind: "ready";
+      /** Target tip the change was rebased onto; landing only fast-forwards from it. */
+      readonly tip: string;
+      /** The commit the pre-commit hook passed on. */
+      readonly head: string;
       readonly commits: number;
       readonly hookExitCode: number;
     }
   | { readonly kind: "nothing" }
   | {
-      /** conflict and hooks are the worker's to fix; target means the main checkout blocked it. */
+      /** conflict and hooks are the worker's to fix; target means Git or the main checkout blocked it. */
       readonly kind: "conflict" | "hooks" | "target";
       readonly detail: string;
       readonly hookExitCode?: number | undefined;
     };
 
-/** Rebases the worktree onto the target's latest tip, runs pre-commit, fast-forwards the target. */
-export const mergeTaskBranch = Effect.fn("BotWorktreeMerge.mergeTaskBranch")(function* (
+/**
+ * Rebases the worktree onto the target's latest tip and runs pre-commit over the whole change.
+ * Every Git step that fails stops here; nothing in the worktree is ever discarded.
+ */
+export const prepareTaskMerge = Effect.fn("BotWorktreeMerge.prepareTaskMerge")(function* (
   git: Git,
   input: {
     readonly repoPath: string;
@@ -178,112 +210,184 @@ export const mergeTaskBranch = Effect.fn("BotWorktreeMerge.mergeTaskBranch")(fun
     "--quiet",
     "REBASE_HEAD",
   ]);
-  if (rebasing.ok) yield* run(git, worktreePath, ["rebase", "--abort"]);
-
-  // The target can move while the hook runs (another merge, someone committing); retry then.
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const tip = yield* run(git, repoPath, ["rev-parse", "--verify", targetRef]);
-    if (!tip.ok) return { kind: "target", detail: `Branch ${targetBranch} is missing.` } as const;
-    const ahead = yield* run(git, worktreePath, ["rev-list", "--count", `${tip.stdout}..HEAD`]);
-    const commits = Number(ahead.stdout);
-    if (ahead.ok && commits === 0) return { kind: "nothing" } as const;
-
-    const base = yield* run(git, worktreePath, ["merge-base", "HEAD", tip.stdout]);
-    if (!base.ok || base.stdout !== tip.stdout) {
-      const rebased = yield* run(git, worktreePath, ["rebase", tip.stdout], HOOK_TIMEOUT_MS);
-      if (!rebased.ok) {
-        const unmerged = yield* run(git, worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
-        yield* run(git, worktreePath, ["rebase", "--abort"]);
-        const files = unmerged.stdout.split("\n").filter(Boolean);
-        return {
-          kind: "conflict",
-          detail:
-            files.length > 0
-              ? `Rebasing onto the latest ${targetBranch} conflicts in: ${files.join(", ")}.`
-              : `Rebasing onto the latest ${targetBranch} failed: ${tail(rebased.stderr || rebased.stdout)}`,
-        } as const;
-      }
-    }
-
-    const head = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
-    if (!head.ok) return { kind: "target", detail: "Could not read the worktree HEAD." } as const;
-
-    // Stage the whole change against the tip so pre-commit checks what lands, then put HEAD back.
-    yield* run(git, worktreePath, ["reset", "--soft", tip.stdout]);
-    const hook = yield* run(
-      git,
-      worktreePath,
-      ["hook", "run", "--ignore-missing", "pre-commit"],
-      HOOK_TIMEOUT_MS,
-    );
-    yield* run(git, worktreePath, ["reset", "--soft", head.stdout]);
-    const after = yield* run(git, worktreePath, ["status", "--porcelain"]);
-    if (after.stdout !== "") yield* run(git, worktreePath, ["reset", "--hard", head.stdout]);
-    if (!hook.ok) {
+  if (rebasing.ok) {
+    const aborted = yield* run(git, worktreePath, ["rebase", "--abort"]);
+    if (!aborted.ok) {
       return {
-        kind: "hooks",
-        detail: `The pre-commit hook failed on the rebased change:\n${tail(hook.stderr || hook.stdout)}`,
-        hookExitCode: hook.exitCode === 0 ? 1 : hook.exitCode,
-      } as const;
+        kind: "target",
+        detail: `A rebase left in ${worktreePath} could not be aborted: ${tail(aborted.stderr)}`,
+      } satisfies PrepareOutcome;
     }
-    if (after.stdout !== "") {
-      return {
-        kind: "hooks",
-        detail: `The pre-commit hook rewrote files on the rebased change (${after.stdout.split("\n").slice(0, 10).join(", ")}); run it, commit the result and finish again.`,
-        hookExitCode: 1,
-      } as const;
-    }
-
-    const tipNow = yield* run(git, repoPath, ["rev-parse", "--verify", targetRef]);
-    if (tipNow.stdout !== tip.stdout) continue;
-
-    const rootBranch = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    if (rootBranch.ok && rootBranch.stdout === targetBranch) {
-      const merged = yield* run(git, repoPath, ["merge", "--ff-only", head.stdout]);
-      if (!merged.ok) {
-        return {
-          kind: "target",
-          detail: `Fast-forwarding ${targetBranch} in ${repoPath} failed (usually uncommitted edits there touch the same files): ${tail(merged.stderr || merged.stdout)}`,
-        } as const;
-      }
-    } else {
-      const worktrees = yield* run(git, repoPath, ["worktree", "list", "--porcelain"]);
-      if (worktrees.stdout.split("\n").includes(`branch ${targetRef}`)) {
-        return {
-          kind: "target",
-          detail: `${targetBranch} is checked out in another worktree; T3 will not move it under that checkout.`,
-        } as const;
-      }
-      const moved = yield* run(git, repoPath, ["update-ref", targetRef, head.stdout, tip.stdout]);
-      if (!moved.ok) continue;
-    }
+  }
+  const dirty = yield* run(git, worktreePath, ["status", "--porcelain"]);
+  if (!dirty.ok) {
     return {
-      kind: "merged",
-      commit: head.stdout,
-      commits: Number.isFinite(commits) ? commits : 0,
-      hookExitCode: hook.exitCode,
-    } as const;
+      kind: "target",
+      detail: `Could not read git status in ${worktreePath}: ${tail(dirty.stderr)}`,
+    } satisfies PrepareOutcome;
+  }
+  if (dirty.stdout !== "") {
+    return {
+      kind: "conflict",
+      detail: `The worktree has uncommitted changes (${dirty.stdout.split("\n").slice(0, 10).join(", ")}); T3 merges commits only.`,
+    } satisfies PrepareOutcome;
+  }
+
+  const tip = yield* run(git, repoPath, ["rev-parse", "--verify", targetRef]);
+  if (!tip.ok) {
+    return {
+      kind: "target",
+      detail: `Branch ${targetBranch} is missing.`,
+    } satisfies PrepareOutcome;
+  }
+  const ahead = yield* run(git, worktreePath, ["rev-list", "--count", `${tip.stdout}..HEAD`]);
+  const commits = Number(ahead.stdout);
+  if (!ahead.ok || !Number.isFinite(commits)) {
+    return {
+      kind: "target",
+      detail: `Could not count the worktree's commits: ${tail(ahead.stderr)}`,
+    } satisfies PrepareOutcome;
+  }
+  if (commits === 0) return { kind: "nothing" } satisfies PrepareOutcome;
+
+  const base = yield* run(git, worktreePath, ["merge-base", "HEAD", tip.stdout]);
+  if (!base.ok || base.stdout !== tip.stdout) {
+    const rebased = yield* run(git, worktreePath, ["rebase", tip.stdout], HOOK_TIMEOUT_MS);
+    if (!rebased.ok) {
+      const unmerged = yield* run(git, worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
+      const aborted = yield* run(git, worktreePath, ["rebase", "--abort"]);
+      const files = unmerged.stdout.split("\n").filter(Boolean);
+      const abortNote = aborted.ok
+        ? ""
+        : ` The rebase could not be aborted (${tail(aborted.stderr)}); finish or abort it in the worktree.`;
+      return {
+        kind: "conflict",
+        detail:
+          (files.length > 0
+            ? `Rebasing onto the latest ${targetBranch} conflicts in: ${files.join(", ")}.`
+            : `Rebasing onto the latest ${targetBranch} failed: ${tail(rebased.stderr || rebased.stdout)}`) +
+          abortNote,
+      } satisfies PrepareOutcome;
+    }
+  }
+
+  const head = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
+  if (!head.ok) {
+    return { kind: "target", detail: "Could not read the worktree HEAD." } satisfies PrepareOutcome;
+  }
+
+  // Stage the whole change against the tip so pre-commit checks what lands, then put HEAD back.
+  const staged = yield* run(git, worktreePath, ["reset", "--soft", tip.stdout]);
+  if (!staged.ok) {
+    return {
+      kind: "target",
+      detail: `Could not stage the change for the pre-commit hook: ${tail(staged.stderr)}`,
+    } satisfies PrepareOutcome;
+  }
+  const hook = yield* run(
+    git,
+    worktreePath,
+    ["hook", "run", "--ignore-missing", "pre-commit"],
+    HOOK_TIMEOUT_MS,
+  );
+  let restored = yield* run(git, worktreePath, ["reset", "--soft", head.stdout]);
+  if (!restored.ok) restored = yield* run(git, worktreePath, ["reset", "--soft", head.stdout]);
+  const headNow = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
+  if (!restored.ok || headNow.stdout !== head.stdout) {
+    return {
+      kind: "target",
+      detail: `Could not put the worktree HEAD back after the pre-commit hook (${tail(restored.stderr)}); the commits are safe at ${head.stdout}: run \`git reset --soft ${head.stdout}\` in ${worktreePath}.`,
+    } satisfies PrepareOutcome;
+  }
+  const after = yield* run(git, worktreePath, ["status", "--porcelain"]);
+  if (!after.ok) {
+    return {
+      kind: "target",
+      detail: `Could not read git status after the pre-commit hook: ${tail(after.stderr)}`,
+    } satisfies PrepareOutcome;
+  }
+  if (!hook.ok) {
+    return {
+      kind: "hooks",
+      detail: `The pre-commit hook failed on the rebased change:\n${tail(hook.stderr || hook.stdout)}${after.stdout !== "" ? `\nIt also left changes in the worktree (${after.stdout.split("\n").slice(0, 10).join(", ")}); they were kept.` : ""}`,
+      hookExitCode: hook.exitCode === 0 ? 1 : hook.exitCode,
+    } satisfies PrepareOutcome;
+  }
+  if (after.stdout !== "") {
+    // Hook rewrites or edits made while it ran stay in the worktree for the worker to commit.
+    return {
+      kind: "hooks",
+      detail: `The worktree changed while the pre-commit hook ran (${after.stdout.split("\n").slice(0, 10).join(", ")}); the changes were kept uncommitted. Review and commit them, then finish again.`,
+      hookExitCode: 1,
+    } satisfies PrepareOutcome;
   }
   return {
-    kind: "target",
-    detail: `${targetBranch} kept moving during the merge; finish again to retry.`,
-  } as const;
+    kind: "ready",
+    tip: tip.stdout,
+    head: head.stdout,
+    commits,
+    hookExitCode: hook.exitCode,
+  } satisfies PrepareOutcome;
 });
 
-/** Removes a merged task worktree and its branch; returns the removed path or why it stayed. */
-export const removeTaskWorktree = Effect.fn("BotWorktreeMerge.removeTaskWorktree")(function* (
+export type LandOutcome =
+  | { readonly kind: "landed" }
+  /** The target moved since `tip`; prepare again. */
+  | { readonly kind: "moved" }
+  | { readonly kind: "target"; readonly detail: string };
+
+/** Fast-forwards the target from exactly `tip` to `head`, or reports why it did not move. */
+export const landTaskMerge = Effect.fn("BotWorktreeMerge.landTaskMerge")(function* (
   git: Git,
   input: {
     readonly repoPath: string;
-    readonly worktreePath: string;
-    readonly branch: string | null;
+    readonly targetBranch: string;
+    readonly tip: string;
+    readonly head: string;
   },
 ) {
-  const removed = yield* run(git, input.repoPath, ["worktree", "remove", input.worktreePath]);
-  if (!removed.ok) return { removed: false as const, reason: tail(removed.stderr) };
-  // `-d` keeps a branch whose commits are not merged anywhere.
-  if (input.branch) yield* run(git, input.repoPath, ["branch", "-d", input.branch]);
-  return { removed: true as const };
+  const { repoPath, targetBranch, tip, head } = input;
+  const targetRef = `refs/heads/${targetBranch}`;
+  const tipNow = yield* run(git, repoPath, ["rev-parse", "--verify", targetRef]);
+  if (!tipNow.ok) {
+    return { kind: "target", detail: `Branch ${targetBranch} is missing.` } satisfies LandOutcome;
+  }
+  if (tipNow.stdout !== tip) return { kind: "moved" } satisfies LandOutcome;
+
+  const rootBranch = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (rootBranch.ok && rootBranch.stdout === targetBranch) {
+    const merged = yield* run(git, repoPath, ["merge", "--ff-only", head]);
+    if (!merged.ok) {
+      return {
+        kind: "target",
+        detail: `Fast-forwarding ${targetBranch} in ${repoPath} failed (usually uncommitted edits there touch the same files): ${tail(merged.stderr || merged.stdout)}`,
+      } satisfies LandOutcome;
+    }
+  } else {
+    const worktrees = yield* run(git, repoPath, ["worktree", "list", "--porcelain"]);
+    if (!worktrees.ok) {
+      return {
+        kind: "target",
+        detail: `Could not list the worktrees of ${repoPath}: ${tail(worktrees.stderr)}`,
+      } satisfies LandOutcome;
+    }
+    if (worktrees.stdout.split("\n").includes(`branch ${targetRef}`)) {
+      return {
+        kind: "target",
+        detail: `${targetBranch} is checked out in another worktree; T3 will not move it under that checkout.`,
+      } satisfies LandOutcome;
+    }
+    const moved = yield* run(git, repoPath, ["update-ref", targetRef, head, tip]);
+    if (!moved.ok) return { kind: "moved" } satisfies LandOutcome;
+  }
+  const landed = yield* run(git, repoPath, ["rev-parse", "--verify", targetRef]);
+  if (landed.stdout !== head) {
+    return {
+      kind: "target",
+      detail: `${targetBranch} is at ${landed.stdout.slice(0, 10) || "(unknown)"} instead of ${head.slice(0, 10)} after landing.`,
+    } satisfies LandOutcome;
+  }
+  return { kind: "landed" } satisfies LandOutcome;
 });
 
 export function formatErrorCause(error: unknown): string {
@@ -362,7 +466,7 @@ function getBypassAsarRm(): { readonly rm: FsRmFn; readonly usesOriginalFs: bool
  * Removes a file or directory without Electron's ASAR fs patch treating `.asar` files inside
  * `node_modules` as virtual directories, and surfaces the underlying OS error instead of `Unknown`.
  */
-export const removePathBypassAsar = Effect.fn("BotWorktreeMerge.removePathBypassAsar")(function* (
+const removePathBypassAsar = Effect.fn("BotWorktreeMerge.removePathBypassAsar")(function* (
   targetPath: string,
 ) {
   return yield* Effect.tryPromise({
@@ -390,6 +494,7 @@ interface RegisteredWorktreeEntry {
   readonly head: string | null;
   readonly branch: string | null;
   readonly prunable: boolean;
+  readonly locked: boolean;
 }
 
 function parseWorktreeListPorcelain(output: string): Array<RegisteredWorktreeEntry> {
@@ -403,49 +508,24 @@ function parseWorktreeListPorcelain(output: string): Array<RegisteredWorktreeEnt
     let head: string | null = null;
     let branch: string | null = null;
     let prunable = false;
+    let locked = false;
     for (const line of block.split("\n")) {
       if (line.startsWith("worktree ")) wtPath = line.slice("worktree ".length).trim();
       else if (line.startsWith("HEAD ")) head = line.slice("HEAD ".length).trim();
       else if (line.startsWith("branch refs/heads/")) {
         branch = line.slice("branch refs/heads/".length).trim();
       } else if (line.startsWith("prunable")) prunable = true;
+      else if (line === "locked" || line.startsWith("locked ")) locked = true;
     }
-    if (wtPath) entries.push({ path: wtPath, head, branch, prunable });
+    if (wtPath) entries.push({ path: wtPath, head, branch, prunable, locked });
   }
   return entries;
 }
 
-const findNestedGitWorktreeDirs = Effect.fn("BotWorktreeMerge.findNestedGitWorktreeDirs")(
-  function* (fs: FileSystem.FileSystem, pathService: Path.Path, rootDir: string, maxDepth = 3) {
-    const found: Array<string> = [];
-    const queue: Array<{ readonly dir: string; readonly depth: number }> = [
-      { dir: rootDir, depth: 1 },
-    ];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      if (current.depth > maxDepth) continue;
-      const entries = yield* fs
-        .readDirectory(current.dir)
-        .pipe(Effect.orElseSucceed(() => [] as Array<string>));
-      for (const name of entries) {
-        if (name === "node_modules" || name === ".git") continue;
-        const childPath = pathService.join(current.dir, name);
-        const childStat = yield* fs.stat(childPath).pipe(Effect.orElseSucceed(() => null));
-        if (!childStat || childStat.type !== "Directory") continue;
-        const gitStat = yield* fs
-          .stat(pathService.join(childPath, ".git"))
-          .pipe(Effect.orElseSucceed(() => null));
-        if (gitStat && gitStat.type === "File") {
-          found.push(childPath);
-          continue;
-        }
-        queue.push({ dir: childPath, depth: current.depth + 1 });
-      }
-    }
-    return found;
-  },
-);
+const realPathOrSelf = (fs: FileSystem.FileSystem, pathService: Path.Path, target: string) =>
+  fs.realPath(target).pipe(Effect.orElseSucceed(() => pathService.resolve(target)));
 
+/** The default branch checked out in `repoPath`, else `main`/`master`; null when none exists. */
 const resolveTargetBranch = Effect.fn("BotWorktreeMerge.resolveTargetBranch")(function* (
   git: Git,
   repoPath: string,
@@ -464,212 +544,390 @@ const resolveTargetBranch = Effect.fn("BotWorktreeMerge.resolveTargetBranch")(fu
   return null;
 });
 
-const isCommitMergedInto = Effect.fn("BotWorktreeMerge.isCommitMergedInto")(function* (
+/** Real path of the repository's common git dir, shared by all its checkouts; null outside Git. */
+export const repositoryKey = Effect.fn("BotWorktreeMerge.repositoryKey")(function* (
   git: Git,
-  repoPath: string,
-  commit: string,
-  targetBranch: string,
+  fs: FileSystem.FileSystem,
+  pathService: Path.Path,
+  path: string,
 ) {
-  const ancestor = yield* run(git, repoPath, [
-    "merge-base",
-    "--is-ancestor",
-    commit,
-    `refs/heads/${targetBranch}`,
+  const common = yield* run(git, path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (!common.ok || common.stdout === "") return null;
+  return yield* realPathOrSelf(fs, pathService, common.stdout);
+});
+
+/** The repository's main checkout, listed first by `git worktree list`; null when unreadable. */
+export const mainCheckoutOf = Effect.fn("BotWorktreeMerge.mainCheckoutOf")(function* (
+  git: Git,
+  path: string,
+) {
+  const listed = yield* run(git, path, ["worktree", "list", "--porcelain"]);
+  if (!listed.ok) return null;
+  return parseWorktreeListPorcelain(listed.stdout)[0]?.path ?? null;
+});
+
+/** Repository identity of a task: its git common dir, or its repo path for older tasks. */
+export const repoIdentity = (task: {
+  readonly repoKey?: string | null | undefined;
+  readonly repoPath: string | null;
+}) => task.repoKey ?? task.repoPath;
+
+/** Uncommitted, untracked or in-progress work in a checkout; returns why to keep it, or null. */
+const localWorkKeepReason = Effect.fn("BotWorktreeMerge.localWorkKeepReason")(function* (
+  git: Git,
+  fs: FileSystem.FileSystem,
+  checkoutPath: string,
+) {
+  const status = yield* run(git, checkoutPath, [
+    "-c",
+    "status.showUntrackedFiles=normal",
+    "status",
+    "--porcelain",
+    "--ignore-submodules=none",
   ]);
-  if (ancestor.ok) return { merged: true as const, ahead: 0 };
-  const count = yield* run(git, repoPath, [
-    "rev-list",
-    "--count",
-    `refs/heads/${targetBranch}..${commit}`,
-  ]);
-  const ahead = count.ok ? Number(count.stdout) : Number.NaN;
-  return { merged: false as const, ahead: Number.isFinite(ahead) ? ahead : null };
+  if (!status.ok) return `could not read git status (${tail(status.stderr || "unknown error")})`;
+  if (status.stdout !== "") {
+    return `has uncommitted or untracked changes (${status.stdout.split("\n").slice(0, 10).join(", ")})`;
+  }
+  for (const marker of ["REBASE_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+    const inProgress = yield* run(git, checkoutPath, ["rev-parse", "--verify", "--quiet", marker]);
+    if (inProgress.ok) return `has an unfinished operation (${marker})`;
+  }
+  for (const marker of ["rebase-merge", "rebase-apply"]) {
+    const markerPath = yield* run(git, checkoutPath, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      marker,
+    ]);
+    if (!markerPath.ok) return `could not inspect its git state (${tail(markerPath.stderr)})`;
+    const present = yield* fs.exists(markerPath.stdout).pipe(Effect.orElseSucceed(() => true));
+    if (present) return "has an unfinished rebase";
+  }
+  return null;
 });
 
 /**
- * Finds and safely removes any registered git worktrees nested inside a scratch directory.
- * A nested worktree is removed (via `git worktree remove` + `branch -d`, pruning if needed)
- * only when its working tree is clean and its HEAD is already merged into the repo's target
- * branch; otherwise it is kept with an explicit reason.
+ * Why a linked worktree must stay, or null when removing it loses nothing: it is registered and
+ * unlocked, has no local work, and its HEAD is already in the target branch.
  */
-export const cleanupNestedWorktrees = Effect.fn("BotWorktreeMerge.cleanupNestedWorktrees")(
-  function* (
-    git: Git,
-    input: {
-      readonly fs: FileSystem.FileSystem;
-      readonly pathService: Path.Path;
-      readonly scratchPath: string;
-      readonly fallbackRepoPaths?: ReadonlyArray<string> | undefined;
-    },
-  ) {
-    const { fs, pathService } = input;
-    const resolvedScratch = pathService.resolve(input.scratchPath);
-    const scratchPrefix = `${resolvedScratch}${pathService.sep}`;
-    const kept: Array<{ readonly path: string; readonly reason: string }> = [];
-    const removed: Array<string> = [];
-    const handledPaths = new Set<string>();
-    const reposToCheck = new Set<string>();
-
-    for (const candidate of input.fallbackRepoPaths ?? []) {
-      if (candidate) reposToCheck.add(pathService.resolve(candidate));
-    }
-
-    const nestedDirs = yield* findNestedGitWorktreeDirs(fs, pathService, resolvedScratch);
-
-    for (const wtDir of nestedDirs) {
-      const resolvedWt = pathService.resolve(wtDir);
-      handledPaths.add(resolvedWt);
-      const rel = pathService.relative(resolvedScratch, resolvedWt) || resolvedWt;
-
-      const commonDir = yield* run(git, resolvedWt, [
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-      ]);
-      if (!commonDir.ok || commonDir.stdout === "") {
-        kept.push({
-          path: resolvedWt,
-          reason: `Nested worktree ${rel} has an unreadable gitdir: ${tail(commonDir.stderr || "unknown git error")}`,
-        });
-        continue;
-      }
-      const repoRoot =
-        pathService.basename(commonDir.stdout) === ".git"
-          ? pathService.dirname(commonDir.stdout)
-          : commonDir.stdout;
-      reposToCheck.add(repoRoot);
-
-      const notReady = yield* worktreeNotReady(git, resolvedWt);
-      if (notReady !== null) {
-        kept.push({ path: resolvedWt, reason: `Nested worktree ${rel}: ${notReady}` });
-        continue;
-      }
-
-      const headRes = yield* run(git, resolvedWt, ["rev-parse", "HEAD"]);
-      if (!headRes.ok || headRes.stdout === "") {
-        kept.push({
-          path: resolvedWt,
-          reason: `Nested worktree ${rel}: could not resolve HEAD (${tail(headRes.stderr)}).`,
-        });
-        continue;
-      }
-      const branchRes = yield* run(git, resolvedWt, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-      const branch = branchRes.ok && branchRes.stdout !== "" ? branchRes.stdout : null;
-
-      const targetBranch = yield* resolveTargetBranch(git, repoRoot);
-      if (targetBranch === null) {
-        kept.push({
-          path: resolvedWt,
-          reason: `Nested worktree ${rel}: could not determine target branch of ${repoRoot}.`,
-        });
-        continue;
-      }
-
-      const mergeCheck = yield* isCommitMergedInto(git, repoRoot, headRes.stdout, targetBranch);
-      if (!mergeCheck.merged) {
-        const refLabel = branch ? `branch ${branch}` : `HEAD ${headRes.stdout.slice(0, 10)}`;
-        const countText =
-          mergeCheck.ahead !== null ? `${mergeCheck.ahead} unmerged commit(s)` : "unmerged commits";
-        kept.push({
-          path: resolvedWt,
-          reason: `Nested worktree ${rel} (${refLabel}) has ${countText} not in ${targetBranch}.`,
-        });
-        continue;
-      }
-
-      let removedWt = yield* run(git, repoRoot, ["worktree", "remove", resolvedWt]);
-      if (!removedWt.ok) {
-        // Working tree is already verified clean and merged; ignored files (e.g. node_modules)
-        // can block a plain remove, so retry with --force, then bypass-asar rm + prune.
-        removedWt = yield* run(git, repoRoot, ["worktree", "remove", "--force", resolvedWt]);
-      }
-      if (!removedWt.ok) {
-        const dirRm = yield* removePathBypassAsar(resolvedWt);
-        if (!dirRm.ok) {
-          kept.push({
-            path: resolvedWt,
-            reason: `Failed to remove nested worktree ${rel}: ${dirRm.reason}`,
-          });
-          continue;
-        }
-        yield* run(git, repoRoot, ["worktree", "prune"]);
-      }
-      if (branch && branch !== targetBranch) {
-        yield* run(git, repoRoot, ["branch", "-d", branch]);
-      }
-      removed.push(resolvedWt);
-    }
-
-    // Also catch registered-but-prunable worktrees under the scratch folder (e.g. `.git` was
-    // already deleted by an earlier failed cleanup while `node_modules` remained).
-    for (const repoRoot of reposToCheck) {
-      const listRes = yield* run(git, repoRoot, ["worktree", "list", "--porcelain"]);
-      if (!listRes.ok || listRes.stdout === "") continue;
-      const targetBranch = yield* resolveTargetBranch(git, repoRoot);
-      for (const entry of parseWorktreeListPorcelain(listRes.stdout)) {
-        const resolvedEntry = pathService.resolve(entry.path);
-        if (resolvedEntry !== resolvedScratch && !resolvedEntry.startsWith(scratchPrefix)) {
-          continue;
-        }
-        if (handledPaths.has(resolvedEntry)) continue;
-        handledPaths.add(resolvedEntry);
-
-        const rel = pathService.relative(resolvedScratch, resolvedEntry) || resolvedEntry;
-        if (entry.head && targetBranch) {
-          const mergeCheck = yield* isCommitMergedInto(git, repoRoot, entry.head, targetBranch);
-          if (!mergeCheck.merged) {
-            const refLabel = entry.branch
-              ? `branch ${entry.branch}`
-              : `HEAD ${entry.head.slice(0, 10)}`;
-            kept.push({
-              path: resolvedEntry,
-              reason: `Registered worktree ${rel} (${refLabel}) has unmerged commits not in ${targetBranch}.`,
-            });
-            continue;
-          }
-        }
-        if (entry.prunable) {
-          const dirRm = yield* removePathBypassAsar(resolvedEntry);
-          if (!dirRm.ok) {
-            kept.push({
-              path: resolvedEntry,
-              reason: `Failed to remove prunable worktree directory ${rel}: ${dirRm.reason}`,
-            });
-            continue;
-          }
-          yield* run(git, repoRoot, ["worktree", "prune"]);
-        } else {
-          const notReady = yield* worktreeNotReady(git, resolvedEntry);
-          if (notReady !== null) {
-            kept.push({ path: resolvedEntry, reason: `Registered worktree ${rel}: ${notReady}` });
-            continue;
-          }
-          let rmRes = yield* run(git, repoRoot, ["worktree", "remove", resolvedEntry]);
-          if (!rmRes.ok) {
-            rmRes = yield* run(git, repoRoot, ["worktree", "remove", "--force", resolvedEntry]);
-          }
-          if (!rmRes.ok) {
-            const dirRm = yield* removePathBypassAsar(resolvedEntry);
-            if (!dirRm.ok) {
-              kept.push({
-                path: resolvedEntry,
-                reason: `Failed to remove registered worktree ${rel}: ${dirRm.reason}`,
-              });
-              continue;
-            }
-            yield* run(git, repoRoot, ["worktree", "prune"]);
-          }
-        }
-        if (entry.branch && entry.branch !== targetBranch) {
-          yield* run(git, repoRoot, ["branch", "-d", entry.branch]);
-        }
-        removed.push(resolvedEntry);
-      }
-    }
-
-    return { removed, kept };
+export const worktreeKeepReason = Effect.fn("BotWorktreeMerge.worktreeKeepReason")(function* (
+  git: Git,
+  input: {
+    readonly fs: FileSystem.FileSystem;
+    readonly pathService: Path.Path;
+    readonly worktreePath: string;
+    /** Branch the work must already be in; null checks the repository's default branch. */
+    readonly targetBranch: string | null;
   },
-);
+) {
+  const { fs, pathService } = input;
+  const realWorktree = yield* realPathOrSelf(fs, pathService, input.worktreePath);
+  const listed = yield* run(git, realWorktree, ["worktree", "list", "--porcelain"]);
+  if (!listed.ok) return `could not list its repository's worktrees (${tail(listed.stderr)})`;
+  const entries = parseWorktreeListPorcelain(listed.stdout);
+  let entryIndex = -1;
+  for (const [index, entry] of entries.entries()) {
+    if ((yield* realPathOrSelf(fs, pathService, entry.path)) === realWorktree) entryIndex = index;
+  }
+  if (entryIndex === -1) return "is not a registered worktree of its repository";
+  if (entryIndex === 0) return "is a repository's main checkout, not a linked worktree";
+  if (entries[entryIndex]!.locked) return "is locked (`git worktree unlock` first)";
+
+  const localWork = yield* localWorkKeepReason(git, fs, realWorktree);
+  if (localWork !== null) return localWork;
+
+  const head = yield* run(git, realWorktree, ["rev-parse", "--verify", "HEAD"]);
+  if (!head.ok || head.stdout === "") return "has no readable HEAD";
+  const mainCheckout = entries[0]!.path;
+  const targetBranch = input.targetBranch ?? (yield* resolveTargetBranch(git, mainCheckout));
+  if (targetBranch === null) return "its repository has no branch to check its commits against";
+  const targetRef = `refs/heads/${targetBranch}`;
+  const targetExists = yield* run(git, realWorktree, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    targetRef,
+  ]);
+  if (!targetExists.ok) return `branch ${targetBranch} to check its commits against is missing`;
+  const merged = yield* isAncestor(git, realWorktree, head.stdout, targetRef);
+  if (merged === null) return `could not tell whether HEAD is in ${targetBranch}`;
+  if (!merged) {
+    const count = yield* run(git, realWorktree, ["rev-list", "--count", `${targetRef}..HEAD`]);
+    const label = entries[entryIndex]!.branch
+      ? `branch ${entries[entryIndex]!.branch}`
+      : `detached HEAD ${head.stdout.slice(0, 10)}`;
+    return `${label} has ${count.ok ? count.stdout : "some"} commit(s) not in ${targetBranch}`;
+  }
+  return null;
+});
+
+/** Why a standalone repository must stay, or null when every commit also exists on a remote. */
+const repositoryKeepReason = Effect.fn("BotWorktreeMerge.repositoryKeepReason")(function* (
+  git: Git,
+  fs: FileSystem.FileSystem,
+  repoPath: string,
+) {
+  const worktrees = yield* run(git, repoPath, ["worktree", "list", "--porcelain"]);
+  if (!worktrees.ok) return `could not list its worktrees (${tail(worktrees.stderr)})`;
+  if (parseWorktreeListPorcelain(worktrees.stdout).length > 1) {
+    return "is a repository other worktrees still depend on";
+  }
+  const localWork = yield* localWorkKeepReason(git, fs, repoPath);
+  if (localWork !== null) return localWork;
+  const stash = yield* run(git, repoPath, ["stash", "list"]);
+  if (!stash.ok) return `could not read its stash (${tail(stash.stderr)})`;
+  if (stash.stdout !== "") return "has stashed changes";
+  const unpushed = yield* run(git, repoPath, [
+    "rev-list",
+    "--count",
+    "HEAD",
+    "--branches",
+    "--tags",
+    "--not",
+    "--remotes",
+  ]);
+  if (!unpushed.ok) return `could not compare it with its remotes (${tail(unpushed.stderr)})`;
+  if (unpushed.stdout !== "0") return `has ${unpushed.stdout} commit(s) on no remote`;
+  return null;
+});
+
+type ScratchCheckout =
+  | { readonly kind: "worktree"; readonly path: string }
+  | { readonly kind: "repository"; readonly path: string };
+
+/**
+ * Walks a whole scratch folder without following links. Git checkouts are collected, not
+ * entered; a folder that cannot be read or a patch file is kept, since its loss can't be judged.
+ */
+const scanScratchFolder = Effect.fn("BotWorktreeMerge.scanScratchFolder")(function* (
+  fs: FileSystem.FileSystem,
+  pathService: Path.Path,
+  root: string,
+) {
+  const checkouts: Array<ScratchCheckout> = [];
+  const kept: Array<{ readonly path: string; readonly reason: string }> = [];
+  const gitMarkerKind = Effect.fn("BotWorktreeMerge.gitMarkerKind")(function* (dir: string) {
+    const marker = pathService.join(dir, ".git");
+    const present = yield* fs.exists(marker).pipe(Effect.option);
+    if (Option.isNone(present)) return "unknown" as const;
+    if (!present.value) return null;
+    const info = yield* fs.stat(marker).pipe(Effect.option);
+    if (Option.isNone(info)) return "unknown" as const;
+    return info.value.type === "Directory" ? ("repository" as const) : ("worktree" as const);
+  });
+
+  const queue: Array<string> = [root];
+  while (queue.length > 0) {
+    const dir = queue.shift()!;
+    const kind = yield* gitMarkerKind(dir);
+    if (kind === "unknown") {
+      kept.push({ path: dir, reason: "could not check whether it is a git checkout" });
+      continue;
+    }
+    if (kind !== null) {
+      checkouts.push({ kind, path: dir });
+      continue;
+    }
+    const entries = yield* fs.readDirectory(dir).pipe(Effect.option);
+    if (Option.isNone(entries)) {
+      kept.push({ path: dir, reason: "could not be read" });
+      continue;
+    }
+    for (const name of entries.value) {
+      const child = pathService.join(dir, name);
+      // Removing a link removes only the link, never what it points to.
+      const isLink = yield* fs.readLink(child).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (isLink) continue;
+      const info = yield* fs.stat(child).pipe(Effect.option);
+      if (Option.isNone(info)) {
+        kept.push({ path: child, reason: "could not be inspected" });
+        continue;
+      }
+      if (info.value.type === "Directory") {
+        // Installed packages, never work; walking them would take minutes.
+        if (name !== "node_modules") queue.push(child);
+        continue;
+      }
+      if (/\.(patch|diff)$/i.test(name)) {
+        kept.push({ path: child, reason: "is a patch file that may not be applied yet" });
+      }
+    }
+  }
+  return { checkouts, kept };
+});
+
+/**
+ * Removes a scratch folder only when nothing in it would be lost: every git checkout inside is
+ * clean and merged (worktrees) or fully on a remote (repositories), nothing is locked, unreadable
+ * or a patch, and no worktree of a related repository sits under it without its `.git`.
+ * Every folder is checked before anything is removed, and again right before each removal.
+ */
+export const reclaimScratchFolder = Effect.fn("BotWorktreeMerge.reclaimScratchFolder")(function* (
+  git: Git,
+  input: {
+    readonly fs: FileSystem.FileSystem;
+    readonly pathService: Path.Path;
+    readonly scratchPath: string;
+    /** Repositories whose worktrees may sit under the folder even if their `.git` is gone. */
+    readonly relatedRepoPaths: ReadonlyArray<string>;
+  },
+) {
+  const { fs, pathService } = input;
+  const root = yield* realPathOrSelf(fs, pathService, input.scratchPath);
+  const relPath = (target: string) => pathService.relative(root, target) || ".";
+  const within = (target: string) =>
+    target === root || target.startsWith(`${root}${pathService.sep}`);
+
+  const inspect = Effect.fn("BotWorktreeMerge.inspectScratch")(function* () {
+    const scan = yield* scanScratchFolder(fs, pathService, root);
+    const kept = scan.kept.map((item) => ({
+      path: item.path,
+      reason: `${relPath(item.path)} ${item.reason}`,
+    }));
+    const worktrees: Array<{
+      readonly path: string;
+      readonly mainCheckout: string;
+      readonly branch: string | null;
+    }> = [];
+    const repos = new Set<string>();
+    for (const candidate of input.relatedRepoPaths) repos.add(candidate);
+    for (const checkout of scan.checkouts) {
+      if (checkout.kind === "repository") {
+        const reason = yield* repositoryKeepReason(git, fs, checkout.path);
+        if (reason !== null) {
+          kept.push({
+            path: checkout.path,
+            reason: `Repository ${relPath(checkout.path)} ${reason}`,
+          });
+        }
+        continue;
+      }
+      const reason = yield* worktreeKeepReason(git, {
+        fs,
+        pathService,
+        worktreePath: checkout.path,
+        targetBranch: null,
+      });
+      if (reason !== null) {
+        kept.push({ path: checkout.path, reason: `Worktree ${relPath(checkout.path)} ${reason}` });
+        continue;
+      }
+      const listed = yield* run(git, checkout.path, ["worktree", "list", "--porcelain"]);
+      const entries = parseWorktreeListPorcelain(listed.stdout);
+      let branch: string | null = null;
+      for (const entry of entries) {
+        if ((yield* realPathOrSelf(fs, pathService, entry.path)) === checkout.path) {
+          branch = entry.branch;
+        }
+      }
+      worktrees.push({ path: checkout.path, mainCheckout: entries[0]!.path, branch });
+      repos.add(entries[0]!.path);
+    }
+    // A registered worktree under the folder whose `.git` is gone looks like plain files.
+    const found = new Set(scan.checkouts.map((checkout) => checkout.path));
+    for (const repo of repos) {
+      const listed = yield* run(git, repo, ["worktree", "list", "--porcelain"]);
+      if (!listed.ok) continue;
+      for (const entry of parseWorktreeListPorcelain(listed.stdout)) {
+        const entryPath = yield* realPathOrSelf(fs, pathService, entry.path);
+        if (!within(entryPath) || found.has(entryPath)) continue;
+        const present = yield* fs.exists(entryPath).pipe(Effect.orElseSucceed(() => true));
+        if (present) {
+          kept.push({
+            path: entryPath,
+            reason: `Worktree ${relPath(entryPath)} of ${repo} has no readable .git; its changes can't be checked`,
+          });
+        }
+      }
+    }
+    return { kept, worktrees, repos };
+  });
+
+  const first = yield* inspect();
+  if (first.kept.length > 0) return { removed: [] as Array<string>, kept: first.kept };
+
+  const removed: Array<string> = [];
+  // Children first: a worktree nested in another must go before the one that holds it.
+  const ordered = first.worktrees.toSorted(
+    (left, right) =>
+      right.path.split(pathService.sep).length - left.path.split(pathService.sep).length,
+  );
+  for (const worktree of ordered) {
+    const reason = yield* worktreeKeepReason(git, {
+      fs,
+      pathService,
+      worktreePath: worktree.path,
+      targetBranch: null,
+    });
+    if (reason !== null) {
+      return {
+        removed,
+        kept: [{ path: worktree.path, reason: `Worktree ${relPath(worktree.path)} ${reason}` }],
+      };
+    }
+    const removal = yield* git
+      .removeWorktree({ cwd: worktree.mainCheckout, path: worktree.path, force: false })
+      .pipe(Effect.result);
+    if (Result.isFailure(removal)) {
+      return {
+        removed,
+        kept: [
+          {
+            path: worktree.path,
+            reason: `Worktree ${relPath(worktree.path)} could not be removed: ${formatErrorCause(removal.failure)}`,
+          },
+        ],
+      };
+    }
+    removed.push(worktree.path);
+    // `-d` keeps a branch whose commits are not merged anywhere.
+    if (worktree.branch !== null) {
+      yield* run(git, worktree.mainCheckout, ["branch", "-d", worktree.branch]);
+    }
+  }
+
+  // The folder itself was the worktree.
+  if (!(yield* fs.exists(root).pipe(Effect.orElseSucceed(() => true)))) {
+    return { removed, kept: [] as Array<{ readonly path: string; readonly reason: string }> };
+  }
+  const second = yield* inspect();
+  if (second.kept.length > 0 || second.worktrees.length > 0) {
+    const kept =
+      second.kept.length > 0
+        ? second.kept
+        : second.worktrees.map((worktree) => ({
+            path: worktree.path,
+            reason: `Worktree ${relPath(worktree.path)} is still registered`,
+          }));
+    return { removed, kept };
+  }
+  const rootRemoval = yield* removePathBypassAsar(root);
+  if (!rootRemoval.ok) {
+    return {
+      removed,
+      kept: [{ path: root, reason: `could not be removed: ${rootRemoval.reason}` }],
+    };
+  }
+  removed.push(root);
+  return { removed, kept: [] as Array<{ readonly path: string; readonly reason: string }> };
+});
+
+/** Files outside every scope entry; empty when the scope is empty (no scope, no limit). */
+export function filesOutsideScope(
+  files: ReadonlyArray<string>,
+  scope: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  if (scope.length === 0) return [];
+  const prefixes = scope.map(scopePrefix);
+  return files.filter((file) => {
+    const segments = file.split("/").filter((segment) => segment !== "");
+    return !prefixes.some((prefix) => isPrefixOf(prefix, segments));
+  });
+}
 
 /** Splits a scope entry into path segments up to its first glob character. */
 function scopePrefix(entry: string): ReadonlyArray<string> {

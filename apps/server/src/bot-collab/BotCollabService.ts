@@ -472,7 +472,9 @@ function queueBlockers(
   const describe = (list: ReadonlyArray<BotTaskRecord>) =>
     list.map((t) => ({ taskId: t.id, title: t.title }));
   const overlapping = others.filter(
-    (t) => t.repoPath === task.repoPath && BotWorktreeMerge.scopesOverlap(t.scope, task.scope),
+    (t) =>
+      BotWorktreeMerge.repoIdentity(t) === BotWorktreeMerge.repoIdentity(task) &&
+      BotWorktreeMerge.scopesOverlap(t.scope, task.scope),
   );
   if (overlapping.length > 0) return { reason: "scope", waitingOn: describe(overlapping) };
   const sameRun = others.filter((t) => t.runId === task.runId);
@@ -1186,8 +1188,25 @@ const make = Effect.fn("BotCollabService.make")(function* (
     PubSub.shutdown,
   );
   const outboxSemaphore = Semaphore.makeUnsafe(1);
-  // Merges move a shared branch; one at a time keeps every rebase on a settled tip.
-  const mergeSemaphore = Semaphore.makeUnsafe(1);
+  const withKeyedLock = <A, E, R>(
+    locks: Map<string, Semaphore.Semaphore>,
+    key: string,
+    effect: Effect.Effect<A, E, R>,
+  ) => {
+    let sem = locks.get(key);
+    if (!sem) {
+      sem = Semaphore.makeUnsafe(1);
+      locks.set(key, sem);
+    }
+    return sem.withPermits(1)(effect);
+  };
+  // Merges into one repository (by git common dir) take turns so every rebase starts from a
+  // settled tip; other repositories merge in parallel.
+  const repoMergeLocks = new Map<string, Semaphore.Semaphore>();
+  // Held while a merge lands and records it, and while a task of the repository is cancelled,
+  // so a cancel can never slip between moving the branch and marking the task completed.
+  const repoLandLocks = new Map<string, Semaphore.Semaphore>();
+  const repoLockKey = (task: BotTaskRecord) => BotWorktreeMerge.repoIdentity(task) ?? task.id;
   const serviceScope = yield* Scope.Scope;
   const pinSemaphore = Semaphore.makeUnsafe(1);
   const runSemaphores = new Map<string, Semaphore.Semaphore>();
@@ -2491,6 +2510,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const resolvedDepsList: Array<ReadonlyArray<string>> = [];
       const resolvedRepos: Array<{
         readonly repoPath: string | null;
+        readonly repoKey: string | null;
         readonly targetBranch: string | null;
         readonly scope: ReadonlyArray<string>;
       }> = [];
@@ -2541,12 +2561,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
           }
           resolvedRepos.push({
             repoPath: repo.repoPath,
+            repoKey: yield* BotWorktreeMerge.repositoryKey(
+              gitDriver,
+              fs,
+              pathService,
+              repo.repoPath,
+            ),
             targetBranch: repo.targetBranch,
             scope: BotWorktreeMerge.normalizeScope(taskInput.scope, repo.repoPath),
           });
         } else {
           resolvedRepos.push({
             repoPath: null,
+            repoKey: null,
             targetBranch: null,
             scope: BotWorktreeMerge.normalizeScope(taskInput.scope, null),
           });
@@ -2660,6 +2687,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           lastActivityAt: null,
           stuckNotifiedAt: null,
           repoPath: repo.repoPath,
+          repoKey: repo.repoKey,
           targetBranch: repo.targetBranch,
           scope: repo.scope,
           mergeState: null,
@@ -3168,24 +3196,45 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const run = yield* store.getRun(task.runId);
     const updatedTask = (yield* store.getTask(task.id)) ?? task;
     if (run) {
-      yield* enqueueAndFlushWake({
-        run,
-        taskId: task.id,
-        text: [
-          `[Bot Worker Done]`,
-          `Task: ${task.id} (${task.title})`,
-          `Status: ${input.status}`,
-          ...(task.worktreePath
-            ? [`Worktree: ${task.worktreePath} (${task.branch ?? "detached"})`]
-            : []),
-          `Changed Files: ${changedFiles.length > 0 ? changedFiles.join(", ") : "(none)"}`,
-          `Summary: ${input.summary.trim()}`,
-          ...(input.result?.trim() ? [`Result:\n${input.result.trim()}`] : []),
-          `Run Status: ${runStatus}`,
-        ].join("\n"),
-        dedupeKey: `done:${task.id}:${task.dispatchId!}`,
-        senderThreadId: task.workerThreadId,
-      });
+      const notify = (folder: ReadonlyArray<string>) =>
+        enqueueAndFlushWake({
+          run,
+          taskId: task.id,
+          text: [
+            `[Bot Worker Done]`,
+            `Task: ${task.id} (${task.title})`,
+            `Status: ${input.status}`,
+            ...(task.worktreePath
+              ? [`Worktree: ${task.worktreePath} (${task.branch ?? "detached"})`]
+              : []),
+            ...folder,
+            `Changed Files: ${changedFiles.length > 0 ? changedFiles.join(", ") : "(none)"}`,
+            `Summary: ${input.summary.trim()}`,
+            ...(input.result?.trim() ? [`Result:\n${input.result.trim()}`] : []),
+            `Run Status: ${runStatus}`,
+          ].join("\n"),
+          dedupeKey: `done:${task.id}:${task.dispatchId!}`,
+          senderThreadId: task.workerThreadId,
+        });
+      if (input.status === "completed" && updatedTask.worktreePath !== null) {
+        // A finished worker's folder goes as soon as nothing in it would be lost; the notice
+        // says what was kept and why, so the coordinator needs no `bot_cleanup`.
+        yield* Effect.gen(function* () {
+          const reclaim = yield* reclaimTaskFolder(updatedTask, run);
+          if (reclaim.cleaned) {
+            yield* store.markTaskWorktreeCleaned({
+              taskId: task.id,
+              runId: task.runId,
+              now: yield* nowIso,
+              removedPaths: reclaim.removedPaths,
+            });
+          }
+          yield* notify(folderLine(updatedTask.worktreePath, reclaim));
+          yield* publishSnapshot;
+        }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(serviceScope));
+      } else {
+        yield* notify([]);
+      }
     }
     yield* publishSnapshot;
     return { task: updatedTask, runStatus };
@@ -3386,156 +3435,366 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
+  const isMergingTask = (
+    task: BotTaskRecord | null,
+  ): task is BotTaskRecord & {
+    readonly repoPath: string;
+    readonly targetBranch: string;
+    readonly worktreePath: string;
+  } =>
+    task !== null &&
+    task.status === "running" &&
+    task.mergeState === "merging" &&
+    task.repoPath !== null &&
+    task.targetBranch !== null &&
+    task.worktreePath !== null;
+
+  /** Run status once `taskId` completes, for its notice queued before it does. */
+  const runStatusAfterCompleting = Effect.fn("BotCollabService.runStatusAfterCompleting")(
+    function* (runId: string, taskId: string) {
+      const tasks = (yield* store.listTasksByRun(runId)).filter((t) => t.id !== taskId);
+      const settled = (t: BotTaskRecord) =>
+        t.status === "completed" || t.status === "failed" || t.status === "cancelled";
+      if (tasks.some((t) => !settled(t))) return "active";
+      return tasks.some((t) => t.status === "failed") ? "failed" : "completed";
+    },
+  );
+
+  const folderLine = (
+    worktreePath: string | null,
+    reclaim: { readonly cleaned: boolean; readonly reason: string | null } | null,
+  ) => {
+    if (worktreePath === null || reclaim === null) return [];
+    return reclaim.cleaned
+      ? [`Folder: removed ${worktreePath}.`]
+      : [`Folder kept at ${worktreePath}: ${reclaim.reason ?? "kept"}`];
+  };
+
+  /** Hands a merge that did not land back to the worker, or to the coordinator after too many. */
+  const handBackMerge = Effect.fn("BotCollabService.handBackMerge")(function* (
+    task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string },
+    run: BotRunRecord,
+    outcome: {
+      readonly kind: "conflict" | "hooks" | "target" | "scope";
+      readonly detail: string;
+      readonly hookExitCode?: number | undefined;
+    },
+  ) {
+    const { targetBranch, worktreePath } = task;
+    const now = yield* nowIso;
+    const giveUp = task.mergeAttempts + 1 >= MAX_MERGE_RETURNS || task.workerThreadId === null;
+    let outbox: BotCollabStore.NewOutboxInput;
+    if (!giveUp && task.workerThreadId !== null) {
+      const shell = yield* threadManagement
+        .getThreadShell(ThreadId.make(task.workerThreadId))
+        .pipe(Effect.orElseSucceed(() => null));
+      const fix =
+        outcome.kind === "target"
+          ? "Your change is not the cause. Wait a minute, then call `bot_worker_done` again; if it keeps failing, call `bot_ask`."
+          : outcome.kind === "scope"
+            ? `Move those changes out of ${worktreePath} (or call \`bot_ask\` to have them dispatched later), commit, then call \`bot_worker_done\` again with the same taskId and dispatchId.`
+            : `Fix it in your worktree ${worktreePath}: run \`git rebase ${targetBranch}\`, resolve any conflicts, make sure the pre-commit hook passes (install dependencies first if they are missing), commit, then call \`bot_worker_done\` again with the same taskId and dispatchId.`;
+      outbox = yield* makeOutboxInput({
+        dedupeKey: `merge:${task.id}:${task.mergeAttempts}`,
+        kind: "worker_reply",
+        runId: run.id,
+        taskId: task.id,
+        projectId: run.projectId,
+        targetThreadId: task.workerThreadId,
+        senderThreadId: run.coordinatorThreadId,
+        waitForRunId: shell?.activeRunId ?? null,
+        text: [
+          `[Bot Merge Returned]`,
+          `Task: ${task.id} (${task.title})`,
+          outcome.detail,
+          fix,
+        ].join("\n"),
+        mode: "queue",
+        createdAt: now,
+      });
+    } else {
+      outbox = yield* makeOutboxInput({
+        dedupeKey: `merge-stuck:${task.id}:${task.mergeAttempts}`,
+        kind: "coordinator_wake",
+        runId: run.id,
+        taskId: task.id,
+        projectId: run.projectId,
+        targetThreadId: run.coordinatorThreadId,
+        senderThreadId: task.workerThreadId,
+        text: [
+          `[Bot Merge Conflict]`,
+          `Task: ${task.id} (${task.title})`,
+          outcome.detail,
+          `Nothing was forced into ${targetBranch}; the worktree ${worktreePath} keeps the commits. Have the worker (thread ${task.workerThreadId ?? "unknown"}) rebase onto ${targetBranch} and call \`bot_worker_done\` again, or cancel the task. Tasks waiting on its scope stay queued until then.`,
+        ].join("\n"),
+        mode: "queue",
+        createdAt: now,
+      });
+    }
+    yield* store.markTaskMergeFailed({
+      taskId: task.id,
+      status: giveUp ? "stuck" : "running",
+      note: outcome.detail,
+      preCommitExitCode: outcome.kind === "hooks" ? (outcome.hookExitCode ?? 1) : null,
+      now,
+      outbox,
+    });
+    yield* flushOutbox;
+    yield* publishSnapshot;
+  });
+
+  /**
+   * Records a landed (or empty) merge: removes the task's folder when nothing would be lost, then
+   * completes the task and queues the coordinator's notice in one transaction. Runs under the
+   * repository's land lock, so a cancel can't get in between. Null when the task stopped merging.
+   */
+  const completeMergedTask = Effect.fn("BotCollabService.completeMergedTask")(function* (input: {
+    readonly task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string };
+    readonly run: BotRunRecord;
+    readonly note: string;
+    readonly commit: string | null;
+    readonly hookExitCode: number | null;
+    readonly outsideScope: ReadonlyArray<string>;
+  }) {
+    const { task, run } = input;
+    const reclaim = yield* reclaimTaskFolder(task, run);
+    const runStatus = yield* runStatusAfterCompleting(task.runId, task.id);
+    const now = yield* nowIso;
+    const outbox = yield* makeOutboxInput({
+      dedupeKey: `done:${task.id}:${task.dispatchId ?? ""}:merged`,
+      kind: "coordinator_wake",
+      runId: run.id,
+      taskId: task.id,
+      projectId: run.projectId,
+      targetThreadId: run.coordinatorThreadId,
+      senderThreadId: task.workerThreadId,
+      text: [
+        `[Bot Worker Done]`,
+        `Task: ${task.id} (${task.title})`,
+        `Status: completed`,
+        `Merge: ${input.note}`,
+        ...folderLine(task.worktreePath, reclaim),
+        ...(input.outsideScope.length > 0
+          ? [
+              `Outside scope: ${input.outsideScope.slice(0, 20).join(", ")}${input.outsideScope.length > 20 ? ` (+${input.outsideScope.length - 20} more)` : ""} (not in the task's scope ${task.scope.join(", ")}).`,
+            ]
+          : []),
+        `Changed Files: ${task.changedFiles.length > 0 ? task.changedFiles.join(", ") : "(none)"}`,
+        `Summary: ${task.summary ?? ""}`,
+        ...(task.result ? [`Result:\n${task.result}`] : []),
+        `Run Status: ${runStatus}`,
+      ].join("\n"),
+      mode: "queue",
+      createdAt: now,
+    });
+    return yield* store.markTaskMerged({
+      taskId: task.id,
+      note: input.note,
+      mergedCommitSha: input.commit,
+      preCommitExitCode: input.hookExitCode,
+      removedPaths: reclaim.cleaned ? reclaim.removedPaths : null,
+      outbox,
+      now,
+    });
+  });
+
+  /** After a merge is recorded: wake queued tasks, batch post-merge checks, deliver the notice. */
+  const afterTaskMerged = Effect.fn("BotCollabService.afterTaskMerged")(function* (
+    task: BotTaskRecord & { readonly repoPath: string; readonly targetBranch: string },
+    run: BotRunRecord,
+    commit: string | null,
+  ) {
+    yield* scheduleReadyTasks(task.runId);
+    yield* recomputeRunStatus(task.runId);
+    if (commit !== null) {
+      const existing = pendingPostMergeByRepo.get(task.repoPath);
+      if (existing) {
+        existing.mergedTaskIds.add(task.id);
+        existing.latestSha = commit;
+      } else {
+        pendingPostMergeByRepo.set(task.repoPath, {
+          run,
+          targetBranch: task.targetBranch,
+          mergedTaskIds: new Set([task.id]),
+          latestSha: commit,
+        });
+      }
+    }
+    yield* maybeTriggerPostMergeForRepo(task.repoPath);
+    yield* flushOutbox;
+    yield* publishSnapshot;
+  });
+
+  /** Files the change touches outside its scope, and running tasks whose scope holds them. */
+  const scopeCheck = Effect.fn("BotCollabService.scopeCheck")(function* (
+    task: BotTaskRecord & { readonly repoPath: string },
+    tip: string,
+    head: string,
+  ) {
+    if (task.scope.length === 0) return { outside: [], clashes: [] };
+    const changed = yield* BotWorktreeMerge.changedFilesBetween(
+      gitDriver,
+      task.repoPath,
+      tip,
+      head,
+    );
+    const outside = BotWorktreeMerge.filesOutsideScope(changed, task.scope);
+    if (outside.length === 0) return { outside, clashes: [] };
+    const clashes = (yield* store.listActiveTasks()).filter(
+      (other) =>
+        other.id !== task.id &&
+        isOccupyingTask(other) &&
+        BotWorktreeMerge.repoIdentity(other) === BotWorktreeMerge.repoIdentity(task) &&
+        other.scope.length > 0 &&
+        BotWorktreeMerge.filesOutsideScope(outside, other.scope).length < outside.length,
+    );
+    return { outside, clashes };
+  });
+
   /** Rebases a finished worker's commits onto its target branch and merges them, or hands back. */
-  const runTaskMerge = (taskId: string) =>
-    mergeSemaphore
-      .withPermits(1)(
+  const runTaskMerge = Effect.fn("BotCollabService.runTaskMerge")(
+    function* (taskId: string) {
+      const initial = yield* store.getTask(taskId);
+      if (!isMergingTask(initial)) return;
+      yield* withKeyedLock(repoMergeLocks, repoLockKey(initial), mergeTaskLocked(taskId));
+    },
+    Effect.ignoreCause({ log: true }),
+  );
+
+  const mergeTaskLocked = Effect.fn("BotCollabService.mergeTaskLocked")(function* (taskId: string) {
+    const task = yield* store.getTask(taskId);
+    if (!isMergingTask(task)) return;
+    const run = yield* store.getRun(task.runId);
+    if (!run) return;
+    const { repoPath, targetBranch, worktreePath } = task;
+    const targetRef = `refs/heads/${targetBranch}`;
+    const landLocked = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      withKeyedLock(repoLandLocks, repoLockKey(task), effect);
+
+    // A restart between landing and recording it: the verified commit is already in the branch.
+    if (task.mergeStage === "landing" && task.mergeVerifiedSha) {
+      const verifiedSha = task.mergeVerifiedSha;
+      const landed = yield* BotWorktreeMerge.isAncestor(
+        gitDriver,
+        repoPath,
+        verifiedSha,
+        targetRef,
+      );
+      if (landed === true) {
+        const scope =
+          task.mergeExpectedTip !== null && task.mergeExpectedTip !== undefined
+            ? yield* scopeCheck(task, task.mergeExpectedTip, verifiedSha)
+            : { outside: [], clashes: [] };
+        const merged = yield* landLocked(
+          Effect.gen(function* () {
+            const current = yield* store.getTask(taskId);
+            if (!isMergingTask(current)) return null;
+            return yield* completeMergedTask({
+              task: current,
+              run,
+              note: `Merged into ${targetBranch} at ${verifiedSha.slice(0, 10)} (recorded after a restart).`,
+              commit: verifiedSha,
+              hookExitCode: current.preCommitExitCode ?? null,
+              outsideScope: scope.outside,
+            });
+          }),
+        );
+        if (merged) yield* afterTaskMerged(task, run, verifiedSha);
+        return;
+      }
+    }
+
+    // The target can move while the hook runs (another checkout committing); prepare again then.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const prepared = yield* BotWorktreeMerge.prepareTaskMerge(gitDriver, {
+        repoPath,
+        targetBranch,
+        worktreePath,
+      });
+      if (prepared.kind === "nothing") {
+        const merged = yield* landLocked(
+          Effect.gen(function* () {
+            const current = yield* store.getTask(taskId);
+            if (!isMergingTask(current)) return null;
+            return yield* completeMergedTask({
+              task: current,
+              run,
+              note: `No new commits; nothing merged into ${targetBranch}.`,
+              commit: null,
+              hookExitCode: null,
+              outsideScope: [],
+            });
+          }),
+        );
+        if (merged) yield* afterTaskMerged(task, run, null);
+        return;
+      }
+      if (prepared.kind !== "ready") {
+        yield* handBackMerge(task, run, prepared);
+        return;
+      }
+
+      const scope = yield* scopeCheck(task, prepared.tip, prepared.head);
+      if (scope.clashes.length > 0) {
+        yield* handBackMerge(task, run, {
+          kind: "scope",
+          detail: `These changes are outside the task's scope (${task.scope.join(", ")}) and inside the scope of running task(s) ${scope.clashes.map((t) => `${t.id} (${t.title})`).join(", ")}: ${scope.outside.slice(0, 20).join(", ")}. T3 does not merge into a scope another running task holds.`,
+        });
+        return;
+      }
+
+      const now = yield* nowIso;
+      const staged = yield* store.recordMergeStage({
+        taskId,
+        stage: "landing",
+        expectedTip: prepared.tip,
+        verifiedSha: prepared.head,
+        now,
+      });
+      if (!staged) return;
+
+      const landing = yield* landLocked(
         Effect.gen(function* () {
-          const task = yield* store.getTask(taskId);
-          if (
-            !task ||
-            task.status !== "running" ||
-            task.mergeState !== "merging" ||
-            task.repoPath === null ||
-            task.targetBranch === null ||
-            task.worktreePath === null
-          ) {
-            return;
-          }
-          const run = yield* store.getRun(task.runId);
-          if (!run) return;
-          const { repoPath, targetBranch, worktreePath } = task;
-          const outcome = yield* BotWorktreeMerge.mergeTaskBranch(gitDriver, {
+          const current = yield* store.getTask(taskId);
+          // Cancelled while checking: the branch stays where it was, the worktree keeps the work.
+          if (!isMergingTask(current)) return { kind: "cancelled" as const };
+          const landed = yield* BotWorktreeMerge.landTaskMerge(gitDriver, {
             repoPath,
             targetBranch,
-            worktreePath,
+            tip: prepared.tip,
+            head: prepared.head,
           });
-          const now = yield* nowIso;
-
-          if (outcome.kind === "merged" || outcome.kind === "nothing") {
-            const note =
-              outcome.kind === "merged"
-                ? `Merged ${outcome.commits} commit(s) into ${targetBranch} at ${outcome.commit.slice(0, 10)} (pre-commit exit ${outcome.hookExitCode}).`
-                : `No new commits; nothing merged into ${targetBranch}.`;
-            const merged = yield* store.markTaskMerged({
-              taskId,
-              note,
-              mergedCommitSha: outcome.kind === "merged" ? outcome.commit : null,
-              preCommitExitCode: outcome.kind === "merged" ? outcome.hookExitCode : null,
-              now,
-            });
-            if (!merged) return;
-            const removal = yield* BotWorktreeMerge.removeTaskWorktree(gitDriver, {
-              repoPath,
-              worktreePath,
-              branch: task.branch,
-            });
-            if (removal.removed) {
-              yield* store.markTaskWorktreeCleaned({
-                taskId,
-                runId: task.runId,
-                now,
-                removedPaths: [worktreePath],
-              });
-            }
-            yield* scheduleReadyTasks(task.runId);
-            const runStatus = yield* recomputeRunStatus(task.runId);
-            if (outcome.kind === "merged") {
-              const existing = pendingPostMergeByRepo.get(repoPath);
-              if (existing) {
-                existing.mergedTaskIds.add(task.id);
-                existing.latestSha = outcome.commit;
-              } else {
-                pendingPostMergeByRepo.set(repoPath, {
-                  run,
-                  targetBranch,
-                  mergedTaskIds: new Set([task.id]),
-                  latestSha: outcome.commit,
-                });
-              }
-            }
-            yield* maybeTriggerPostMergeForRepo(repoPath);
-            yield* enqueueAndFlushWake({
-              run,
-              taskId,
-              text: [
-                `[Bot Worker Done]`,
-                `Task: ${task.id} (${task.title})`,
-                `Status: completed`,
-                `Merge: ${note} ${removal.removed ? "Worktree removed." : `Worktree kept at ${worktreePath}: ${removal.reason}`}`,
-                `Changed Files: ${task.changedFiles.length > 0 ? task.changedFiles.join(", ") : "(none)"}`,
-                `Summary: ${task.summary ?? ""}`,
-                ...(task.result ? [`Result:\n${task.result}`] : []),
-                `Run Status: ${runStatus}`,
-              ].join("\n"),
-              dedupeKey: `done:${task.id}:${task.dispatchId ?? ""}:merged`,
-              senderThreadId: task.workerThreadId,
-            });
-            yield* publishSnapshot;
-            return;
-          }
-
-          const giveUp =
-            task.mergeAttempts + 1 >= MAX_MERGE_RETURNS || task.workerThreadId === null;
-          let outbox: BotCollabStore.NewOutboxInput;
-          if (!giveUp && task.workerThreadId !== null) {
-            const shell = yield* threadManagement
-              .getThreadShell(ThreadId.make(task.workerThreadId))
-              .pipe(Effect.orElseSucceed(() => null));
-            const fix =
-              outcome.kind === "target"
-                ? "Your change is not the cause. Wait a minute, then call `bot_worker_done` again; if it keeps failing, call `bot_ask`."
-                : `Fix it in your worktree ${worktreePath}: run \`git rebase ${targetBranch}\`, resolve any conflicts, make sure the pre-commit hook passes (install dependencies first if they are missing), commit, then call \`bot_worker_done\` again with the same taskId and dispatchId.`;
-            outbox = yield* makeOutboxInput({
-              dedupeKey: `merge:${task.id}:${task.mergeAttempts}`,
-              kind: "worker_reply",
-              runId: run.id,
-              taskId,
-              projectId: run.projectId,
-              targetThreadId: task.workerThreadId,
-              senderThreadId: run.coordinatorThreadId,
-              waitForRunId: shell?.activeRunId ?? null,
-              text: [
-                `[Bot Merge Returned]`,
-                `Task: ${task.id} (${task.title})`,
-                outcome.detail,
-                fix,
-              ].join("\n"),
-              mode: "queue",
-              createdAt: now,
-            });
-          } else {
-            outbox = yield* makeOutboxInput({
-              dedupeKey: `merge-stuck:${task.id}:${task.mergeAttempts}`,
-              kind: "coordinator_wake",
-              runId: run.id,
-              taskId,
-              projectId: run.projectId,
-              targetThreadId: run.coordinatorThreadId,
-              senderThreadId: task.workerThreadId,
-              text: [
-                `[Bot Merge Conflict]`,
-                `Task: ${task.id} (${task.title})`,
-                outcome.detail,
-                `Nothing was forced into ${targetBranch}; the worktree ${worktreePath} keeps the commits. Have the worker (thread ${task.workerThreadId ?? "unknown"}) rebase onto ${targetBranch} and call \`bot_worker_done\` again, or cancel the task. Tasks waiting on its scope stay queued until then.`,
-              ].join("\n"),
-              mode: "queue",
-              createdAt: now,
-            });
-          }
-          yield* store.markTaskMergeFailed({
-            taskId,
-            status: giveUp ? "stuck" : "running",
-            note: outcome.detail,
-            preCommitExitCode: outcome.kind === "hooks" ? (outcome.hookExitCode ?? 1) : null,
-            now,
-            outbox,
+          if (landed.kind !== "landed") return landed;
+          const merged = yield* completeMergedTask({
+            task: current,
+            run,
+            note: `Merged ${prepared.commits} commit(s) into ${targetBranch} at ${prepared.head.slice(0, 10)} (pre-commit exit ${prepared.hookExitCode}).`,
+            commit: prepared.head,
+            hookExitCode: prepared.hookExitCode,
+            outsideScope: scope.outside,
           });
-          yield* flushOutbox;
-          yield* publishSnapshot;
+          return { kind: "landed" as const, merged };
         }),
-      )
-      .pipe(Effect.ignoreCause({ log: true }));
+      );
+      if (landing.kind === "cancelled") {
+        yield* Effect.logInfo("bot merge skipped: task stopped merging before it landed", {
+          taskId,
+        });
+        return;
+      }
+      if (landing.kind === "moved") continue;
+      if (landing.kind === "target") {
+        yield* handBackMerge(task, run, landing);
+        return;
+      }
+      if (landing.merged) yield* afterTaskMerged(task, run, prepared.head);
+      return;
+    }
+    yield* handBackMerge(task, run, {
+      kind: "target",
+      detail: `${targetBranch} kept moving during the merge; finish again to retry.`,
+    });
+  });
 
   const gateCreate: BotCollabService["Service"]["gateCreate"] = Effect.fn(
     "BotCollabService.gateCreate",
@@ -3714,7 +3973,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
       );
     }
     const now = yield* nowIso;
-    const cancelled = yield* store.cancelTaskAtomically({ taskId: input.taskId, now });
+    const cancelled = yield* withKeyedLock(
+      repoLandLocks,
+      repoLockKey(task),
+      store.cancelTaskAtomically({ taskId: input.taskId, now }),
+    );
     if (!cancelled.updated || !cancelled.task) {
       return yield* makeBotCollabError(
         "already_settled",
@@ -4208,19 +4471,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
             }
           }
 
-          const cancelled = yield* store.cancelQueuedTaskAtomically({
-            taskId: current.id,
-            runId: run.id,
-            note,
-            dependentUpdates,
-            now,
-            eventPayload: {
+          const cancelled = yield* withKeyedLock(
+            repoLandLocks,
+            repoLockKey(current),
+            store.cancelQueuedTaskAtomically({
+              taskId: current.id,
+              runId: run.id,
               note,
-              dependentAction: input.dependentAction ?? null,
-              replaceWithTaskId: input.replaceWithTaskId ?? null,
-              updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
-            },
-          });
+              dependentUpdates,
+              now,
+              eventPayload: {
+                note,
+                dependentAction: input.dependentAction ?? null,
+                replaceWithTaskId: input.replaceWithTaskId ?? null,
+                updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
+              },
+            }),
+          );
           if (!cancelled.updated || !cancelled.task) {
             return yield* makeBotCollabError(
               "invalid_state",
@@ -4531,6 +4798,176 @@ const make = Effect.fn("BotCollabService.make")(function* (
     };
   });
 
+  /**
+   * Removes a task's folder only when nothing in it would be lost, checking its real path:
+   * not used by the project, the coordinator or another active task; every checkout clean,
+   * unlocked and already in its target branch; nothing unreadable. Otherwise keeps it and says
+   * why. Never forces and never fails: a folder that can't be judged stays.
+   */
+  const reclaimTaskFolder = Effect.fn("BotCollabService.reclaimTaskFolder")(function* (
+    task: BotTaskRecord,
+    run: BotRunRecord,
+  ) {
+    type Reclaim = {
+      readonly cleaned: boolean;
+      readonly removedPaths: ReadonlyArray<string>;
+      readonly kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
+      readonly reason: string | null;
+    };
+    const keptAll = (
+      removedPaths: ReadonlyArray<string>,
+      kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>,
+    ): Reclaim => ({
+      cleaned: false,
+      removedPaths,
+      kept,
+      reason: kept.map((item) => `${item.path}: ${item.reason}`).join("; "),
+    });
+    const keep = (path: string, reason: string) => keptAll([], [{ path, reason }]);
+    const removed = (removedPaths: ReadonlyArray<string>): Reclaim => ({
+      cleaned: true,
+      removedPaths,
+      kept: [],
+      reason: null,
+    });
+    if (task.worktreePath === null) return removed([]);
+    const worktreePath = task.worktreePath;
+    const present = yield* fs.exists(worktreePath).pipe(Effect.option);
+    if (Option.isNone(present)) return keep(worktreePath, "could not check whether it exists");
+    if (!present.value) return removed([]);
+    const realPath = yield* fs.realPath(worktreePath).pipe(Effect.option);
+    if (Option.isNone(realPath)) return keep(worktreePath, "could not resolve its real path");
+    const folder = realPath.value;
+
+    const projectOpt = yield* projects
+      .getById(ProjectId.make(run.projectId))
+      .pipe(Effect.orElseSucceed(() => Option.none()));
+    const projectRoot = Option.isSome(projectOpt) ? projectOpt.value.workspaceRoot : null;
+    const coordShell = yield* threadManagement
+      .getThreadShell(ThreadId.make(run.coordinatorThreadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const overlaps = (other: string) =>
+      other === folder ||
+      other.startsWith(`${folder}${pathService.sep}`) ||
+      folder.startsWith(`${other}${pathService.sep}`);
+    const users: Array<{ readonly path: string; readonly label: string }> = [];
+    if (projectRoot !== null) users.push({ path: projectRoot, label: "the project root" });
+    if (coordShell?.worktreePath) {
+      users.push({ path: coordShell.worktreePath, label: "the coordinator thread" });
+    }
+    for (const other of yield* store.listActiveTasks()) {
+      if (other.id !== task.id && other.worktreePath !== null) {
+        users.push({ path: other.worktreePath, label: `active task ${other.id}` });
+      }
+    }
+    for (const user of users) {
+      const userPath = yield* fs
+        .realPath(user.path)
+        .pipe(Effect.orElseSucceed(() => pathService.resolve(user.path)));
+      if (overlaps(userPath)) return keep(worktreePath, `is shared with ${user.label}`);
+    }
+
+    // A worker with `repo` must have its work in that repo's target branch; others in the
+    // branch checked out in their repository.
+    const targetFor = Effect.fn("BotCollabService.reclaimTarget")(function* (
+      repositoryPath: string,
+    ) {
+      if (task.repoPath === null || task.targetBranch === null) return null;
+      const sameRepo =
+        (yield* BotWorktreeMerge.repositoryKey(gitDriver, fs, pathService, repositoryPath)) ===
+        (yield* BotWorktreeMerge.repositoryKey(gitDriver, fs, pathService, task.repoPath));
+      return sameRepo ? task.targetBranch : null;
+    });
+    const inspectCheckout = Effect.fn("BotCollabService.reclaimInspect")(function* (checkout: {
+      readonly worktreePath: string;
+      readonly repositoryPath: string;
+    }) {
+      const reason = yield* BotWorktreeMerge.worktreeKeepReason(gitDriver, {
+        fs,
+        pathService,
+        worktreePath: checkout.worktreePath,
+        targetBranch: yield* targetFor(checkout.repositoryPath),
+      });
+      return { keep: reason, force: false };
+    });
+
+    const managed = yield* taskFolders.find(worktreePath).pipe(Effect.option);
+    if (Option.isNone(managed)) return keep(worktreePath, "could not read its task folder record");
+    if (managed.value !== null) {
+      const removal = yield* taskFolders
+        .remove({
+          root: managed.value.root,
+          force: false,
+          forget: true,
+          projectCommands: task.linkOrigin
+            ? TaskFolders.projectCommandsForLink(task.linkOrigin)
+            : task.runtimeMode === "full-access"
+              ? "permitted"
+              : "agent-below-full-access",
+          inspect: inspectCheckout,
+        })
+        .pipe(Effect.result);
+      if (Result.isFailure(removal)) {
+        return keep(
+          worktreePath,
+          `could not remove its task folder: ${BotWorktreeMerge.formatErrorCause(removal.failure)}`,
+        );
+      }
+      return removal.success.kept.length === 0
+        ? removed(removal.success.removed)
+        : keptAll(removal.success.removed, removal.success.kept);
+    }
+
+    const gitMarker = yield* fs
+      .stat(pathService.join(folder, ".git"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (gitMarker?.type === "File") {
+      const reason = yield* BotWorktreeMerge.worktreeKeepReason(gitDriver, {
+        fs,
+        pathService,
+        worktreePath: folder,
+        targetBranch: yield* targetFor(folder),
+      });
+      if (reason !== null) return keep(worktreePath, reason);
+      const mainCheckout = yield* BotWorktreeMerge.mainCheckoutOf(gitDriver, folder);
+      if (mainCheckout === null) return keep(worktreePath, "could not find its main checkout");
+      const removal = yield* gitDriver
+        .removeWorktree({ cwd: mainCheckout, path: folder, force: false })
+        .pipe(Effect.result);
+      if (Result.isFailure(removal)) {
+        return keep(
+          worktreePath,
+          `could not be removed: ${BotWorktreeMerge.formatErrorCause(removal.failure)}`,
+        );
+      }
+      if (task.branch !== null) yield* gitText(mainCheckout, ["branch", "-d", task.branch]);
+      return removed([worktreePath]);
+    }
+
+    // A project-less Bot's worker gets a plain scratch folder, usually holding notes only.
+    const scratchRoot = yield* fs
+      .realPath(pathService.resolve(serverConfig.baseDir, "scratch"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (scratchRoot !== null && pathService.dirname(folder) === scratchRoot) {
+      const reclaim = yield* BotWorktreeMerge.reclaimScratchFolder(gitDriver, {
+        fs,
+        pathService,
+        scratchPath: folder,
+        relatedRepoPaths: [task.repoPath, projectRoot].filter(
+          (candidate): candidate is string => candidate !== null,
+        ),
+      });
+      return reclaim.kept.length === 0
+        ? removed(reclaim.removed)
+        : keptAll(reclaim.removed, reclaim.kept);
+    }
+
+    return keep(
+      worktreePath,
+      "is neither a managed task folder, a registered git worktree, nor a scratch folder",
+    );
+  });
+
   const cleanupWorktree: BotCollabService["Service"]["cleanupWorktree"] = Effect.fn(
     "BotCollabService.cleanupWorktree",
   )(function* (input) {
@@ -4573,229 +5010,32 @@ const make = Effect.fn("BotCollabService.make")(function* (
       };
     }
 
-    const projectId = ProjectId.make(run.projectId);
-    const projectOpt = yield* projects
-      .getById(projectId)
-      .pipe(Effect.orElseSucceed(() => Option.none()));
-    const projectRoot = Option.isSome(projectOpt) ? projectOpt.value.workspaceRoot : null;
-    const coordShell = yield* threadManagement
-      .getThreadShell(ThreadId.make(run.coordinatorThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    const activeTasks = yield* store.listActiveTasks();
-
-    if (
-      projectRoot === task.worktreePath ||
-      coordShell?.worktreePath === task.worktreePath ||
-      activeTasks.some((t) => t.id !== task.id && t.worktreePath === task.worktreePath)
-    ) {
-      return yield* makeBotCollabError(
-        "invalid_state",
-        `Refusing to remove ${task.worktreePath} because it is shared with the project root, coordinator thread, or another active task.`,
-      );
-    }
-
-    const exists = yield* fs.exists(task.worktreePath).pipe(Effect.orElseSucceed(() => false));
     const now = yield* nowIso;
-    if (!exists) {
-      yield* store.markTaskWorktreeCleaned({
-        taskId: task.id,
-        runId: task.runId,
-        now,
-        removedPaths: [],
-      });
-      yield* publishSnapshot;
-      return {
-        taskId: task.id,
-        cleaned: true,
-        removedPaths: [],
-        kept: [],
-        reason: "Worktree directory already absent on disk.",
-      };
-    }
-
-    const projectCommands: TaskFolders.ProjectCommands = task.linkOrigin
-      ? TaskFolders.projectCommandsForLink(task.linkOrigin)
-      : task.runtimeMode === "full-access"
-        ? "permitted"
-        : "agent-below-full-access";
-
-    const folder = yield* taskFolders
-      .find(task.worktreePath)
-      .pipe(Effect.orElseSucceed(() => null));
-
-    if (folder !== null) {
-      const removal = yield* taskFolders
-        .remove({
-          root: folder.root,
-          force: false,
-          forget: true,
-          projectCommands,
-          inspect: (checkout) =>
-            gitDriver.status({ cwd: checkout.worktreePath }).pipe(
-              Effect.map((status) =>
-                status.isRepo &&
-                (status.hasWorkingTreeChanges || status.workingTree.files.length > 0)
-                  ? { keep: "Worktree has uncommitted local changes.", force: false }
-                  : { keep: null, force: false },
-              ),
-              Effect.orElseSucceed(() => ({
-                keep: "Could not inspect git working tree status.",
-                force: false,
-              })),
-            ),
-        })
-        .pipe(
-          Effect.mapError((err) =>
-            makeBotCollabError(
-              "cleanup_failed",
-              `Failed to inspect/remove task folder: ${BotWorktreeMerge.formatErrorCause(err)}`,
-            ),
-          ),
-        );
-      if (removal.kept.length === 0) {
-        yield* store.markTaskWorktreeCleaned({
-          taskId: task.id,
-          runId: task.runId,
-          now,
-          removedPaths: removal.removed,
-        });
-        yield* publishSnapshot;
-        return {
-          taskId: task.id,
-          cleaned: true,
-          removedPaths: removal.removed,
-          kept: [],
-          reason: null,
-        };
-      }
+    const present = yield* fs.exists(task.worktreePath).pipe(Effect.orElseSucceed(() => true));
+    const reclaim = yield* reclaimTaskFolder(task, run);
+    if (!reclaim.cleaned) {
       return {
         taskId: task.id,
         cleaned: false,
-        removedPaths: removal.removed,
-        kept: removal.kept,
-        reason: removal.kept.map((k) => `${k.path}: ${k.reason}`).join("; "),
+        removedPaths: reclaim.removedPaths,
+        kept: reclaim.kept,
+        reason: reclaim.reason,
       };
     }
-
-    const statusOpt = yield* gitDriver.status({ cwd: task.worktreePath }).pipe(Effect.option);
-    if (Option.isSome(statusOpt)) {
-      const status = statusOpt.value;
-      if (status.isRepo && (status.hasWorkingTreeChanges || status.workingTree.files.length > 0)) {
-        const kept = [
-          { path: task.worktreePath, reason: "Worktree has uncommitted local changes." },
-        ];
-        return {
-          taskId: task.id,
-          cleaned: false,
-          removedPaths: [],
-          kept,
-          reason: kept[0]!.reason,
-        };
-      }
-      // A worker with `repo` got a worktree of that repository, not of the Bot's project.
-      const worktreeOwner = task.repoPath ?? projectRoot;
-      if (status.isRepo && worktreeOwner !== null) {
-        yield* gitDriver
-          .removeWorktree({
-            cwd: worktreeOwner,
-            path: task.worktreePath,
-            force: false,
-          })
-          .pipe(
-            Effect.mapError((err) =>
-              makeBotCollabError(
-                "cleanup_failed",
-                `Failed to remove worktree: ${BotWorktreeMerge.formatErrorCause(err)}`,
-              ),
-            ),
-          );
-        yield* store.markTaskWorktreeCleaned({
-          taskId: task.id,
-          runId: task.runId,
-          now,
-          removedPaths: [task.worktreePath],
-        });
-        yield* publishSnapshot;
-        return {
-          taskId: task.id,
-          cleaned: true,
-          removedPaths: [task.worktreePath],
-          kept: [],
-          reason: null,
-        };
-      }
-    }
-
-    // A project-less Bot's worker gets a plain scratch folder and edits the repository its spec
-    // names in place, so the folder holds only notes and is safe to remove once nothing waits in it.
-    const scratchRoot = pathService.resolve(serverConfig.baseDir, "scratch");
-    const resolvedPath = pathService.resolve(task.worktreePath);
-    if (pathService.dirname(resolvedPath) === scratchRoot) {
-      const entries = yield* fs
-        .readDirectory(resolvedPath)
-        .pipe(Effect.orElseSucceed(() => [] as Array<string>));
-      const patches = entries.filter((entry) => /\.(patch|diff)$/i.test(entry));
-      if (patches.length > 0) {
-        const kept = [
-          {
-            path: resolvedPath,
-            reason: `Holds unapplied patch files (${patches.join(", ")}): apply or delete them first.`,
-          },
-        ];
-        return {
-          taskId: task.id,
-          cleaned: false,
-          removedPaths: [],
-          kept,
-          reason: kept[0]!.reason,
-        };
-      }
-      const fallbackRepoPaths = [task.repoPath, projectRoot].filter(
-        (candidate): candidate is string => candidate !== null,
-      );
-      const nested = yield* BotWorktreeMerge.cleanupNestedWorktrees(gitDriver, {
-        fs,
-        pathService,
-        scratchPath: resolvedPath,
-        fallbackRepoPaths,
-      });
-      if (nested.kept.length > 0) {
-        return {
-          taskId: task.id,
-          cleaned: false,
-          removedPaths: nested.removed,
-          kept: nested.kept,
-          reason: nested.kept.map((item) => `${item.path}: ${item.reason}`).join("; "),
-        };
-      }
-      const scratchRemoval = yield* BotWorktreeMerge.removePathBypassAsar(resolvedPath);
-      if (!scratchRemoval.ok) {
-        return yield* makeBotCollabError(
-          "cleanup_failed",
-          `Failed to remove scratch folder ${resolvedPath}: ${scratchRemoval.reason}`,
-        );
-      }
-      const removedPaths = [...nested.removed, resolvedPath];
-      yield* store.markTaskWorktreeCleaned({
-        taskId: task.id,
-        runId: task.runId,
-        now,
-        removedPaths,
-      });
-      yield* publishSnapshot;
-      return {
-        taskId: task.id,
-        cleaned: true,
-        removedPaths,
-        kept: [],
-        reason: null,
-      };
-    }
-
-    return yield* makeBotCollabError(
-      "cleanup_failed",
-      `Path ${task.worktreePath} is neither a managed task folder, a removable git worktree, nor a scratch folder.`,
-    );
+    yield* store.markTaskWorktreeCleaned({
+      taskId: task.id,
+      runId: task.runId,
+      now,
+      removedPaths: reclaim.removedPaths,
+    });
+    yield* publishSnapshot;
+    return {
+      taskId: task.id,
+      cleaned: true,
+      removedPaths: reclaim.removedPaths,
+      kept: [],
+      reason: present ? null : "Worktree directory already absent on disk.",
+    };
   });
 
   const handleTerminalWorkerRun = Effect.fn("BotCollabService.handleTerminalWorkerRun")(
@@ -6848,6 +7088,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const activeTasks = yield* store.listActiveTasks();
     for (const task of activeTasks) {
       runIds.add(task.runId);
+      // A merging task needs no worker; the merge recovery below settles it from Git.
+      if (task.mergeState === "merging" && task.status === "running") continue;
       if ((task.status === "running" || task.status === "stuck") && task.workerThreadId) {
         const workerThreadId = ThreadId.make(task.workerThreadId);
         const shell = yield* threadManagement
@@ -6888,7 +7130,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     for (const runId of runIds) {
       yield* scheduleReadyTasks(runId);
     }
-    // A merge cut short by a restart starts over; it aborts a half-done rebase first.
+    // A merge cut short by a restart is settled from Git: one that already landed completes and
+    // sends its notice; any other starts over, aborting a half-done rebase first.
     for (const task of yield* store.listMergingTasks()) {
       yield* runTaskMerge(task.id).pipe(Effect.forkIn(serviceScope));
     }

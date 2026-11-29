@@ -20,6 +20,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { isProtectedMemoryLine, isStandingRuleText } from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
+import { repoIdentity, scopesOverlap } from "./BotWorktreeMerge.ts";
 import type {
   BotAvatarSpec,
   BotCollabEventRecord,
@@ -48,6 +49,7 @@ import type {
   BotRunRecord,
   BotRunStatus,
   BotStaleAfterDays,
+  BotTaskMergeStage,
   BotTaskMergeState,
   BotTaskQueue,
   BotTaskRecord,
@@ -225,6 +227,10 @@ interface RawTaskRow {
   readonly merge_attempts: number | null;
   readonly merged_commit_sha?: string | null;
   readonly pre_commit_exit_code?: number | null;
+  readonly repo_key?: string | null;
+  readonly merge_stage?: BotTaskMergeStage | null;
+  readonly merge_expected_tip?: string | null;
+  readonly merge_verified_sha?: string | null;
   readonly model_fallback_count?: number | null;
   readonly model_fallback_from?: string | null;
   readonly model_fallback_reason?: string | null;
@@ -528,6 +534,10 @@ function decodeTask(row: RawTaskRow): BotTaskRecord {
     mergeAttempts: row.merge_attempts ?? 0,
     mergedCommitSha: row.merged_commit_sha ?? null,
     preCommitExitCode: row.pre_commit_exit_code ?? null,
+    repoKey: row.repo_key ?? null,
+    mergeStage: row.merge_stage ?? null,
+    mergeExpectedTip: row.merge_expected_tip ?? null,
+    mergeVerifiedSha: row.merge_verified_sha ?? null,
     modelFallbackCount: row.model_fallback_count ?? 0,
     modelFallbackFrom: row.model_fallback_from ?? null,
     modelFallbackReason: row.model_fallback_reason ?? null,
@@ -808,6 +818,10 @@ export class BotCollabStore extends Context.Service<
       readonly tasks: ReadonlyArray<BotTaskRecord>;
       readonly now: string;
     }) => Effect.Effect<void>;
+    /**
+     * Starts a queued task. A task whose scope overlaps a started task of the same repository
+     * stays queued (behind it) instead: the check and the claim share one transaction.
+     */
     readonly claimTaskForLaunch: (input: {
       readonly taskId: string;
       readonly runId: string;
@@ -954,13 +968,24 @@ export class BotCollabStore extends Context.Service<
       readonly now: string;
       readonly outbox: NewOutboxInput | null;
     }) => Effect.Effect<BotTaskRecord | null>;
+    /** Completes a merging task, records its folder cleanup and queues its notice in one go. */
     readonly markTaskMerged: (input: {
       readonly taskId: string;
       readonly note: string;
       readonly mergedCommitSha?: string | null | undefined;
       readonly preCommitExitCode?: number | null | undefined;
+      readonly removedPaths?: ReadonlyArray<string> | null | undefined;
+      readonly outbox?: NewOutboxInput | null | undefined;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
+    /** Records how far a merge got; false once the task stopped merging (cancelled). */
+    readonly recordMergeStage: (input: {
+      readonly taskId: string;
+      readonly stage: BotTaskMergeStage;
+      readonly expectedTip: string | null;
+      readonly verifiedSha: string | null;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
     readonly recordTaskModelFallback: (input: {
       readonly taskId: string;
       readonly from: string;
@@ -1154,6 +1179,10 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_tasks", "merge_attempts", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "merged_commit_sha", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "pre_commit_exit_code", "INTEGER");
+    yield* ensureColumn("bot_collab_tasks", "repo_key", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_stage", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_expected_tip", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_verified_sha", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_count", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_from", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_reason", "TEXT");
@@ -2634,7 +2663,7 @@ const make = Effect.gen(function* () {
                 status, dispatch_id, worker_thread_id, provider_instance_id, model,
                 worktree_path, branch, worktree_cleaned_at, result_status, summary, result,
                 changed_files_json, worker_done_submitted_at, error_message, last_activity_at,
-                stuck_notified_at, repo_path, target_branch, scope_json, sort_order, created_at, updated_at
+                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, sort_order, created_at, updated_at
               ) VALUES (
                 ${task.id}, ${task.runId}, ${task.title}, ${task.spec},
                 ${encodeJson(task.dependsOn)}, ${task.gateId},
@@ -2646,7 +2675,7 @@ const make = Effect.gen(function* () {
                 ${task.worktreeCleanedAt}, ${task.resultStatus}, ${task.summary}, ${task.result},
                 ${encodeJson(task.changedFiles)}, ${task.workerDoneSubmittedAt},
                 ${task.errorMessage}, ${task.lastActivityAt}, ${task.stuckNotifiedAt},
-                ${task.repoPath}, ${task.targetBranch},
+                ${task.repoPath}, ${task.repoKey ?? null}, ${task.targetBranch},
                 ${task.scope.length > 0 ? encodeJson(task.scope) : null},
                 ${sortOrder},
                 ${task.createdAt}, ${task.updatedAt}
@@ -2675,7 +2704,39 @@ const make = Effect.gen(function* () {
       );
 
   const claimTaskForLaunch: BotCollabStore["Service"]["claimTaskForLaunch"] = (input) =>
-    sql<RawTaskRow>`
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const candidate = yield* getTask(input.taskId);
+          if (!candidate) return null;
+          if (candidate.scope.length > 0) {
+            const startedRows = yield* sql<RawTaskRow>`
+              SELECT * FROM bot_collab_tasks
+              WHERE id != ${input.taskId}
+                AND dispatch_id IS NOT NULL
+                AND status IN ('running', 'waiting_reply', 'stuck')
+            `;
+            const overlapping = startedRows
+              .map(decodeTask)
+              .filter(
+                (other) =>
+                  repoIdentity(other) === repoIdentity(candidate) &&
+                  scopesOverlap(other.scope, candidate.scope),
+              );
+            if (overlapping.length > 0) {
+              const queue: BotTaskQueue = {
+                reason: "scope",
+                waitingOn: overlapping.map((other) => ({ taskId: other.id, title: other.title })),
+              };
+              yield* sql`
+                UPDATE bot_collab_tasks
+                SET queue_json = ${encodeJson(queue)}, updated_at = ${input.now}
+                WHERE id = ${input.taskId} AND status = 'queued'
+              `;
+              return null;
+            }
+          }
+          const rows = yield* sql<RawTaskRow>`
       UPDATE bot_collab_tasks
       SET
         status = 'running',
@@ -2710,13 +2771,14 @@ const make = Effect.gen(function* () {
             )
         )
       RETURNING *
-    `.pipe(
-      Effect.map((rows) => {
-        if (rows[0]) snapshotVersion += 1;
-        return rows[0] ? decodeTask(rows[0]) : null;
-      }),
-      Effect.orDie,
-    );
+    `;
+          return rows[0] ? decodeTask(rows[0]) : null;
+        }),
+      )
+      .pipe(
+        Effect.tap(() => bumpSnapshot),
+        Effect.orDie,
+      );
 
   const attachWorkerThread: BotCollabStore["Service"]["attachWorkerThread"] = (input) =>
     sql<RawTaskRow>`
@@ -3284,6 +3346,9 @@ const make = Effect.gen(function* () {
               last_activity_at = ${input.now},
               stuck_notified_at = NULL,
               merge_state = ${input.holdForMerge ? "merging" : null},
+              merge_stage = NULL,
+              merge_expected_tip = NULL,
+              merge_verified_sha = NULL,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND worker_thread_id = ${input.workerThreadId}
@@ -3350,6 +3415,9 @@ const make = Effect.gen(function* () {
               status = ${input.status},
               merge_state = 'conflict',
               merge_note = ${input.note},
+              merge_stage = NULL,
+              merge_expected_tip = NULL,
+              merge_verified_sha = NULL,
               merge_attempts = COALESCE(merge_attempts, 0) + 1,
               pre_commit_exit_code = COALESCE(${input.preCommitExitCode ?? null}, pre_commit_exit_code),
               last_activity_at = ${input.now},
@@ -3391,6 +3459,11 @@ const make = Effect.gen(function* () {
               merge_note = ${input.note},
               merged_commit_sha = ${input.mergedCommitSha ?? null},
               pre_commit_exit_code = ${input.preCommitExitCode ?? null},
+              merge_stage = NULL,
+              worktree_cleaned_at = CASE
+                WHEN ${input.removedPaths ? 1 : 0} = 1 THEN COALESCE(worktree_cleaned_at, ${input.now})
+                ELSE worktree_cleaned_at
+              END,
               last_activity_at = ${input.now},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
@@ -3411,10 +3484,37 @@ const make = Effect.gen(function* () {
             },
             createdAt: input.now,
           });
+          if (input.removedPaths) {
+            yield* insertEventRow({
+              runId: row.run_id,
+              taskId: row.id,
+              eventType: "task.worktree_cleaned",
+              payload: { removedPaths: input.removedPaths },
+              createdAt: input.now,
+            });
+          }
+          if (input.outbox) yield* insertOutboxRow(input.outbox);
           return decodeTask(row);
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const recordMergeStage: BotCollabStore["Service"]["recordMergeStage"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks
+      SET
+        merge_stage = ${input.stage},
+        merge_expected_tip = ${input.expectedTip},
+        merge_verified_sha = ${input.verifiedSha},
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND status = 'running'
+        AND merge_state = 'merging'
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
 
   const recordTaskModelFallback: BotCollabStore["Service"]["recordTaskModelFallback"] = (input) =>
     sql
@@ -4150,6 +4250,7 @@ const make = Effect.gen(function* () {
     setTaskQueue,
     markTaskMergeFailed,
     markTaskMerged,
+    recordMergeStage,
     recordTaskModelFallback,
     getRepoPostMergeEnabled,
     setRepoPostMergeEnabled,

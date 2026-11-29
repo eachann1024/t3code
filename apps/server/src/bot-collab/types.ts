@@ -269,6 +269,8 @@ export interface BotTaskRecord {
   readonly targetBranch: string | null;
   /** Paths or globs the task expects to touch; overlapping scopes in one repo run one at a time. */
   readonly scope: ReadonlyArray<string>;
+  /** Real path of `repoPath`'s git common dir: every checkout of one repository shares it. */
+  readonly repoKey?: string | null | undefined;
   readonly mergeState: BotTaskMergeState | null;
   readonly mergeNote: string | null;
   readonly mergeAttempts: number;
@@ -276,6 +278,12 @@ export interface BotTaskRecord {
   readonly mergedCommitSha?: string | null | undefined;
   /** Pre-commit hook exit code recorded during merge verification (0 = passed). */
   readonly preCommitExitCode?: number | null | undefined;
+  /** Where a merge stopped: `landing` means `mergeVerifiedSha` may already be on the target. */
+  readonly mergeStage?: BotTaskMergeStage | null | undefined;
+  /** Target tip the verified change was rebased onto and may only fast-forward from. */
+  readonly mergeExpectedTip?: string | null | undefined;
+  /** Commit that passed the pre-commit hook and is the only one T3 lands. */
+  readonly mergeVerifiedSha?: string | null | undefined;
   /** Number of automatic model fallbacks already performed for this task (max 1). */
   readonly modelFallbackCount?: number | undefined;
   readonly modelFallbackFrom?: string | null | undefined;
@@ -289,6 +297,7 @@ export interface BotTaskRecord {
 
 /** merging: T3 is rebasing and merging; conflict: handed back to the worker; merged: in the branch. */
 export type BotTaskMergeState = "merging" | "conflict" | "merged";
+export type BotTaskMergeStage = "checking" | "landing";
 
 export interface BotTaskQueue {
   /** scope: an overlapping scope is taken; limit: the run is at its parallel cap; depends: dependsOn. */
