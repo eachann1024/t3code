@@ -3897,6 +3897,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     projectId: ProjectId,
+    /** Moves to the project even if its folder differs; the thread's provider sessions restart there. */
+    relocate: Schema.optional(Schema.Boolean),
   }),
   /**
    * After a push, the thread's watches forget whether their checks were running, since the push

@@ -98,6 +98,7 @@ const CreateBotBody = Schema.Struct({
       model: TrimmedNonEmptyString,
     }),
   ),
+  workerModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   locale: Schema.optional(Schema.String),
 });
 const UpdateBotBody = Schema.Struct({
@@ -106,6 +107,7 @@ const UpdateBotBody = Schema.Struct({
   avatar: Schema.optional(BotAvatarBody),
   description: Schema.optional(Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_LENGTH))),
   instructions: Schema.optional(Schema.String),
+  projectId: Schema.optional(TrimmedNonEmptyString),
   paused: Schema.optional(Schema.Boolean),
   tidy: Schema.optional(BotTidyUpdatePatch),
   patrol: Schema.optional(BotPatrolUpdatePatch),

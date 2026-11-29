@@ -6079,6 +6079,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       { readonly type: "thread.project.adopt-folder" }
     >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     const reject = (cause: string) =>
       new OrchestratorDispatchError({
@@ -6105,7 +6106,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // The thread always lands in the project root, so the move must not change its cwd.
     const cwd = thread.worktreePath ?? Option.getOrUndefined(current)?.workspaceRoot;
-    if (cwd !== target.value.workspaceRoot) {
+    if (command.relocate !== true && cwd !== target.value.workspaceRoot) {
       return yield* reject(`does not work in ${target.value.workspaceRoot}.`);
     }
     const now = yield* DateTime.now;
@@ -6119,6 +6120,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: { ...thread, projectId: command.projectId, worktreePath: null, updatedAt: now },
     });
+    if (command.relocate === true && cwd !== target.value.workspaceRoot) {
+      // Sessions keep the folder they started in; detach them so the next turn starts in the new one.
+      const providerContext = yield* projectionStore
+        .getThreadProviderContext(command.threadId, undefined)
+        .pipe(mapDispatchError(command));
+      for (const session of providerContext.providerSessions) {
+        if (session.status === "stopped" || session.status === "error") continue;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "provider-session.detached",
+          threadId: command.threadId,
+          driver: session.driver,
+          providerInstanceId: session.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            providerSessionId: session.id,
+            detachedAt: now,
+            reason: "Workspace changed.",
+          },
+        });
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          {
+            id: `effect:${command.commandId}:provider-session.detach:${session.id}`,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "provider-session.detach",
+              providerSessionId: session.id,
+              detail: "Workspace changed.",
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
+      }
+    }
   });
 
   // A turn keeps the modes it started with, so a thread lowered since can hold a broader one.
@@ -16397,7 +16435,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchProviderSessionDetach(command, events, effects);
         break;
       case "thread.project.adopt-folder":
-        yield* dispatchThreadProjectAdoptFolder(command, events);
+        yield* dispatchThreadProjectAdoptFolder(command, events, effects);
         break;
       case "message.dispatch": {
         const thread = yield* refuseNativeSubagentMessage(command);

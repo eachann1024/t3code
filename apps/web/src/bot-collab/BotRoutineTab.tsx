@@ -74,6 +74,8 @@ export function BotModelSelectionControl({
   onChange,
   disabled = false,
   unavailableHint,
+  followLabel,
+  resetLabel,
 }: {
   readonly environmentId: EnvironmentId;
   readonly projectId: string;
@@ -82,6 +84,8 @@ export function BotModelSelectionControl({
   readonly onChange: (model: ModelSelection | null) => void;
   readonly disabled?: boolean;
   readonly unavailableHint?: string;
+  readonly followLabel?: string;
+  readonly resetLabel?: string;
 }) {
   const gt = useGT();
   const settings = useEnvironmentSettings(environmentId);
@@ -128,7 +132,9 @@ export function BotModelSelectionControl({
           modelOptionsByInstance={modelOptionsByInstance}
           isComposerOwned={false}
           triggerClassName={cn(SETTINGS_PICKER_TRIGGER_CLASSNAME, "min-w-0 flex-1 truncate")}
-          {...(value === null ? { triggerLabel: gt("Follow this Bot's model") } : {})}
+          {...(value === null
+            ? { triggerLabel: followLabel ?? gt("Follow this Bot's model") }
+            : {})}
           onInstanceModelChange={(instanceId, model) => {
             if (value && instanceId === value.instanceId && model === value.model) {
               return;
@@ -152,8 +158,8 @@ export function BotModelSelectionControl({
         ) : null}
         {value !== null ? (
           <SettingResetButton
-            ariaLabel={gt("Use the Bot's own model")}
-            tooltip={gt("Use the Bot's own model")}
+            ariaLabel={resetLabel ?? gt("Use the Bot's own model")}
+            tooltip={resetLabel ?? gt("Use the Bot's own model")}
             disabled={disabled}
             onClick={() => onChange(null)}
           />

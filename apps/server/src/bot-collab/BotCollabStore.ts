@@ -1688,6 +1688,13 @@ const make = Effect.gen(function* () {
                   updated_at = ${updated.updatedAt}
               WHERE id = ${updated.id} AND deleted_at IS NULL
             `;
+            if (updated.projectId !== existing.projectId) {
+              yield* sql`
+                UPDATE bot_collab_runs
+                SET project_id = ${updated.projectId}
+                WHERE coordinator_thread_id = ${updated.homeThreadId} AND status = 'active'
+              `;
+            }
             return updated;
           }),
         )

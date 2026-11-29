@@ -40,7 +40,7 @@ import {
 import { Switch } from "../components/ui/switch";
 import { Textarea } from "../components/ui/textarea";
 import { toastManager } from "../components/ui/toast";
-import { useServerConfigs } from "../state/entities";
+import { useProjects, useServerConfigs } from "../state/entities";
 import { formatRelativeTimeLabel } from "../timestampFormat";
 import { cn } from "~/lib/utils";
 import { BOT_AVATAR_COLORS, BotAvatar, shrinkAvatarImage } from "./BotAvatar";
@@ -209,6 +209,53 @@ function BotIdentityFields({
   );
 }
 
+function BotProjectSelect({
+  id,
+  label,
+  projects,
+  value,
+  onChange,
+}: {
+  readonly id: string;
+  readonly label: string;
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly value: string;
+  readonly onChange: (projectId: string) => void;
+}) {
+  const gt = useGT();
+  const projectLabel = (project: EnvironmentProject) =>
+    project.isScratch ? gt("No project") : project.title;
+  return (
+    <div className="flex flex-col gap-1">
+      <label htmlFor={id} className="text-xs font-medium text-foreground">
+        {label}
+      </label>
+      <Select
+        value={value}
+        onValueChange={(next) => {
+          if (next !== null) onChange(next);
+        }}
+      >
+        <SelectTrigger id={id} className="w-full">
+          <SelectValue>
+            {(selectedId: string | null) => {
+              const selected = projects.find((project) => project.id === selectedId);
+              return selected ? projectLabel(selected) : label;
+            }}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectPopup align="start" alignItemWithTrigger={false}>
+          {projects.map((project) => (
+            <SelectItem key={project.id} value={project.id}>
+              {projectLabel(project)}
+            </SelectItem>
+          ))}
+        </SelectPopup>
+      </Select>
+    </div>
+  );
+}
+
 const CREATE_FORM_ID = "bot-create-form";
 
 export function NewBotDialog({
@@ -246,6 +293,8 @@ export function NewBotDialog({
   const [image, setImage] = useState<string | undefined>(undefined);
   const [description, setDescription] = useState("");
   const [projectId, setProjectId] = useState<string>(resolveInitialProjectId);
+  const [botModel, setBotModel] = useState<ModelSelection | null>(null);
+  const [newWorkerModel, setNewWorkerModel] = useState<ModelSelection | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   // Reset the form each time the dialog opens fresh.
@@ -258,11 +307,10 @@ export function NewBotDialog({
       setImage(undefined);
       setDescription("");
       setProjectId(resolveInitialProjectId());
+      setBotModel(null);
+      setNewWorkerModel(null);
     }
   }
-
-  const projectLabel = (project: EnvironmentProject) =>
-    project.isScratch ? gt("No project") : project.title;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -275,6 +323,10 @@ export function NewBotDialog({
         avatar: { color, ...(image ? { image } : {}) },
         ...(description.trim() ? { description: description.trim() } : {}),
         ...(projectId ? { projectId } : {}),
+        ...(botModel
+          ? { modelSelection: { instanceId: botModel.instanceId, model: botModel.model } }
+          : {}),
+        ...(newWorkerModel ? { workerModelSelection: newWorkerModel } : {}),
         locale,
       });
       setSubmitting(false);
@@ -328,33 +380,43 @@ export function NewBotDialog({
             </div>
 
             {envProjects.length > 0 ? (
-              <div className="flex flex-col gap-1">
-                <label htmlFor="bot-create-project" className="text-xs font-medium text-foreground">
-                  {gt("Default project")}
-                </label>
-                <Select
-                  value={projectId}
-                  onValueChange={(value) => {
-                    if (value !== null) setProjectId(value);
-                  }}
-                >
-                  <SelectTrigger id="bot-create-project" className="w-full">
-                    <SelectValue>
-                      {(value: string | null) => {
-                        const selected = envProjects.find((project) => project.id === value);
-                        return selected ? projectLabel(selected) : gt("Default project");
-                      }}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="start" alignItemWithTrigger={false}>
-                    {envProjects.map((project) => (
-                      <SelectItem key={project.id} value={project.id}>
-                        {projectLabel(project)}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </div>
+              <BotProjectSelect
+                id="bot-create-project"
+                label={gt("Work folder")}
+                projects={envProjects}
+                value={projectId}
+                onChange={setProjectId}
+              />
+            ) : null}
+
+            {projectId && environmentId !== null ? (
+              <>
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-foreground">{gt("Bot model")}</span>
+                  <BotModelSelectionControl
+                    environmentId={environmentId}
+                    projectId={projectId}
+                    botModelSelection={null}
+                    value={botModel}
+                    onChange={setBotModel}
+                    followLabel={gt("Use the default model")}
+                    resetLabel={gt("Use the default model")}
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-foreground">
+                    {gt("Default worker model")}
+                  </span>
+                  <BotModelSelectionControl
+                    environmentId={environmentId}
+                    projectId={projectId}
+                    botModelSelection={botModel}
+                    value={newWorkerModel}
+                    onChange={setNewWorkerModel}
+                    followLabel={gt("Use the Bot's own model")}
+                  />
+                </div>
+              </>
             ) : null}
           </form>
         </DialogPanel>
@@ -468,6 +530,15 @@ function BotSettingsForm({
   const [workerModel, setWorkerModel] = useState<ModelSelection | null>(
     bot.workerModelSelection ?? null,
   );
+  const [projectId, setProjectId] = useState(bot.projectId);
+  const allProjects = useProjects();
+  const envProjects = allProjects
+    .filter(
+      (project) =>
+        project.environmentId === environmentId &&
+        (project.archivedAt == null || project.id === bot.projectId),
+    )
+    .toSorted((a, b) => Number(Boolean(a.isScratch)) - Number(Boolean(b.isScratch)));
   const [staleOn, setStaleOn] = useState(initialStaleItems.on);
   const [staleDaysInput, setStaleDaysInput] = useState(String(initialStaleItems.days));
   const initialWrapUp = decodeBotWrapUpSettings(bot.wrapUp);
@@ -572,6 +643,7 @@ function BotSettingsForm({
         description: description.trim(),
         avatar: { color, ...(image ? { image } : {}) },
         paused: !enabled,
+        ...(projectId !== bot.projectId ? { projectId } : {}),
         patrol: supportsCustomRoutine
           ? {
               on: patrolOn,
@@ -787,6 +859,15 @@ function BotSettingsForm({
                   unavailableHint={gt("Unavailable, using the Bot's own model.")}
                 />
               </div>
+              {envProjects.length > 0 ? (
+                <BotProjectSelect
+                  id="bot-edit-project"
+                  label={gt("Work folder")}
+                  projects={envProjects}
+                  value={projectId}
+                  onChange={setProjectId}
+                />
+              ) : null}
               <div className="flex flex-col gap-0.5">
                 <span className="text-sm font-medium text-foreground">{gt("Home folder")}</span>
                 <code className="break-all text-xs text-muted-foreground">{bot.homeDir}</code>

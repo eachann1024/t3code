@@ -284,6 +284,7 @@ export interface BotCreateInput {
         readonly model: string;
       }
     | undefined;
+  readonly workerModelSelection?: ModelSelection | null | undefined;
   /** The owner's UI language, e.g. "zh"; seeds SOUL.md and the greeting in it. */
   readonly locale?: string | undefined;
 }
@@ -301,6 +302,8 @@ export interface BotUpdateInput {
     | undefined;
   readonly description?: string | undefined;
   readonly instructions?: string | undefined;
+  /** Moves the Bot (its conversation, schedules and later runs) to another project's folder. */
+  readonly projectId?: string | undefined;
   readonly paused?: boolean | undefined;
   readonly tidy?: BotTidyUpdatePatch | undefined;
   readonly patrol?: BotPatrolUpdatePatch | undefined;
@@ -8808,7 +8811,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       homeDir: BotHome.botHomeDir(botPaths, botId),
       tidy: DEFAULT_BOT_TIDY,
       patrol: DEFAULT_BOT_PATROL,
-      workerModelSelection: null,
+      workerModelSelection: input.workerModelSelection ?? null,
       staleAfterDays: DEFAULT_BOT_STALE_AFTER_DAYS,
       staleItems: DEFAULT_BOT_STALE_ITEMS,
       nextItemNumber: 1,
@@ -8971,6 +8974,40 @@ const make = Effect.fn("BotCollabService.make")(function* (
                   : {}),
           }
         : input.avatar;
+    let nextProjectId: ProjectId | undefined;
+    if (input.projectId !== undefined && input.projectId !== existing.projectId) {
+      const target = yield* resolveBotProjectId(input.projectId);
+      const targetProject = yield* projects
+        .getById(target)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      const root = Option.isSome(targetProject) ? targetProject.value.workspaceRoot : null;
+      if (root === null || !(yield* fs.exists(root).pipe(Effect.orElseSucceed(() => false)))) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          `The folder ${root ?? input.projectId} does not exist.`,
+        );
+      }
+      yield* threadManagement
+        .dispatch({
+          type: "thread.project.adopt-folder",
+          commandId: CommandId.make(`bot:move:${existing.id}:${yield* random.uuidV4()}`),
+          threadId: ThreadId.make(existing.homeThreadId),
+          projectId: target,
+          relocate: true,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            makeBotCollabError(
+              "invalid_request",
+              `Could not move the Bot's conversation: ${error.message}`,
+            ),
+          ),
+        );
+      yield* scheduledTasks
+        .moveThreadTasks({ threadIds: [ThreadId.make(existing.homeThreadId)], projectId: target })
+        .pipe(Effect.ignoreCause({ log: true }));
+      nextProjectId = target;
+    }
     const now = yield* nowIso;
     const nextTidy: BotTidySettings | undefined =
       input.tidy === undefined ? undefined : applyBotTidyPatch(existing.tidy, input.tidy);
@@ -8998,6 +9035,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       avatar: nextAvatar,
       description: nextDescription,
       instructions: input.instructions?.trim(),
+      projectId: nextProjectId,
       paused: input.paused,
       tidy: nextTidy,
       patrol: nextPatrol,

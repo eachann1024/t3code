@@ -312,6 +312,7 @@ export async function createBot(
     readonly instructions?: string;
     readonly projectId?: string;
     readonly modelSelection?: { readonly instanceId: string; readonly model: string };
+    readonly workerModelSelection?: ModelSelection | null;
     readonly locale?: string;
   },
 ): Promise<BotRecord> {
@@ -335,6 +336,7 @@ export async function updateBot(
     readonly avatar?: BotRecord["avatar"];
     readonly description?: string;
     readonly instructions?: string;
+    readonly projectId?: string;
     readonly paused?: boolean;
     readonly tidy?: BotTidyUpdatePatch | Record<string, unknown>;
     readonly patrol?: BotPatrolUpdatePatch | Record<string, unknown>;
