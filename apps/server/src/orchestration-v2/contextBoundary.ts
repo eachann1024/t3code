@@ -41,6 +41,7 @@ export function contextBoundaryOrdinal(
     if (
       run.freshContext === true &&
       run.status !== "queued" &&
+      run.status !== "rolled_back" &&
       !isFailedFreshRun(run) &&
       !cancelledBeforeStart(run) &&
       run.ordinal > boundary &&

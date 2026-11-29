@@ -1060,7 +1060,6 @@ export const handlersLayer = McpToolAccess.toLayer(
               repos: input.repos ?? [],
               cards: input.cards ?? [],
               next: input.next ?? null,
-              trigger: "tool",
             })
             .pipe(Effect.mapError(mapCollabError));
           return {

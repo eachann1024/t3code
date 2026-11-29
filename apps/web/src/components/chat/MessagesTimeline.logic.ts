@@ -2901,8 +2901,7 @@ function attachBotTimelineRows(
         },
       });
     } else if (record.kind === "wrap_up") {
-      // Only a fold that happened earns a card; a pending or failed one stays quiet.
-      if (record.status === "completed") {
+      if (record.status === "completed" || record.status === "ready") {
         pending.push({
           slot,
           priority: 1,
@@ -3039,10 +3038,14 @@ function hideBotWrapUpFoldedRows(
   const foldedRunIds = new Set<string>();
   let compactedBeforeMs = Number.NEGATIVE_INFINITY;
   for (const record of records) {
-    if (record.kind !== "wrap_up" || record.status !== "completed") continue;
-    const settledMs = Date.parse(record.updatedAt);
-    if (Number.isFinite(settledMs)) compactedBeforeMs = Math.max(compactedBeforeMs, settledMs);
-    for (const card of parseBotWrapUpDetail(record.detail).cards) {
+    if (record.kind !== "wrap_up" || (record.status !== "completed" && record.status !== "ready"))
+      continue;
+    const { cards, throughOrdinal } = parseBotWrapUpDetail(record.detail);
+    if (throughOrdinal === null) {
+      const settledMs = Date.parse(record.updatedAt);
+      if (Number.isFinite(settledMs)) compactedBeforeMs = Math.max(compactedBeforeMs, settledMs);
+    }
+    for (const card of cards) {
       for (const runId of card.runIds) foldedRunIds.add(runId);
     }
   }

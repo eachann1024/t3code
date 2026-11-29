@@ -80,6 +80,7 @@ import { contextBoundaryOrdinal } from "../orchestration-v2/contextBoundary.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -369,7 +370,6 @@ export interface BotWrapUpInput {
   readonly repos: ReadonlyArray<string>;
   readonly cards: ReadonlyArray<BotWrapUp.WrapUpCardInput>;
   readonly next: string | null;
-  readonly trigger?: BotWrapUp.WrapUpTrigger | undefined;
 }
 
 export interface BotMemoryAddFromBotInput {
@@ -962,6 +962,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const eventSink = yield* EventSink.EventSinkV2;
+  const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const random = yield* SecureRandom.SecureRandom;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const environmentId = yield* fs.readFileString(serverConfig.environmentIdPath).pipe(
@@ -3691,10 +3692,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           senderThreadId: task.workerThreadId,
         });
       }
-      const remaining = yield* store.listItemsByBot(bot.id);
-      if (remaining.every((item) => item.state === "done" || item.state === "dropped")) {
-        yield* onLastItemClosed(bot.id);
-      }
+      yield* maybeRunPendingWrapUp(bot.id);
     },
   );
 
@@ -4140,7 +4138,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               run,
               note: `Merged into ${targetBranch} at ${verifiedSha.slice(0, 10)} (recorded after a restart).`,
               commit: verifiedSha,
-              hookExitCode: current.preCommitExitCode ?? null,
+              hookExitCode: 0,
               outsideScope: scope,
             });
           }),
@@ -5258,6 +5256,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
     };
   });
 
+  const workerStillUsingFolder = Effect.fn("BotCollabService.workerStillUsingFolder")(function* (
+    task: BotTaskRecord,
+  ) {
+    if (task.workerThreadId === null) return false;
+    return yield* threadManagement.getThreadShell(ThreadId.make(task.workerThreadId)).pipe(
+      Effect.map(
+        (shell) =>
+          shell !== null &&
+          shell.deletedAt === null &&
+          (shell.activeRunId !== null ||
+            shell.pendingRuntimeRequest !== null ||
+            (shell.pendingBackgroundTasks?.length ?? 0) > 0),
+      ),
+      Effect.orElseSucceed(() => null),
+    );
+  });
+
   /**
    * Removes a task's folder only when nothing in it would be lost, checking its real path:
    * not used by the project, the coordinator or another active task; every checkout clean,
@@ -5295,6 +5310,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const present = yield* fs.exists(worktreePath).pipe(Effect.option);
     if (Option.isNone(present)) return keep(worktreePath, "could not check whether it exists");
     if (!present.value) return removed([]);
+    const workerBusy = yield* workerStillUsingFolder(task);
+    if (workerBusy !== false) {
+      return keep(
+        worktreePath,
+        workerBusy ? "the worker still has active work" : "could not check the worker's activity",
+      );
+    }
     const realPath = yield* fs.realPath(worktreePath).pipe(Effect.option);
     if (Option.isNone(realPath)) return keep(worktreePath, "could not resolve its real path");
     const folder = realPath.value;
@@ -5826,17 +5848,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
     string,
     { readonly at: string; readonly reason: string; readonly detail: string }
   >();
-  const pendingWrapUpByBotId = new Set<string>();
   const wrapUpLocks = new Map<string, Semaphore.Semaphore>();
 
-  const readWrapUpPayload = (record: BotTimelineRecord): BotWrapUp.WrapUpPayload | null => {
-    if (!record.detail) return null;
-    try {
-      return JSON.parse(record.detail) as BotWrapUp.WrapUpPayload;
-    } catch {
-      return null;
-    }
-  };
+  const readWrapUpPayload = (record: BotTimelineRecord) =>
+    BotWrapUp.readWrapUpPayload(record.detail);
 
   const gitText = (cwd: string, args: ReadonlyArray<string>) =>
     gitDriver
@@ -5950,7 +5965,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const records = yield* threadManagement
       .getThreadRecords(ThreadId.make(bot.homeThreadId), ["runs", "messages", "turnItems"])
       .pipe(Effect.orElseSucceed(() => null));
-    if (!records) return [];
+    if (!records) return null;
     const boundary = contextBoundaryOrdinal({ runs: records.runs, turnItems: records.turnItems });
     const charsByRun = new Map<string, number>();
     for (const item of records.turnItems) {
@@ -5963,8 +5978,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
       messagesByRun.set(message.runId, [...(messagesByRun.get(message.runId) ?? []), message]);
     }
     const activityByRun = new Map<string, Array<string>>();
+    const handoffByRun = new Map<string, string>();
     for (const item of records.turnItems) {
       if (item.runId === null) continue;
+      if (item.type === "handoff" && item.summary) {
+        handoffByRun.set(item.runId, item.summary);
+        continue;
+      }
       const label = BotWrapUp.describeActivityItem(item);
       if (label === null) continue;
       activityByRun.set(item.runId, [...(activityByRun.get(item.runId) ?? []), label]);
@@ -5974,7 +5994,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
         (run) =>
           run.ordinal >= boundary &&
           run.startedAt !== null &&
-          (run.status === "completed" || run.status === "failed" || run.status === "interrupted") &&
+          (run.status === "completed" ||
+            run.status === "failed" ||
+            run.status === "interrupted" ||
+            run.status === "cancelled") &&
           // A failed rebuild never became the context (see isFailedFreshRun); its prompt is not history.
           (run.status !== "failed" ||
             !String(run.userMessageId).startsWith(BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX)),
@@ -5989,6 +6012,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           ordinal: run.ordinal,
           userMessageId: run.userMessageId,
           senderThreadId: prompt?.senderThreadId ?? null,
+          previousHandoff: handoffByRun.get(run.id),
           messages: messages.map((message) => ({
             id: message.id,
             role: message.role,
@@ -6007,8 +6031,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   /** Everything planFold reads, from the thread and the store. */
   const readFoldInputs = Effect.fn("BotCollabService.readFoldInputs")(function* (bot: BotRecord) {
+    const runs = yield* readFoldRuns(bot);
+    if (runs === null) return null;
     return {
-      runs: yield* readFoldRuns(bot),
+      runs,
       items: yield* store.listItemsByBot(bot.id),
       tasks: yield* store.listTasksByCoordinator(bot.homeThreadId),
       itemRunLinks: yield* store.listItemRunsByBot(bot.id),
@@ -6059,6 +6085,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       ...extra,
       ...(Option.isSome(projectOpt) && !projectIsScratch ? [projectOpt.value.workspaceRoot] : []),
     ]);
+    const unreadable: Array<string> = [];
+    if (Option.isNone(projectOpt) && !projectIsScratch) unreadable.push(`project ${bot.projectId}`);
     for (const task of tasks.toSorted(
       (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
     )) {
@@ -6068,10 +6096,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
       } else if (task.worktreePath && task.worktreeCleanedAt === null) {
         const root = yield* repoRootOfWorktree(task.worktreePath);
         if (root) candidates.add(root);
+        else if (task.branch !== null) unreadable.push(task.worktreePath);
       }
     }
     const roots = new Set<string>();
-    const unreadable: Array<string> = [];
     const targetRefByRoot: Record<string, string> = {};
     for (const candidate of candidates) {
       const root = yield* gitText(candidate, ["rev-parse", "--show-toplevel"]);
@@ -6102,13 +6130,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const lines: Array<string> = [];
     const heads: Record<string, string> = {};
     const headRefs: Record<string, string> = {};
+    const unreadable: Array<string> = [];
     for (const root of roots) {
       const ref = targetRefByRoot[root];
-      const head = yield* gitText(root, ["rev-parse", ref ?? "HEAD"]);
-      if (head) {
-        heads[root] = head;
-        if (ref) headRefs[root] = ref;
+      const head = yield* gitText(root, ["rev-parse", "--verify", ref ?? "HEAD"]);
+      if (!head) {
+        unreadable.push(root);
+        continue;
       }
+      heads[root] = head;
+      if (ref) headRefs[root] = ref;
       const log = yield* gitText(root, [
         "log",
         "--oneline",
@@ -6116,13 +6147,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "-n",
         "8",
         ...(sinceIso ? [`--since=${sinceIso}`] : []),
-        ...(ref ? [ref] : []),
+        head,
       ]);
-      for (const line of (log ?? "").split("\n").filter(Boolean)) {
+      if (log === null) {
+        unreadable.push(root);
+        continue;
+      }
+      for (const line of log.split("\n").filter(Boolean)) {
         lines.push(roots.length > 1 ? `${pathService.basename(root)}: ${line}` : line);
       }
     }
-    return { lines, heads, headRefs };
+    return { lines, heads, headRefs, unreadable };
   });
 
   const recordWrapUpSkip = Effect.fn("BotCollabService.recordWrapUpSkip")(function* (
@@ -6192,6 +6227,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
     const request = payload.request;
     const fold = yield* readFoldInputs(bot);
+    if (fold === null) return;
     const plan = BotWrapUp.planFold({ ...fold, cardInputs: request.cards });
     const repoScan = yield* repoRootsFor(bot, request.repos);
     const lastDone = yield* latestWrapUp(bot.id, "completed");
@@ -6325,8 +6361,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
         ),
     readDirectory: (path) =>
       fs.readDirectory(path).pipe(
-        Effect.map((list): ReadonlyArray<string> | null => list),
-        Effect.orElseSucceed(() => null),
+        Effect.match({
+          onSuccess: (list): ReadonlyArray<string> => list,
+          onFailure: (error): ReadonlyArray<string> | null =>
+            error.reason._tag === "NotFound" ? [] : null,
+        }),
       ),
     pathBasename: (path) => pathService.basename(path),
     cleanupWorkerTask: (taskId) =>
@@ -6347,96 +6386,66 @@ const make = Effect.fn("BotCollabService.make")(function* (
     requestedReasonForBot: (botId) => wrapUpRequestedAtByBotId.get(botId)?.reason ?? null,
     thresholdPercentForBot: (bot) => (bot.wrapUp ?? DEFAULT_BOT_WRAP_UP).thresholdPercent,
     recentCommitsFor,
-    schedulePendingRebuild: Effect.fn("BotCollabService.schedulePendingRebuild")(function* ({
-      bot,
-      payload,
-      cardCount,
-      commitCount,
-      now,
-    }) {
-      const superseded = yield* latestWrapUp(bot.id, "pending");
-      if (superseded) {
-        yield* settleWrapUpRecord(superseded, "failed", {
-          error: "Superseded by a newer wrap-up",
-        });
-      }
-      const homeShell = yield* threadManagement
-        .getThreadShell(ThreadId.make(bot.homeThreadId))
-        .pipe(Effect.orElseSucceed(() => null));
-      const recordId = yield* newId("bottl");
-      yield* store.insertTimelineRecord({
-        id: recordId,
-        botId: bot.id,
-        threadId: bot.homeThreadId,
-        kind: "wrap_up",
-        anchorRunId: homeShell?.activeRunId ?? null,
-        anchorMessageId: null,
-        title: "Wrap-up",
-        detail: BotWrapUp.encodePayload(payload),
-        secondaryDetail: null,
-        status: "pending",
-        noActionNeeded: true,
-        relatedTaskId: null,
-        relatedPeerBotId: null,
-        relatedPeerRequestId: null,
-        relatedBatchId: null,
-        lookedAt: cardCount,
-        found: commitCount,
-        createdAt: now,
-        updatedAt: now,
-      });
-      wrapUpRequestedAtByBotId.delete(bot.id);
-      yield* publishSnapshot;
-      // A Bot calling or auto-wrapping outside a turn has nothing to wait for.
-      yield* dispatchPendingRebuildUnlocked(bot, null);
-    }),
   };
 
-  const reposTouchedSinceLastWrapUp = Effect.fn("BotCollabService.reposTouchedSinceLastWrapUp")(
-    function* (bot: BotRecord) {
-      const lastDone = yield* latestWrapUp(bot.id, "completed");
-      const sinceMs =
-        lastDone !== null
-          ? Date.parse(lastDone.createdAt)
-          : DateTime.toEpochMillis(yield* DateTime.now) - 3 * 86_400_000;
-      const tasks = (yield* store.listTasksByCoordinator(bot.homeThreadId)).filter(
-        (task) =>
-          (task.worktreePath !== null && task.worktreeCleanedAt === null) ||
-          Date.parse(task.updatedAt) >= sinceMs,
-      );
-      const repos = new Set<string>();
-      for (const task of tasks) {
-        if (task.repoPath) repos.add(task.repoPath);
-      }
-      return [...repos];
-    },
-  );
-
-  const hasActiveWork = Effect.fn("BotCollabService.hasActiveWork")(function* (
+  const makeWrapUpRecord = Effect.fn("BotCollabService.makeWrapUpRecord")(function* (
     bot: BotRecord,
-    options?: { readonly finishedRunId?: string | null | undefined },
+    { payload, now }: NonNullable<BotWrapUp.WrapUpResult["fold"]>,
+    anchorRunId: string | null = null,
+  ): Effect.fn.Return<BotTimelineRecord> {
+    return {
+      id: yield* newId("bottl"),
+      botId: bot.id,
+      threadId: bot.homeThreadId,
+      kind: "wrap_up",
+      anchorRunId,
+      anchorMessageId: null,
+      title: "Wrap-up",
+      detail: BotWrapUp.encodePayload(payload),
+      secondaryDetail: null,
+      status: payload.throughOrdinal === undefined ? "pending" : "ready",
+      noActionNeeded: true,
+      relatedTaskId: null,
+      relatedPeerBotId: null,
+      relatedPeerRequestId: null,
+      relatedBatchId: null,
+      lookedAt: payload.cards.length,
+      found: payload.commits.length,
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+
+  const schedulePendingRebuild = Effect.fn("BotCollabService.schedulePendingRebuild")(function* (
+    bot: BotRecord,
+    fold: NonNullable<BotWrapUp.WrapUpResult["fold"]>,
   ) {
-    const finishedRunId = options?.finishedRunId ?? null;
-    const [shell, records] = yield* Effect.all([
-      threadManagement
-        .getThreadShell(ThreadId.make(bot.homeThreadId))
-        .pipe(Effect.orElseSucceed(() => null)),
-      threadManagement
-        .getThreadRecords(ThreadId.make(bot.homeThreadId), ["runs"])
-        .pipe(Effect.orElseSucceed(() => null)),
-    ]);
-    if (shell !== null) {
-      if (shell.activeRunId !== null && String(shell.activeRunId) !== finishedRunId) {
-        return true;
-      }
-      if (shell.pendingRuntimeRequest !== null) {
-        return true;
-      }
+    const superseded = yield* latestWrapUp(bot.id, "pending");
+    if (superseded) {
+      yield* settleWrapUpRecord(superseded, "failed", { error: "Superseded by a newer wrap-up" });
     }
+    const shell = yield* threadManagement
+      .getThreadShell(ThreadId.make(bot.homeThreadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    yield* store.insertTimelineRecord(
+      yield* makeWrapUpRecord(bot, fold, shell?.activeRunId ?? null),
+    );
+    yield* publishSnapshot;
+    yield* dispatchPendingRebuildUnlocked(bot, null);
+  });
+
+  const hasActiveWork = Effect.fn("BotCollabService.hasActiveWork")(function* (bot: BotRecord) {
+    const threadId = ThreadId.make(bot.homeThreadId);
+    const [records, shell] = yield* Effect.all([
+      threadManagement
+        .getThreadRecords(threadId, ["runs", "runtimeRequests"])
+        .pipe(Effect.orElseSucceed(() => null)),
+      threadManagement.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null)),
+    ]);
     if (
-      records?.runs.some(
-        (run) => String(run.id) !== finishedRunId && LIVE_RUN_STATUSES.has(run.status),
-      )
+      records?.runs.some((run) => LIVE_RUN_STATUSES.has(run.status)) ||
+      records?.runtimeRequests.some((request) => request.status === "pending") ||
+      (shell !== null && (shell.pendingBackgroundTasks?.length ?? 0) > 0)
     ) {
       return true;
     }
@@ -6453,18 +6462,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (
         task.worktreePath !== null &&
         task.worktreeCleanedAt === null &&
-        task.workerThreadId !== null
+        (yield* workerStillUsingFolder(task)) === true
       ) {
-        const workerShell = yield* threadManagement
-          .getThreadShell(ThreadId.make(task.workerThreadId))
-          .pipe(Effect.orElseSucceed(() => null));
-        if (
-          workerShell !== null &&
-          workerShell.deletedAt === null &&
-          workerShell.activeRunId !== null
-        ) {
-          return true;
-        }
+        return true;
       }
     }
 
@@ -6492,136 +6492,113 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return false;
   });
 
-  const onLastItemClosed = Effect.fn("BotCollabService.onLastItemClosed")(function* (
-    botId: string,
-    options?: { readonly finishedRunId?: string | null | undefined },
-  ) {
-    yield* withKeyedLock(
-      wrapUpLocks,
-      botId,
-      Effect.gen(function* () {
-        const bot = yield* store.getBot(botId);
-        if (!bot || bot.deletedAt !== null || bot.paused || deletedBotIds.has(botId)) {
-          pendingWrapUpByBotId.delete(botId);
-          yield* recordWrapUpSkip(
-            botId,
-            "last_item_closed",
-            "paused_or_missing",
-            "Bot is paused or deleted.",
-          );
-          return;
-        }
-        const settings = bot.wrapUp ?? DEFAULT_BOT_WRAP_UP;
-        if (!settings.on) {
-          pendingWrapUpByBotId.delete(botId);
-          yield* recordWrapUpSkip(
-            bot.id,
-            "last_item_closed",
-            "disabled",
-            "Auto wrap-up is disabled in Bot settings.",
-          );
-          return;
-        }
-        const items = yield* store.listItemsByBot(bot.id);
-        if (!items.every((item) => item.state === "done" || item.state === "dropped")) {
-          pendingWrapUpByBotId.delete(bot.id);
-          return;
-        }
-        if (yield* hasActiveWork(bot, options)) {
-          pendingWrapUpByBotId.add(bot.id);
-          return;
-        }
-        pendingWrapUpByBotId.delete(bot.id);
+  const maybeRunPendingWrapUp = Effect.fn("BotCollabService.maybeRunPendingWrapUp")(
+    function* (botId: string): Effect.fn.Return<boolean> {
+      const outcome = yield* withKeyedLock(
+        wrapUpLocks,
+        botId,
+        Effect.gen(function* () {
+          const requestId = yield* store.getPendingWrapUp(botId);
+          if (requestId === null) return "none";
+          const bot = yield* store.getBot(botId);
+          if (!bot || bot.deletedAt !== null || deletedBotIds.has(botId)) {
+            yield* store.finishPendingWrapUp({ botId, requestId });
+            return "handled";
+          }
+          if (bot.paused) return "handled";
+          if (!(bot.wrapUp ?? DEFAULT_BOT_WRAP_UP).on) {
+            yield* store.finishPendingWrapUp({ botId, requestId });
+            yield* recordWrapUpSkip(
+              botId,
+              "last_item_closed",
+              "disabled",
+              "Auto wrap-up is disabled in Bot settings.",
+            );
+            return "handled";
+          }
+          if (yield* hasActiveWork(bot)) return "handled";
+          const running = yield* latestWrapUp(bot.id);
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          if (
+            running &&
+            (running.status === "pending" || running.status === "rebuilding") &&
+            nowMs - Date.parse(running.updatedAt) < WRAP_UP_REQUEST_COOLDOWN_MS
+          ) {
+            return "handled";
+          }
 
-        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const running = yield* latestWrapUp(bot.id);
-        if (
-          running &&
-          (running.status === "pending" || running.status === "rebuilding") &&
-          nowMs - Date.parse(running.updatedAt) < WRAP_UP_REQUEST_COOLDOWN_MS
-        ) {
-          yield* recordWrapUpSkip(
-            bot.id,
-            "last_item_closed",
-            "in_progress",
-            `Wrap-up ${running.id} is already ${running.status}.`,
-          );
-          return;
-        }
-
-        const usage = yield* readContextUsage(bot.homeThreadId);
-        const percent = usage?.percent ?? null;
-        const estTag = usage?.estimated ? " (估算)" : "";
-        const fold = yield* readFoldInputs(bot);
-        const plan = BotWrapUp.planFold({ ...fold, cardInputs: [] });
-        if (
-          !BotWrapUp.foldWorthIt({
-            reason: "last_item_closed",
-            foldableTokens: plan.foldableTokens,
-            cards: plan.cards.length,
-            percent,
-            thresholdPercent: settings.thresholdPercent,
-          })
-        ) {
-          yield* recordWrapUpSkip(
-            bot.id,
-            "last_item_closed",
-            "not_worth_folding",
-            `cards=${plan.cards.length}, foldableTokens=${plan.foldableTokens}, context=${percent === null ? "n/a" : `${percent.toFixed(1)}%${estTag}`}.`,
-          );
-          return;
-        }
-
-        const lastDone = yield* latestWrapUp(bot.id, "completed");
-        const inheritedNext = lastDone
-          ? (readWrapUpPayload(lastDone)?.request?.next ?? null)
-          : null;
-        const repos = yield* reposTouchedSinceLastWrapUp(bot);
-        const result = yield* BotWrapUp.runWrapUp(wrapUpDeps, {
-          botId: bot.id,
-          mode: "full",
-          memorySaved: true,
-          repos,
-          cards: [],
-          next: inheritedNext,
-          trigger: "auto",
-        });
-        if (result.ok) {
-          lastWrapUpSkipByBotId.delete(bot.id);
-          yield* Effect.logInfo("bot wrap-up done without waking", {
+          const result = yield* BotWrapUp.runWrapUp(wrapUpDeps, {
             botId: bot.id,
-            foldScheduled: result.foldScheduled,
+            mode: "full",
+            memorySaved: false,
+            repos: [],
+            trigger: "auto",
           });
-          return;
-        }
-
-        lastWrapUpSkipByBotId.delete(bot.id);
-        wrapUpRequestedAtByBotId.set(bot.id, { atMs: nowMs, reason: "last_item_closed" });
-        const uuid = yield* random.uuidV4();
-        yield* threadManagement.sendToThread({
-          projectId: ProjectId.make(bot.projectId),
-          commandId: CommandId.make(`bot:wrap-up:${bot.id}:${uuid}`),
-          threadId: ThreadId.make(bot.homeThreadId),
-          messageId: MessageId.make(`${BotWrapUp.WRAP_UP_PROMPT_MESSAGE_PREFIX}${bot.id}:${uuid}`),
-          text: BotWrapUp.formatWrapUpBlockedPrompt(result.blockers, yield* nowIso),
-          attachments: [],
-          mode: "queue",
-          createdBy: "agent",
-          creationSource: "server",
-        });
-      }),
-    ).pipe(Effect.catch((cause) => Effect.logWarning("bot auto wrap-up failed", { botId, cause })));
-  });
-
-  const maybeRunPendingWrapUp = (botId: string, finishedRunId?: string | null) =>
-    pendingWrapUpByBotId.has(botId) ? onLastItemClosed(botId, { finishedRunId }) : Effect.void;
+          const record =
+            result.fold === null ? undefined : yield* makeWrapUpRecord(bot, result.fold);
+          const wake = result.ok
+            ? undefined
+            : {
+                ...(yield* makeOutboxInput({
+                  dedupeKey: `wrap-up-blocked:${requestId}`,
+                  kind: "coordinator_wake",
+                  runId:
+                    (yield* store.getActiveRunByCoordinator(bot.homeThreadId))?.id ?? requestId,
+                  projectId: bot.projectId,
+                  targetThreadId: bot.homeThreadId,
+                  text: BotWrapUp.formatWrapUpBlockedPrompt(result.blockers, yield* nowIso),
+                  mode: "queue",
+                  createdAt: yield* nowIso,
+                })),
+                messageId: `${BotWrapUp.WRAP_UP_PROMPT_MESSAGE_PREFIX}${bot.id}:${requestId}`,
+              };
+          // The same lock admits new messages. The store also compares the request ID, which
+          // changes if another Item opens, closes or edits the results while we check Git.
+          const saved = yield* threadCommands.withLock(
+            ThreadId.make(bot.homeThreadId),
+            Effect.gen(function* () {
+              const currentBot = yield* store.getBot(botId);
+              if (
+                currentBot === null ||
+                currentBot.deletedAt !== null ||
+                currentBot.paused ||
+                !(currentBot.wrapUp ?? DEFAULT_BOT_WRAP_UP).on ||
+                (yield* hasActiveWork(bot))
+              )
+                return false;
+              return yield* store.finishPendingWrapUp({ botId, requestId, record, wake });
+            }),
+          );
+          if (!saved) return "handled";
+          if (wake !== undefined) {
+            lastWrapUpSkipByBotId.delete(botId);
+            wrapUpRequestedAtByBotId.set(botId, { atMs: nowMs, reason: "last_item_closed" });
+            return "wake";
+          }
+          if (record === undefined) {
+            yield* recordWrapUpSkip(botId, "last_item_closed", "not_worth_folding", result.message);
+          } else {
+            lastWrapUpSkipByBotId.delete(botId);
+            yield* publishSnapshot;
+          }
+          return "handled";
+        }),
+      );
+      if (outcome === "wake") yield* flushOutbox;
+      return outcome !== "none";
+    },
+    (effect, botId) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("bot auto wrap-up failed", { botId, cause }).pipe(Effect.as(true)),
+        ),
+      ),
+  );
 
   const maybeRunPendingWrapUpByThread = Effect.fn("BotCollabService.maybeRunPendingWrapUpByThread")(
-    function* (coordinatorThreadId: string, finishedRunId?: string | null) {
-      if (pendingWrapUpByBotId.size === 0) return;
+    function* (coordinatorThreadId: string) {
       const bot = yield* store.getBotByHomeThread(coordinatorThreadId);
-      if (!bot || !pendingWrapUpByBotId.has(bot.id)) return;
-      yield* onLastItemClosed(bot.id, { finishedRunId });
+      if (bot) yield* maybeRunPendingWrapUp(bot.id);
     },
   );
 
@@ -6641,6 +6618,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* recordSkip("disabled", "Auto wrap-up is disabled in Bot settings.");
         return;
       }
+      const pending = yield* store.getPendingWrapUp(bot.id);
+      if (pending !== null || (yield* store.getReadyWrapUpForThread(bot.homeThreadId)) !== null)
+        return;
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const requested = wrapUpRequestedAtByBotId.get(bot.id);
       if (requested && nowMs - requested.atMs < WRAP_UP_REQUEST_COOLDOWN_MS) {
@@ -6686,7 +6666,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
           );
           return;
         }
-        const plan = BotWrapUp.planFold({ ...(yield* readFoldInputs(bot)), cardInputs: [] });
+        const inputs = yield* readFoldInputs(bot);
+        if (inputs === null) {
+          yield* recordSkip("unreadable_history", "Could not read the Bot conversation.");
+          return;
+        }
+        const plan = BotWrapUp.planFold({ ...inputs, cardInputs: [] });
         if (
           !BotWrapUp.foldWorthIt({
             reason,
@@ -6703,6 +6688,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
           return;
         }
       }
+      if (
+        (yield* store.getPendingWrapUp(bot.id)) !== null ||
+        (yield* store.getReadyWrapUpForThread(bot.homeThreadId)) !== null
+      )
+        return;
       lastWrapUpSkipByBotId.delete(bot.id);
       wrapUpRequestedAtByBotId.set(bot.id, { atMs: nowMs, reason });
       const uuid = yield* random.uuidV4();
@@ -6719,7 +6709,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       });
     },
     (effect, botId) =>
-      effect.pipe(
+      withKeyedLock(wrapUpLocks, botId, effect).pipe(
         Effect.catch((cause) => Effect.logWarning("bot wrap-up request skipped", { botId, cause })),
       ),
   );
@@ -6734,6 +6724,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         wrapUpLocks,
         bot.id,
         Effect.gen(function* () {
+          const requestId = yield* store.getPendingWrapUp(bot.id);
           const result = yield* BotWrapUp.runWrapUp(wrapUpDeps, {
             botId: bot.id,
             mode: input.mode,
@@ -6741,16 +6732,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
             repos: input.repos,
             cards: input.cards,
             next: input.next,
-            trigger: input.trigger ?? "tool",
+            trigger: "tool",
           });
           if (result.ok) {
+            if (result.fold !== null) yield* schedulePendingRebuild(bot, result.fold);
+            if (requestId !== null) yield* store.finishPendingWrapUp({ botId: bot.id, requestId });
             wrapUpRequestedAtByBotId.delete(bot.id);
-            pendingWrapUpByBotId.delete(bot.id);
           }
           return {
             ok: result.ok,
             steps: result.steps,
-            willFold: result.foldScheduled,
+            willFold: result.fold !== null,
             message: result.message,
           };
         }),
@@ -7388,11 +7380,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
             ).pipe(Effect.ignoreCause({ log: true }));
           } else {
             const finishedRunId = String(event.payload.id);
+            const recordId = BotWrapUp.wrapUpRecordId(event.payload.contextHandoffId);
+            if (event.payload.status === "completed" && recordId !== null) {
+              const record = yield* store.getTimelineRecord(recordId);
+              if (record?.botId === homeBot.id && record.status === "ready") {
+                const usage = yield* readContextUsage(homeBot.homeThreadId);
+                yield* settleWrapUpRecord(record, "completed", {
+                  afterTokens: usage?.used ?? null,
+                });
+              }
+            }
             yield* dispatchPendingRebuild(homeBot, finishedRunId).pipe(
               Effect.ignoreCause({ log: true }),
             );
-            yield* maybeRunPendingWrapUp(homeBot.id, finishedRunId);
+            const wrapUpHandled = yield* maybeRunPendingWrapUp(homeBot.id);
             if (
+              !wrapUpHandled &&
+              recordId === null &&
               event.payload.status === "completed" &&
               !finishedMessageId.startsWith(BotWrapUp.WRAP_UP_PROMPT_MESSAGE_PREFIX)
             ) {
@@ -7751,7 +7755,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* publishSnapshot;
       }
     }
-    for (const botId of Array.from(pendingWrapUpByBotId)) {
+    for (const botId of yield* store.listPendingWrapUpBotIds) {
       yield* maybeRunPendingWrapUp(botId);
     }
   }).pipe(Effect.ignoreCause({ log: true }));
@@ -7834,6 +7838,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* runTaskMerge(task.id).pipe(Effect.forkIn(serviceScope));
     }
     yield* flushOutbox;
+    for (const botId of yield* store.listPendingWrapUpBotIds) {
+      yield* maybeRunPendingWrapUp(botId);
+    }
   }).pipe(Effect.ignoreCause({ log: true }));
 
   /** Gives a Bot from before home folders its folder, and seeds files that are missing. */
@@ -9563,12 +9570,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       (updated.state === "done" || updated.state === "dropped") &&
       existing.state !== "done" &&
       existing.state !== "dropped";
-    if (closedNow) {
-      const remaining = yield* store.listItemsByBot(bot.id);
-      if (remaining.every((item) => item.state === "done" || item.state === "dropped")) {
-        yield* onLastItemClosed(bot.id);
-      }
-    }
+    if (closedNow) yield* maybeRunPendingWrapUp(bot.id);
     return { item: updated };
   });
 
@@ -10553,7 +10555,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
 export const layer = Layer.effect(BotCollabService, make()).pipe(
   Layer.provideMerge(BotCollabStore.layer),
+  Layer.provide(ThreadCommandExecutor.layer),
 );
 
 export const layerForTest = (options?: BotCollabServiceTestOptions) =>
-  Layer.effect(BotCollabService, make(options)).pipe(Layer.provideMerge(BotCollabStore.layer));
+  Layer.effect(BotCollabService, make(options)).pipe(
+    Layer.provideMerge(BotCollabStore.layer),
+    Layer.provide(ThreadCommandExecutor.layer),
+  );

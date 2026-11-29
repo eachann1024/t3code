@@ -152,6 +152,14 @@ import {
 } from "./ContextHandoffService.ts";
 import { notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  handoffBudget,
+  handoffTokenCapConfig,
+} from "@t3tools/provider-core/server/handoffBudget";
+import * as BotWrapUp from "../bot-collab/BotWrapUp.ts";
+import { BotCollabStore } from "../bot-collab/BotCollabStore.ts";
+import { botWrapUpFitsBudget } from "./ContextHandoffDelivery.ts";
+import {
   cancelledBeforeStart,
   continuationFailedBeforePrompt,
   continuationStartRetryDelayMs,
@@ -1693,6 +1701,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
+  const botStore = yield* Effect.serviceOption(BotCollabStore);
+  const handoffTokenCap = yield* handoffTokenCapConfig.pipe(
+    Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
+  );
   const eventSink = yield* EventSinkV2;
   const commandReceipts = yield* CommandReceiptStoreV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1980,6 +1992,134 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readInheritedHandoffItems(projectionStore, thread).pipe(
       Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
     );
+
+  const prepareBotWrapUpHandoff = Effect.fn("Orchestrator.prepareBotWrapUpHandoff")(
+    function* (
+      projection: OrchestrationV2ThreadProjection,
+      message: Pick<
+        OrchestrationV2ConversationMessage,
+        | "text"
+        | "attachments"
+        | "context"
+        | "createdBy"
+        | "notification"
+        | "scheduledTaskId"
+        | "senderThreadId"
+      >,
+      modelSelection: ModelSelection,
+      runId: RunId,
+      ordinal: number,
+      now: DateTime.Utc,
+    ) {
+      if (
+        Option.isNone(botStore) ||
+        message.createdBy !== "user" ||
+        message.senderThreadId !== undefined ||
+        message.notification !== undefined ||
+        message.scheduledTaskId !== undefined ||
+        isSlashCommand(message) ||
+        projection.contextTransfers.some((transfer) => transfer.status === "pending") ||
+        projection.runtimeRequests.some((request) => request.status === "pending")
+      )
+        return null;
+      const threadId = projection.thread.id;
+      const record = yield* botStore.value.getReadyWrapUpForThread(threadId);
+      if (record === null) return null;
+      const payload = BotWrapUp.readWrapUpPayload(record.detail);
+      const boundary = contextBoundaryOrdinal(projection);
+      if (!payload?.throughOrdinal || boundary > payload.throughOrdinal) return null;
+      const active = conversationProviderThread(projection);
+      if (
+        active === undefined ||
+        active.providerSessionId === null ||
+        active.providerInstanceId !== modelSelection.instanceId ||
+        (active.goal != null && active.goal.status !== "complete") ||
+        (active.pendingBackgroundTasks?.length ?? 0) > 0 ||
+        projection.subagents.some((task) => isOrchestrationV2WorkActive(task.status))
+      )
+        return null;
+      const session = yield* providerSessions
+        .get(active.providerSessionId)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      const runtime = Option.getOrUndefined(session);
+      const providerSession =
+        runtime?.providerSession ??
+        projection.providerSessions.find((candidate) => candidate.id === active.providerSessionId);
+      const capabilities = providerSession?.capabilities.context;
+      if (!capabilities?.canConsumeHandoffSummaries || !capabilities.acceptsSyntheticUserContext)
+        return null;
+      if (
+        providerSession !== undefined &&
+        (yield* sessionHasBackgroundWork(providerSession, projection.providerThreads))
+      )
+        return null;
+
+      const { runs, attempts } = yield* projectionStore.getThreadRecords(threadId, [
+        "runs",
+        "attempts",
+      ]);
+      const eligible = runs.filter(
+        (run) => run.ordinal >= boundary && run.ordinal < ordinal && isHandoffSourceRun(run),
+      );
+      if (!eligible.some((run) => run.ordinal === payload.throughOrdinal)) return null;
+      const folded = new Set<string>(payload.cards.flatMap((card) => card.runIds));
+      const kept = eligible.filter((run) => !folded.has(run.id)).map((run) => run.id);
+      if (folded.size === 0 || eligible.length - kept.length !== folded.size) return null;
+      const records = yield* projectionStore.getThreadRecords(threadId, ["turnItems", "messages"], {
+        turnItemRunIds: [
+          ...kept,
+          ...(boundary === 0 && projection.thread.historyOrigin === "v1_import" ? [null] : []),
+        ],
+        messageRunIds: kept,
+      });
+      const inherited = boundary === 0 ? yield* readInheritedItems(projection.thread) : [];
+      const visible = [
+        ...inherited,
+        ...visibleConversationItems({ runs, attempts }, records.turnItems),
+      ];
+      const handoff: OrchestrationV2ContextHandoff = {
+        id: BotWrapUp.wrapUpHandoffId(record.id, runId),
+        threadId,
+        targetRunId: runId,
+        fromProviderThreadIds: [active.id],
+        toProviderThreadId: active.id,
+        coveredRunOrdinals: {
+          from: Math.max(1, boundary),
+          to: eligible.at(-1)?.ordinal ?? payload.throughOrdinal,
+        },
+        strategy: "bot_wrap_up",
+        status: "ready",
+        summaryMessageId: null,
+        summaryText: BotWrapUp.renderFoldedItemContext(payload, visible, records.messages),
+        createdByProviderInstanceId: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const budget = handoffBudget({
+        tokenCap: handoffTokenCap,
+        userText: BotWrapUp.wrapUpUserText(message),
+        attachments: message.attachments,
+        providerThread: { contextUsage: null },
+        nativeContextEstimate: 0,
+        modelContextWindow:
+          runtime?.getModelContextWindow?.(modelSelection, runtime.providerSession.cwd) ??
+          active.contextUsage?.maxTokens ??
+          void 0,
+      });
+      if (!botWrapUpFitsBudget(handoff, budget)) return null;
+      const latest = yield* botStore.value.getReadyWrapUpForThread(threadId);
+      return latest?.id === record.id ? handoff : null;
+    },
+    (effect, projection) =>
+      effect.pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("could not prepare Bot wrap-up handoff", {
+            threadId: projection.thread.id,
+            cause,
+          }).pipe(Effect.as(null)),
+        ),
+      ),
+  );
 
   /** Includes tombstones, which still reserve their id. */
   const findThread = (threadId: ThreadId) =>
@@ -2796,7 +2936,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       const followsCurrent = followsCurrentConversation(queuedMessage);
-      const freshContext = queuedRun.freshContext === true;
+      const botWrapUp =
+        queuedRun.freshContext === true ||
+        queuedRun.manualContinuationOfRunId !== undefined ||
+        queuedRun.restartContinuationOfRunId !== undefined ||
+        queuedRun.usageLimitContinuationOfRunId !== undefined ||
+        queuedRun.outputSchema !== undefined
+          ? null
+          : yield* prepareBotWrapUpHandoff(
+              projection,
+              queuedMessage,
+              queuedRun.modelSelection,
+              queuedRun.id,
+              ordinal,
+              now,
+            );
+      const freshContext = queuedRun.freshContext === true || botWrapUp !== null;
       // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
       const supersededForkTransfer =
         freshContext && queuedMessage.scheduledTaskId === undefined
@@ -3080,7 +3235,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
               )
           : null;
-      const activeHandoff = handoff ?? legacyImportRecoveryHandoff;
+      const wrapUpHandoff =
+        botWrapUp === null ? null : { ...botWrapUp, toProviderThreadId: queuedProviderThread.id };
+      const activeHandoff = wrapUpHandoff ?? handoff ?? legacyImportRecoveryHandoff;
       const mapQueuedStartError = Effect.mapError(
         (cause: unknown) =>
           new OrchestratorDispatchError({
@@ -3147,8 +3304,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         firstRunOrdinal: queuedProviderThread.firstRunOrdinal ?? ordinal,
         lastRunOrdinal: ordinal,
         handoffIds: appendContextHandoffId(
-          appendContextHandoffId(queuedProviderThread.handoffIds, handoff?.id ?? null),
-          legacyImportRecoveryHandoff?.id ?? null,
+          queuedProviderThread.handoffIds,
+          activeHandoff?.id ?? null,
         ),
         updatedAt: now,
       };
@@ -3175,6 +3332,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queuePosition: null,
         startedAt: null,
         contextHandoffId: activeHandoff?.id ?? null,
+        ...(freshContext ? { freshContext: true } : {}),
         ...wakeWorkStartedAt(
           projection,
           {
@@ -3247,7 +3405,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               parentItemId: null,
               ordinal: ordinal * 100 - 1,
               status: "completed",
-              title: handoff === null ? "Imported context" : "Provider handoff",
+              title:
+                wrapUpHandoff !== null
+                  ? "Wrap-up"
+                  : handoff === null
+                    ? "Imported context"
+                    : "Provider handoff",
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -3255,9 +3418,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               contextHandoffId: activeHandoff.id,
               fromProviderThreadIds: activeHandoff.fromProviderThreadIds,
               toProviderThreadId: activeHandoff.toProviderThreadId,
-              fromProviderInstanceIds: Array.from(
-                new Set(coveredRuns.map((run) => run.providerInstanceId)),
-              ),
+              fromProviderInstanceIds:
+                wrapUpHandoff !== null
+                  ? [queuedRun.providerInstanceId]
+                  : Array.from(new Set(coveredRuns.map((run) => run.providerInstanceId))),
               toProviderInstanceId: queuedRun.providerInstanceId,
               fromModelSelections: Array.from(
                 new Map(
@@ -3382,18 +3546,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   payload: handoff,
                 },
               ]),
-          ...(legacyImportRecoveryHandoff === null
-            ? []
-            : [
-                {
-                  type: "context-handoff.updated" as const,
-                  threadId,
-                  runId: queuedRun.id,
-                  providerInstanceId: queuedRun.providerInstanceId,
-                  occurredAt: now,
-                  payload: legacyImportRecoveryHandoff,
-                },
-              ]),
+          ...[legacyImportRecoveryHandoff, wrapUpHandoff].flatMap((extraHandoff) =>
+            extraHandoff === null
+              ? []
+              : [
+                  {
+                    type: "context-handoff.updated" as const,
+                    threadId,
+                    runId: queuedRun.id,
+                    providerInstanceId: queuedRun.providerInstanceId,
+                    occurredAt: now,
+                    payload: extraHandoff,
+                  },
+                ],
+          ),
           ...(supersededForkTransfer === undefined
             ? []
             : [
@@ -7841,7 +8007,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       dispatchMode = { type: "start_immediately" };
     }
-    const freshContext = command.freshContext === true;
+    let freshContext = command.freshContext === true;
     // A result is asked of one whole turn, so a send that declares one never joins a running turn.
     // A run that continues one cut short still owes that run's result.
     const continuedRunId =
@@ -8706,6 +8872,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const ordinal = nextRunOrdinal(projection);
     const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
+    const botWrapUp =
+      freshContext ||
+      dispatchMode.type !== "start_immediately" ||
+      continuedRunId !== undefined ||
+      outputSchema !== undefined ||
+      pendingForkTransfer !== undefined ||
+      pendingMergeBackTransfer !== undefined
+        ? null
+        : yield* prepareBotWrapUpHandoff(
+            projection,
+            { ...command, text: dispatchText },
+            modelSelection,
+            runId,
+            ordinal,
+            now,
+          );
+    freshContext ||= botWrapUp !== null;
     const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
     const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
     const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
@@ -8814,6 +8997,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             })
             .pipe(mapDispatchError(command))
         : null;
+      const wrapUpHandoff =
+        botWrapUp === null ? null : { ...botWrapUp, toProviderThreadId: providerThreadId };
+      const activeHandoff = wrapUpHandoff ?? legacyImportHandoff;
       const providerThread: OrchestrationV2ProviderThread =
         reusableProviderThread === undefined
           ? {
@@ -8828,7 +9014,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               status: "not_loaded",
               firstRunOrdinal: ordinal,
               lastRunOrdinal: ordinal,
-              handoffIds: legacyImportHandoff === null ? [] : [legacyImportHandoff.id],
+              handoffIds: activeHandoff === null ? [] : [activeHandoff.id],
               forkedFrom: null,
               createdAt: now,
               updatedAt: now,
@@ -8839,7 +9025,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               lastRunOrdinal: ordinal,
               handoffIds: appendContextHandoffId(
                 reusableProviderThread.handoffIds,
-                legacyImportHandoff?.id ?? null,
+                activeHandoff?.id ?? null,
               ),
               updatedAt: now,
             };
@@ -8884,7 +9070,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         startedAt: null,
         completedAt: null,
         checkpointId: null,
-        contextHandoffId: legacyImportHandoff?.id ?? null,
+        contextHandoffId: activeHandoff?.id ?? null,
         ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
         ...(command.restartContinuationOfRunId === undefined
           ? {}
@@ -9022,14 +9208,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: providerThread,
       });
-      if (legacyImportHandoff !== null) {
+      if (activeHandoff !== null) {
         yield* emitEvent({
           type: "context-handoff.updated",
           threadId: command.threadId,
           runId,
           providerInstanceId: modelSelection.instanceId,
           occurredAt: now,
-          payload: legacyImportHandoff,
+          payload: activeHandoff,
         });
       }
       yield* emitEvent({
@@ -9106,6 +9292,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* notificationTasks(command.threadId, message, projection.subagents),
         ),
       });
+      if (wrapUpHandoff !== null) {
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: {
+            id: idAllocator.derive.runSignalTurnItem({
+              runId,
+              signal: `context-handoff:${wrapUpHandoff.id}`,
+            }),
+            threadId: command.threadId,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: turnItem.ordinal - 1,
+            status: "completed",
+            title: "Wrap-up",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "handoff",
+            contextHandoffId: wrapUpHandoff.id,
+            fromProviderThreadIds: wrapUpHandoff.fromProviderThreadIds,
+            toProviderThreadId: providerThreadId,
+            fromProviderInstanceIds: [modelSelection.instanceId],
+            toProviderInstanceId: modelSelection.instanceId,
+            toModel: modelSelection.model,
+            strategy: "bot_wrap_up",
+            summary: wrapUpHandoff.summaryText,
+          },
+        });
+      }
       if (preparationTurnItem !== null) {
         yield* emitEvent({
           type: "turn-item.updated",

@@ -731,6 +731,16 @@ export class BotCollabStore extends Context.Service<
     readonly getItem: (itemId: string) => Effect.Effect<BotItemRecord | null>;
     readonly getItemByWorkerTask: (workerTaskId: string) => Effect.Effect<BotItemRecord | null>;
     readonly listItemsByBot: (botId: string) => Effect.Effect<ReadonlyArray<BotItemRecord>>;
+    readonly getPendingWrapUp: (botId: string) => Effect.Effect<string | null>;
+    readonly listPendingWrapUpBotIds: Effect.Effect<ReadonlyArray<string>>;
+    readonly finishPendingWrapUp: (input: {
+      readonly botId: string;
+      readonly requestId: string;
+      readonly record?: BotTimelineRecord | undefined;
+      readonly wake?: NewOutboxInput | undefined;
+    }) => Effect.Effect<boolean>;
+    readonly getReadyWrapUpForThread: (threadId: string) => Effect.Effect<BotTimelineRecord | null>;
+    readonly getTimelineRecord: (id: string) => Effect.Effect<BotTimelineRecord | null>;
     /** Records that a Bot turn worked on an Item, so a wrap-up folds that turn into it. */
     readonly linkItemRun: (input: {
       readonly botId: string;
@@ -1401,6 +1411,13 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_bots", "wrap_up_json", "TEXT");
     yield* ensureColumn("bot_collab_bots", "next_item_number", "INTEGER NOT NULL DEFAULT 1");
     yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_pending_wrap_ups (
+        bot_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        ready_record_id TEXT
+      )
+    `;
+    yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_bots_active
       ON bot_collab_bots (deleted_at, created_at ASC)
     `;
@@ -1874,6 +1891,7 @@ const make = Effect.gen(function* () {
               ${input.waitingReason}, NULL, ${input.now}, ${input.now}, ${input.now}, ${closedAt}
             )
           `;
+          yield* sql`DELETE FROM bot_collab_pending_wrap_ups WHERE bot_id = ${input.botId}`;
           const rows = yield* sql<RawItemRow>`
             SELECT * FROM bot_collab_items WHERE id = ${input.id} LIMIT 1
           `;
@@ -1940,10 +1958,87 @@ const make = Effect.gen(function* () {
                 closed_at = ${next.closedAt}
             WHERE id = ${next.id}
           `;
+          if (existing.closedAt === null && next.closedAt !== null) {
+            yield* sql`
+              INSERT INTO bot_collab_pending_wrap_ups (bot_id, request_id)
+              SELECT ${next.botId}, lower(hex(randomblob(16)))
+              WHERE NOT EXISTS (
+                SELECT 1 FROM bot_collab_items
+                WHERE bot_id = ${next.botId} AND state NOT IN ('done', 'dropped')
+              )
+              ON CONFLICT(bot_id) DO UPDATE SET request_id = excluded.request_id, ready_record_id = NULL
+            `;
+          } else if (next.closedAt === null) {
+            yield* sql`DELETE FROM bot_collab_pending_wrap_ups WHERE bot_id = ${next.botId}`;
+          } else if (
+            next.closeNote !== existing.closeNote ||
+            next.title !== existing.title ||
+            next.state !== existing.state ||
+            nextWorkerTaskIds.length !== existingTaskIds.length ||
+            nextWorkerTaskIds.some((id, index) => id !== existingTaskIds[index])
+          ) {
+            yield* sql`
+              UPDATE bot_collab_pending_wrap_ups
+              SET request_id = lower(hex(randomblob(16))), ready_record_id = NULL
+              WHERE bot_id = ${next.botId}
+            `;
+          }
           return next;
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const getPendingWrapUp: BotCollabStore["Service"]["getPendingWrapUp"] = (botId) =>
+    sql<{ readonly request_id: string }>`
+      SELECT request_id FROM bot_collab_pending_wrap_ups
+      WHERE bot_id = ${botId} AND ready_record_id IS NULL
+    `.pipe(
+      Effect.map((rows) => rows[0]?.request_id ?? null),
+      Effect.orDie,
+    );
+
+  const listPendingWrapUpBotIds = sql<{ readonly bot_id: string }>`
+    SELECT bot_id FROM bot_collab_pending_wrap_ups WHERE ready_record_id IS NULL
+  `.pipe(
+    Effect.map((rows) => rows.map((row) => row.bot_id)),
+    Effect.orDie,
+  );
+
+  const finishPendingWrapUp = Effect.fn("BotCollabStore.finishPendingWrapUp")(function* (
+    input: Parameters<BotCollabStore["Service"]["finishPendingWrapUp"]>[0],
+  ) {
+    const record = input.record;
+    const hide = record === undefined && input.wake === undefined ? null : yield* secretRedactor;
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const matched =
+            record === undefined
+              ? yield* sql`
+                DELETE FROM bot_collab_pending_wrap_ups
+                WHERE bot_id = ${input.botId} AND request_id = ${input.requestId} AND ready_record_id IS NULL
+                RETURNING bot_id
+              `
+              : yield* sql`
+                UPDATE bot_collab_pending_wrap_ups SET ready_record_id = ${record.id}
+                WHERE bot_id = ${input.botId} AND request_id = ${input.requestId} AND ready_record_id IS NULL
+                RETURNING bot_id
+              `;
+          if (matched.length === 0) return false;
+          if (record !== undefined && hide !== null) {
+            yield* insertSafeTimelineRecord({
+              ...record,
+              detail: record.detail === null ? null : hide(record.detail),
+            });
+          }
+          if (input.wake !== undefined && hide !== null) {
+            yield* insertOutboxRow({ ...input.wake, text: hide(input.wake.text) });
+          }
+          return true;
+        }),
+      )
+      .pipe(Effect.orDie);
+  });
 
   const getItem: BotCollabStore["Service"]["getItem"] = (itemId) =>
     sql<RawItemRow>`SELECT * FROM bot_collab_items WHERE id = ${itemId} LIMIT 1`.pipe(
@@ -2611,6 +2706,30 @@ const make = Effect.gen(function* () {
         Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
         Effect.orDie,
       );
+
+  const getReadyWrapUpForThread: BotCollabStore["Service"]["getReadyWrapUpForThread"] = (
+    threadId,
+  ) =>
+    sql<RawTimelineRow>`
+      SELECT t.* FROM bot_collab_bots b
+      JOIN bot_collab_pending_wrap_ups w ON w.bot_id = b.id
+      JOIN bot_collab_timeline t ON t.id = w.ready_record_id AND t.status = 'ready'
+      WHERE b.home_thread_id = ${threadId} AND b.deleted_at IS NULL AND b.paused = 0
+        AND COALESCE(json_extract(b.wrap_up_json, '$.on'), 1) = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM bot_collab_items i
+          WHERE i.bot_id = b.id AND i.state NOT IN ('done', 'dropped')
+        )
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const getTimelineRecord: BotCollabStore["Service"]["getTimelineRecord"] = (id) =>
+    sql<RawTimelineRow>`SELECT * FROM bot_collab_timeline WHERE id = ${id}`.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
+      Effect.orDie,
+    );
 
   const getLatestTimelineOfKind: BotCollabStore["Service"]["getLatestTimelineOfKind"] = (input) =>
     (input.status === undefined
@@ -4404,15 +4523,23 @@ const make = Effect.gen(function* () {
           `,
       timelineRecords: coordinatorThreadId
         ? sql<RawTimelineRow>`
-            SELECT * FROM bot_collab_timeline
-            WHERE thread_id = ${coordinatorThreadId}
-            ORDER BY created_at ASC
+            SELECT t.* FROM bot_collab_timeline t
+            WHERE t.thread_id = ${coordinatorThreadId}
+              AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
+                SELECT 1 FROM bot_collab_pending_wrap_ups w
+                WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
+              ))
+            ORDER BY t.created_at ASC
             LIMIT 400
           `
         : sql<RawTimelineRow>`
             SELECT t.* FROM bot_collab_timeline t
             JOIN bot_collab_bots b ON b.id = t.bot_id
             WHERE b.deleted_at IS NULL
+              AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
+                SELECT 1 FROM bot_collab_pending_wrap_ups w
+                WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
+              ))
             ORDER BY t.created_at ASC
             LIMIT 1000
           `,
@@ -4471,6 +4598,11 @@ const make = Effect.gen(function* () {
     getItem,
     getItemByWorkerTask,
     listItemsByBot,
+    getPendingWrapUp,
+    listPendingWrapUpBotIds,
+    finishPendingWrapUp,
+    getReadyWrapUpForThread,
+    getTimelineRecord,
     linkItemRun,
     listItemRunsByBot,
     listOpenItemsForTask,

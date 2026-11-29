@@ -110,7 +110,7 @@ export function handoffBudget(input: {
   readonly tokenCap: number;
   readonly userText: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly providerThread: Pick<OrchestrationV2ProviderThread, "contextUsage">;
   readonly nativeContextEstimate: number;
   readonly modelContextWindow?: number | undefined;
 }): number {
@@ -160,6 +160,10 @@ export function historicalMessage(
       break;
     case "proposed_plan":
       text = item.markdown;
+      break;
+    case "handoff":
+      if (item.strategy !== "bot_wrap_up" || item.summary === undefined) return null;
+      text = item.summary;
       break;
     default:
       return null;

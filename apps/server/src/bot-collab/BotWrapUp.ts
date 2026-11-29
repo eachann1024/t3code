@@ -1,12 +1,20 @@
-import { BOT_WRAP_UP_BUSY_PERCENT, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  BOT_WRAP_UP_BUSY_PERCENT,
+  ContextHandoffId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2HistoricalMessage,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import { historicalMessage, renderHistory } from "@t3tools/provider-core/server/handoffBudget";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 
 import type { BotItemRecord, BotRecord, BotTaskRecord } from "./types.ts";
 
 /**
  * Folds a Bot's conversation by Item: runs of closed Items become one result card each; open Items,
- * unowned runs and the latest turns stay word for word. The rebuild is a fresh-context run, so the
- * old runs stay readable in the thread but never reach the provider again.
+ * unowned runs and the latest turns stay in the handoff. Original turns stay readable in the
+ * thread. Automatic folds supply the handoff when the next real turn starts.
  */
 
 /** Below this many foldable tokens a rebuild costs a cold prompt cache for little saving. */
@@ -16,6 +24,15 @@ const WRAP_UP_RECENT_RUNS = 4;
 /** Message ids the wrap-up sends, so its own turns never count as work or trigger another wrap-up. */
 export const WRAP_UP_PROMPT_MESSAGE_PREFIX = "bot-msg:wrap-up:";
 export const WRAP_UP_REBUILD_MESSAGE_PREFIX = "bot-msg:wrap-up-rebuild:";
+const WRAP_UP_HANDOFF_PREFIX = "bot-wrap-up:";
+
+export const wrapUpHandoffId = (recordId: string, runId: string) =>
+  ContextHandoffId.make(`${WRAP_UP_HANDOFF_PREFIX}${recordId}:${runId}`);
+
+export const wrapUpRecordId = (handoffId: ContextHandoffId | null): string | null =>
+  handoffId?.startsWith(WRAP_UP_HANDOFF_PREFIX)
+    ? (handoffId.slice(WRAP_UP_HANDOFF_PREFIX.length).split(":", 1)[0] ?? null)
+    : null;
 const CONTINUE_ITEM_MESSAGE_PREFIX = "bot-msg:continue-item:";
 const MAX_VERBATIM_MESSAGE_CHARS = 6_000;
 /** An earlier handoff is already condensed, so it keeps far more before it points at the thread. */
@@ -36,6 +53,7 @@ export interface WrapUpRunInput {
   readonly ordinal: number;
   readonly userMessageId: string;
   readonly senderThreadId: string | null;
+  readonly previousHandoff?: string | undefined;
   readonly messages: ReadonlyArray<{
     readonly id: string;
     readonly role: string;
@@ -141,7 +159,7 @@ function extractCommitHashes(...texts: ReadonlyArray<string | null | undefined>)
 function itemsForRun(input: {
   readonly run: WrapUpRunInput;
   readonly items: ReadonlyArray<BotItemRecord>;
-  readonly taskByWorkerThreadId: ReadonlyMap<string, BotTaskRecord>;
+  readonly taskIdsByWorkerThreadId: ReadonlyMap<string, ReadonlySet<string>>;
   readonly linkedItemIdsByRun: ReadonlyMap<string, ReadonlySet<string>>;
 }): ReadonlyArray<BotItemRecord> {
   const { run, items } = input;
@@ -150,13 +168,10 @@ function itemsForRun(input: {
     const itemId = run.userMessageId.slice(CONTINUE_ITEM_MESSAGE_PREFIX.length).split(":")[0];
     if (itemId) ids.add(itemId);
   }
-  const task =
-    run.senderThreadId === null ? undefined : input.taskByWorkerThreadId.get(run.senderThreadId);
+  const taskIds =
+    run.senderThreadId === null ? undefined : input.taskIdsByWorkerThreadId.get(run.senderThreadId);
   return items.filter(
-    (item) =>
-      ids.has(item.id) ||
-      (task !== undefined &&
-        (item.workerTaskId === task.id || (item.workerTaskIds?.includes(task.id) ?? false))),
+    (item) => ids.has(item.id) || itemWorkerTaskIds(item).some((id) => taskIds?.has(id)),
   );
 }
 
@@ -167,9 +182,12 @@ export function planFold(input: {
   readonly itemRunLinks: ReadonlyArray<{ readonly itemId: string; readonly runId: string }>;
   readonly cardInputs: ReadonlyArray<WrapUpCardInput>;
 }): WrapUpFoldPlan {
-  const taskByWorkerThreadId = new Map<string, BotTaskRecord>();
+  const taskIdsByWorkerThreadId = new Map<string, Set<string>>();
   for (const task of input.tasks) {
-    if (task.workerThreadId) taskByWorkerThreadId.set(task.workerThreadId, task);
+    if (task.workerThreadId === null) continue;
+    const ids = taskIdsByWorkerThreadId.get(task.workerThreadId) ?? new Set<string>();
+    ids.add(task.id);
+    taskIdsByWorkerThreadId.set(task.workerThreadId, ids);
   }
   const linkedItemIdsByRun = new Map<string, Set<string>>();
   for (const link of input.itemRunLinks) {
@@ -186,9 +204,11 @@ export function planFold(input: {
   const keptLoose: Array<WrapUpRunInput> = [];
   for (const run of older) {
     // An earlier handoff is the condensed past, never part of one Item.
-    const owners = run.userMessageId.startsWith(WRAP_UP_REBUILD_MESSAGE_PREFIX)
-      ? []
-      : itemsForRun({ run, items: input.items, taskByWorkerThreadId, linkedItemIdsByRun });
+    const owners =
+      run.previousHandoff !== undefined ||
+      run.userMessageId.startsWith(WRAP_UP_REBUILD_MESSAGE_PREFIX)
+        ? []
+        : itemsForRun({ run, items: input.items, taskIdsByWorkerThreadId, linkedItemIdsByRun });
     const open = owners.filter(isOpen);
     if (open.length > 0) {
       // Open work keeps its whole trail, even where a closed Item overlaps it.
@@ -206,7 +226,7 @@ export function planFold(input: {
 
   const cardInputById = new Map(input.cardInputs.map((card) => [card.itemId, card]));
   const tasksByItem = (item: BotItemRecord) => {
-    const ids = new Set(item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : []));
+    const ids = new Set(itemWorkerTaskIds(item));
     return input.tasks.filter((task) => ids.has(task.id));
   };
   const cards: Array<WrapUpResultCard> = [];
@@ -284,6 +304,9 @@ function renderRun(run: WrapUpRunInput): string {
       `_Tool activity (full input and output in the thread): ${shown.join("; ")}${more > 0 ? `; +${more} more` : ""}_`,
     );
   }
+  if (run.previousHandoff !== undefined) {
+    parts.unshift(clipMessage(run.previousHandoff, MAX_HANDOFF_CHARS, run.id));
+  }
   return [head, ...parts].join("\n\n");
 }
 
@@ -300,6 +323,72 @@ function renderCard(card: WrapUpResultCard): string {
       : null,
   ];
   return lines.filter((line): line is string => line !== null).join("\n");
+}
+
+export function wrapUpUserText(
+  message: Pick<OrchestrationV2ConversationMessage, "text" | "context" | "attachments">,
+): string {
+  const text = projectComposerContextForProvider({
+    text: message.text,
+    records: message.context?.records ?? [],
+  });
+  if (message.attachments.length === 0) return text;
+  const files = message.attachments.map((attachment) => `${attachment.name} (${attachment.id})`);
+  return `${text}\nAttachments: ${files.join(", ")}`;
+}
+
+export function renderFoldedItemContext(
+  payload: WrapUpPayload,
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+): string {
+  const prompts = new Map(
+    messages.flatMap((message) =>
+      message.role === "user" && message.nodeId !== null
+        ? [[message.nodeId, message] as const]
+        : [],
+    ),
+  );
+  const history: Array<OrchestrationV2HistoricalMessage> = [];
+  for (const item of items) {
+    if (
+      item.type === "user_message" ||
+      item.type === "assistant_message" ||
+      item.type === "proposed_plan" ||
+      item.type === "error"
+    ) {
+      const source = item.type === "user_message" ? { ...item, text: wrapUpUserText(item) } : item;
+      const message = historicalMessage(source);
+      if (message !== null) history.push(message);
+      continue;
+    }
+    const prompt =
+      item.type === "notification" && item.nodeId !== null ? prompts.get(item.nodeId) : undefined;
+    const text =
+      prompt !== undefined
+        ? wrapUpUserText(prompt)
+        : item.type === "handoff"
+          ? item.summary
+          : describeActivityItem(item);
+    if (text == null) continue;
+    history.push({
+      role: prompt === undefined ? "assistant" : "user",
+      text,
+      threadId: item.threadId,
+      runId: item.runId,
+      itemId: item.id,
+      providerThreadId: item.providerThreadId ?? null,
+      status: item.status ?? "completed",
+      kind: item.type,
+    });
+  }
+  const cards = [
+    "Finished Items (original turns are still available with `t3_thread_read`)",
+    ...payload.cards.map(renderCard),
+    ...(payload.commits.length > 0 ? ["Recent commits", ...payload.commits] : []),
+    ...(payload.request?.next ? [`Next: ${payload.request.next}`] : []),
+  ].join("\n\n");
+  return renderHistory(history, cards);
 }
 
 /** The prompt of the fresh-context run that replaces the Bot's conversation. */
@@ -417,6 +506,7 @@ export type WrapUpBlockerKind =
   | "workspace"
   | "items"
   | "memory"
+  | "history"
   | "workers";
 
 export interface WrapUpBlocker {
@@ -451,8 +541,13 @@ export interface WrapUpPayload {
   readonly heads: Readonly<Record<string, string>>;
   /** The ref each head was read from, so the patrol checks that ref and not today's HEAD. */
   readonly headRefs?: Readonly<Record<string, string>> | undefined;
+  readonly throughOrdinal?: number | undefined;
   readonly request?: WrapUpRebuildRequest | undefined;
   readonly error: string | null;
+}
+
+export function readWrapUpPayload(detail: string | null): WrapUpPayload | null {
+  return parseJsonObject(detail) as WrapUpPayload | null;
 }
 
 export interface WrapUpRepoScan {
@@ -475,7 +570,7 @@ export interface WrapUpResult {
   readonly ok: boolean;
   readonly blockers: ReadonlyArray<WrapUpBlocker>;
   readonly steps: ReadonlyArray<WrapUpStep>;
-  readonly foldScheduled: boolean;
+  readonly fold: { readonly payload: WrapUpPayload; readonly now: string } | null;
   readonly message: string;
 }
 
@@ -516,7 +611,7 @@ export interface WrapUpDeps {
     readonly items: ReadonlyArray<BotItemRecord>;
     readonly tasks: ReadonlyArray<BotTaskRecord>;
     readonly itemRunLinks: ReadonlyArray<{ readonly itemId: string; readonly runId: string }>;
-  }>;
+  } | null>;
   readonly readContextUsage: (threadId: string) => Effect.Effect<{
     readonly used: number;
     readonly max: number | null;
@@ -533,14 +628,8 @@ export interface WrapUpDeps {
     readonly lines: ReadonlyArray<string>;
     readonly heads: Readonly<Record<string, string>>;
     readonly headRefs: Readonly<Record<string, string>>;
+    readonly unreadable: ReadonlyArray<string>;
   }>;
-  readonly schedulePendingRebuild: (input: {
-    readonly bot: BotRecord;
-    readonly payload: WrapUpPayload;
-    readonly cardCount: number;
-    readonly commitCount: number;
-    readonly now: string;
-  }) => Effect.Effect<void>;
 }
 
 const ACTIVE_TASK_STATUSES = new Set<BotTaskRecord["status"]>([
@@ -602,12 +691,14 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
       steps: [] as Array<WrapUpStep>,
       finished: [] as Array<BotTaskRecord>,
       lastDone: null as { readonly createdAt: string; readonly next: string | null } | null,
+      repoScan: null as WrapUpRepoScan | null,
     };
   }
   const lastDone = yield* deps.latestCompletedWrapUp(bot.id);
   const blockers: Array<WrapUpBlocker> = [];
   const steps: Array<WrapUpStep> = [];
   let finished: Array<BotTaskRecord> = [];
+  let repoScan: WrapUpRepoScan | null = null;
 
   if (input.mode === "full") {
     const active = yield* deps.activeTasksForBot(bot);
@@ -623,8 +714,7 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
           task.worktreePath !== null &&
           task.worktreeCleanedAt === null,
       );
-      const repoScan = yield* deps.repoRootsFor(bot, input.repos);
-      const roots = repoScan.roots;
+      repoScan = yield* deps.repoRootsFor(bot, input.repos);
 
       // 1. Verify finished workers from recorded merge receipts (commit SHA on target branch + pre-commit exit status).
       const sinceMs =
@@ -637,7 +727,6 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
             Date.parse(task.updatedAt) >= sinceMs),
       );
       const acceptFailures: Array<string> = [];
-      const legacyUnverified: Array<string> = [];
       let verifiedCount = 0;
       for (const task of completedToVerify) {
         if (
@@ -650,11 +739,19 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
         }
         if (task.repoPath && task.targetBranch) {
           const targetRef = `refs/heads/${task.targetBranch}`;
-          const commit = task.mergedCommitSha ?? task.branch;
-          if (!task.mergedCommitSha && task.mergeState === "merged") {
+          if (task.mergeState === "merged" && !task.mergedCommitSha) {
             verifiedCount += 1;
             continue;
           }
+          if (
+            task.mergedCommitSha &&
+            task.preCommitExitCode !== 0 &&
+            task.mergeVerifiedSha !== task.mergedCommitSha
+          ) {
+            acceptFailures.push(`${task.id} (missing pre-commit receipt)`);
+            continue;
+          }
+          const commit = task.mergedCommitSha ?? task.branch;
           if (!commit) {
             acceptFailures.push(`${task.id} (no merge receipt and no branch to check)`);
             continue;
@@ -669,9 +766,10 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
             );
           continue;
         }
-        if (!task.branch) continue;
-        if (!task.worktreePath || task.worktreeCleanedAt !== null) {
-          legacyUnverified.push(task.id);
+        if (!task.repoPath && !task.branch && !task.mergedCommitSha && task.mergeState === null)
+          continue;
+        if (!task.branch || !task.worktreePath || task.worktreeCleanedAt !== null) {
+          acceptFailures.push(`${task.id} (no repository receipt to verify)`);
           continue;
         }
         const repoRoot = yield* deps.repoRootOfWorktree(task.worktreePath);
@@ -693,7 +791,7 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
         ok: acceptFailures.length === 0,
         detail:
           acceptFailures.length === 0
-            ? `${verifiedCount} finished worker(s) verified from merge & hook receipts${legacyUnverified.length > 0 ? `; no receipt kept for older task(s) ${legacyUnverified.join(", ")}` : ""}`
+            ? `${verifiedCount} finished worker(s) verified from merge & hook receipts`
             : `Acceptance check failed: ${acceptFailures.join(", ")}`,
       });
       for (const failure of acceptFailures) {
@@ -749,7 +847,7 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
       const unknown: Array<string> = repoScan.unreadable.map(
         (path) => `${path} (not a readable git repository)`,
       );
-      for (const root of roots) {
+      for (const root of repoScan.roots) {
         const porcelain = yield* deps.gitStatusPorcelain(root);
         if (porcelain === null) {
           unknown.push(`${root} (git status failed)`);
@@ -783,7 +881,7 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
             unknown.length > 0 ? `Blocked: could not check ${unknown.join("; ")}` : null,
           ]
             .filter((line): line is string => line !== null)
-            .join(" ") || `${roots.length} repo(s) clean or held by a waiting Item`,
+            .join(" ") || `${repoScan.roots.length} repo(s) clean or held by a waiting Item`,
       });
       for (const dirtyRepo of dirty) {
         blockers.push({
@@ -802,7 +900,11 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
       const itemProblems: Array<string> = [];
       for (const item of items) {
         if (item.state === "done" || item.state === "dropped") {
-          if (item.closedAt !== null && Date.parse(item.closedAt) >= sinceMs && !item.closeNote)
+          if (
+            item.closedAt !== null &&
+            Date.parse(item.closedAt) >= sinceMs &&
+            !item.closeNote?.trim()
+          )
             itemProblems.push(`#${item.number} closed without a conclusion`);
         } else if (item.state === "waiting") {
           if (!item.waitingReason) itemProblems.push(`#${item.number} waits without a reason`);
@@ -827,15 +929,15 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
     }
   }
 
-  const memoryDetail = input.memorySaved
-    ? "Bot saved new preferences and decisions"
-    : "Save your owner's new preferences and decisions with bot_memory first";
-  steps.push({ step: "memory", ok: input.memorySaved, detail: memoryDetail });
-  if (!input.memorySaved) {
-    blockers.push({ kind: "memory", message: memoryDetail });
+  if (input.trigger === "tool") {
+    const detail = input.memorySaved
+      ? "Bot confirmed that new preferences and decisions were saved"
+      : "Save your owner's new preferences and decisions with bot_memory first";
+    steps.push({ step: "memory", ok: input.memorySaved, detail });
+    if (!input.memorySaved) blockers.push({ kind: "memory", message: detail });
   }
 
-  return { bot, blockers, steps, finished, lastDone };
+  return { bot, blockers, steps, finished, lastDone, repoScan };
 });
 
 const cleanFinishedWorkerFolders = Effect.fn("BotWrapUp.cleanFinishedWorkerFolders")(function* (
@@ -872,21 +974,24 @@ const cleanFinishedWorkerFolders = Effect.fn("BotWrapUp.cleanFinishedWorkerFolde
   return { step, blockers };
 });
 
-const scheduleFold = Effect.fn("BotWrapUp.scheduleFold")(function* (
+const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
   deps: WrapUpDeps,
   input: WrapUpInput,
   bot: BotRecord,
+  fold: NonNullable<Effect.Success<ReturnType<WrapUpDeps["readFoldInputs"]>>>,
+  repoScan: WrapUpRepoScan | null,
   lastDone: { readonly createdAt: string; readonly next: string | null } | null,
 ) {
   const usage = yield* deps.readContextUsage(bot.homeThreadId);
-  const fold = yield* deps.readFoldInputs(bot);
   const cardInputs = input.cards ?? [];
   const plan = planFold({ ...fold, cardInputs });
   const reason: WrapUpReason =
     input.trigger === "auto"
       ? "last_item_closed"
       : (deps.requestedReasonForBot(bot.id) ?? "manual");
+  const throughOrdinal = input.trigger === "auto" ? plan.recent.at(-1)?.ordinal : undefined;
   if (
+    (input.trigger === "auto" && (plan.cards.length === 0 || throughOrdinal === undefined)) ||
     !foldWorthIt({
       reason,
       foldableTokens: plan.foldableTokens,
@@ -895,21 +1000,37 @@ const scheduleFold = Effect.fn("BotWrapUp.scheduleFold")(function* (
       thresholdPercent: deps.thresholdPercentForBot(bot),
     })
   ) {
-    return {
-      foldScheduled: false,
-      cardCount: plan.cards.length,
-      foldableTokens: plan.foldableTokens,
-    };
+    return { fold: null, blockers: [], foldableTokens: plan.foldableTokens };
   }
 
-  const repoScan = yield* deps.repoRootsFor(bot, input.repos);
+  if (input.trigger === "auto") {
+    const cardIds = new Set(plan.cards.map((card) => card.itemId));
+    const blockers = fold.items.flatMap((item): ReadonlyArray<WrapUpBlocker> =>
+      cardIds.has(item.id) && !item.closeNote?.trim()
+        ? [
+            {
+              kind: "items",
+              message: `Item #${item.number} needs a close note before it can fold.`,
+            },
+          ]
+        : [],
+    );
+    if (blockers.length > 0) return { fold: null, blockers, foldableTokens: plan.foldableTokens };
+  }
+
+  const scan = repoScan ?? (yield* deps.repoRootsFor(bot, input.repos));
   const commits = yield* deps.recentCommitsFor(
-    repoScan.roots,
-    repoScan.targetRefByRoot,
+    scan.roots,
+    scan.targetRefByRoot,
     lastDone?.createdAt ?? null,
   );
-  const now = yield* deps.nowIso();
-  const openItems = fold.items.filter((item) => item.state !== "done" && item.state !== "dropped");
+  const blockers = [...scan.unreadable, ...commits.unreadable].map((repo): WrapUpBlocker => ({
+    kind: "workspace",
+    message: `Could not read the branch or commit history of ${repo}`,
+  }));
+  if (blockers.length > 0) return { fold: null, blockers, foldableTokens: plan.foldableTokens };
+
+  const openItems = fold.items.filter(isOpen);
   const next = input.next === undefined ? (lastDone?.next ?? null) : input.next;
   const payload: WrapUpPayload = {
     mode: input.mode,
@@ -924,19 +1045,13 @@ const scheduleFold = Effect.fn("BotWrapUp.scheduleFold")(function* (
     openItemIds: openItems.map((item) => item.id),
     heads: commits.heads,
     headRefs: commits.headRefs,
+    ...(throughOrdinal === undefined ? {} : { throughOrdinal }),
     request: { cards: cardInputs, next, repos: input.repos, attempts: 0 },
     error: null,
   };
-  yield* deps.schedulePendingRebuild({
-    bot,
-    payload,
-    cardCount: plan.cards.length,
-    commitCount: commits.lines.length,
-    now,
-  });
   return {
-    foldScheduled: true,
-    cardCount: plan.cards.length,
+    fold: { payload, now: yield* deps.nowIso() },
+    blockers,
     foldableTokens: plan.foldableTokens,
   };
 });
@@ -946,52 +1061,55 @@ export const runWrapUp = Effect.fn("BotWrapUp.runWrapUp")(function* (
   input: WrapUpInput,
 ): Effect.fn.Return<WrapUpResult> {
   const checked = yield* collectBlockers(deps, input);
-  if (checked.blockers.length > 0 || checked.bot === null) {
-    const failedSteps = checked.steps.filter((step) => !step.ok);
-    const label =
-      failedSteps.length > 0
-        ? failedSteps.map((step) => step.step).join(", ")
-        : checked.blockers.map((blocker) => blocker.kind).join(", ");
-    const count = failedSteps.length > 0 ? failedSteps.length : checked.blockers.length;
-    return {
-      ok: false,
-      blockers: checked.blockers,
-      steps: checked.steps,
-      foldScheduled: false,
-      message: `${count} blocker(s): ${label}. Nothing was cleaned or folded.`,
-    };
+  const bot = checked.bot;
+  const history = bot === null ? null : yield* deps.readFoldInputs(bot);
+  if (bot !== null && history === null) {
+    const detail = "Could not read the Bot conversation to check what can be folded.";
+    checked.steps.push({ step: "history", ok: false, detail });
+    checked.blockers.push({ kind: "history", message: detail });
+  }
+  const blocked = (
+    blockers: ReadonlyArray<WrapUpBlocker>,
+    steps: ReadonlyArray<WrapUpStep>,
+  ): WrapUpResult => ({
+    ok: false,
+    blockers,
+    steps,
+    fold: null,
+    message: `Wrap-up blocked. ${blockers.map((blocker) => blocker.message).join(" ")}`,
+  });
+  if (checked.blockers.length > 0 || bot === null || history === null) {
+    return blocked(checked.blockers, checked.steps);
   }
 
+  const prepared = yield* prepareFold(
+    deps,
+    input,
+    bot,
+    history,
+    checked.repoScan,
+    checked.lastDone,
+  );
   const steps = [...checked.steps];
+  if (prepared.blockers.length > 0) {
+    const detail = prepared.blockers.map((blocker) => blocker.message).join(" ");
+    steps.push({ step: prepared.blockers[0]?.kind ?? "workspace", ok: false, detail });
+    return blocked(prepared.blockers, steps);
+  }
   if (checked.finished.length > 0) {
     const reclaimed = yield* cleanFinishedWorkerFolders(deps, checked.finished);
     steps.push(reclaimed.step);
-    if (reclaimed.blockers.length > 0) {
-      return {
-        ok: false,
-        blockers: reclaimed.blockers,
-        steps,
-        foldScheduled: false,
-        message: "Some worker folders could not be cleaned; nothing was folded.",
-      };
-    }
+    if (reclaimed.blockers.length > 0) return blocked(reclaimed.blockers, steps);
   }
 
-  const folded = yield* scheduleFold(deps, input, checked.bot, checked.lastDone);
-  if (!folded.foldScheduled) {
-    return {
-      ok: true,
-      blockers: [],
-      steps,
-      foldScheduled: false,
-      message: `All checks passed. Only ~${folded.foldableTokens} tokens are foldable, so the conversation stays as it is.`,
-    };
-  }
   return {
     ok: true,
     blockers: [],
     steps,
-    foldScheduled: true,
-    message: `All checks passed. ${folded.cardCount} finished Item(s) fold into result cards once this turn and any queued messages end; end your turn now.`,
+    fold: prepared.fold,
+    message:
+      prepared.fold === null
+        ? `All checks passed. Only ~${prepared.foldableTokens} tokens are foldable, so the conversation stays as it is.`
+        : `All checks passed. ${prepared.fold.payload.cards.length} finished Item(s) fold into result cards once this turn and any queued messages end; end your turn now.`,
   };
 });
