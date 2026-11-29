@@ -754,7 +754,10 @@ export class BotCollabStore extends Context.Service<
 
     // Memory lines & batches
     readonly listMemoryLines: (botId: string) => Effect.Effect<ReadonlyArray<BotMemoryLineRecord>>;
-    readonly getMemoryLine: (lineId: string) => Effect.Effect<BotMemoryLineRecord | null>;
+    readonly getMemoryLine: (
+      botId: string,
+      lineId: string,
+    ) => Effect.Effect<BotMemoryLineRecord | null>;
     readonly seedMemoryLinesIfEmpty: (
       botId: string,
       initialLines: ReadonlyArray<BotMemoryLineRecord>,
@@ -2039,9 +2042,9 @@ const make = Effect.gen(function* () {
       Effect.orDie,
     );
 
-  const getMemoryLine: BotCollabStore["Service"]["getMemoryLine"] = (lineId) =>
+  const getMemoryLine: BotCollabStore["Service"]["getMemoryLine"] = (botId, lineId) =>
     sql<RawMemoryLineRow>`
-      SELECT * FROM bot_collab_memory_lines WHERE id = ${lineId} LIMIT 1
+      SELECT * FROM bot_collab_memory_lines WHERE id = ${lineId} AND bot_id = ${botId} LIMIT 1
     `.pipe(
       Effect.map((rows) => (rows[0] ? decodeMemoryLine(rows[0]) : null)),
       Effect.orDie,
@@ -2065,7 +2068,7 @@ const make = Effect.gen(function* () {
                   source_quote, batch_id, created_at, updated_at, archived_at,
                   archive_reason, archived_from_text
                 ) VALUES (
-                  ${line.id}, ${line.botId}, ${line.kind}, ${line.topic}, ${line.topicTitle},
+                  ${line.id}, ${botId}, ${line.kind}, ${line.topic}, ${line.topicTitle},
                   ${line.text}, ${line.date}, ${line.source}, ${line.protectedRule ? 1 : 0},
                   ${line.sourceQuote}, ${line.batchId}, ${line.createdAt}, ${line.updatedAt},
                   ${line.archivedAt}, ${line.archiveReason}, ${line.archivedFromText}

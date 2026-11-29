@@ -9668,7 +9668,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           "Nothing changed: a saved memory line is edited or forgotten only in a turn your owner started.",
         );
       }
-      const line = input.lineId ? yield* store.getMemoryLine(input.lineId) : null;
+      const line = input.lineId ? yield* store.getMemoryLine(bot.id, input.lineId) : null;
       if (!line || line.botId !== bot.id || line.kind === "archived") {
         return yield* makeBotCollabError(
           "invalid_request",
@@ -9909,7 +9909,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       memoryEditLocks,
       bot.id,
       Effect.gen(function* () {
-        const existing = yield* store.getMemoryLine(input.lineId);
+        const existing = yield* store.getMemoryLine(bot.id, input.lineId);
         if (!existing || existing.botId !== bot.id) {
           return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
         }
@@ -9966,7 +9966,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     "BotCollabService.forgetMemoryLine",
   )(function* (input) {
     const bot = yield* ensureHome(yield* requireBot(input.botId));
-    const existing = yield* store.getMemoryLine(input.lineId);
+    const existing = yield* store.getMemoryLine(bot.id, input.lineId);
     if (!existing || existing.botId !== bot.id) {
       return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
     }
@@ -10010,7 +10010,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     "BotCollabService.restoreMemoryLine",
   )(function* (input) {
     const bot = yield* ensureHome(yield* requireBot(input.botId));
-    const existing = yield* store.getMemoryLine(input.lineId);
+    const existing = yield* store.getMemoryLine(bot.id, input.lineId);
     if (!existing || existing.botId !== bot.id) {
       return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
     }
