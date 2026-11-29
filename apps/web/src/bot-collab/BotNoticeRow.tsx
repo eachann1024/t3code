@@ -161,9 +161,7 @@ export function BotNoticeRow(props: {
           line.problem ? "size-3.5 shrink-0 text-destructive" : "size-3.5 shrink-0 text-success"
         }
       />
-      <span className="min-w-0 flex-1 truncate text-foreground" title={line.text}>
-        {line.text}
-      </span>
+      <span className="min-w-0 flex-1 truncate text-foreground">{line.text}</span>
       {action}
     </div>
   );

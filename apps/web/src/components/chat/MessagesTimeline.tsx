@@ -161,7 +161,11 @@ import { BotChildThreadCard } from "../../bot-collab/BotChildThreads";
 import { BotEmptyExamples } from "../../bot-collab/BotEmptyExamples";
 import { BotWorkerMessage } from "../../bot-collab/BotWorkerMessage";
 import { BotNoticeRow } from "../../bot-collab/BotNoticeRow";
-import { isBotInstallNoticeText, isInstalledNoticeRecord, recordNotice } from "../../bot-collab/botNotice";
+import {
+  isBotInstallNoticeText,
+  isInstalledNoticeRecord,
+  recordNotice,
+} from "../../bot-collab/botNotice";
 import type {
   BotMemoryBatchRecord,
   BotMemoryLineRecord,

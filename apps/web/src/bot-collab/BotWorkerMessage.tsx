@@ -102,7 +102,9 @@ export function BotWorkerMessage(props: {
       case "cancelled":
         return [gt("This was cancelled.")];
       case "done":
-        return summaryParagraphs(task.summary) ?? readableWorkerReport(task.result) ?? [gt("All done.")];
+        return (
+          summaryParagraphs(task.summary) ?? readableWorkerReport(task.result) ?? [gt("All done.")]
+        );
       case "running":
         return [
           isWorkerAwaitingMerge(task) ? gt("Almost done, wrapping up.") : gt("Working on it."),

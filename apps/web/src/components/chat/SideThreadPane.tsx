@@ -43,13 +43,13 @@ import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useBotCollabState } from "../../bot-collab/botCollabClient";
 import { getBotChildThreadOwner } from "../../bot-collab/botSelectors";
+import { botStatusWordLabel, botTaskStatusWord } from "../../bot-collab/botStatusWords";
 import { BotWorkerSummary } from "../../bot-collab/BotWorkerSummary";
 import {
   BotChildStatus,
   BotMiniTag,
   BotRawThreadToggle,
   BotUpkeepRunsSummary,
-  botChildTaskStatus,
   useRawThreadToggle,
 } from "../../bot-collab/BotChildThreads";
 
@@ -160,7 +160,16 @@ export default function SideThreadPane(props: {
     botChild?.kind === "worker"
       ? (botCollab.snapshot.tasks.find((task) => task.workerThreadId === threadId) ?? null)
       : null;
-  const botTaskStatus = botTask ? botChildTaskStatus(gt, botTask.status) : null;
+  const botTaskStatusWordValue = botTask ? botTaskStatusWord(botTask) : null;
+  const botTaskStatus =
+    botTaskStatusWordValue === null
+      ? null
+      : {
+          label: botStatusWordLabel(gt, botTaskStatusWordValue),
+          tone: (
+            { needs_you: "waiting", working: "running", done: "done", problem: "failed" } as const
+          )[botTaskStatusWordValue],
+        };
   const [rawOpen, toggleRaw] = useRawThreadToggle();
   // A finished helper's conversation is the detail; its summary is what the owner reads first.
   const botWorkerSettled =
@@ -189,7 +198,7 @@ export default function SideThreadPane(props: {
       {botChild !== null ? (
         <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border pr-1 pl-3">
           <h2 className="min-w-0 truncate text-xs font-medium">{title}</h2>
-          <BotMiniTag kind={botChild.kind === "upkeep" ? "upkeep" : "worker"} />
+          {botChild.kind === "upkeep" ? <BotMiniTag kind="upkeep" /> : null}
           <span className="flex-1" />
           {botTaskStatus ? (
             <BotChildStatus label={botTaskStatus.label} tone={botTaskStatus.tone} />

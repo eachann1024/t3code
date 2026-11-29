@@ -26,7 +26,7 @@ export function openBotChildThread(homeRef: ScopedThreadRef, childThreadId: stri
 
 export type BotChildStatusTone = "running" | "waiting" | "done" | "failed";
 
-export function botChildTaskStatus(
+function botChildTaskStatus(
   gt: Gt,
   status: BotTaskRecord["status"],
 ): { readonly label: string; readonly tone: BotChildStatusTone } {
