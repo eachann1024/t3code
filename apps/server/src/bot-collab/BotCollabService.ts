@@ -9683,98 +9683,132 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     const role = input.kind === "rule" ? "rule" : "note";
     const ensured = yield* ensureHome(bot);
-    const existing = yield* normalizeStoredMemory(ensured, yield* ensureMemorySeeded(ensured));
-    const active = existing.filter((line) => line.kind !== "archived");
-    const overlap = active.find((line) => memoryTextsOverlap(line.text, text));
     const suggested = !ownerTurn;
-    if (overlap && suggested) {
-      return yield* makeBotCollabError(
-        "invalid_request",
-        "Nothing saved or changed: this turn was not started by your owner, so an existing memory line is not edited.",
-      );
-    }
-    if (overlap) {
-      const now = yield* nowIso;
-      const batchId = yield* newId("botbatch");
-      const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : overlap.topic;
-      const applied = yield* store.applyMemoryChanges({
-        batch: {
-          id: batchId,
-          botId: bot.id,
-          source: "chat",
-          summary: `Merged: ${text.slice(0, 60)}`,
-          threadId: bot.homeThreadId,
-          runId: null,
-          messageId: null,
-          changes: [
-            {
-              op: "merge",
-              lineId: overlap.id,
-              text,
-              previousText: overlap.text,
-              topic: topicSlug,
-              previousTopic: overlap.topic,
-              date: role === "rule" ? null : overlap.date,
-              reason: input.topicTitle?.trim() || topicSlug || undefined,
+    const outcome = yield* withKeyedLock(
+      memoryEditLocks,
+      bot.id,
+      Effect.gen(function* () {
+        const existing = yield* normalizeStoredMemory(ensured, yield* ensureMemorySeeded(ensured));
+        const active = existing.filter((line) => line.kind !== "archived");
+        const overlap = active.find((line) => memoryTextsOverlap(line.text, text));
+        if (overlap && suggested) {
+          return yield* makeBotCollabError(
+            "invalid_request",
+            "Nothing saved or changed: this turn was not started by your owner, so an existing memory line is not edited.",
+          );
+        }
+        if (overlap) {
+          const now = yield* nowIso;
+          const batchId = yield* newId("botbatch");
+          const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : overlap.topic;
+          const kind: BotMemoryKind = topicSlug ? "topic" : "always";
+          const applied = yield* store.applyMemoryChanges({
+            batch: {
+              id: batchId,
+              botId: bot.id,
+              source: "chat",
+              summary: `Merged: ${text.slice(0, 60)}`,
+              threadId: bot.homeThreadId,
+              runId: null,
+              messageId: null,
+              changes: [
+                {
+                  op: "merge",
+                  lineId: overlap.id,
+                  text,
+                  previousText: overlap.text,
+                  topic: topicSlug,
+                  previousTopic: overlap.topic,
+                  date: role === "rule" ? null : overlap.date,
+                  reason: input.topicTitle?.trim() || topicSlug || undefined,
+                },
+              ],
+              revertsBatchId: null,
+              createdAt: now,
             },
-          ],
-          revertsBatchId: null,
-          createdAt: now,
-        },
-        now,
-      });
+            now,
+          });
+          return {
+            changed: true as const,
+            result: {
+              lineId: overlap.id,
+              batchId: applied.batch.id,
+              kind,
+            },
+          };
+        }
+        if (suggested) {
+          const pendingSuggestion = existing.find(
+            (line) =>
+              line.kind === "archived" &&
+              line.archiveReason === BotCollabStore.MEMORY_SUGGESTED_REASON &&
+              line.batchId !== null &&
+              memoryTextsOverlap(line.text, text),
+          );
+          if (pendingSuggestion && pendingSuggestion.batchId !== null) {
+            return {
+              changed: false as const,
+              result: {
+                lineId: pendingSuggestion.id,
+                batchId: pendingSuggestion.batchId,
+                kind: "suggested" as const,
+                note: "Already offered to your owner and still waiting for their answer; nothing new saved. Do not say it was remembered.",
+              },
+            };
+          }
+        }
+        const homeShell = yield* threadManagement
+          .getThreadShell(ThreadId.make(bot.homeThreadId))
+          .pipe(Effect.orElseSucceed(() => null));
+        const now = yield* nowIso;
+        const today = yield* todayYmd;
+        const lineId = yield* newId("botmem");
+        const batchId = yield* newId("botbatch");
+        const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : null;
+        const kind: BotMemoryKind = topicSlug ? "topic" : "always";
+        const applied = yield* store.applyMemoryChanges({
+          batch: {
+            id: batchId,
+            botId: bot.id,
+            source: "chat",
+            summary: `${suggested ? "Suggested" : "Remembered"}: ${text.slice(0, 60)}`,
+            threadId: bot.homeThreadId,
+            runId: homeShell?.activeRunId ?? null,
+            messageId: null,
+            changes: [
+              {
+                op: "add",
+                lineId,
+                text,
+                topic: topicSlug,
+                date: role === "rule" ? null : today,
+                reason: input.topicTitle?.trim() || topicSlug || undefined,
+                ...(suggested ? { suggested: true } : {}),
+              },
+            ],
+            revertsBatchId: null,
+            createdAt: now,
+          },
+          now,
+        });
+        return {
+          changed: true as const,
+          result: suggested
+            ? {
+                lineId,
+                batchId: applied.batch.id,
+                kind: "suggested" as const,
+                note: "Not saved yet: this turn was not started by your owner, so the line was only offered to them to keep or dismiss. Do not say it was remembered.",
+              }
+            : { lineId, batchId: applied.batch.id, kind },
+        };
+      }),
+    );
+    if (outcome.changed) {
       yield* publishMemoryLines(ensured);
       yield* publishSnapshot;
-      return {
-        lineId: overlap.id,
-        batchId: applied.batch.id,
-        kind: topicSlug ? "topic" : "always",
-      };
     }
-    const homeShell = yield* threadManagement
-      .getThreadShell(ThreadId.make(bot.homeThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    const now = yield* nowIso;
-    const today = yield* todayYmd;
-    const lineId = yield* newId("botmem");
-    const batchId = yield* newId("botbatch");
-    const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : null;
-    const kind: BotMemoryKind = topicSlug ? "topic" : "always";
-    const applied = yield* store.applyMemoryChanges({
-      batch: {
-        id: batchId,
-        botId: bot.id,
-        source: "chat",
-        summary: `${suggested ? "Suggested" : "Remembered"}: ${text.slice(0, 60)}`,
-        threadId: bot.homeThreadId,
-        runId: homeShell?.activeRunId ?? null,
-        messageId: null,
-        changes: [
-          {
-            op: "add",
-            lineId,
-            text,
-            topic: topicSlug,
-            date: role === "rule" ? null : today,
-            reason: input.topicTitle?.trim() || topicSlug || undefined,
-            ...(suggested ? { suggested: true } : {}),
-          },
-        ],
-        revertsBatchId: null,
-        createdAt: now,
-      },
-      now,
-    });
-    yield* publishMemoryLines(ensured);
-    yield* publishSnapshot;
-    return suggested
-      ? {
-          lineId,
-          batchId: applied.batch.id,
-          kind: "suggested" as const,
-          note: "Not saved yet: this turn was not started by your owner, so the line was only offered to them to keep or dismiss. Do not say it was remembered.",
-        }
-      : { lineId, batchId: applied.batch.id, kind };
+    return outcome.result;
   });
 
   const addMemoryLine: BotCollabService["Service"]["addMemoryLine"] = Effect.fn(

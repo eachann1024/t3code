@@ -317,7 +317,7 @@ interface RawCheckpointRow {
 /** The answer T3 records for a question still open when its worker finishes. */
 export const SETTLED_BEFORE_REPLY_ANSWER = "[worker settled before reply]";
 /** Archive reason of a Bot memory line its owner has not confirmed yet. */
-const MEMORY_SUGGESTED_REASON = "Suggested";
+export const MEMORY_SUGGESTED_REASON = "Suggested";
 
 export interface NewOutboxInput {
   readonly id: string;
