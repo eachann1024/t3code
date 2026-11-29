@@ -122,7 +122,7 @@ export function botRunInfoForTasks(
 
 const MODEL_SLOT = "\u0000";
 
-function BotRunCard({
+export function BotRunCard({
   info,
   meta,
   timestampFormat = "locale",

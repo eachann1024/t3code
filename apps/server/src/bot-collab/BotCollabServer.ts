@@ -386,6 +386,72 @@ const layerCancelTaskRoute = HttpRouter.add(
   ),
 );
 
+const layerRetryTaskRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/task/retry",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeTaskIdBody);
+      const service = yield* BotCollabService;
+      const task = yield* service.retryTask({ taskId: body.taskId });
+      return HttpServerResponse.jsonUnsafe({ task });
+    }),
+  ),
+);
+
+const layerDismissTaskRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/task/dismiss",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeTaskIdBody);
+      const service = yield* BotCollabService;
+      const task = yield* service.dismissTask({ taskId: body.taskId });
+      return HttpServerResponse.jsonUnsafe({ task });
+    }),
+  ),
+);
+
+const layerResolveConflictRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/task/resolve-conflict",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeTaskIdBody);
+      const service = yield* BotCollabService;
+      const task = yield* service.resolveConflictWithWorker({ taskId: body.taskId });
+      return HttpServerResponse.jsonUnsafe({ task });
+    }),
+  ),
+);
+
+const layerInstallStatusRoute = HttpRouter.add(
+  "GET",
+  "/api/bot/install-status",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationReadScope);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.getInstallStatus());
+    }),
+  ),
+);
+
+const layerRestartApplyRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/restart-apply",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.restartToApply());
+    }),
+  ),
+);
+
 const layerCleanupTaskRoute = HttpRouter.add(
   "POST",
   "/api/bot/task/cleanup",
@@ -614,6 +680,11 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerGateResolveRoute,
   layerDispatchRoute,
   layerCancelTaskRoute,
+  layerRetryTaskRoute,
+  layerDismissTaskRoute,
+  layerResolveConflictRoute,
+  layerInstallStatusRoute,
+  layerRestartApplyRoute,
   layerCleanupTaskRoute,
   layerCreateBotRoute,
   layerUpdateBotRoute,

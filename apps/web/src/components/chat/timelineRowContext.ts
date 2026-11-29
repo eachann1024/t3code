@@ -113,6 +113,10 @@ export interface TimelineRowSharedState {
   onOpenWorktreeSetupTerminal: ((terminalId: string) => void) | null;
   workGroupViewState: WorkGroupViewState;
   botTasksById?: ReadonlyMap<string, BotTaskRecord> | undefined;
+  /** True in a Bot's own chat, where replies read as short bubbles and system records as one line. */
+  isBotChat?: boolean | undefined;
+  /** The newest "new version installed" record: the only one that offers a restart. */
+  latestBotInstallMessageId?: string | null | undefined;
   undoingBotMemoryBatchId?: string | null | undefined;
   onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
   onOpenBotMemoryDiff?: ((batch: BotMemoryBatchRecord) => void) | undefined;

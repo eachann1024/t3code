@@ -4,6 +4,7 @@ import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thr
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
 import { use, useState } from "react";
+import { splitBotBubbles } from "../../bot-collab/botBubbles";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
 import { GitForkIcon, ReplyIcon } from "lucide-react";
@@ -37,6 +38,30 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
   const messageText =
     text || (row.message.streaming || row.suppressEmptyResponse ? "" : gt("(empty response)"));
 
+  const bubbles = ctx.isBotChat === true ? splitBotBubbles(messageText) : null;
+  const renderMarkdown = (chunk: string, streamingId: string, streaming: boolean) => (
+    <ChatMarkdown
+      text={chunk}
+      renderInsights
+      previewMarkdownFences
+      cwd={ctx.markdownCwd}
+      agentDirectories={() =>
+        ctx.threadRef && row.projectedItem
+          ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
+          : []
+      }
+      threadRef={ctx.threadRef ?? undefined}
+      isStreaming={streaming}
+      streamingId={streamingId}
+      lineBreaks={shouldPreserveAssistantLineBreaks(chunk)}
+      skills={ctx.skills}
+      headingLevelOffset={MESSAGE_HEADING_LEVEL}
+      onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+      onRunShellCommand={ctx.onRunShellCommand}
+      onImageExpand={ctx.onImageExpand}
+    />
+  );
+
   return (
     <>
       <div className="relative min-w-0 px-1 py-0.5">
@@ -49,26 +74,30 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             request={ctx.citationRequest}
             listRef={ctx.listRef}
           >
-            <ChatMarkdown
-              text={messageText}
-              renderInsights
-              previewMarkdownFences
-              cwd={ctx.markdownCwd}
-              agentDirectories={() =>
-                ctx.threadRef && row.projectedItem
-                  ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
-                  : []
-              }
-              threadRef={ctx.threadRef ?? undefined}
-              isStreaming={Boolean(row.message.streaming)}
-              streamingId={row.message.id}
-              lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
-              skills={ctx.skills}
-              headingLevelOffset={MESSAGE_HEADING_LEVEL}
-              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-              onRunShellCommand={ctx.onRunShellCommand}
-              onImageExpand={ctx.onImageExpand}
-            />
+            {bubbles === null ? (
+              renderMarkdown(messageText, row.message.id, Boolean(row.message.streaming))
+            ) : (
+              <div className="flex flex-col items-start gap-1">
+                {bubbles.map((chunk, index) => (
+                  <div
+                    // oxlint-disable-next-line react/no-array-index-key -- chunks of one growing message keep their place
+                    key={index}
+                    className={cn(
+                      "min-w-0 max-w-full text-sm",
+                      // Code and tables already sit on their own surface; a bubble behind them would nest.
+                      !/^\s*(?:`{3,}|~{3,}|\|)/.test(chunk) &&
+                        "max-w-[90%] rounded-2xl bg-message px-3 py-2 text-message-foreground",
+                    )}
+                  >
+                    {renderMarkdown(
+                      chunk,
+                      `${row.message.id}:${index}`,
+                      Boolean(row.message.streaming) && index === bubbles.length - 1,
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </AssistantCitationSource>
         </div>
         {!row.showAssistantMeta && row.projectedItem?.item.status === "interrupted" ? (

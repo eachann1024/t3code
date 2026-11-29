@@ -748,6 +748,12 @@ type MessagesTimelineRowContent =
       record: BotTimelineRecord;
     }
   | {
+      kind: "bot-notice";
+      id: string;
+      createdAt: string;
+      record: BotTimelineRecord;
+    }
+  | {
       kind: "bot-memory-note";
       id: string;
       createdAt: string;
@@ -2916,6 +2922,20 @@ function attachBotTimelineRows(
           },
         });
       }
+    } else if (record.kind === "notice") {
+      pending.push({
+        slot,
+        priority: 1,
+        createdAt: record.createdAt,
+        order: order++,
+        kind: "row",
+        row: {
+          kind: "bot-notice",
+          id: `bot-notice:${record.id}`,
+          createdAt: record.createdAt,
+          record,
+        },
+      });
     } else if (record.kind === "upkeep_summary") {
       const batch = (record.relatedBatchId ? batchById.get(record.relatedBatchId) : null) ?? null;
       pending.push({
@@ -3409,6 +3429,10 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
     case "bot-wrap-up": {
       const bw = b as typeof a;
       return a.createdAt === bw.createdAt && shallow(a.record, bw.record);
+    }
+    case "bot-notice": {
+      const bn = b as typeof a;
+      return a.createdAt === bn.createdAt && shallow(a.record, bn.record);
     }
     case "bot-memory-note": {
       const bm = b as typeof a;

@@ -1688,6 +1688,9 @@
   "f135284a9d9c73d6": "How often it checks in",
   "1c79d42e902ff431": "다시 시도",
   "bc714daca44e1826": "변경 사항 저장",
+  "ef2e9499b446dcb5": "Summarize what changed in my project this week",
+  "2a7edaf1dcad6024": "Find the slowest part of my app and speed it up",
+  "0c47879f2faa6266": "Look through my open to-dos and tell me what to do next",
   "5b69d2ed450f0099": "Could not save memory",
   "ae378b4b767dfdc6": "Could not update memory",
   "620710bb3163e45f": "Could not forget memory",
@@ -1724,6 +1727,25 @@
   "4a790a8ac0b59fb3": "Moved to archive",
   "902890ab306f0338": "View",
   "33b29a0f59128a96": "실행 취소",
+  "6199e50e6b4e081e": "살펴보기",
+  "83287654ea806842": "{title} hit a problem",
+  "1d08d9f338b5301f": "{title} ran into a conflict",
+  "68b513506786ebc0": "Its changes collided with something that was just changed.",
+  "8efc28333be940bf": "Reply…",
+  "90bf1723da8ca816": "Send reply",
+  "ac48cc297029db41": "승인",
+  "6b48d2a4b5ca9667": "Reject",
+  "be9756fbc5cd48bd": "Give up",
+  "9253e545ab4c8597": "Let the helper fix it",
+  "88af3eb278c0e06b": "{count} more waiting for you",
+  "35a4c47e3edafc4a": "Merge conflict: {title}",
+  "2198bf41734f650b": "Hit a problem: the checks did not pass",
+  "127264fbe174827d": "Hit a problem: the new version did not install",
+  "c711b0eb1d148111": "The new version is installed",
+  "3364cee1b846de9a": "{count} still working",
+  "ecac48f80e59d6ac": "Restart to apply",
+  "d4348b93a07f7c13": "See result",
+  "aefb77bc6ec42e88": "See progress",
   "816df5e6c621517a": "Follow this Bot's model",
   "1012ee4cbbef0255": "No times set",
   "289bb6d091a2c678": "Every {hours, plural, one {{hours} hour} other {{hours} hours}} · {from}–{to}",
@@ -1833,11 +1855,7 @@
   "ff695937ce793d3a": "Gate decision recorded",
   "ebf51245eecc2572": "Bot question",
   "e24dec89410ec7c7": "Worker: {title}",
-  "8efc28333be940bf": "Reply…",
-  "90bf1723da8ca816": "Send reply",
   "bfb06dce42cd9beb": "Decision gate",
-  "6b48d2a4b5ca9667": "Reject",
-  "ac48cc297029db41": "승인",
   "40e837881bbc137e": "Patrol · {time} · Looking around…",
   "f16dd801b90ae442": "Patrol · {time} · Could not complete",
   "5001c5a60cbec7fa": "Patrol · {time} · Checked {checked}, found {found}",
@@ -1883,16 +1901,15 @@
   "cba3e832ece50257": "파일",
   "4f2819931ba7d38c": "남은 문제",
   "044ea9eeae02f5de": "원래 {from}–{to}번째 턴은 이 스레드 위쪽에 남아 있습니다",
-  "184a15af0ff4b321": "· 확인이 필요합니다",
-  "42e0e643f0d59ae1": "· 병합 충돌, 확인이 필요합니다",
-  "3bff7d2f171533bf": "· 완료하지 못했습니다",
   "05d15bee65c6e679": "제 변경 사항이 방금 바뀐 내용과 충돌했습니다.",
   "681090acfe934341": "이 작업은 완료되지 않았습니다.",
   "9b5ffdecd0c72611": "이 작업은 취소되었습니다.",
   "961d1a6460901989": "모두 끝났습니다.",
   "8b1189f6da7e5273": "거의 끝났습니다. 마무리 중입니다.",
   "b099d643955ae1e0": "작업 중입니다.",
-  "6199e50e6b4e081e": "살펴보기",
+  "228f8a879b9ef747": "{count, plural, one {{count} file changed} other {{count} files changed}}",
+  "8d712e3b01096e79": "세부 정보",
+  "1646c7dfdff5defd": "Commit",
   "00f8846e51850179": "Bot settings…",
   "84b0a8e2e223e617": "Resume bot",
   "ac6023e1e1b5b3ad": "Pause bot",
@@ -3658,7 +3675,10 @@
     {
       "t": "span",
       "i": 2,
-      "c": [" ", "(이 페이지를 연 컴퓨터)"]
+      "c": [
+        " ",
+        "(이 페이지를 연 컴퓨터)"
+      ]
     }
   ],
   "b2d53b4d1d48fbef": [
@@ -3670,7 +3690,10 @@
     {
       "t": "span",
       "i": 2,
-      "c": [" ", "· 실행하는 사람이 이 액세스 권한을 얻습니다"]
+      "c": [
+        " ",
+        "· 실행하는 사람이 이 액세스 권한을 얻습니다"
+      ]
     }
   ],
   "c54cc9c75db9dc58": "방금 시작한 로그인만 승인하세요.",
@@ -6683,7 +6706,6 @@
   "72fc7ba5bac9e666": "업데이트",
   "a91e7d543039be52": "설정: {agent}",
   "4681c4c9541539a4": "로그인",
-  "8d712e3b01096e79": "세부 정보",
   "c193540d6298ce6a": "설정",
   "2ca89fd7bbd7ea94": "이 연결로는 터미널을 제어할 수 없습니다.",
   "fb41d01d5dadcac0": "이 연결로는 에이전트를 관리할 수 없습니다.",

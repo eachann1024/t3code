@@ -1063,6 +1063,21 @@ export class BotCollabStore extends Context.Service<
       readonly resetForRelaunch?: boolean | undefined;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
+    /** Puts a failed task back in the queue to run again from scratch; null when it did not fail. */
+    readonly retryFailedTask: (input: {
+      readonly taskId: string;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    /** The owner gave up on a failed task: it reads as cancelled and stops asking for them. */
+    readonly dismissFailedTask: (input: {
+      readonly taskId: string;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    /** Hands a task stuck on a merge conflict back to its worker; null when it is not stuck. */
+    readonly resumeConflictedTask: (input: {
+      readonly taskId: string;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
     readonly getRepoPostMergeEnabled: (repoPath: string) => Effect.Effect<boolean | null>;
     readonly setRepoPostMergeEnabled: (input: {
       readonly repoPath: string;
@@ -3935,6 +3950,109 @@ const make = Effect.gen(function* () {
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
+  const retryFailedTask: BotCollabStore["Service"]["retryFailedTask"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'queued',
+              dispatch_id = NULL,
+              worker_thread_id = NULL,
+              worker_done_submitted_at = NULL,
+              worktree_cleaned_at = NULL,
+              result_status = NULL,
+              summary = NULL,
+              result = NULL,
+              error_message = NULL,
+              stuck_notified_at = NULL,
+              merge_state = NULL,
+              merge_note = NULL,
+              merge_stage = NULL,
+              merge_expected_tip = NULL,
+              merge_verified_sha = NULL,
+              merge_attempts = 0,
+              last_activity_at = ${input.now},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND status = 'failed'
+              AND COALESCE(error_message, '') != 'Cancelled.'
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.retried",
+            payload: { by: "user" },
+            createdAt: input.now,
+          });
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const dismissFailedTask: BotCollabStore["Service"]["dismissFailedTask"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              error_message = 'Cancelled.',
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND status = 'failed'
+              AND COALESCE(error_message, '') != 'Cancelled.'
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.dismissed",
+            payload: { by: "user" },
+            createdAt: input.now,
+          });
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const resumeConflictedTask: BotCollabStore["Service"]["resumeConflictedTask"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'running',
+              merge_attempts = 0,
+              stuck_notified_at = NULL,
+              last_activity_at = ${input.now},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND status = 'stuck'
+              AND merge_state = 'conflict'
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.conflict_resumed",
+            payload: { by: "user" },
+            createdAt: input.now,
+          });
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
   const getRepoPostMergeEnabled: BotCollabStore["Service"]["getRepoPostMergeEnabled"] = (
     repoPath,
   ) =>
@@ -4835,6 +4953,9 @@ const make = Effect.gen(function* () {
     recordMergeStage,
     recordMergeBlocked,
     recordTaskModelFallback,
+    retryFailedTask,
+    dismissFailedTask,
+    resumeConflictedTask,
     getRepoPostMergeEnabled,
     setRepoPostMergeEnabled,
     listMergingTasks,

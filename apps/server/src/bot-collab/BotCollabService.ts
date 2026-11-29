@@ -94,6 +94,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as BotAvatarImage from "./BotAvatarImage.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
+import * as BotDesktopRestart from "./BotDesktopRestart.ts";
 import * as BotHome from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
@@ -839,6 +840,24 @@ export class BotCollabService extends Context.Service<
     readonly cancelTask: (
       input: BotCancelTaskInput,
     ) => Effect.Effect<BotTaskRecord, BotCollabError>;
+    /** The owner's retry of a failed task: it starts again from the queue. */
+    readonly retryTask: (input: {
+      readonly taskId: string;
+    }) => Effect.Effect<BotTaskRecord, BotCollabError>;
+    /** The owner gave up on a failed task. */
+    readonly dismissTask: (input: {
+      readonly taskId: string;
+    }) => Effect.Effect<BotTaskRecord, BotCollabError>;
+    /** The owner hands a task stuck on a merge conflict back to its worker. */
+    readonly resolveConflictWithWorker: (input: {
+      readonly taskId: string;
+    }) => Effect.Effect<BotTaskRecord, BotCollabError>;
+    readonly getInstallStatus: () => Effect.Effect<{
+      readonly staged: boolean;
+      readonly activeWorkers: number;
+    }>;
+    /** Quits the app so the waiting build replaces it and the app reopens; refused while workers run. */
+    readonly restartToApply: () => Effect.Effect<{ readonly restarting: true }, BotCollabError>;
     readonly taskAction: (
       input: BotTaskActionInput,
     ) => Effect.Effect<BotTaskActionResult, BotCollabError>;
@@ -4868,6 +4887,137 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* publishSnapshot;
     if (run) yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
     return (yield* store.getTask(input.taskId)) ?? cancelled.task;
+  });
+
+  const retryTask: BotCollabService["Service"]["retryTask"] = Effect.fn(
+    "BotCollabService.retryTask",
+  )(function* (input) {
+    const task = yield* store.getTask(input.taskId);
+    if (!task) {
+      return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
+    }
+    const now = yield* nowIso;
+    const reset = yield* store.retryFailedTask({ taskId: input.taskId, now });
+    if (!reset) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Task ${input.taskId} did not fail, so it cannot be retried.`,
+      );
+    }
+    const run = yield* store.getRun(task.runId);
+    if (run) {
+      yield* syncItemsAfterTaskMutation({
+        coordinatorThreadId: run.coordinatorThreadId,
+        affectedTaskId: input.taskId,
+        now,
+      });
+    }
+    yield* recomputeRunStatus(task.runId);
+    yield* scheduleReadyTasks(task.runId);
+    yield* publishSnapshot;
+    return (yield* store.getTask(input.taskId)) ?? reset;
+  });
+
+  const dismissTask: BotCollabService["Service"]["dismissTask"] = Effect.fn(
+    "BotCollabService.dismissTask",
+  )(function* (input) {
+    const task = yield* store.getTask(input.taskId);
+    if (!task) {
+      return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
+    }
+    const dismissed = yield* store.dismissFailedTask({
+      taskId: input.taskId,
+      now: yield* nowIso,
+    });
+    if (!dismissed) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Task ${input.taskId} did not fail, so there is nothing to give up on.`,
+      );
+    }
+    yield* publishSnapshot;
+    return dismissed;
+  });
+
+  const resolveConflictWithWorker: BotCollabService["Service"]["resolveConflictWithWorker"] =
+    Effect.fn("BotCollabService.resolveConflictWithWorker")(function* (input) {
+      const task = yield* store.getTask(input.taskId);
+      if (!task) {
+        return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
+      }
+      const run = yield* store.getRun(task.runId);
+      if (!run || task.workerThreadId === null || task.worktreePath === null) {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${input.taskId} has no worker to hand the conflict to.`,
+        );
+      }
+      const now = yield* nowIso;
+      const resumed = yield* store.resumeConflictedTask({ taskId: input.taskId, now });
+      if (!resumed) {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${input.taskId} is not waiting on a merge conflict.`,
+        );
+      }
+      const shell = yield* threadManagement
+        .getThreadShell(ThreadId.make(task.workerThreadId))
+        .pipe(Effect.orElseSucceed(() => null));
+      const target = task.targetBranch ?? "main";
+      const outbox = yield* makeOutboxInput({
+        dedupeKey: `merge-owner:${task.id}:${now}`,
+        kind: "worker_reply",
+        runId: run.id,
+        taskId: task.id,
+        projectId: run.projectId,
+        targetThreadId: task.workerThreadId,
+        senderThreadId: run.coordinatorThreadId,
+        waitForRunId: shell?.activeRunId ?? null,
+        text: [
+          `[Bot Merge Returned]`,
+          `Task: ${task.id} (${task.title})`,
+          task.mergeNote ?? "The merge did not land.",
+          `Your owner asked you to fix it. In your worktree ${task.worktreePath}: run \`git rebase ${target}\`, resolve any conflicts, make sure the pre-commit hook passes (install dependencies first if they are missing), commit, then call \`bot_worker_done\` again with the same taskId and dispatchId.`,
+        ].join("\n"),
+        mode: "queue",
+        createdAt: now,
+      });
+      yield* store.enqueueOutbox(outbox);
+      yield* flushOutbox;
+      yield* publishSnapshot;
+      return resumed;
+    });
+
+  const getInstallStatus: BotCollabService["Service"]["getInstallStatus"] = Effect.fn(
+    "BotCollabService.getInstallStatus",
+  )(function* () {
+    const active = yield* store.listActiveTasks();
+    return {
+      staged: BotDesktopRestart.readStagedDesktopInstall() !== null,
+      activeWorkers: active.length,
+    };
+  });
+
+  const restartToApply: BotCollabService["Service"]["restartToApply"] = Effect.fn(
+    "BotCollabService.restartToApply",
+  )(function* () {
+    const staged = BotDesktopRestart.readStagedDesktopInstall();
+    if (staged === null) {
+      return yield* makeBotCollabError("invalid_state", "There is no new version waiting.");
+    }
+    const active = yield* store.listActiveTasks();
+    if (active.length > 0) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `${active.length} worker${active.length === 1 ? " is" : "s are"} still working.`,
+      );
+    }
+    yield* Effect.try({
+      try: () => BotDesktopRestart.quitDesktopToApplyInstall(staged),
+      catch: (error) =>
+        makeBotCollabError("invalid_state", error instanceof Error ? error.message : String(error)),
+    });
+    return { restarting: true } as const;
   });
 
   const isUnstartedQueuedTask = (task: BotTaskRecord): boolean =>
@@ -11047,6 +11197,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     gateCreate,
     gateResolve,
     cancelTask,
+    retryTask,
+    dismissTask,
+    resolveConflictWithWorker,
+    getInstallStatus,
+    restartToApply,
     taskAction,
     cleanupWorktree,
     wrapUp,

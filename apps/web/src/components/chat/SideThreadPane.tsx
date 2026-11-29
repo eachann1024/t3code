@@ -43,6 +43,7 @@ import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useBotCollabState } from "../../bot-collab/botCollabClient";
 import { getBotChildThreadOwner } from "../../bot-collab/botSelectors";
+import { BotWorkerSummary } from "../../bot-collab/BotWorkerSummary";
 import {
   BotChildStatus,
   BotMiniTag,
@@ -161,6 +162,10 @@ export default function SideThreadPane(props: {
       : null;
   const botTaskStatus = botTask ? botChildTaskStatus(gt, botTask.status) : null;
   const [rawOpen, toggleRaw] = useRawThreadToggle();
+  // A finished helper's conversation is the detail; its summary is what the owner reads first.
+  const botWorkerSettled =
+    botTask !== null && (botTask.status === "completed" || botTask.status === "failed");
+  const foldRaw = botChild?.kind === "upkeep" || botWorkerSettled;
 
   const title =
     botChild !== null
@@ -214,10 +219,15 @@ export default function SideThreadPane(props: {
           />
         </div>
       ) : null}
-      {botChild?.kind === "upkeep" ? (
-        <BotRawThreadToggle open={rawOpen} onToggle={toggleRaw} />
+      {botTask ? (
+        <BotWorkerSummary
+          environmentId={parentRef.environmentId}
+          task={botTask}
+          snapshot={botCollab.snapshot}
+        />
       ) : null}
-      {botChild?.kind === "upkeep" && !rawOpen ? null : isSideChat ? (
+      {foldRaw ? <BotRawThreadToggle open={rawOpen} onToggle={toggleRaw} /> : null}
+      {foldRaw && !rawOpen ? null : isSideChat ? (
         <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-3">
           <h2 className="min-w-0 flex-1 truncate text-xs font-medium">{title}</h2>
           <SharedTooltipTrigger
@@ -257,7 +267,7 @@ export default function SideThreadPane(props: {
           </Button>
         </div>
       ) : null}
-      {botChild?.kind === "upkeep" && !rawOpen ? null : renderState === "missing" ? (
+      {foldRaw && !rawOpen ? null : renderState === "missing" ? (
         <p className="p-3 text-xs text-muted-foreground">
           {isSideChat ? (
             <T>This side chat was deleted.</T>

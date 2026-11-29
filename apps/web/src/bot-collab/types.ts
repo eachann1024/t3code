@@ -179,7 +179,8 @@ export type BotTimelineRecordKind =
   | "peer_request"
   | "upkeep_summary"
   | "upkeep_run"
-  | "wrap_up";
+  | "wrap_up"
+  | "notice";
 
 export interface BotTimelineRecord {
   readonly id: string;
@@ -260,6 +261,8 @@ export interface BotTaskRecord {
   /** Why a ready task still waits; older servers send none. */
   readonly queue?: BotTaskQueue | null;
   readonly mergeState?: "merging" | "conflict" | "merged" | null;
+  /** Commit that landed on the main line; the first screen never shows it. */
+  readonly mergedCommitSha?: string | null | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

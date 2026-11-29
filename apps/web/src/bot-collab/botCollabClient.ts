@@ -291,6 +291,60 @@ export async function replyBotQuestion(
   });
 }
 
+export async function retryBotTask(
+  environmentId: EnvironmentId | null,
+  taskId: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/task/retry", {
+    method: "POST",
+    body: JSON.stringify({ taskId }),
+  });
+  void refreshBotSnapshot(environmentId);
+}
+
+export async function dismissBotTask(
+  environmentId: EnvironmentId | null,
+  taskId: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/task/dismiss", {
+    method: "POST",
+    body: JSON.stringify({ taskId }),
+  });
+  void refreshBotSnapshot(environmentId);
+}
+
+export async function resolveBotConflictWithWorker(
+  environmentId: EnvironmentId | null,
+  taskId: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/task/resolve-conflict", {
+    method: "POST",
+    body: JSON.stringify({ taskId }),
+  });
+  void refreshBotSnapshot(environmentId);
+}
+
+export interface BotInstallStatus {
+  /** A new build is installed and waits for the app to restart. */
+  readonly staged: boolean;
+  /** Workers still queued or running, anywhere. */
+  readonly activeWorkers: number;
+}
+
+export async function readBotInstallStatus(
+  environmentId: EnvironmentId | null,
+  snapshotVersion: number,
+): Promise<BotInstallStatus> {
+  return requestJson<BotInstallStatus>(
+    environmentId,
+    `/api/bot/install-status?v=${snapshotVersion}`,
+  );
+}
+
+export async function restartBotToApply(environmentId: EnvironmentId | null): Promise<void> {
+  await requestJson(environmentId, "/api/bot/restart-apply", { method: "POST" });
+}
+
 export async function resolveBotGate(
   environmentId: EnvironmentId | null,
   gateId: string,

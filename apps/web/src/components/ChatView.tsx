@@ -5,7 +5,10 @@ import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
 import { openBotChildThread } from "../bot-collab/BotChildThreads";
 import { BotSettingsDialog } from "../bot-collab/BotDialogs";
+import { BotNeedsYouCard } from "../bot-collab/BotNeedsYouCard";
+import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
+import { useBotAttention } from "../bot-collab/botAttention";
 import { undoBotMemoryBatch, useBotCollabState } from "../bot-collab/botCollabClient";
 import {
   getBotChildThreadOwner,
@@ -512,6 +515,7 @@ export default function ChatView(props: ChatViewProps) {
   const allThreadShells = useQuietThreadShells();
   const botCollab = useBotCollabState(environmentId);
   const activeBot = getBotForHomeThread(botCollab.snapshot, threadId);
+  const botAttention = useBotAttention(environmentId, activeBot);
   const isBotOwnedThread = isBotOwnedThreadId(botCollab.snapshot, allThreadShells, threadId);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
@@ -2168,6 +2172,20 @@ export default function ChatView(props: ChatViewProps) {
     scheduleComposerFocusStable();
   };
   const insertArtifactTemplateStable = useStableCallback(insertArtifactTemplate);
+  const fillBotExample = (text: string) => {
+    const composer = composerRef.current;
+    if (!composer) return;
+    if (!composer.insertTextAtEnd(text, { ensureLeadingBoundary: true })) {
+      toastManager.add({
+        type: "error",
+        title: gt("Unable to add to chat"),
+        description: gt("The composer is busy; try again once it is ready."),
+      });
+      return;
+    }
+    scheduleComposerFocusStable();
+  };
+  const fillBotExampleStable = useStableCallback(fillBotExample);
   const sendAppMessage = async (text: string) => {
     if (!isServerThread || activeThreadId === null) {
       throw new Error(gt("Messages from apps need a started thread."));
@@ -3851,6 +3869,12 @@ export default function ChatView(props: ChatViewProps) {
               setThreadError={setThreadError}
               setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
             />
+            {activeBot ? (
+              <BotStatusBar
+                attention={botAttention}
+                onOpenWorker={handleOpenBotChildThreadStable}
+              />
+            ) : null}
             <div
               {...conversationArea}
               className="relative flex min-h-0 flex-1 flex-col bg-background"
@@ -3978,6 +4002,7 @@ export default function ChatView(props: ChatViewProps) {
                         onUndoBotMemoryBatch: handleUndoBotMemoryBatchStable,
                         onOpenBotPeerThread: handleOpenBotPeerThreadStable,
                         onOpenBotChildThread: handleOpenBotChildThreadStable,
+                        onUseBotExample: fillBotExampleStable,
                         activeBotChildThreadId:
                           rightPanelState.isOpen && activeRightPanelSurface?.kind === "thread"
                             ? activeRightPanelSurface.threadId
@@ -4046,6 +4071,13 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
+                    {activeBot ? (
+                      <BotNeedsYouCard
+                        environmentId={environmentId}
+                        items={botAttention.waiting}
+                        onOpenWorker={handleOpenBotChildThreadStable}
+                      />
+                    ) : null}
                     {isBotOwnedThread ? null : (
                       <>
                         <ChildThreadApprovals threadRef={activeThreadRef} />

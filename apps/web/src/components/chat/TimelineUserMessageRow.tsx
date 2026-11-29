@@ -46,6 +46,8 @@ import { Button, InlineButton } from "../ui/button";
 import { FreshSessionRow, ModelSwitchRow } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
+import { BotNoticeRow } from "../../bot-collab/BotNoticeRow";
+import { parseBotNotice } from "../../bot-collab/botNotice";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
 import {
   buildAttachmentVideoAsset,
@@ -281,6 +283,7 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
 
 function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
+  const botNotice = ctx.isBotChat === true ? parseBotNotice(row.message.text) : null;
   return ctx.workflowOpening?.messageId === row.message.id ? (
     <WorkflowOpeningBlock
       opening={ctx.workflowOpening}
@@ -288,6 +291,13 @@ function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "messag
       onOpenThread={(threadId, intent) =>
         ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
       }
+    />
+  ) : botNotice !== null ? (
+    <BotNoticeRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      notice={botNotice}
+      latestInstall={ctx.latestBotInstallMessageId === row.message.id}
+      onOpenWorker={ctx.onOpenBotChildThread}
     />
   ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
     <AutomationMessageRow row={row} />

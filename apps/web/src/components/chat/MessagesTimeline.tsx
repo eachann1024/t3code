@@ -158,7 +158,10 @@ import {
   BotWrapUpRow,
 } from "../../bot-collab/BotTimelineRows";
 import { BotChildThreadCard } from "../../bot-collab/BotChildThreads";
+import { BotEmptyExamples } from "../../bot-collab/BotEmptyExamples";
 import { BotWorkerMessage } from "../../bot-collab/BotWorkerMessage";
+import { BotNoticeRow } from "../../bot-collab/BotNoticeRow";
+import { isBotInstallNoticeText, isInstalledNoticeRecord, recordNotice } from "../../bot-collab/botNotice";
 import type {
   BotMemoryBatchRecord,
   BotMemoryLineRecord,
@@ -383,6 +386,8 @@ interface MessagesTimelineProps {
   onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
   onOpenBotChildThread?: ((threadId: string) => void) | undefined;
   activeBotChildThreadId?: string | null | undefined;
+  /** Fills the composer with an example request; set in a Bot's chat to show the examples when empty. */
+  onUseBotExample?: ((text: string) => void) | undefined;
 }
 
 export function MessagesTimeline(props: MessagesTimelineProps) {
@@ -491,6 +496,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onOpenBotPeerThread,
   onOpenBotChildThread,
   activeBotChildThreadId,
+  onUseBotExample,
 }: MessagesTimelineProps) {
   const gt = useGT();
   const canvas = useChatCanvas();
@@ -1224,6 +1230,28 @@ const ConversationTimeline = memo(function ConversationTimeline({
     botTasks && botTasks.length > 0
       ? new Map(botTasks.map((task) => [task.id, task] as const))
       : EMPTY_BOT_TASKS_MAP;
+  let latestBotInstallMessageId: string | null = null;
+  if (botId !== undefined) {
+    let latestAt = "";
+    const consider = (id: string, createdAt: string) => {
+      if (createdAt >= latestAt) {
+        latestAt = createdAt;
+        latestBotInstallMessageId = id;
+      }
+    };
+    for (const entry of timelineEntries) {
+      if (
+        entry.kind === "message" &&
+        entry.message.role === "user" &&
+        isBotInstallNoticeText(entry.message.text)
+      ) {
+        consider(entry.message.id, entry.createdAt);
+      }
+    }
+    for (const record of botTimelineRecords ?? []) {
+      if (isInstalledNoticeRecord(record)) consider(record.id, record.createdAt);
+    }
+  }
   const activeBotMemoryDiffBatch =
     botMemoryDiffBatch === null
       ? null
@@ -1294,6 +1322,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onOpenWorktreeSetupTerminal: onOpenWorktreeSetupTerminal ?? null,
     workGroupViewState,
     botTasksById,
+    isBotChat: botId !== undefined,
+    latestBotInstallMessageId,
     undoingBotMemoryBatchId,
     onUndoBotMemoryBatch,
     onOpenBotMemoryDiff: setBotMemoryDiffBatch,
@@ -1585,9 +1615,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
           className="flex h-full items-center justify-center ps-(--chat-lane-inset-start) pe-(--chat-lane-inset-end)"
           style={{ paddingBottom: emptyPlaceholderInset }}
         >
-          <p className="text-sm text-muted-foreground">
-            <T>Send a message to start the conversation.</T>
-          </p>
+          {botId !== undefined && onUseBotExample ? (
+            <BotEmptyExamples onPick={onUseBotExample} />
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              <T>Send a message to start the conversation.</T>
+            </p>
+          )}
         </div>
       </>
     );
@@ -1830,6 +1864,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
                     row.kind === "bot-peer-request" ||
                     row.kind === "bot-upkeep-summary" ||
                     row.kind === "bot-wrap-up" ||
+                    row.kind === "bot-notice" ||
                     row.kind === "bot-child-thread"
                   ? "pb-2"
                   : "pb-4",
@@ -1890,11 +1925,28 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "bot-peer-request" ? <BotPeerRequestTimelineRow row={row} /> : null}
       {row.kind === "bot-upkeep-summary" ? <BotUpkeepSummaryTimelineRow row={row} /> : null}
       {row.kind === "bot-wrap-up" ? <BotWrapUpRow record={row.record} /> : null}
+      {row.kind === "bot-notice" ? <BotRecordNoticeTimelineRow row={row} /> : null}
       {row.kind === "bot-memory-note" ? <BotMemoryNoteTimelineRow row={row} /> : null}
       {row.kind === "bot-child-thread" ? <BotChildThreadTimelineRow row={row} /> : null}
     </div>
   );
 });
+
+function BotRecordNoticeTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-notice" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <BotNoticeRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      notice={recordNotice(row.record)}
+      latestInstall={ctx.latestBotInstallMessageId === row.record.id}
+      onOpenWorker={ctx.onOpenBotChildThread}
+    />
+  );
+}
 
 function BotPatrolDividerTimelineRow({
   row,

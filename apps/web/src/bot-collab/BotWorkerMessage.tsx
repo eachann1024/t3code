@@ -6,51 +6,22 @@ import { useState } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "../components/ui/button";
 import { toastManager } from "../components/ui/toast";
-import { replyBotQuestion, resolveBotGate, useBotCollabState } from "./botCollabClient";
+import { isCancelledTask } from "./botAttention";
+import {
+  replyBotQuestion,
+  resolveBotConflictWithWorker,
+  resolveBotGate,
+  retryBotTask,
+  useBotCollabState,
+} from "./botCollabClient";
 import { isWorkerAwaitingMerge, isWorkerMergeConflict } from "./botSelectors";
+import { botStatusWordLabel } from "./botStatusWords";
+import { paragraphsOf, readableWorkerReport, summaryParagraphs } from "./botWorkerReport";
 import type { BotTaskRecord } from "./types";
 
 type Gt = ReturnType<typeof useGT>;
 
 type WorkerPhase = "running" | "ask" | "gate" | "failed" | "conflict" | "cancelled" | "done";
-
-const TECHNICAL_SENTENCE =
-  /\b[0-9a-f]{7,40}\b|\b(?:rebase[sd]?|cherry-pick|fast-forward|check:changed|pre-commit|typecheck|lint|worktree|detached|git|sha|hook|commits?|branch|merge[sd]?|main)\b|变基|钩子|提交|分支|\bvp\s|[\w.-]+\/[\w./-]+|\.(?:tsx?|jsx?|json|md|mjs|css|rs|py)\b/i;
-
-/**
- * The owner-facing words of a worker report. The worker writes its summary for the Bot, so
- * sentences about commits, SHAs, rebases or checks are dropped; what is left is the outcome.
- */
-function readableWorkerReport(
-  ...sources: ReadonlyArray<string | null>
-): ReadonlyArray<string> | null {
-  for (const source of sources) {
-    if (!source) continue;
-    const sentences = source
-      .replace(/```[\s\S]*?```/g, " ")
-      .replace(/[`*_#>]/g, "")
-      .split(/\n+|(?<=[。！？])|(?<=[.!?])\s+/)
-      .map((part) => part.replace(/^[-•\d.)\s]+/, "").trim())
-      .filter((part) => part.length > 0 && !TECHNICAL_SENTENCE.test(part));
-    const picked: string[] = [];
-    let length = 0;
-    for (const sentence of sentences.slice(0, 3)) {
-      if (picked.length > 0 && length + sentence.length > 220) break;
-      picked.push(sentence);
-      length += sentence.length;
-    }
-    if (picked.length > 0) return picked;
-  }
-  return null;
-}
-
-function paragraphsOf(text: string): ReadonlyArray<string> {
-  const parts = text
-    .split(/\n\s*\n/)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-  return parts.length > 0 ? parts : [""];
-}
 
 function workerPhase(
   task: BotTaskRecord,
@@ -60,6 +31,7 @@ function workerPhase(
   if (isWorkerMergeConflict(task)) return "conflict";
   if (hasPendingQuestion) return "ask";
   if (hasPendingGate) return "gate";
+  if (isCancelledTask(task)) return "cancelled";
   switch (task.status) {
     case "failed":
     case "stuck":
@@ -80,11 +52,11 @@ function suffixLabel(gt: Gt, phase: WorkerPhase): string | null {
   switch (phase) {
     case "ask":
     case "gate":
-      return gt("· Needs your attention");
+      return `· ${botStatusWordLabel(gt, "needs_you")}`;
     case "conflict":
-      return gt("· Merge conflict, needs your attention");
+      return `· ${botStatusWordLabel(gt, "problem")}`;
     case "failed":
-      return gt("· Didn't go through");
+      return `· ${botStatusWordLabel(gt, "problem")}`;
     default:
       return null;
   }
@@ -130,7 +102,7 @@ export function BotWorkerMessage(props: {
       case "cancelled":
         return [gt("This was cancelled.")];
       case "done":
-        return readableWorkerReport(task.summary, task.result) ?? [gt("All done.")];
+        return summaryParagraphs(task.summary) ?? readableWorkerReport(task.result) ?? [gt("All done.")];
       case "running":
         return [
           isWorkerAwaitingMerge(task) ? gt("Almost done, wrapping up.") : gt("Working on it."),
@@ -207,7 +179,55 @@ export function BotWorkerMessage(props: {
         </Button>,
       ];
     }
-    if (phase === "conflict" || phase === "failed") return [lookButton];
+    if (phase === "done") {
+      return props.onOpen
+        ? [
+            <Button
+              key="result"
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => props.onOpen?.(props.threadId)}
+            >
+              {gt("See result")}
+            </Button>,
+          ]
+        : [];
+    }
+    if (phase === "conflict") {
+      return [
+        task.status === "stuck" ? (
+          <Button
+            key="fix"
+            type="button"
+            size="xs"
+            disabled={busy}
+            onClick={() =>
+              void run(() => resolveBotConflictWithWorker(props.environmentId, task.id))
+            }
+          >
+            {gt("Let the helper fix it")}
+          </Button>
+        ) : null,
+        lookButton,
+      ];
+    }
+    if (phase === "failed") {
+      return [
+        task.status === "failed" ? (
+          <Button
+            key="retry"
+            type="button"
+            size="xs"
+            disabled={busy}
+            onClick={() => void run(() => retryBotTask(props.environmentId, task.id))}
+          >
+            {gt("Retry")}
+          </Button>
+        ) : null,
+        lookButton,
+      ];
+    }
     return [];
   })().filter((action) => action !== null);
 
