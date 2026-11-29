@@ -151,6 +151,14 @@ function makeTestLayer(serviceOptions?: BotCollabService.BotCollabServiceTestOpt
         );
       },
       listActiveShellIndex: () => Effect.succeed([]),
+      getThreadRecords: ((id: ThreadId) =>
+        Effect.succeed({
+          thread: liveThreadShell(id),
+          runs: [],
+          messages: [],
+          turnItems: [],
+          providerTurns: [],
+        })) as never,
       dispatch: ((cmd: unknown) =>
         Effect.sync(() => {
           dispatchedCommands.push(cmd);
