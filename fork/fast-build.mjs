@@ -15,6 +15,12 @@ import {
 } from "./desktop-install.mjs";
 import { cloneDirectorySync, hotPatchMacDesktopApp } from "./mac-hotpatch.mjs";
 
+// When the T3 server runs this under the Electron binary (ELECTRON_RUN_AS_NODE), fs treats
+// *.app/Contents/Resources/app.asar as a virtual directory and opening the archive itself fails with
+// "ENOENT, <empty> not found in app.asar". These scripts read archives as plain files.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone fork tooling has no Effect runtime.
+process.noAsar = true;
+
 const CACHE_VERSION = 1;
 const MAX_SNAPSHOTS_PER_TARGET = 2;
 const VALID_TARGETS = new Set([

@@ -7,6 +7,12 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
+// When the T3 server runs this under the Electron binary (ELECTRON_RUN_AS_NODE), fs treats
+// *.app/Contents/Resources/app.asar as a virtual directory and opening the archive itself fails with
+// "ENOENT, <empty> not found in app.asar". These scripts read archives as plain files.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone fork tooling has no Effect runtime.
+process.noAsar = true;
+
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone install CLI has no Effect runtime.
 const HOST_PLATFORM = NodeOS.platform();
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone install CLI has no Effect runtime.

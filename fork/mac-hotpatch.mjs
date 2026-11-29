@@ -4,6 +4,12 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
+// When the T3 server runs this under the Electron binary (ELECTRON_RUN_AS_NODE), fs treats
+// *.app/Contents/Resources/app.asar as a virtual directory and opening the archive itself fails with
+// "ENOENT, <empty> not found in app.asar". These scripts read archives as plain files.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone fork tooling has no Effect runtime.
+process.noAsar = true;
+
 const BLOCK_SIZE = 4 * 1024 * 1024;
 const PRERELEASE_NIGHTLY_PATTERN = /-nightly\.\d{8}\.\d+$/;
 
