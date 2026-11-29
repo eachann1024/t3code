@@ -374,7 +374,7 @@ const BotItemTool = Tool.make("bot_item", {
 
 const BotMemoryTool = Tool.make("bot_memory", {
   description:
-    "Record one concise lasting fact, preference, decision, or correction stated by the owner immediately (rejects secrets).",
+    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Rejects secrets.",
   parameters: Schema.Struct({
     action: Schema.Literals(["add"]),
     text: TrimmedNonEmptyString,
