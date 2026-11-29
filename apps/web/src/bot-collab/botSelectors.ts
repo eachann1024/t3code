@@ -23,24 +23,27 @@ export function isWorkerMergeConflict(task: BotTaskRecord): boolean {
   return task.mergeState === "conflict" && (task.status === "running" || task.status === "stuck");
 }
 
-/** A finished worker stays in the Done list this long after it settles, then leaves the sidebar. */
-const FINISHED_WORKER_LISTED_MS = 60 * 60_000;
+/** A finished worker stays in the sidebar this long after it settles, then leaves it for good. */
+const FINISHED_WORKER_LISTED_MS = 30 * 60_000;
 
 /**
- * When the task settled, from the worker's own done time. updatedAt is not used: it is
- * rewritten by later bookkeeping. A missing or unreadable time counts as long ago.
+ * When the task settled, from the worker's own done time. updatedAt is not used for a
+ * completed task: it is rewritten by later bookkeeping. A cancelled task never submits
+ * a done time, so its last write is when it settled. A missing or unreadable time counts
+ * as long ago.
  */
 export function finishedWorkerSettledAtMs(task: BotTaskRecord): number | null {
   if (isWorkerAwaitingMerge(task) || isWorkerMergeConflict(task)) return null;
   if (task.status !== "completed" && task.status !== "cancelled") return null;
-  const settledMs = Date.parse(task.workerDoneSubmittedAt ?? "");
+  const settledMs = Date.parse(
+    task.workerDoneSubmittedAt ?? (task.status === "cancelled" ? task.updatedAt : ""),
+  );
   return Number.isFinite(settledMs) ? settledMs : 0;
 }
 
 /**
  * Settled worker tasks that a wrap-up already folded into a result card: the Bot's
- * conversation was rebuilt without them, so the sidebar no longer lists them. The
- * tasks and their threads stay, and search still finds them.
+ * conversation was rebuilt without them, so the sidebar no longer lists them.
  */
 export function getCompactedTaskIds(snapshot: BotCollabSnapshot, botId: string): Set<string> {
   const foldedItemIds = new Set<string>();
@@ -213,7 +216,7 @@ export function getBotWorkerTasks(
   return snapshot.tasks.filter((task) => runIds.has(task.runId) && task.workerThreadId !== null);
 }
 
-/** True while a finished worker is still inside its hour in the Done list. */
+/** True while a finished worker is still inside its listed window. */
 export function isFinishedWorkerListed(task: BotTaskRecord, nowMs: number): boolean {
   const settledMs = finishedWorkerSettledAtMs(task);
   return settledMs !== null && settledMs > 0 && nowMs - settledMs < FINISHED_WORKER_LISTED_MS;

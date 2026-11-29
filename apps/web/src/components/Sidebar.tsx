@@ -1494,36 +1494,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     botQuery.length === 0 || primaryEnvironmentId === null
       ? []
       : activeBots.flatMap((bot) => {
-          const runIds = new Set(
-            botCollabState.snapshot.runs
-              .filter((run) => run.coordinatorThreadId === bot.homeThreadId)
-              .map((run) => run.id),
-          );
-          const botTasks = botCollabState.snapshot.tasks.filter((task) => runIds.has(task.runId));
           const threadFor = (threadId: string) =>
             threadByKey.get(
               scopedThreadKey(scopeThreadRef(primaryEnvironmentId, ThreadId.make(threadId))),
             );
-          // Tasks cleared from the Bot's list after a wrap-up are found here, by title or summary.
-          const workerHits = botTasks.flatMap((task) => {
-            if (task.workerThreadId === null) return [];
-            if (!`${task.title}\n${task.summary ?? ""}`.toLowerCase().includes(botQuery)) return [];
-            const worker = threadFor(task.workerThreadId);
-            return worker && !listedSearchThreads.has(worker) ? [worker] : [];
-          });
           const haystack = [
             bot.name,
             bot.description,
             ...(botCollabState.snapshot.items ?? [])
               .filter((item) => item.botId === bot.id)
               .map((item) => item.title),
-            ...botTasks.flatMap((task) => [task.title, task.summary ?? ""]),
           ]
             .join("\n")
             .toLowerCase();
           if (!haystack.includes(botQuery)) return [];
           const home = threadFor(bot.homeThreadId);
-          return [...(home && !listedSearchThreads.has(home) ? [home] : []), ...workerHits];
+          return home && !listedSearchThreads.has(home) ? [home] : [];
         });
   const threadSearchResults = [...threadTitleResults, ...botInfoResults, ...threadContentResults];
   // Only rows listed for their messages show one, and open find on it.
