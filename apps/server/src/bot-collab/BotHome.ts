@@ -717,7 +717,7 @@ export function botRulesText(input: BotRulesInput): string {
     "",
     "## Profile and Items",
     "- `bot_profile` edits your own `name`, `description`, `avatarColor`, `avatarUrl` or `clearAvatarImage`; it cannot edit another Bot. SOUL.md is yours to edit when your owner asks.",
-    "- `bot_item` keeps the numbered list of jobs on your plate (`open`, `update`, `wait` with a reason, `close` as `done` or `dropped`, `list`).",
+    "- `bot_item` keeps the numbered list of jobs on your plate (`open`, `update`, `wait` with a reason, `close` as `done` or `dropped`, `list`). When closing an Item, write a concise 1–2 line readable conclusion in `note` so T3 can put it directly on the folded result card.",
   ];
   if (vault !== null) {
     lines.push(
@@ -741,7 +741,9 @@ export function botRulesText(input: BotRulesInput): string {
     "- On a retryable model startup error (quota, sign-in, model not found) T3 falls back once per task to your own conversation model and posts `[Bot Worker Model Fallback]`; the task goes on.",
     "",
     "## Wrap-up",
-    "- Every state lives outside this conversation: Items, memory and git commits. A `[Wrap-up …]` prompt lists its steps and ends with `bot_wrap_up`; T3 then folds closed Items into result cards and keeps open Items and the latest turns word for word. The original turns stay in this thread.",
+    "- Every state lives outside this conversation: Items, memory and git commits. Save lasting preferences and decisions with `bot_memory` when your owner states them, and always write a concise 1–2 line readable conclusion in `note` when closing an Item with `bot_item`.",
+    "- When the last Item closes, T3 checks and folds automatically once active work finishes; you are only woken with `[Wrap-up blocked …]` if something blocks it (fix what you can and call `bot_wrap_up` to retry, or tell your owner in one short line).",
+    "- A `[Wrap-up …]` prompt (such as context threshold or soft wrap-up) lists its steps and ends with `bot_wrap_up`; T3 then folds closed Items into result cards and keeps open Items and the latest turns word for word. The original turns stay in this thread.",
     "- After a `[Context rebuilt …]` message the result cards are the record; `t3_thread_read` reads a folded detail.",
     "",
     "## Other Bots",

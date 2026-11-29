@@ -352,7 +352,7 @@ const BotItemSchema = Schema.Struct({
 
 const BotItemTool = Tool.make("bot_item", {
   description:
-    "Manage numbered Items on the Bot's plate: list, open, update, put into waiting with a reason, or close (`done` / `dropped`).",
+    "Manage numbered Items on the Bot's plate: list, open, update, put into waiting with a reason, or close (`done` / `dropped`; write a 1–2 line readable conclusion in `note` for the result card).",
   parameters: Schema.Struct({
     action: Schema.Literals(["list", "open", "update", "wait", "close"]),
     itemId: Schema.optional(TrimmedNonEmptyString),
@@ -1060,6 +1060,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               repos: input.repos ?? [],
               cards: input.cards ?? [],
               next: input.next ?? null,
+              trigger: "tool",
             })
             .pipe(Effect.mapError(mapCollabError));
           return {

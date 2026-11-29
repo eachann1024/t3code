@@ -1050,6 +1050,12 @@ export class BotCollabStore extends Context.Service<
       readonly taskId: string;
       readonly dispatchId: string;
     }) => Effect.Effect<boolean>;
+    /** A coordinator wake queued in the outbox for this thread that has not been delivered yet. */
+    readonly hasPendingCoordinatorWake: (targetThreadId: string) => Effect.Effect<boolean>;
+    readonly hasPendingQuestionsForCoordinator: (
+      coordinatorThreadId: string,
+    ) => Effect.Effect<boolean>;
+    readonly hasPendingGatesForCoordinator: (coordinatorThreadId: string) => Effect.Effect<boolean>;
     /** The outbox row with this key, whatever its delivery state. */
     readonly getOutboxByDedupeKey: (dedupeKey: string) => Effect.Effect<BotOutboxRecord | null>;
     readonly askQuestionAtomically: (input: {
@@ -3764,6 +3770,48 @@ const make = Effect.gen(function* () {
       Effect.orDie,
     );
 
+  const hasPendingCoordinatorWake: BotCollabStore["Service"]["hasPendingCoordinatorWake"] = (
+    targetThreadId,
+  ) =>
+    sql<{ readonly hit: number }>`
+      SELECT 1 AS hit FROM bot_collab_outbox
+      WHERE kind = 'coordinator_wake'
+        AND status = 'pending'
+        AND target_thread_id = ${targetThreadId}
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
+
+  const hasPendingQuestionsForCoordinator: BotCollabStore["Service"]["hasPendingQuestionsForCoordinator"] =
+    (coordinatorThreadId) =>
+      sql<{ readonly hit: number }>`
+        SELECT 1 AS hit
+        FROM bot_collab_questions q
+        JOIN bot_collab_runs r ON r.id = q.run_id
+        WHERE r.coordinator_thread_id = ${coordinatorThreadId}
+          AND q.status = 'pending'
+        LIMIT 1
+      `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.orDie,
+      );
+
+  const hasPendingGatesForCoordinator: BotCollabStore["Service"]["hasPendingGatesForCoordinator"] =
+    (coordinatorThreadId) =>
+      sql<{ readonly hit: number }>`
+      SELECT 1 AS hit
+      FROM bot_collab_gates g
+      JOIN bot_collab_runs r ON r.id = g.run_id
+      WHERE r.coordinator_thread_id = ${coordinatorThreadId}
+        AND g.status = 'pending'
+      LIMIT 1
+    `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.orDie,
+      );
+
   const getOutboxByDedupeKey: BotCollabStore["Service"]["getOutboxByDedupeKey"] = (dedupeKey) =>
     sql<RawOutboxRow>`
       SELECT * FROM bot_collab_outbox WHERE dedupe_key = ${dedupeKey} LIMIT 1
@@ -4480,6 +4528,9 @@ const make = Effect.gen(function* () {
     getQuestion,
     listQuestionsByDispatch,
     hasPendingWorkerReply,
+    hasPendingCoordinatorWake,
+    hasPendingQuestionsForCoordinator,
+    hasPendingGatesForCoordinator,
     getOutboxByDedupeKey,
     askQuestionAtomically,
     answerQuestionAtomically,
