@@ -161,8 +161,9 @@ const browserTestProject = {
   test: {
     name: "browser",
     include: ["src/**/*.browser.test.{ts,tsx}"],
-    hookTimeout: 15_000,
-    testTimeout: 15_000,
+    // Playwright clicks wait on real layout and stall for seconds when other workers saturate the CPU.
+    hookTimeout: 45_000,
+    testTimeout: 45_000,
     setupFiles: ["./test/browserSetup.ts"],
     api: { port: browserTestApiPort, strictPort: false },
     browser: {
