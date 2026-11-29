@@ -1,9 +1,10 @@
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { formatPercent, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { useGT } from "gt-react";
-import type { ReactElement } from "react";
+import { Fragment, type ReactElement, type ReactNode } from "react";
 
 import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../components/ui/preview-card";
+import { MiddleTruncate } from "../components/ui/middle-truncate";
 import { cn } from "../lib/utils";
 import { formatDateTimeTimestamp } from "../timestampFormat";
 import type { BotCollabSnapshot, BotTaskRecord, BotTaskStats } from "./types";
@@ -119,6 +120,8 @@ export function botRunInfoForTasks(
   };
 }
 
+const MODEL_SLOT = "\u0000";
+
 function BotRunCard({
   info,
   meta,
@@ -131,10 +134,19 @@ function BotRunCard({
   const gt = useGT();
   const speed = info.tokensPerSecond;
   const formatTime = (iso: string) => formatDateTimeTimestamp(iso, timestampFormat) || null;
+  // Keeps the translated word order around the model, which renders as a middle-truncated node.
+  const [before = "", after = ""] = (
+    info.modelSource === "owner_named"
+      ? gt("{model} · named by owner", { model: MODEL_SLOT })
+      : info.modelSource === "owner_configured"
+        ? gt("{model} · configured by owner", { model: MODEL_SLOT })
+        : MODEL_SLOT
+  ).split(MODEL_SLOT);
   const rows: ReadonlyArray<{
     readonly label: string;
     readonly value: string | null;
     readonly wrap?: boolean;
+    readonly node?: ReactNode;
   }> = [
     { label: gt("Source"), value: meta?.source ?? null },
     { label: gt("Waiting"), value: meta?.waiting ?? null, wrap: true },
@@ -149,14 +161,19 @@ function BotRunCard({
     },
     {
       label: gt("Model"),
-      value:
-        info.models.length === 0
-          ? null
-          : info.modelSource === "owner_named"
-            ? gt("{model} · named by owner", { model: info.models.join(", ") })
-            : info.modelSource === "owner_configured"
-              ? gt("{model} · configured by owner", { model: info.models.join(", ") })
-              : info.models.join(", "),
+      value: info.models.length === 0 ? null : info.models.join(", "),
+      node: (
+        <span className="flex min-w-0 items-baseline">
+          {before ? <span className="shrink-0 whitespace-pre">{before}</span> : null}
+          {info.models.map((model, index) => (
+            <Fragment key={model}>
+              {index > 0 ? <span className="shrink-0 whitespace-pre">, </span> : null}
+              <MiddleTruncate value={model} />
+            </Fragment>
+          ))}
+          {after ? <span className="shrink-0 whitespace-pre">{after}</span> : null}
+        </span>
+      ),
     },
     {
       label: gt("Tokens used"),
@@ -191,7 +208,7 @@ function BotRunCard({
   ];
   return (
     <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-      {rows.map(({ label, value, wrap }) =>
+      {rows.map(({ label, value, wrap, node }) =>
         value === null ? null : (
           <div key={label} className="contents">
             <dt className="text-muted-foreground">{label}</dt>
@@ -201,7 +218,7 @@ function BotRunCard({
                 wrap ? "break-words whitespace-normal" : "truncate",
               )}
             >
-              {value}
+              {node ?? value}
             </dd>
           </div>
         ),
