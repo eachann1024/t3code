@@ -314,6 +314,9 @@ interface RawCheckpointRow {
   readonly last_sequence: number;
 }
 
+/** The answer T3 records for a question still open when its worker finishes. */
+export const SETTLED_BEFORE_REPLY_ANSWER = "[worker settled before reply]";
+
 export interface NewOutboxInput {
   readonly id: string;
   readonly dedupeKey: string;
@@ -330,6 +333,26 @@ export interface NewOutboxInput {
   readonly mode: "auto" | "queue";
   readonly nextAttemptAtMs: number;
   readonly createdAt: string;
+}
+
+/** What a dispatch batch writes onto an Item, in the same transaction that creates its tasks. */
+export interface DispatchItemLink {
+  readonly botId: string;
+  readonly itemId: string;
+  /** The batch's new tasks that work on the Item. */
+  readonly taskIds: ReadonlyArray<string>;
+  /** The task the Item shows as its worker once these are linked. */
+  readonly workerTaskId: string;
+  readonly assigneeLabel: string;
+  readonly autoClose: boolean;
+}
+
+export interface DispatchBatchResult {
+  /** Set when an Item could not take its tasks; nothing was written then. */
+  readonly rejected: {
+    readonly itemId: string;
+    readonly reason: "not_found" | "closed";
+  } | null;
 }
 
 function parseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -828,8 +851,9 @@ export class BotCollabStore extends Context.Service<
       readonly reactivateRunId?: string | undefined;
       readonly gates: ReadonlyArray<BotGateRecord>;
       readonly tasks: ReadonlyArray<BotTaskRecord>;
+      readonly itemLinks?: ReadonlyArray<DispatchItemLink> | undefined;
       readonly now: string;
-    }) => Effect.Effect<void>;
+    }) => Effect.Effect<DispatchBatchResult>;
     /** Starts a queued task whose dependencies are done. Overlapping scopes do not block it. */
     readonly claimTaskForLaunch: (input: {
       readonly taskId: string;
@@ -1021,8 +1045,8 @@ export class BotCollabStore extends Context.Service<
       readonly taskId: string;
       readonly dispatchId: string;
     }) => Effect.Effect<boolean>;
-    /** True once an outbox row with this key exists, whatever its delivery state. */
-    readonly hasOutboxDedupe: (dedupeKey: string) => Effect.Effect<boolean>;
+    /** The outbox row with this key, whatever its delivery state. */
+    readonly getOutboxByDedupeKey: (dedupeKey: string) => Effect.Effect<BotOutboxRecord | null>;
     readonly askQuestionAtomically: (input: {
       readonly question: BotQuestionRecord;
       readonly now: string;
@@ -2684,6 +2708,19 @@ const make = Effect.gen(function* () {
     sql
       .withTransaction(
         Effect.gen(function* () {
+          // An Item that is gone, someone else's or closed refuses the whole batch before any write.
+          for (const link of input.itemLinks ?? []) {
+            const itemRows = yield* sql<RawItemRow>`
+              SELECT * FROM bot_collab_items WHERE id = ${link.itemId} LIMIT 1
+            `;
+            const item = itemRows[0];
+            if (!item || item.bot_id !== link.botId) {
+              return { rejected: { itemId: link.itemId, reason: "not_found" as const } };
+            }
+            if (item.state === "done" || item.state === "dropped") {
+              return { rejected: { itemId: link.itemId, reason: "closed" as const } };
+            }
+          }
           if (input.createRun) {
             const run = input.createRun;
             yield* sql`
@@ -2781,11 +2818,32 @@ const make = Effect.gen(function* () {
               createdAt: input.now,
             });
           }
+
+          for (const link of input.itemLinks ?? []) {
+            const itemRows = yield* sql<RawItemRow>`
+              SELECT * FROM bot_collab_items WHERE id = ${link.itemId} LIMIT 1
+            `;
+            const item = itemRows[0] ? decodeItem(itemRows[0]) : null;
+            if (!item) continue;
+            const taskIds = [...new Set([...(item.workerTaskIds ?? []), ...link.taskIds])];
+            yield* sql`
+              UPDATE bot_collab_items
+              SET assignee_type = 'worker',
+                  assignee_label = ${link.assigneeLabel},
+                  worker_task_id = ${link.workerTaskId},
+                  worker_task_ids_json = ${encodeJson(taskIds)},
+                  auto_close = CASE WHEN ${link.autoClose ? 1 : 0} = 1 THEN 1 ELSE auto_close END,
+                  state = CASE WHEN state = 'stale' THEN 'in_progress' ELSE state END,
+                  last_moved_at = ${input.now},
+                  updated_at = ${input.now}
+              WHERE id = ${link.itemId}
+            `;
+          }
+          return { rejected: null };
         }),
       )
       .pipe(
-        Effect.tap(() => bumpSnapshot),
-        Effect.asVoid,
+        Effect.tap((res) => bumpSnapshotIf(res.rejected === null)),
         Effect.orDie,
       );
 
@@ -2949,7 +3007,7 @@ const make = Effect.gen(function* () {
             UPDATE bot_collab_questions
             SET
               status = 'answered',
-              answer = COALESCE(answer, '[worker settled before reply]'),
+              answer = COALESCE(answer, ${SETTLED_BEFORE_REPLY_ANSWER}),
               answered_by = COALESCE(answered_by, 'coordinator'),
               answered_at = COALESCE(answered_at, ${input.now})
             WHERE task_id = ${input.taskId} AND status = 'pending'
@@ -3423,7 +3481,7 @@ const make = Effect.gen(function* () {
             UPDATE bot_collab_questions
             SET
               status = 'answered',
-              answer = COALESCE(answer, '[worker settled before reply]'),
+              answer = COALESCE(answer, ${SETTLED_BEFORE_REPLY_ANSWER}),
               answered_by = COALESCE(answered_by, 'coordinator'),
               answered_at = COALESCE(answered_at, ${input.now})
             WHERE task_id = ${input.taskId} AND status = 'pending'
@@ -3681,11 +3739,11 @@ const make = Effect.gen(function* () {
       Effect.orDie,
     );
 
-  const hasOutboxDedupe: BotCollabStore["Service"]["hasOutboxDedupe"] = (dedupeKey) =>
-    sql<{ readonly cnt: number }>`
-      SELECT COUNT(*) AS cnt FROM bot_collab_outbox WHERE dedupe_key = ${dedupeKey}
+  const getOutboxByDedupeKey: BotCollabStore["Service"]["getOutboxByDedupeKey"] = (dedupeKey) =>
+    sql<RawOutboxRow>`
+      SELECT * FROM bot_collab_outbox WHERE dedupe_key = ${dedupeKey} LIMIT 1
     `.pipe(
-      Effect.map((rows) => (rows[0]?.cnt ?? 0) > 0),
+      Effect.map((rows) => (rows[0] ? decodeOutbox(rows[0]) : null)),
       Effect.orDie,
     );
 
@@ -4350,7 +4408,7 @@ const make = Effect.gen(function* () {
     getQuestion,
     listQuestionsByDispatch,
     hasPendingWorkerReply,
-    hasOutboxDedupe,
+    getOutboxByDedupeKey,
     askQuestionAtomically,
     answerQuestionAtomically,
     getGate,
