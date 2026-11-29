@@ -5246,7 +5246,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
       other.startsWith(`${folder}${pathService.sep}`) ||
       folder.startsWith(`${other}${pathService.sep}`);
     const users: Array<{ readonly path: string; readonly label: string }> = [];
-    if (projectRoot !== null) users.push({ path: projectRoot, label: "the project root" });
+    // A folder inside the project root is not the root: only the root itself, or a folder that
+    // contains it, is shared (the scratch project's root holds every scratch folder).
+    const projectRootReal =
+      projectRoot === null
+        ? null
+        : yield* fs
+            .realPath(projectRoot)
+            .pipe(Effect.orElseSucceed(() => pathService.resolve(projectRoot)));
+    if (
+      projectRootReal !== null &&
+      (projectRootReal === folder || projectRootReal.startsWith(`${folder}${pathService.sep}`))
+    ) {
+      return keep(worktreePath, "is shared with the project root");
+    }
     if (coordShell?.worktreePath) {
       users.push({ path: coordShell.worktreePath, label: "the coordinator thread" });
     }
@@ -5996,9 +6009,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
         Date.parse(task.updatedAt) >= sinceMs,
     );
     const targetBranchByRepo = new Map<string, string>();
+    // The scratch ("No project") root is a plain folder, not a repository: nothing to check there.
+    const projectIsScratch =
+      Option.isSome(managedFoldersOption) &&
+      (yield* managedFoldersOption.value.isScratchProject(ProjectId.make(bot.projectId)));
     const candidates = new Set<string>([
       ...extra,
-      ...(Option.isSome(projectOpt) ? [projectOpt.value.workspaceRoot] : []),
+      ...(Option.isSome(projectOpt) && !projectIsScratch ? [projectOpt.value.workspaceRoot] : []),
     ]);
     for (const task of tasks.toSorted(
       (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
