@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Plain file helpers shared with the model-context reader, which has no FileSystem layer.
 // A Bot's home folder (SOUL.md, MEMORY.md, memory/), the text its conversation is given each
 // turn, the patrol & memory upkeep prompts, programmatic upkeep verifier, and the vault scripts.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -452,6 +453,92 @@ export function renderMemoryForModel(
   ].join("\n");
 }
 
+const MIRROR_STATE_FILE = "memory/.mirror-state.json";
+const OWNER_EDIT_BACKUP_DIR = "memory-owner-edits";
+const MAX_OWNER_EDIT_ADDITIONS = 40;
+
+const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+
+/** What the mirror last wrote, file by file (relative path to hash). Empty before the first write. */
+async function readMirrorState(homeDir: string): Promise<Record<string, string> | null> {
+  try {
+    const raw = JSON.parse(
+      await NodeFSP.readFile(NodePath.join(homeDir, MIRROR_STATE_FILE), "utf8"),
+    );
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+    return Object.fromEntries(
+      Object.entries(raw as Record<string, unknown>).filter(
+        (entry): entry is [string, string] => typeof entry[1] === "string",
+      ),
+    );
+  } catch {
+    return null;
+  }
+}
+
+const normalizeMemoryText = (text: string) =>
+  stripMemoryDatePrefix(text).replace(/\s+/g, " ").toLowerCase();
+
+export interface OwnerMemoryAddition {
+  readonly text: string;
+  readonly date: string | null;
+  readonly topic: string | null;
+  readonly topicTitle: string | null;
+}
+
+/**
+ * The files are a mirror of the saved record, but the owner may edit them in an editor. Before the
+ * mirror is rewritten, a file that no longer matches what it last wrote is copied aside and its
+ * lines the record lacks are returned so they are kept. Lines the owner removed or reworded on
+ * disk do not change the record (it stays the authority); the copy keeps their version.
+ */
+export async function collectOwnerMemoryEdits(
+  homeDir: string,
+  lines: ReadonlyArray<BotMemoryLineRecord>,
+  nowIso: string,
+): Promise<{
+  readonly additions: ReadonlyArray<OwnerMemoryAddition>;
+  readonly editedFiles: ReadonlyArray<string>;
+}> {
+  const state = await readMirrorState(homeDir);
+  // Without a record of the last write there is nothing to compare with.
+  if (state === null) return { additions: [], editedFiles: [] };
+  const memDir = NodePath.join(homeDir, "memory");
+  const known = new Set(lines.map((line) => normalizeMemoryText(line.text)));
+  const candidates = new Map<string, string>();
+  for (const rel of Object.keys(state)) candidates.set(rel, rel);
+  const memFiles = await NodeFSP.readdir(memDir).catch(() => [] as Array<string>);
+  for (const fileName of memFiles) {
+    if (fileName.endsWith(".md")) candidates.set(`memory/${fileName}`, `memory/${fileName}`);
+  }
+  const additions: Array<OwnerMemoryAddition> = [];
+  const editedFiles: Array<string> = [];
+  const stamp = nowIso.replace(/[:.]/g, "-");
+  for (const rel of candidates.keys()) {
+    const current = await NodeFSP.readFile(NodePath.join(homeDir, rel), "utf8").catch(() => null);
+    if (current === null || sha256(current) === state[rel]) continue;
+    editedFiles.push(rel);
+    const backupDir = NodePath.join(homeDir, OWNER_EDIT_BACKUP_DIR);
+    await NodeFSP.mkdir(backupDir, { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(backupDir, `${stamp}-${rel.replace(/[\\/]/g, "_")}`),
+      current,
+    );
+    if (rel === ARCHIVE_FILE) continue;
+    const isTopic = rel !== MEMORY_FILE;
+    const slug = isTopic ? slugifyTopic(NodePath.basename(rel, ".md")) : null;
+    const title = isTopic ? (/^#\s+(.+)$/m.exec(current)?.[1]?.trim() ?? slug) : null;
+    for (const entry of parseMarkdownEntries(current)) {
+      const key = normalizeMemoryText(entry.text);
+      if (!key || known.has(key)) continue;
+      known.add(key);
+      additions.push({ text: entry.text, date: entry.date, topic: slug, topicTitle: title });
+      if (additions.length >= MAX_OWNER_EDIT_ADDITIONS) return { additions, editedFiles };
+    }
+  }
+  return { additions, editedFiles };
+}
+
 /** Renders structured memory lines cleanly back to MEMORY.md, memory/<topic>.md, and memory/archive.md. */
 export async function syncMemoryFilesFromLines(
   homeDir: string,
@@ -461,6 +548,11 @@ export async function syncMemoryFilesFromLines(
   const memDir = NodePath.join(homeDir, "memory");
   await NodeFSP.mkdir(memDir, { recursive: true });
   const zh = isChineseLocale(locale);
+  const written: Record<string, string> = {};
+  const writeMirrored = async (rel: string, text: string) => {
+    await atomicWriteFile(NodePath.join(homeDir, rel), text);
+    written[rel] = sha256(text.endsWith("\n") ? text : `${text}\n`);
+  };
 
   const alwaysLines = lines.filter((line) => line.kind === "always");
   const topicLines = lines.filter((line) => line.kind === "topic" && line.topic !== null);
@@ -489,7 +581,7 @@ export async function syncMemoryFilesFromLines(
       mainDoc.push(`- [${bucket.title}](memory/${slug}.md) (${bucket.items.length})`);
     }
   }
-  await atomicWriteFile(NodePath.join(homeDir, MEMORY_FILE), `${mainDoc.join("\n")}\n`);
+  await writeMirrored(MEMORY_FILE, `${mainDoc.join("\n")}\n`);
 
   const existingFiles = await NodeFSP.readdir(memDir).catch(() => [] as Array<string>);
   for (const fileName of existingFiles) {
@@ -501,7 +593,7 @@ export async function syncMemoryFilesFromLines(
   }
   for (const [slug, bucket] of topicMap.entries()) {
     const doc = [`# ${bucket.title}`, "", ...bucket.items.map(formatMemoryBullet), ""].join("\n");
-    await atomicWriteFile(NodePath.join(memDir, `${slug}.md`), doc);
+    await writeMirrored(`memory/${slug}.md`, doc);
   }
 
   if (archivedLines.length > 0) {
@@ -511,10 +603,11 @@ export async function syncMemoryFilesFromLines(
       ...archivedLines.map(formatMemoryBullet),
       "",
     ].join("\n");
-    await atomicWriteFile(NodePath.join(homeDir, ARCHIVE_FILE), archiveDoc);
+    await writeMirrored(ARCHIVE_FILE, archiveDoc);
   } else {
     await NodeFSP.rm(NodePath.join(homeDir, ARCHIVE_FILE), { force: true }).catch(() => {});
   }
+  await atomicWriteFile(NodePath.join(homeDir, MIRROR_STATE_FILE), JSON.stringify(written));
 }
 
 function clip(text: string, maxChars: number, maxLines?: number): string {

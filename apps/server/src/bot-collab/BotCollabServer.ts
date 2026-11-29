@@ -140,6 +140,7 @@ const MemoryEditBody = Schema.Struct({
   botId: TrimmedNonEmptyString,
   lineId: TrimmedNonEmptyString,
   text: TrimmedNonEmptyString,
+  expectedUpdatedAt: Schema.optional(Schema.String),
   topic: Schema.optional(Schema.NullOr(Schema.String)),
   topicTitle: Schema.optional(Schema.NullOr(Schema.String)),
 });

@@ -850,6 +850,8 @@ export class BotCollabService extends Context.Service<
       readonly botId: string;
       readonly lineId: string;
       readonly text: string;
+      /** The line's `updatedAt` the editor started from; a newer line is refused, not overwritten. */
+      readonly expectedUpdatedAt?: string | undefined;
       readonly topic?: string | null | undefined;
       readonly topicTitle?: string | null | undefined;
     }) => Effect.Effect<
@@ -1600,7 +1602,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       },
       now,
     });
-    if (bot.homeDir) yield* publishMemoryLines(bot.homeDir, applied.lines);
+    yield* publishMemoryLines(bot);
     return applied.lines;
   });
 
@@ -1680,10 +1682,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     if (seeded.length === 0) return existing;
     const stored = yield* store.seedMemoryLinesIfEmpty(bot.id, seeded);
-    yield* Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(bot.homeDir, stored),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+    yield* publishMemoryLines(bot);
     return stored;
   });
 
@@ -3103,6 +3102,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const now = yield* nowIso;
       const questionId = yield* newId("botq");
+      // A worker can paste a key into a question; blank it before the database and the wake message.
+      const redact = yield* Effect.promise(() => BotVault.secretRedactor());
       const question: BotQuestionRecord = {
         id: questionId,
         runId: task.runId,
@@ -3110,8 +3111,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
         dispatchId: task.dispatchId!,
         workerThreadId: input.callerThreadId,
         originRunId,
-        question: input.question.trim(),
-        options: input.options ?? [],
+        question: redact(input.question.trim()),
+        options: (input.options ?? []).map(redact),
         status: "pending",
         answer: null,
         answeredBy: null,
@@ -3438,6 +3439,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     // A worker can paste a key into its report; blank it before the database and the wake message.
     const redact = yield* Effect.promise(() => BotVault.secretRedactor());
     const safeSummary = redact(input.summary.trim());
+    changedFiles = changedFiles.map(redact);
     const safeResult = input.result?.trim() ? redact(input.result.trim()) : null;
     const accepted = yield* store.submitWorkerDoneOnce({
       taskId: task.id,
@@ -5694,9 +5696,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
       (item): item is Extract<OrchestrationV2TurnItem, { type: "assistant_message" }> =>
         item.type === "assistant_message" && item.text.trim().length > 0,
     );
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
     return {
-      lastTool: lastTool ?? "(none in that turn)",
-      lastMessage: lastMessage ? `"${clipText(lastMessage.text, 300)}"` : "(none)",
+      lastTool: lastTool ? redact(lastTool) : "(none in that turn)",
+      lastMessage: lastMessage ? `"${redact(clipText(lastMessage.text, 300))}"` : "(none)",
     };
   });
 
@@ -6853,10 +6856,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         now,
       });
 
-      yield* Effect.tryPromise({
-        try: () => BotHome.syncMemoryFilesFromLines(homeDir, applied.lines),
-        catch: () => null,
-      }).pipe(Effect.ignoreCause({ log: true }));
+      yield* publishMemoryLines({ id: bot.id, homeDir });
 
       const secondaryDetail = plan.changes
         .slice(0, 4)
@@ -7140,11 +7140,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
         // Route native user_input on Bot workers or subagents directly to the Bot coordinator.
         {
-          const questionText =
+          const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+          const questionText = redact(
             questions
               .map((q) => q.question)
               .join(" / ")
-              .trim() || "Worker requested clarification";
+              .trim() || "Worker requested clarification",
+          );
           const shell = yield* threadManagement
             .getThreadShell(ThreadId.make(event.threadId))
             .pipe(Effect.orElseSucceed(() => null));
@@ -7198,7 +7200,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 `Request ID: ${req.id}`,
                 ...questions.map(
                   (q, idx) =>
-                    `Q${idx + 1} (${q.id}): ${q.question}${q.options.length > 0 ? ` [${q.options.map((o) => o.label).join(" | ")}]` : ""}`,
+                    `Q${idx + 1} (${q.id}): ${redact(q.question)}${q.options.length > 0 ? ` [${q.options.map((o) => redact(o.label)).join(" | ")}]` : ""}`,
                 ),
                 `Answer this worker yourself using \`t3_pending_request\` (\`action: "respond"\`, \`threadId: "${event.threadId}"\`, \`requestId: "${req.id}"\`, \`answers: {...}\`) or \`bot_reply\` (\`questionId: "${req.id}"\`, \`answer: "..."\`). Do NOT ask the owner.`,
               ].join("\n"),
@@ -9102,6 +9104,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   )(function* (botId) {
     const bot = yield* ensureHome(yield* requireBot(botId));
     yield* normalizeStoredMemory(bot, yield* ensureMemorySeeded(bot));
+    if (memoryMirrorStale.has(bot.id)) yield* publishMemoryLines(bot);
     return yield* Effect.tryPromise({
       try: () => BotHome.readBotFiles(bot.homeDir),
       catch: fileFailure("read"),
@@ -9470,11 +9473,88 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return cover >= 0.8 && shared >= 4;
   };
 
-  const publishMemoryLines = (homeDir: string, lines: ReadonlyArray<BotMemoryLineRecord>) =>
-    Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(homeDir, lines),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+  const memoryMirrorLocks = new Map<string, Semaphore.Semaphore>();
+  const memoryEditLocks = new Map<string, Semaphore.Semaphore>();
+  // Bots whose files are behind the saved record because the last write failed.
+  const memoryMirrorStale = new Set<string>();
+
+  /**
+   * Brings MEMORY.md and memory/ in line with the saved record. The record is the authority; the
+   * files are a mirror. Writes take turns per Bot and each one re-reads the record just before it
+   * writes, so a slow older write can never land after a newer one. Lines the owner added by
+   * editing a file are kept in the record first.
+   */
+  const publishMemoryLines = (bot: { readonly id: string; readonly homeDir: string }) =>
+    bot.homeDir === ""
+      ? Effect.void
+      : withKeyedLock(
+          memoryMirrorLocks,
+          bot.id,
+          Effect.gen(function* () {
+            let lines = yield* store.listMemoryLines(bot.id);
+            const now = yield* nowIso;
+            const edits = yield* Effect.tryPromise({
+              try: () => BotHome.collectOwnerMemoryEdits(bot.homeDir, lines, now),
+              catch: fileFailure("save"),
+            });
+            if (edits.editedFiles.length > 0) {
+              const additions: Array<import("./types.ts").BotMemoryChangeItem> = [];
+              const savedSecrets = yield* Effect.promise(() => BotVault.listSavedSecretValues());
+              for (const entry of edits.additions) {
+                if (
+                  BotVault.looksLikeSecretText(entry.text) ||
+                  savedSecrets.some((secret) => entry.text.includes(secret)) ||
+                  lines.some(
+                    (line) => line.kind !== "archived" && memoryTextsOverlap(line.text, entry.text),
+                  )
+                ) {
+                  continue;
+                }
+                additions.push({
+                  op: "add",
+                  lineId: yield* newId("botmem"),
+                  text: entry.text,
+                  topic: entry.topic,
+                  date: entry.date,
+                  reason: entry.topicTitle,
+                });
+              }
+              if (additions.length > 0) {
+                yield* store.applyMemoryChanges({
+                  batch: {
+                    id: yield* newId("botbatch"),
+                    botId: bot.id,
+                    source: "manual",
+                    summary: `Kept ${additions.length} ${additions.length === 1 ? "line" : "lines"} added in ${edits.editedFiles.join(", ")}`,
+                    threadId: null,
+                    runId: null,
+                    messageId: null,
+                    changes: additions,
+                    revertsBatchId: null,
+                    createdAt: now,
+                  },
+                  now,
+                });
+                lines = yield* store.listMemoryLines(bot.id);
+              }
+              yield* Effect.promise(() =>
+                BotHome.appendUpkeepLog(
+                  bot.homeDir,
+                  `${now} memory files edited by hand (${edits.editedFiles.join(", ")}): ${additions.length} new lines kept in the saved record, the rest rewritten from it; the edited copies are in memory-owner-edits/`,
+                ),
+              ).pipe(Effect.ignoreCause({ log: true }));
+            }
+            yield* Effect.tryPromise({
+              try: () => BotHome.syncMemoryFilesFromLines(bot.homeDir, lines),
+              catch: fileFailure("save"),
+            });
+          }),
+        ).pipe(
+          Effect.retry({ times: 1 }),
+          Effect.tap(() => Effect.sync(() => memoryMirrorStale.delete(bot.id))),
+          Effect.tapCause(() => Effect.sync(() => memoryMirrorStale.add(bot.id))),
+          Effect.ignoreCause({ log: true }),
+        );
 
   const memoryAddFromBot: BotCollabService["Service"]["memoryAddFromBot"] = Effect.fn(
     "BotCollabService.memoryAddFromBot",
@@ -9529,7 +9609,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         },
         now,
       });
-      yield* publishMemoryLines(ensured.homeDir, applied.lines);
+      yield* publishMemoryLines(ensured);
       yield* publishSnapshot;
       return {
         lineId: overlap.id,
@@ -9570,7 +9650,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       },
       now,
     });
-    yield* publishMemoryLines(ensured.homeDir, applied.lines);
+    yield* publishMemoryLines(ensured);
     yield* publishSnapshot;
     return { lineId, batchId: applied.batch.id, kind };
   });
@@ -9629,7 +9709,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       },
       now,
     });
-    yield* publishMemoryLines(bot.homeDir, applied.lines);
+    yield* publishMemoryLines(bot);
     yield* publishSnapshot;
     return applied;
   });
@@ -9638,10 +9718,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     "BotCollabService.editMemoryLine",
   )(function* (input) {
     const bot = yield* ensureHome(yield* requireBot(input.botId));
-    const existing = yield* store.getMemoryLine(input.lineId);
-    if (!existing || existing.botId !== bot.id) {
-      return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
-    }
     const text = BotHome.stripMemoryDatePrefix(input.text);
     if (!text) {
       return yield* makeBotCollabError("invalid_request", "Memory line text cannot be empty.");
@@ -9652,44 +9728,60 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "Secrets, keys, or tokens cannot be saved to memory. Put them in the vault instead.",
       );
     }
-    const now = yield* nowIso;
-    const topicSlug =
-      input.topic === undefined
-        ? existing.topic
-        : input.topic
-          ? BotHome.slugifyTopic(input.topic)
-          : null;
-    const batchId = yield* newId("botbatch");
-    const applied = yield* store.applyMemoryChanges({
-      batch: {
-        id: batchId,
-        botId: bot.id,
-        source: "manual",
-        summary: `Edited: ${text.slice(0, 60)}`,
-        threadId: bot.homeThreadId,
-        runId: null,
-        messageId: null,
-        changes: [
-          {
-            op: "edit",
-            lineId: existing.id,
-            text,
-            previousText: existing.text,
-            topic: topicSlug,
-            previousTopic: existing.topic,
-            previousTopicTitle: existing.topicTitle,
-            reason: input.topicTitle?.trim() || topicSlug || undefined,
+    // Two edits of one Bot take turns, so the version check and the write cannot be split.
+    const applied = yield* withKeyedLock(
+      memoryEditLocks,
+      bot.id,
+      Effect.gen(function* () {
+        const existing = yield* store.getMemoryLine(input.lineId);
+        if (!existing || existing.botId !== bot.id) {
+          return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
+        }
+        if (
+          input.expectedUpdatedAt !== undefined &&
+          existing.updatedAt !== input.expectedUpdatedAt
+        ) {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            "This memory line changed while you were editing it. Reopen it to see the new text, then edit again.",
+          );
+        }
+        const now = yield* nowIso;
+        const topicSlug =
+          input.topic === undefined
+            ? existing.topic
+            : input.topic
+              ? BotHome.slugifyTopic(input.topic)
+              : null;
+        return yield* store.applyMemoryChanges({
+          batch: {
+            id: yield* newId("botbatch"),
+            botId: bot.id,
+            source: "manual",
+            summary: `Edited: ${text.slice(0, 60)}`,
+            threadId: bot.homeThreadId,
+            runId: null,
+            messageId: null,
+            changes: [
+              {
+                op: "edit",
+                lineId: existing.id,
+                text,
+                previousText: existing.text,
+                topic: topicSlug,
+                previousTopic: existing.topic,
+                previousTopicTitle: existing.topicTitle,
+                reason: input.topicTitle?.trim() || topicSlug || undefined,
+              },
+            ],
+            revertsBatchId: null,
+            createdAt: now,
           },
-        ],
-        revertsBatchId: null,
-        createdAt: now,
-      },
-      now,
-    });
-    yield* Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(bot.homeDir, applied.lines),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+          now,
+        });
+      }),
+    );
+    yield* publishMemoryLines(bot);
     yield* publishSnapshot;
     return applied;
   });
@@ -9733,10 +9825,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       },
       now,
     });
-    yield* Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(bot.homeDir, applied.lines),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+    yield* publishMemoryLines(bot);
     yield* publishSnapshot;
     return applied;
   });
@@ -9774,10 +9863,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       },
       now,
     });
-    yield* Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(bot.homeDir, applied.lines),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+    yield* publishMemoryLines(bot);
     yield* publishSnapshot;
     return applied;
   });
@@ -9800,10 +9886,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "This memory change cannot be undone or was already reverted.",
       );
     }
-    yield* Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(bot.homeDir, result.lines),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+    yield* publishMemoryLines(bot);
     // If an upkeep timeline card referenced this batch, mark it undone cleanly.
     const snapshot = yield* store.getSnapshot({ coordinatorThreadId: bot.homeThreadId });
     for (const row of snapshot.timelineRecords) {

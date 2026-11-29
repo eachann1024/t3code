@@ -476,6 +476,8 @@ export async function editBotMemoryLine(
     readonly botId: string;
     readonly lineId: string;
     readonly text: string;
+    /** The line's `updatedAt` when editing began; the server refuses a line changed since. */
+    readonly expectedUpdatedAt?: string;
     readonly topic?: string | null;
     readonly topicTitle?: string | null;
   },

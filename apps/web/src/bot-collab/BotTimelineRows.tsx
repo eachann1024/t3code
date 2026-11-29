@@ -455,6 +455,7 @@ export function BotMemoryNoteRow({
   const gt = useGT();
   const [editingLineId, setEditingLineId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [baseUpdatedAt, setBaseUpdatedAt] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   if (batch.undoneByBatchId !== null || batch.changes.length === 0) return null;
 
@@ -473,6 +474,7 @@ export function BotMemoryNoteRow({
     if (!line || saving) return;
     setEditingLineId(line.id);
     setDraft(line.text);
+    setBaseUpdatedAt(line.updatedAt);
   };
   const cancelEdit = () => {
     if (saving) return;
@@ -490,7 +492,12 @@ export function BotMemoryNoteRow({
     }
     setSaving(true);
     try {
-      await editBotMemoryLine(environmentId, { botId: batch.botId, lineId: line.id, text });
+      await editBotMemoryLine(environmentId, {
+        botId: batch.botId,
+        lineId: line.id,
+        text,
+        ...(baseUpdatedAt === undefined ? {} : { expectedUpdatedAt: baseUpdatedAt }),
+      });
       setSaving(false);
       setEditingLineId(null);
       setDraft("");

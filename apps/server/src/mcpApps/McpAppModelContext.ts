@@ -292,11 +292,27 @@ export const layer = Layer.effect(
         archiveReason: row.archive_reason,
         archivedFromText: row.archived_from_text,
       }));
+      const memoryStats = yield* sql<{
+        readonly total: number;
+        readonly latest_batch: string | null;
+      }>`
+        SELECT
+          (SELECT COUNT(*) FROM bot_collab_memory_lines WHERE bot_id = ${selfBot.id}) AS total,
+          (SELECT MAX(created_at) FROM bot_collab_memory_batches WHERE bot_id = ${selfBot.id}) AS latest_batch
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => []),
+      );
+      // The saved record is what the model is told. MEMORY.md is read only for a Bot that has no
+      // saved lines at all, never because every line was archived or forgotten.
       const memory =
-        memoryLines.length > 0 ? BotHome.renderMemoryForModel(memoryLines) : files.memory.trim();
+        (memoryStats[0]?.total ?? 0) > 0
+          ? BotHome.renderMemoryForModel(memoryLines)
+          : files.memory.trim();
+      // Archiving or forgetting a line leaves no live row behind, so the newest batch counts too.
       const memoryUpdatedAt = memoryLines.reduce(
         (latest, line) => Math.max(latest, Date.parse(line.updatedAt) || 0),
-        0,
+        Date.parse(memoryStats[0]?.latest_batch ?? "") || 0,
       );
       const filesChangedAt =
         selfBot.home_dir === ""

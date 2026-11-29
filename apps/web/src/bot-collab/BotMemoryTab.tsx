@@ -95,6 +95,7 @@ export function BotMemoryTab({
   const [busy, setBusy] = useState(false);
   const [editingLineId, setEditingLineId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [editBaseUpdatedAt, setEditBaseUpdatedAt] = useState<string | undefined>(undefined);
   const [showAllHistory, setShowAllHistory] = useState(false);
 
   const alwaysLines = lines.filter((line) => line.kind === "always");
@@ -158,6 +159,7 @@ export function BotMemoryTab({
         botId,
         lineId: line.id,
         text: trimmed,
+        ...(editBaseUpdatedAt === undefined ? {} : { expectedUpdatedAt: editBaseUpdatedAt }),
         topic: line.topic,
         topicTitle: line.topicTitle,
       });
@@ -342,6 +344,7 @@ export function BotMemoryTab({
                         onClick={() => {
                           setEditingLineId(line.id);
                           setEditDraft(line.text);
+                          setEditBaseUpdatedAt(line.updatedAt);
                         }}
                         className="shrink-0 cursor-pointer rounded px-2 py-1 text-xs font-medium text-primary hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                       >
