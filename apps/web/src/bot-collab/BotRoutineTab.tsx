@@ -291,7 +291,7 @@ export function BotRoutineTab({
   const messages = useMessages();
   const botState = useBotCollabState(environmentId);
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(`${nowIso}Z`);
   const settings = useEnvironmentSettings(environmentId);
   const { timestampFormat } = settings;
   const providers =

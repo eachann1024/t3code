@@ -133,7 +133,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const gt = useGT();
   const messages = useMessages();
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  // minuteTick is UTC ISO without the Z; unmarked it parses as local time and runs hours behind.
+  const nowMs = Date.parse(`${nowIso}Z`);
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const botState = useBotCollabState(environmentId);
   const bots = botState.snapshot.bots ?? [];

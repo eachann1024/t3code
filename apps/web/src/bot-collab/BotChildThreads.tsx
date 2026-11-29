@@ -184,7 +184,7 @@ export function BotChildThreadCard(props: {
   const time = formatDayAwareTimestamp(
     createdAt,
     timestampFormat,
-    Date.parse(nowIso),
+    Date.parse(`${nowIso}Z`),
     undefined,
     messages,
   );
@@ -293,7 +293,7 @@ export function BotUpkeepRunsSummary(props: {
         const time = formatDayAwareTimestamp(
           entry.createdAt,
           timestampFormat,
-          Date.parse(nowIso),
+          Date.parse(`${nowIso}Z`),
           undefined,
           messages,
         );

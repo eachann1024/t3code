@@ -47,7 +47,7 @@ export function BotPatrolDividerRow({
   const gt = useGT();
   const messages = useMessages();
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(`${nowIso}Z`);
   const { timestampFormat } = useEnvironmentSettings(environmentId);
   const time = formatDayAwareTimestamp(
     record.createdAt,
@@ -97,7 +97,7 @@ export function BotQuietGroupRow({
   const gt = useGT();
   const messages = useMessages();
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(`${nowIso}Z`);
   const { timestampFormat } = useEnvironmentSettings(environmentId);
 
   return (
@@ -235,7 +235,7 @@ export function BotPeerRequestRow({
   const gt = useGT();
   const messages = useMessages();
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(`${nowIso}Z`);
   const { timestampFormat } = useEnvironmentSettings(environmentId);
   const time = formatDayAwareTimestamp(
     record.createdAt,
@@ -376,7 +376,7 @@ export function BotUpkeepSummaryRow({
   const gt = useGT();
   const messages = useMessages();
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(`${nowIso}Z`);
   const { timestampFormat } = useEnvironmentSettings(environmentId);
   const time = formatDayAwareTimestamp(
     record.createdAt,
@@ -677,7 +677,7 @@ export function BotMemoryDiffDialog({
   const gt = useGT();
   const messages = useMessages();
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(`${nowIso}Z`);
   const { timestampFormat } = useEnvironmentSettings(environmentId);
 
   if (!batch) return null;

@@ -88,7 +88,7 @@ export function BotMemoryTab({
   const gt = useGT();
   const messages = useMessages();
   const nowIso = useNowMinute();
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(`${nowIso}Z`);
   const { timestampFormat } = useEnvironmentSettings(environmentId);
 
   const [filter, setFilter] = useState<MemoryFilter>("always");
