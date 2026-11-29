@@ -23,11 +23,17 @@ export function isWorkerMergeConflict(task: BotTaskRecord): boolean {
   return task.mergeState === "conflict" && (task.status === "running" || task.status === "stuck");
 }
 
-/** When the task settled; a missing or unreadable time counts as long ago. */
+/** A finished worker stays in the Done list this long after it settles, then leaves the sidebar. */
+const FINISHED_WORKER_LISTED_MS = 60 * 60_000;
+
+/**
+ * When the task settled, from the worker's own done time. updatedAt is not used: it is
+ * rewritten by later bookkeeping. A missing or unreadable time counts as long ago.
+ */
 export function finishedWorkerSettledAtMs(task: BotTaskRecord): number | null {
   if (isWorkerAwaitingMerge(task) || isWorkerMergeConflict(task)) return null;
   if (task.status !== "completed" && task.status !== "cancelled") return null;
-  const settledMs = Date.parse(task.updatedAt);
+  const settledMs = Date.parse(task.workerDoneSubmittedAt ?? "");
   return Number.isFinite(settledMs) ? settledMs : 0;
 }
 
@@ -205,4 +211,10 @@ export function getBotWorkerTasks(
       .map((run) => run.id),
   );
   return snapshot.tasks.filter((task) => runIds.has(task.runId) && task.workerThreadId !== null);
+}
+
+/** True while a finished worker is still inside its hour in the Done list. */
+export function isFinishedWorkerListed(task: BotTaskRecord, nowMs: number): boolean {
+  const settledMs = finishedWorkerSettledAtMs(task);
+  return settledMs !== null && settledMs > 0 && nowMs - settledMs < FINISHED_WORKER_LISTED_MS;
 }

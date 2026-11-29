@@ -45,6 +45,7 @@ import {
   getBotItems,
   getBotPendingOutgoingPeerAsk,
   getCompactedTaskIds,
+  isFinishedWorkerListed,
   isWorkerAwaitingMerge,
   isWorkerMergeConflict,
 } from "./botSelectors";
@@ -445,7 +446,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                     isWorkerMergeConflict(task),
                 );
                 const archivedWorkerTasks = listedTasks
-                  .filter((task) => task.status === "completed" || task.status === "cancelled")
+                  .filter(
+                    (task) =>
+                      (task.status === "completed" || task.status === "cancelled") &&
+                      isFinishedWorkerListed(task, nowMs),
+                  )
                   .toSorted((left, right) => {
                     const leftMs = finishedWorkerSettledAtMs(left) ?? 0;
                     const rightMs = finishedWorkerSettledAtMs(right) ?? 0;
