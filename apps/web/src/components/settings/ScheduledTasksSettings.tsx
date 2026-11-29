@@ -109,7 +109,7 @@ import {
   scheduledTaskBotId,
   scheduledTaskDefaultModel,
   groupScheduledTasksByBot,
-  stripBotTitlePrefix,
+  botTaskDisplay,
   type ScheduledTaskBotGroup,
   weekdayShortLabel,
   taskToDraft,
@@ -833,13 +833,12 @@ function ScheduledTaskBotGroups({
       return { ...group, bot, name: bot?.name ?? fallbackName ?? gt("Bot") };
     })
     .toSorted((a, b) => a.name.localeCompare(b.name));
-  const renderRows = (tasks: ReadonlyArray<ScheduledTask>, botName?: string) =>
+  const renderRows = (tasks: ReadonlyArray<ScheduledTask>) =>
     tasks.map((task) => (
       <ScheduledTaskRow
         key={task.id}
         environmentId={environmentId}
         task={task}
-        title={stripBotTitlePrefix(task.title, botName)}
         timeZone={timeZone}
         onEdit={() => onEdit(task)}
       />
@@ -881,7 +880,7 @@ function ScheduledTaskBotGroups({
               expanded={expanded}
               onToggle={() => toggle(key)}
             />
-            {expanded ? renderRows(group.tasks, group.name) : null}
+            {expanded ? renderRows(group.tasks) : null}
           </Fragment>
         );
       })}
@@ -957,14 +956,11 @@ function ScheduledTaskRowsSkeleton() {
 function ScheduledTaskRow({
   environmentId,
   task,
-  title: displayTitle,
   timeZone,
   onEdit,
 }: {
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
-  /** Shown instead of the stored title, such as without the Bot name under the Bot's header. */
-  readonly title?: string;
   readonly timeZone: string | undefined;
   readonly onEdit: () => void;
 }) {
@@ -988,11 +984,12 @@ function ScheduledTaskRow({
     label: "scheduled task delete",
   });
   const isBotManaged = scheduledTaskBotId(task.id) !== null;
+  const display = botTaskDisplay(task, messages);
   const act = async (action: "toggle" | "run" | "delete") => {
     if (busy || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
     if (isBotManaged && action !== "run") return;
     if (action === "delete") {
-      const message = `${gt('Delete "{title}"?', { title: task.title })}\n${gt("This cannot be undone.")}`;
+      const message = `${gt('Delete "{title}"?', { title: display.title })}\n${gt("This cannot be undone.")}`;
       const confirmed =
         (await requestConfirmDialog(message, { variant: "destructive" })) ??
         window.confirm(message);
@@ -1018,8 +1015,8 @@ function ScheduledTaskRow({
   };
   return (
     <SettingsRow
-      title={displayTitle ?? task.title}
-      description={<span className="line-clamp-2">{task.prompt}</span>}
+      title={display.title}
+      description={<span className="line-clamp-2">{display.description}</span>}
       status={
         <div className="flex flex-wrap items-center gap-2">
           <span>
@@ -1062,7 +1059,7 @@ function ScheduledTaskRow({
           <Switch
             checked={task.enabled}
             disabled={busy || !canOperate || isBotManaged}
-            aria-label={gt("Enable {title}", { title: task.title })}
+            aria-label={gt("Enable {title}", { title: display.title })}
             onCheckedChange={() => void act("toggle")}
           />
           <Menu>
@@ -1072,7 +1069,7 @@ function ScheduledTaskRow({
                   size="icon-sm"
                   variant="ghost"
                   disabled={busy || !canOperate}
-                  aria-label={gt("Actions for {title}", { title: task.title })}
+                  aria-label={gt("Actions for {title}", { title: display.title })}
                 />
               }
             >

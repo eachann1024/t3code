@@ -535,11 +535,26 @@ export function groupScheduledTasksByBot<Task extends { readonly id: string }>(
   return { general, bots: [...byBot].map(([botId, botTasks]) => ({ botId, tasks: botTasks })) };
 }
 
-/** Bot task titles read `<Bot name> · Patrol`; under the Bot's own header the name is redundant. */
-export function stripBotTitlePrefix(title: string, botName: string | undefined): string {
-  const prefix = botName === undefined ? null : `${botName} · `;
-  if (prefix !== null && title.startsWith(prefix) && title.length > prefix.length) {
-    return title.slice(prefix.length);
+/** The server stores Bot task titles and prompts in English; show them in the UI language instead. */
+export function botTaskDisplay(
+  task: { readonly id: string; readonly title: string; readonly prompt: string },
+  resolve: MessageResolver,
+): { readonly title: string; readonly description: string } {
+  if (task.id.startsWith("bot-patrol:")) {
+    return {
+      title: resolve(msg("Patrol")),
+      description: resolve(
+        msg("Checks the Bot's open items and workspace in its own conversation, then reports."),
+      ),
+    };
   }
-  return title;
+  if (task.id.startsWith("bot-tidy:")) {
+    return {
+      title: resolve(msg("Memory upkeep")),
+      description: resolve(
+        msg("Files durable facts from your recent messages into the Bot's memory and tidies it."),
+      ),
+    };
+  }
+  return { title: task.title, description: task.prompt };
 }

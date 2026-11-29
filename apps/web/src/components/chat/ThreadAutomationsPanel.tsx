@@ -22,7 +22,7 @@ import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { ScheduledRelativeLabel } from "../settings/ScheduledTasksSettings";
-import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
+import { botTaskDisplay, scheduleLabel } from "../settings/scheduledTasksSettings.logic";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -73,16 +73,9 @@ function taskScheduleLine(
   );
 }
 
-function stripBotTitlePrefix(title: string, botName: string | undefined): string {
-  if (!botName) return title;
-  const prefix = `${botName} · `;
-  return title.startsWith(prefix) ? title.slice(prefix.length) : title;
-}
-
 export function ThreadAutomationsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
-  readonly botName?: string | undefined;
 }) {
   const canOperate = useAtomValue(
     serverEnvironment.runScheduledTaskNow.permissionAtom(props.environmentId),
@@ -189,7 +182,7 @@ export function ThreadAutomationsPanel(props: {
       <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
         {boundTasks.map((task) => {
           const isBotManaged = task.id.startsWith("bot-patrol:") || task.id.startsWith("bot-tidy:");
-          const displayTitle = stripBotTitlePrefix(task.title, props.botName);
+          const displayTitle = botTaskDisplay(task, m).title;
           return (
             <li
               key={task.id}

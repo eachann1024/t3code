@@ -382,7 +382,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <ThreadAutomationsPanel
                   environmentId={props.environmentId}
                   threadId={props.threadId}
-                  botName={bot?.record.name}
                 />
               ) : null}
 

@@ -129,6 +129,13 @@ function isBotManagedTask(task: Pick<ScheduledTask, "id">): boolean {
   return task.id.startsWith("bot-patrol:") || task.id.startsWith("bot-tidy:");
 }
 
+/** The server stores Bot task titles in English; show them in the UI language instead. */
+function taskDisplayTitle(task: Pick<ScheduledTask, "id" | "title">, resolve: MessageResolver) {
+  if (task.id.startsWith("bot-patrol:")) return resolve(msg("Patrol"));
+  if (task.id.startsWith("bot-tidy:")) return resolve(msg("Memory upkeep"));
+  return task.title;
+}
+
 function describeSchedule(
   task: ScheduledTask,
   timeZone: string | undefined,
@@ -1699,6 +1706,7 @@ function EnvironmentTasks({
       ) : (
         visibleTasks?.map((task, index) => {
           const botManaged = isBotManagedTask(task);
+          const title = taskDisplayTitle(task, m);
           return (
             <View
               key={task.id}
@@ -1710,7 +1718,7 @@ function EnvironmentTasks({
             >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={gt("Edit {title}", { title: task.title })}
+                accessibilityLabel={gt("Edit {title}", { title })}
                 disabled={botManaged}
                 onPress={() => {
                   onEdit(task);
@@ -1718,7 +1726,7 @@ function EnvironmentTasks({
                 className="min-w-0 flex-1 gap-1 active:opacity-70"
               >
                 <Text textRole="body" className="text-foreground" numberOfLines={1}>
-                  {task.title}
+                  {title}
                 </Text>
                 <Text className="text-sm text-foreground-muted" numberOfLines={2}>
                   {!task.enabled
@@ -1786,7 +1794,7 @@ function EnvironmentTasks({
                       },
                     });
                   } else if (action === "delete") {
-                    Dialog.alert(gt("Delete task?"), task.title, [
+                    Dialog.alert(gt("Delete task?"), title, [
                       { text: gt("Cancel"), style: "cancel" },
                       {
                         text: gt("Delete"),
@@ -1801,7 +1809,7 @@ function EnvironmentTasks({
               >
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={gt("Actions for {title}", { title: task.title })}
+                  accessibilityLabel={gt("Actions for {title}", { title })}
                   className="h-11 w-11 items-center justify-center"
                 >
                   <SymbolView

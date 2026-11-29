@@ -12364,6 +12364,8 @@
   "9f5d059ed5a67ba1": "Za stare",
   "3c087918060df6e5": "Otwarte okno",
   "7c5d597ee0a16e05": "Uruchomiono",
+  "cdad94df68d3d302": "Checks the Bot's open items and workspace in its own conversation, then reports.",
+  "e3ff3b65aa2db480": "Files durable facts from your recent messages into the Bot's memory and tidies it.",
   "fde10553f91c7707": "To ustawienie dotyczy całego środowiska i nie może być nadpisane przez projekt.",
   "87c9ee882704c64c": "Połącz wybrane checkouty albo zaktualizuj ich środowiska, aby zapisać nadpisanie projektu.",
   "517d756b99498622": "Połącz {environment}, aby zapisać to ustawienie.",

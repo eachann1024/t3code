@@ -6651,6 +6651,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   ): boolean => {
     if (!existing) return false;
     if (existing.title !== spec.title) return false;
+    if (existing.prompt !== spec.prompt) return false;
     if (existing.enabled !== spec.enabled) return false;
     if (spec.enabled && existing.nextRunAt === null) return false;
     if (spec.schedule.type === "webhook") return false;
@@ -6707,7 +6708,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       title: `${live.name} · Memory upkeep`,
       prompt: BotHome.buildUpkeepDraftPrompt({
         name: live.name,
-        today: yield* todayYmd,
         ownerTurns: [],
         activeLines: [],
       }),
@@ -6785,7 +6785,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       prompt: BotHome.buildPatrolPrompt({
         botName: live.name,
         focus: live.patrol.focus,
-        startedAtIso: yield* nowIso,
         items: [],
       }),
       enabled,
