@@ -55,6 +55,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -494,6 +495,8 @@ function buildWorkerPreamble(input: {
         readonly repoPath: string;
         readonly targetBranch: string;
         readonly worktreePath: string;
+        /** T3 started the dependency install in the background; its status file says when it ends. */
+        readonly installing?: boolean | undefined;
       }
     | undefined;
 }): string {
@@ -501,7 +504,9 @@ function buildWorkerPreamble(input: {
   const folderLines = ws
     ? [
         `- Your working directory is ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. It is not a branch. Other workers run in parallel in their own directories. Edit, build and commit ONLY here; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
-        `- The directory starts without installed dependencies or build output; install them here first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
+        ws.installing
+          ? `- The directory starts without build output, and T3 is already installing its dependencies here in the background (\`pnpm install --frozen-lockfile --prefer-offline\`); do not start a second install. Before you need \`node_modules\`, wait for it: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. If it does not say \`done\`, install them yourself.`
+          : `- The directory starts without installed dependencies or build output; install them here first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
         `- Commit here (hooks must pass) and leave the directory clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself, and do not create a branch: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this directory (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
         `- Do NOT run \`desktop-install\` or other post-merge repo-wide install steps yourself when working in a \`repo\` worktree; T3 runs post-merge verification (\`check:changed\`) and \`desktop-install\` automatically on \`${ws.targetBranch}\` once the repo's batch finishes merging.`,
       ]
@@ -1390,10 +1395,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return sem.withPermits(1)(effect);
   };
 
+  // Subscribers drop any snapshot whose version they already have, so a publish that changed
+  // nothing is skipped before the stats and schedules are read for it.
+  let lastPublishedVersion = 0;
   const publishSnapshot = Effect.gen(function* () {
     const raw = yield* store.getSnapshot();
+    if (raw.version <= lastPublishedVersion) return;
     const enriched = yield* hydrateSnapshot(raw);
     yield* PubSub.publish(updatesPubSub, enriched);
+    lastPublishedVersion = raw.version;
   }).pipe(Effect.ignoreCause({ log: true }));
 
   const subscribeWithSnapshot: Stream.Stream<BotCollabSnapshot> = Stream.unwrap(
@@ -2301,6 +2311,59 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return { selection: input.session, fallback: { from: saved, reason } };
   });
 
+  /**
+   * A new worktree has no node_modules, and the worker would spend its first minute asking for them.
+   * T3 starts the install the moment the checkout exists, so it overlaps the worker's startup; the
+   * status file lives in the git dir (never in the working tree) for the worker to wait on.
+   */
+  const startDependencyInstall = Effect.fn("BotCollabService.startDependencyInstall")(function* (
+    worktreePath: string,
+  ) {
+    const hasLockfile = yield* fs
+      .exists(pathService.join(worktreePath, "pnpm-lock.yaml"))
+      .pipe(Effect.orElseSucceed(() => false));
+    if (!hasLockfile) return false;
+    const gitDir = yield* gitDriver
+      .execute({
+        operation: "BotCollab.installDependencies",
+        cwd: worktreePath,
+        args: ["rev-parse", "--absolute-git-dir"],
+        allowNonZeroExit: true,
+        timeoutMs: 15_000,
+      })
+      .pipe(
+        Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : null)),
+        Effect.orElseSucceed(() => null),
+      );
+    if (gitDir === null || gitDir === "") return false;
+    const statusPath = pathService.join(gitDir, "t3-install");
+    const installArgs = ["install", "--frozen-lockfile", "--prefer-offline"];
+    const installed = yield* fs.writeFileString(statusPath, "running\n").pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          let res = yield* runShellCommand(worktreePath, "pnpm", installArgs, 15 * 60_000);
+          if (!res.ok && /ENOENT/.test(res.output)) {
+            res = yield* runShellCommand(
+              worktreePath,
+              "corepack",
+              ["pnpm", ...installArgs],
+              15 * 60_000,
+            );
+          }
+          yield* fs
+            .writeFileString(
+              statusPath,
+              res.ok ? "done\n" : `failed\n${res.output.slice(-1_500)}\n`,
+            )
+            .pipe(Effect.ignore);
+        }).pipe(Effect.forkIn(serviceScope)),
+      ),
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    return installed;
+  });
+
   const launchWorkerTask = Effect.fn("BotCollabService.launchWorkerTask")(function* (
     run: BotRunRecord,
     task: BotTaskRecord,
@@ -2454,6 +2517,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             readonly repoPath: string;
             readonly targetBranch: string;
             readonly worktreePath: string;
+            readonly installing: boolean;
           }
         | undefined;
       if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
@@ -2463,19 +2527,24 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* fs
           .makeDirectory(pathService.dirname(worktreePath), { recursive: true })
           .pipe(Effect.ignore);
+        const worktreeExisted = yield* fs
+          .exists(worktreePath)
+          .pipe(Effect.orElseSucceed(() => false));
         const ensured = yield* BotWorktreeMerge.ensureTaskWorktree(gitDriver, {
           repoPath: activeTask.repoPath,
           targetBranch: activeTask.targetBranch,
           worktreePath,
-          exists: yield* fs.exists(worktreePath).pipe(Effect.orElseSucceed(() => false)),
+          exists: worktreeExisted,
         });
         if (!ensured.ok) {
           return yield* makeBotCollabError("launch_failed", ensured.reason);
         }
+        const installing = worktreeExisted ? false : yield* startDependencyInstall(worktreePath);
         taskWorkspace = {
           repoPath: activeTask.repoPath,
           targetBranch: activeTask.targetBranch,
           worktreePath,
+          installing,
         };
         // No branch: the checkout is detached, so the launch must not name one either.
         workspaceStrategy = { type: "existing_worktree", worktreePath };
@@ -2679,6 +2748,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           const now = yield* nowIso;
           const maxParallel = readMaxParallelTasks();
           const occupying = (yield* store.listActiveTasks()).filter(isOccupyingTask);
+          const launching: Array<BotTaskRecord> = [];
 
           for (const task of tasks) {
             if (task.status !== "queued" && task.status !== "waiting_gate") continue;
@@ -2785,13 +2855,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
               continue;
             }
 
-            const launchOutcome = yield* launchWorkerTask(run, task);
-            if (launchOutcome.kind === "launched" || launchOutcome.kind === "failed") {
-              progressed = true;
-            }
-            if (launchOutcome.kind === "launched" && launchOutcome.task) {
-              occupying.push(launchOutcome.task);
-            }
+            // It holds its parallel slot from here, so the next task counts it; the launches
+            // themselves run together below instead of one worktree after another.
+            occupying.push(task);
+            launching.push(task);
+          }
+          const outcomes = yield* Effect.forEach(launching, (task) => launchWorkerTask(run, task), {
+            concurrency: "unbounded",
+          });
+          if (outcomes.some((o) => o.kind === "launched" || o.kind === "failed")) {
+            progressed = true;
           }
         }
         yield* recomputeRunStatus(runId);
@@ -3887,6 +3960,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
   >();
   const postMergeRunningThreadByRepo = new Map<string, string>();
+  // The commit each repository's post-merge checks last passed on: the next run checks only what
+  // merged since, instead of every unpushed commit again.
+  const lastCheckedShaByRepo = new Map<string, string>();
 
   const isPostMergeEnabledForRepo = Effect.fn("BotCollabService.isPostMergeEnabledForRepo")(
     function* (repoPath: string): Effect.fn.Return<boolean> {
@@ -4084,11 +4160,35 @@ const make = Effect.fn("BotCollabService.make")(function* (
           ? runShellCommand(repoPath, localVp, ["run", scriptName], 15 * 60_000)
           : runShellCommand(repoPath, "corepack", ["pnpm", "run", scriptName], 15 * 60_000);
 
+      const fastBuildPath = pathService.join(repoPath, "fork", "fast-build.mjs");
+      const hasFastBuild = yield* fs.exists(fastBuildPath).pipe(Effect.orElseSucceed(() => false));
+      // The build does not depend on the checks, so it runs beside them; the install below then
+      // finds everything cached. A failed check still skips the install.
+      const prebuild =
+        hasFastBuild && typeof scripts["check:changed"] === "string"
+          ? yield* runShellCommand(
+              repoPath,
+              process.execPath,
+              [fastBuildPath, "--target", "desktop-app"],
+              20 * 60_000,
+            ).pipe(Effect.forkIn(serviceScope))
+          : null;
+
       let checkSummary = "skipped (no check script)";
       let checkOk = true;
       let failedStep: { readonly step: string; readonly log: string } | null = null;
       if (typeof scripts["check:changed"] === "string") {
-        const res = yield* runScript("check:changed");
+        const headBeforeCheck = yield* gitText(repoPath, ["rev-parse", "HEAD"]);
+        const lastChecked = lastCheckedShaByRepo.get(repoPath);
+        const checkSince =
+          lastChecked !== undefined &&
+          (yield* BotWorktreeMerge.isAncestor(gitDriver, repoPath, lastChecked, "HEAD")) === true
+            ? [lastChecked]
+            : [];
+        const res = yield* hasLocalVp
+          ? runShellCommand(repoPath, localVp, ["run", "check:changed", ...checkSince], 15 * 60_000)
+          : runScript("check:changed");
+        if (res.ok && headBeforeCheck !== null) lastCheckedShaByRepo.set(repoPath, headBeforeCheck);
         checkOk = res.ok;
         if (!res.ok) failedStep = { step: "check:changed", log: res.output.slice(-3000) };
         checkSummary = res.ok
@@ -4112,8 +4212,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
       }
 
-      const fastBuildPath = pathService.join(repoPath, "fork", "fast-build.mjs");
-      const hasFastBuild = yield* fs.exists(fastBuildPath).pipe(Effect.orElseSucceed(() => false));
+      if (prebuild !== null) yield* Fiber.await(prebuild);
       let installSummary = "skipped";
       if (!checkOk) {
         installSummary = "skipped (checks failed)";

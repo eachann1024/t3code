@@ -421,7 +421,15 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     if (bin !== "knip" || /["'$\\|;&<>]/.test(command)) {
       return yield* Effect.fail(`check:changed cannot split knip:check: ${command}`);
     }
-    knipPasses.push(["exec", "knip", ...args]);
+    // Only the exports pass is cached: with --cache the files pass reports vitest setup files and
+    // dependencies as unused.
+    const exportsPass = knipPasses.length === 1;
+    knipPasses.push([
+      "exec",
+      "knip",
+      ...args,
+      ...(exportsPass ? ["--cache", "--cache-location", "node_modules/.cache/knip-exports"] : []),
+    ]);
   }
 
   // A version bump can leave a patch unused, causing pnpm to reject the install
@@ -503,11 +511,30 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     "packages/source-control-github",
   ].filter((dir) => files.some((file) => file.startsWith(`${dir}/`)));
   const filters = (names: ReadonlyArray<string>) => names.flatMap((name) => ["--filter", name]);
-  const typecheckWorkers = Math.min(concurrency, affected.length);
+  // The test step is the longest and holds one slot, so typecheck leaves it that slot and both run at once.
+  const runsTests = vitestTests.length > 0 || compilerApps.length > 0;
+  const typecheckWorkers = Math.min(
+    runsTests ? Math.max(1, concurrency - 1) : concurrency,
+    affected.length,
+  );
   const command = (name: string, args: ReadonlyArray<string>) => ({ name, run: vp(args) });
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
 
   const steps: Array<Step<never>> = [
+    // First, so the longest step starts at once instead of queuing behind the quick ones. From the repo root, the root vite.config.ts hands each file to its package's config.
+    ...(vitestTests.length > 0
+      ? [
+          {
+            ...command(`test (${vitestTests.length} files)`, [
+              "test",
+              "run",
+              "--passWithNoTests",
+              ...vitestTests,
+            ]),
+            serial: true,
+          },
+        ]
+      : []),
     ...(runPatchCheck ? [{ name: "unused patches", run: checkPatches }] : []),
     ...(present.length > 0
       ? [command("format", ["fmt", "--check", "--no-error-on-unmatched-pattern", ...present])]
@@ -536,20 +563,6 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
               "typecheck",
             ]),
             weight: typecheckWorkers,
-          },
-        ]
-      : []),
-    // From the repo root, the root vite.config.ts hands each file to its package's config.
-    ...(vitestTests.length > 0
-      ? [
-          {
-            ...command(`test (${vitestTests.length} files)`, [
-              "test",
-              "run",
-              "--passWithNoTests",
-              ...vitestTests,
-            ]),
-            serial: true,
           },
         ]
       : []),

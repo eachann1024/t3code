@@ -20,13 +20,14 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
-import { useNowMinute } from "../hooks/useNowMinute";
+import { minuteTick } from "@t3tools/client-runtime/clock";
 import { readLocalApi } from "../localApi";
 import { cn } from "~/lib/utils";
 import { Button } from "../components/ui/button";
@@ -51,7 +52,7 @@ import {
   type BotStatusWord,
 } from "./botStatusWords";
 import { deleteBot, patrolBotNow, updateBot, useBotCollabState } from "./botCollabClient";
-import type { BotRecord } from "./types";
+import type { BotRecord, BotTaskRecord } from "./types";
 
 function isBotThreadUnread(thread: EnvironmentThreadShell | undefined): boolean {
   if (!thread) return false;
@@ -157,6 +158,27 @@ function BotStatusDot({
   );
 }
 
+/**
+ * The finished workers still inside their listed window. They leave the sidebar on the minute
+ * clock, so the section re-renders only when this set changes, not on every tick.
+ */
+function useListedFinishedTaskIds(tasks: ReadonlyArray<BotTaskRecord>): ReadonlySet<string> {
+  const finished = tasks.filter((task) => finishedWorkerSettledAtMs(task) !== null);
+  const key = useSyncExternalStore(
+    minuteTick.subscribe,
+    () => {
+      // minuteTick is UTC ISO without the Z; unmarked it parses as local time and runs hours behind.
+      const nowMs = Date.parse(`${minuteTick.getSnapshot()}Z`);
+      return finished
+        .filter((task) => isFinishedWorkerListed(task, nowMs))
+        .map((task) => task.id)
+        .join("\n");
+    },
+    () => "",
+  );
+  return new Set(key === "" ? [] : key.split("\n"));
+}
+
 const FoldedBotIdsSchema = Schema.Array(Schema.String);
 
 export const SidebarBotsSection = memo(function SidebarBotsSection({
@@ -187,11 +209,9 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   readonly onBotDeleted?: (homeThreadKey: string) => void;
 }) {
   const gt = useGT();
-  const nowIso = useNowMinute();
-  // minuteTick is UTC ISO without the Z; unmarked it parses as local time and runs hours behind.
-  const nowMs = Date.parse(`${nowIso}Z`);
   const botState = useBotCollabState(environmentId);
   const bots = botState.snapshot.bots ?? [];
+  const listedFinishedTaskIds = useListedFinishedTaskIds(botState.snapshot.tasks);
 
   const [sectionExpanded, setSectionExpanded] = useLocalStorage(
     "t3code:sidebar:bots-expanded",
@@ -425,7 +445,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   .filter(
                     (task) =>
                       (task.status === "completed" || task.status === "cancelled") &&
-                      isFinishedWorkerListed(task, nowMs),
+                      listedFinishedTaskIds.has(task.id),
                   )
                   .toSorted((left, right) => {
                     const leftMs = finishedWorkerSettledAtMs(left) ?? 0;

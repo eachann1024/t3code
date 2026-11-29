@@ -502,7 +502,14 @@ it("lints an Astro component and runs knip when only it changed", () => {
   ]);
   const commands = calls.map(({ args }) => args);
   expect(commands).toContainEqual(["exec", "knip", "--include", "files"]);
-  expect(commands).toContainEqual(["exec", "knip", "--exports"]);
+  expect(commands).toContainEqual([
+    "exec",
+    "knip",
+    "--exports",
+    "--cache",
+    "--cache-location",
+    "node_modules/.cache/knip-exports",
+  ]);
 });
 
 it.each(["install", "lint"])("reports a failing %s step with its output", (step) => {

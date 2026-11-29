@@ -1,5 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - reads the root package scripts while Vite loads this config.
 import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
+import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
 import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
 
@@ -89,6 +91,13 @@ const RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS = {
     "Pick a glyph by meaning from PullRequestGlyph in apps/web/src/components/pullRequest/pullRequestIcons.tsx so every surface draws the same pull request the same way.",
 };
 
+// The commit hook reruns knip on a tree it just checked. With --cache the exports pass re-reads only
+// the files that changed (10 s to 1.5 s). The files pass is left uncached: with --cache it reports
+// vitest setup files and dependencies as unused.
+const rootScripts: Record<string, string> = JSON.parse(
+  NodeFS.readFileSync(new URL("./package.json", import.meta.url), "utf8"),
+).scripts;
+
 // Remote task cache removed in this fork (infra/task-cache deleted).
 const taskCacheConfig = {
   scripts: false,
@@ -104,6 +113,15 @@ export default defineConfig({
       "knip:check:all": {
         command: 'node -e ""',
         dependsOn: ["knip:check:files", "knip:check:exports"],
+        cache: false,
+      },
+      "knip:cached:exports": {
+        command: `${rootScripts["knip:check:exports"]} --cache --cache-location node_modules/.cache/knip-exports`,
+        cache: false,
+      },
+      "knip:cached": {
+        command: 'node -e ""',
+        dependsOn: ["knip:check:files", "knip:cached:exports"],
         cache: false,
       },
     },
@@ -172,7 +190,7 @@ export default defineConfig({
     "*": ["vp fmt --no-error-on-unmatched-pattern", "vp lint --no-error-on-unmatched-pattern"],
     // knip checks the whole repo, so it takes no file list. Any code or manifest change can leave
     // a file, export, or dependency unused.
-    "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () => "vp run knip:check",
+    "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () => "vp run knip:cached",
   },
   fmt: {
     ignorePatterns: [
