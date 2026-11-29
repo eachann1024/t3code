@@ -231,6 +231,9 @@ interface RawTaskRow {
   readonly merge_stage?: BotTaskMergeStage | null;
   readonly merge_expected_tip?: string | null;
   readonly merge_verified_sha?: string | null;
+  readonly merge_blocked_since?: string | null;
+  readonly merge_retry_at?: string | null;
+  readonly merge_blocked_count?: number | null;
   readonly model_fallback_count?: number | null;
   readonly model_fallback_from?: string | null;
   readonly model_fallback_reason?: string | null;
@@ -567,6 +570,9 @@ function decodeTask(row: RawTaskRow): BotTaskRecord {
     mergeStage: row.merge_stage ?? null,
     mergeExpectedTip: row.merge_expected_tip ?? null,
     mergeVerifiedSha: row.merge_verified_sha ?? null,
+    mergeBlockedSince: row.merge_blocked_since ?? null,
+    mergeRetryAt: row.merge_retry_at ?? null,
+    mergeBlockedCount: row.merge_blocked_count ?? 0,
     modelFallbackCount: row.model_fallback_count ?? 0,
     modelFallbackFrom: row.model_fallback_from ?? null,
     modelFallbackReason: row.model_fallback_reason ?? null,
@@ -1042,6 +1048,14 @@ export class BotCollabStore extends Context.Service<
       readonly verifiedSha: string | null;
       readonly now: string;
     }) => Effect.Effect<boolean>;
+    /** Parks a merge the main checkout's uncommitted edits blocked until `retryAt`; false once it stopped merging. */
+    readonly recordMergeBlocked: (input: {
+      readonly taskId: string;
+      readonly since: string;
+      readonly retryAt: string;
+      readonly note: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
     readonly recordTaskModelFallback: (input: {
       readonly taskId: string;
       readonly from: string;
@@ -1298,6 +1312,9 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_tasks", "merge_stage", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "merge_expected_tip", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "merge_verified_sha", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_blocked_since", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_retry_at", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "merge_blocked_count", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_count", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_from", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_reason", "TEXT");
@@ -3673,6 +3690,9 @@ const make = Effect.gen(function* () {
               merge_stage = NULL,
               merge_expected_tip = NULL,
               merge_verified_sha = NULL,
+              merge_blocked_since = NULL,
+              merge_retry_at = NULL,
+              merge_blocked_count = 0,
               needs_coordinator = ${input.needsCoordinator === true ? 1 : 0},
               needs_coordinator_reason = ${input.needsCoordinator === true ? (input.needsCoordinatorReason ?? null) : null},
               updated_at = ${input.now}
@@ -3744,6 +3764,9 @@ const make = Effect.gen(function* () {
               merge_stage = NULL,
               merge_expected_tip = NULL,
               merge_verified_sha = NULL,
+              merge_blocked_since = NULL,
+              merge_retry_at = NULL,
+              merge_blocked_count = 0,
               merge_attempts = COALESCE(merge_attempts, 0) + 1,
               pre_commit_exit_code = COALESCE(${input.preCommitExitCode ?? null}, pre_commit_exit_code),
               last_activity_at = ${input.now},
@@ -3839,6 +3862,28 @@ const make = Effect.gen(function* () {
       RETURNING id
     `.pipe(
       Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
+
+  const recordMergeBlocked: BotCollabStore["Service"]["recordMergeBlocked"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks
+      SET
+        merge_stage = NULL,
+        merge_expected_tip = NULL,
+        merge_verified_sha = NULL,
+        merge_blocked_since = COALESCE(merge_blocked_since, ${input.since}),
+        merge_retry_at = ${input.retryAt},
+        merge_blocked_count = COALESCE(merge_blocked_count, 0) + 1,
+        merge_note = ${input.note},
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND status = 'running'
+        AND merge_state = 'merging'
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.tap(bumpSnapshotIf),
       Effect.orDie,
     );
 
@@ -4788,6 +4833,7 @@ const make = Effect.gen(function* () {
     markTaskMergeFailed,
     markTaskMerged,
     recordMergeStage,
+    recordMergeBlocked,
     recordTaskModelFallback,
     getRepoPostMergeEnabled,
     setRepoPostMergeEnabled,

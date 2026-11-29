@@ -126,6 +126,37 @@ export function defaultRules(locale: string | undefined): ReadonlyArray<string> 
       ];
 }
 
+/**
+ * Default rule lines as earlier versions saved them, by position. A stored default whose text is
+ * still exactly one of these is moved to the current wording; any other text is the owner's.
+ */
+export const OUTDATED_DEFAULT_RULES: ReadonlyArray<{
+  readonly index: number;
+  readonly locale: "zh" | "en";
+  readonly text: string;
+}> = [
+  {
+    index: 2,
+    locale: "zh",
+    text: "接到实打实的活先用 bot_item 开一个事项，派工时带上 itemId，办完就关掉。",
+  },
+  {
+    index: 2,
+    locale: "en",
+    text: "For a real job I open an Item with bot_item first, pass its itemId when I dispatch, and close it when done.",
+  },
+  {
+    index: 6,
+    locale: "zh",
+    text: "派完工就结束这一轮，不轮询、不翻工人会话、不发“请汇报”；工人会自动叫醒我。",
+  },
+  {
+    index: 6,
+    locale: "en",
+    text: 'After dispatching I end my turn: no polling, no reading worker threads, no "please report"; workers wake me.',
+  },
+];
+
 const seedMemory = (locale?: string) => (isChineseLocale(locale) ? "# 记忆\n" : "# Memory\n");
 
 /** The first message a new Bot's conversation gets, so the Bot opens by introducing itself. */

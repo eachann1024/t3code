@@ -137,6 +137,8 @@ const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
 const DEFAULT_MAX_PARALLEL_TASKS = 8;
 /** A merge handed back to its worker this many times goes to the coordinator instead. */
 const MAX_MERGE_RETURNS = 3;
+/** Waits before T3 retries a merge the main checkout's uncommitted edits blocked (about 30 minutes in all). */
+const MERGE_BLOCKED_RETRY_MS = [1, 3, 10, 15].map((minutes) => minutes * 60_000);
 const EVENT_CHECKPOINT_NAME = "orchestration_event_sink";
 const decodeTrimmedNonEmptyString = Schema.decodeEffect(TrimmedNonEmptyString);
 
@@ -1786,6 +1788,48 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
     yield* publishMemoryLines(bot);
   });
+
+  /**
+   * Moves a default rule that still reads exactly like an earlier default to the current wording,
+   * once. Lines the owner or the Bot reworded, other rules and notes are never touched.
+   */
+  const migrateOutdatedDefaultRules = Effect.fn("BotCollabService.migrateOutdatedDefaultRules")(
+    function* () {
+      const checkpoint = "default-rules-wording-1";
+      if ((yield* store.getCheckpoint(checkpoint)) !== null) return;
+      for (const bot of yield* store.listBots()) {
+        const lines = yield* store.listMemoryLines(bot.id);
+        const changes: Array<import("./types.ts").BotMemoryChangeItem> = [];
+        for (const outdated of BotHome.OUTDATED_DEFAULT_RULES) {
+          const lineId = `botmem_default${String(outdated.index).padStart(2, "0")}_${bot.id}`;
+          const line = lines.find((candidate) => candidate.id === lineId);
+          const current = BotHome.defaultRules(outdated.locale)[outdated.index];
+          if (!line || line.kind === "archived" || current === undefined) continue;
+          if (line.text !== outdated.text || line.text === current) continue;
+          changes.push({ op: "edit", lineId, text: current, previousText: line.text });
+        }
+        if (changes.length === 0) continue;
+        const now = yield* nowIso;
+        yield* store.applyMemoryChanges({
+          batch: {
+            id: yield* newId("botbatch"),
+            botId: bot.id,
+            source: "default",
+            summary: "Default rules updated",
+            threadId: null,
+            runId: null,
+            messageId: null,
+            changes,
+            revertsBatchId: null,
+            createdAt: now,
+          },
+          now,
+        });
+        yield* publishMemoryLines(bot);
+      }
+      yield* store.saveCheckpoint(checkpoint, 1, yield* nowIso);
+    },
+  );
 
   const makeOutboxInput = Effect.fn("BotCollabService.makeOutboxInput")(function* (input: {
     readonly dedupeKey: string;
@@ -4193,14 +4237,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
     task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string },
     run: BotRunRecord,
     outcome: {
-      readonly kind: "conflict" | "hooks" | "target" | "scope";
+      readonly kind: "conflict" | "hooks" | "target" | "scope" | "blocked";
       readonly detail: string;
       readonly hookExitCode?: number | undefined;
+      /** The main checkout's files that blocked a `blocked` merge. */
+      readonly files?: ReadonlyArray<string> | undefined;
     },
   ) {
     const { targetBranch, worktreePath } = task;
     const now = yield* nowIso;
-    const giveUp = task.mergeAttempts + 1 >= MAX_MERGE_RETURNS || task.workerThreadId === null;
+    const giveUp =
+      outcome.kind === "blocked" ||
+      task.mergeAttempts + 1 >= MAX_MERGE_RETURNS ||
+      task.workerThreadId === null;
     let outbox: BotCollabStore.NewOutboxInput;
     if (!giveUp && task.workerThreadId !== null) {
       const shell = yield* threadManagement
@@ -4239,12 +4288,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
         projectId: run.projectId,
         targetThreadId: run.coordinatorThreadId,
         senderThreadId: task.workerThreadId,
-        text: [
-          `[Bot Merge Conflict]`,
-          `Task: ${task.id} (${task.title})`,
-          clipWake(outcome.detail, 500),
-          `Nothing was forced into ${targetBranch}; the worktree ${worktreePath} keeps the commits. Have the worker (thread ${task.workerThreadId ?? "unknown"}) rebase onto ${targetBranch} and call \`bot_worker_done\` again, or cancel the task. Tasks waiting on its scope stay queued until then.`,
-        ].join("\n"),
+        text:
+          outcome.kind === "blocked"
+            ? [
+                `[Bot Merge Blocked]`,
+                `Task: ${task.id} (${task.title})`,
+                `Still blocked after T3 retried for about 30 minutes. Uncommitted edits in the main checkout touch: ${(outcome.files ?? []).join(", ")}.`,
+                `T3 changed nothing there; ${targetBranch} did not move and the worktree ${worktreePath} keeps the commits. Once those edits are committed or moved (they may be the owner's or another session's work, so leave them alone), have the worker (thread ${task.workerThreadId ?? "unknown"}) call \`bot_worker_done\` again with the same taskId and dispatchId, or cancel the task.`,
+              ].join("\n")
+            : [
+                `[Bot Merge Conflict]`,
+                `Task: ${task.id} (${task.title})`,
+                clipWake(outcome.detail, 500),
+                `Nothing was forced into ${targetBranch}; the worktree ${worktreePath} keeps the commits. Have the worker (thread ${task.workerThreadId ?? "unknown"}) rebase onto ${targetBranch} and call \`bot_worker_done\` again, or cancel the task. Tasks waiting on its scope stay queued until then.`,
+              ].join("\n"),
         mode: "queue",
         createdAt: now,
       });
@@ -4408,9 +4465,56 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return [...BotWorktreeMerge.filesOutsideScope(changed, task.scope)];
   });
 
+  const scheduledMergeRetries = new Set<string>();
+
+  /** Tries a parked merge again after `delayMs`; one timer per task, and a restart re-arms it. */
+  const scheduleMergeRetry = Effect.fn("BotCollabService.scheduleMergeRetry")(function* (
+    taskId: string,
+    delayMs: number,
+  ): Effect.fn.Return<void> {
+    if (scheduledMergeRetries.has(taskId)) return;
+    scheduledMergeRetries.add(taskId);
+    yield* Effect.sleep(Duration.millis(Math.max(0, delayMs))).pipe(
+      Effect.andThen(Effect.sync(() => scheduledMergeRetries.delete(taskId))),
+      Effect.andThen(runTaskMerge(taskId)),
+      Effect.forkIn(serviceScope),
+    );
+  });
+
+  /**
+   * Uncommitted edits in the main checkout touch the change: wait and retry without waking the
+   * Bot, leaving those edits alone; once the waits run out, the coordinator hears which files.
+   */
+  const parkBlockedMerge = Effect.fn("BotCollabService.parkBlockedMerge")(function* (
+    task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string },
+    run: BotRunRecord,
+    blocked: { readonly files: ReadonlyArray<string>; readonly detail: string },
+  ): Effect.fn.Return<void> {
+    const delay = MERGE_BLOCKED_RETRY_MS[task.mergeBlockedCount ?? 0];
+    if (delay === undefined) {
+      yield* handBackMerge(task, run, { kind: "blocked", ...blocked });
+      return;
+    }
+    const now = yield* nowIso;
+    const parked = yield* store.recordMergeBlocked({
+      taskId: task.id,
+      since: now,
+      retryAt: DateTime.formatIso(DateTime.add(DateTime.makeUnsafe(now), { milliseconds: delay })),
+      note: blocked.detail,
+      now,
+    });
+    if (!parked) return;
+    yield* recordQuiet({
+      threadId: run.coordinatorThreadId,
+      dedupeKey: `merge-blocked:${task.id}:${task.dispatchId ?? ""}:${task.mergeAttempts}`,
+      line: `Merge of "${task.title}" (${task.id}) is waiting: uncommitted edits in the main checkout touch ${blocked.files.slice(0, 5).join(", ")}${blocked.files.length > 5 ? ` (+${blocked.files.length - 5} more)` : ""}; T3 retries by itself for about 30 minutes.`,
+    });
+    yield* scheduleMergeRetry(task.id, delay);
+  });
+
   /** Rebases a finished worker's commits onto its target branch and merges them, or hands back. */
   const runTaskMerge = Effect.fn("BotCollabService.runTaskMerge")(
-    function* (taskId: string) {
+    function* (taskId: string): Effect.fn.Return<void> {
       const initial = yield* store.getTask(taskId);
       if (!isMergingTask(initial)) return;
       yield* withKeyedLock(repoMergeLocks, repoLockKey(initial), mergeTaskLocked(taskId));
@@ -4418,7 +4522,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
     Effect.ignoreCause({ log: true }),
   );
 
-  const mergeTaskLocked = Effect.fn("BotCollabService.mergeTaskLocked")(function* (taskId: string) {
+  const mergeTaskLocked = Effect.fn("BotCollabService.mergeTaskLocked")(function* (
+    taskId: string,
+  ): Effect.fn.Return<void> {
     const task = yield* store.getTask(taskId);
     if (!isMergingTask(task)) return;
     const run = yield* store.getRun(task.runId);
@@ -4534,6 +4640,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
         return;
       }
       if (landing.kind === "moved") continue;
+      if (landing.kind === "blocked") {
+        yield* parkBlockedMerge(task, run, landing);
+        return;
+      }
       if (landing.kind === "target") {
         yield* handBackMerge(task, run, landing);
         return;
@@ -8151,7 +8261,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
     // A merge cut short by a restart is settled from Git: one that already landed completes and
     // sends its notice; any other starts over, aborting a half-done rebase first.
     for (const task of yield* store.listMergingTasks()) {
-      yield* runTaskMerge(task.id).pipe(Effect.forkIn(serviceScope));
+      const retryAt = task.mergeRetryAt ? Date.parse(task.mergeRetryAt) : Number.NaN;
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (Number.isFinite(retryAt) && retryAt > nowMs) {
+        yield* scheduleMergeRetry(task.id, retryAt - nowMs);
+      } else {
+        yield* runTaskMerge(task.id).pipe(Effect.forkIn(serviceScope));
+      }
     }
     yield* flushOutbox;
     for (const botId of yield* store.listPendingWrapUpBotIds) {
@@ -8882,6 +8998,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* syncTidyTask(bot).pipe(Effect.ignoreCause({ log: true }));
       yield* syncPatrolTask(bot).pipe(Effect.ignoreCause({ log: true }));
     }
+    yield* migrateOutdatedDefaultRules().pipe(Effect.ignoreCause({ log: true }));
     yield* ensureAllBotsPinnedAtTop;
   }).pipe(Effect.ignoreCause({ log: true }));
 

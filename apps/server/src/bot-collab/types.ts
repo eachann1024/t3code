@@ -298,6 +298,11 @@ export interface BotTaskRecord {
   readonly mergeExpectedTip?: string | null | undefined;
   /** Commit that passed the pre-commit hook and is the only one T3 lands. */
   readonly mergeVerifiedSha?: string | null | undefined;
+  /** First time the main checkout's uncommitted edits blocked this merge; null when never blocked. */
+  readonly mergeBlockedSince?: string | null | undefined;
+  /** When T3 tries a blocked merge again on its own. */
+  readonly mergeRetryAt?: string | null | undefined;
+  readonly mergeBlockedCount?: number | undefined;
   /** Number of automatic model fallbacks already performed for this task (max 1). */
   readonly modelFallbackCount?: number | undefined;
   readonly modelFallbackFrom?: string | null | undefined;

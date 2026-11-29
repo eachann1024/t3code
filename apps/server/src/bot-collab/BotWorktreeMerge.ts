@@ -23,7 +23,7 @@ interface GitRun {
   readonly stderr: string;
 }
 
-const run = (git: Git, cwd: string, args: ReadonlyArray<string>, timeoutMs?: number) =>
+const run = (git: Git, cwd: string, args: ReadonlyArray<string>, timeoutMs?: number, raw = false) =>
   git
     .execute({
       operation: "BotWorktreeMerge",
@@ -38,7 +38,7 @@ const run = (git: Git, cwd: string, args: ReadonlyArray<string>, timeoutMs?: num
       Effect.map((result): GitRun => ({
         ok: result.exitCode === 0,
         exitCode: result.exitCode,
-        stdout: result.stdout.trim(),
+        stdout: raw ? result.stdout : result.stdout.trim(),
         stderr: result.stderr.trim(),
       })),
       Effect.catch((error) =>
@@ -331,7 +331,51 @@ export type LandOutcome =
   | { readonly kind: "landed" }
   /** The target moved since `tip`; prepare again. */
   | { readonly kind: "moved" }
+  /** Uncommitted edits in the main checkout touch files this change lands; nothing was touched there. */
+  | { readonly kind: "blocked"; readonly files: ReadonlyArray<string>; readonly detail: string }
   | { readonly kind: "target"; readonly detail: string };
+
+/**
+ * Files git refused to overwrite when fast-forwarding: the main checkout's uncommitted or
+ * untracked paths that the incoming change also touches. Read-only; empty when the failure was
+ * about something else.
+ */
+const filesBlockingFastForward = Effect.fn("BotWorktreeMerge.filesBlockingFastForward")(function* (
+  git: Git,
+  repoPath: string,
+  tip: string,
+  head: string,
+  stderr: string,
+) {
+  const incoming = yield* run(git, repoPath, [
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    `${tip}..${head}`,
+  ]);
+  const dirty = yield* run(
+    git,
+    repoPath,
+    ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+    undefined,
+    true,
+  );
+  const incomingFiles = new Set(incoming.stdout.split("\0").filter(Boolean));
+  const dirtyFiles = dirty.stdout
+    .split("\0")
+    .filter((entry) => entry.length > 3)
+    .map((entry) => entry.slice(3));
+  const overlap = dirtyFiles.filter((file) => incomingFiles.has(file));
+  if (overlap.length > 0) return overlap;
+  // Git's own list, for a case the comparison misses (a file where a directory is, and back).
+  if (!/would be overwritten|overwritten by merge/i.test(stderr)) return [];
+  return stderr
+    .split("\n")
+    .filter((line) => line.startsWith("\t"))
+    .map((line) => line.trim())
+    .filter(Boolean);
+});
 
 /** Fast-forwards the target from exactly `tip` to `head`, or reports why it did not move. */
 export const landTaskMerge = Effect.fn("BotWorktreeMerge.landTaskMerge")(function* (
@@ -355,6 +399,14 @@ export const landTaskMerge = Effect.fn("BotWorktreeMerge.landTaskMerge")(functio
   if (rootBranch.ok && rootBranch.stdout === targetBranch) {
     const merged = yield* run(git, repoPath, ["merge", "--ff-only", head]);
     if (!merged.ok) {
+      const files = yield* filesBlockingFastForward(git, repoPath, tip, head, merged.stderr);
+      if (files.length > 0) {
+        return {
+          kind: "blocked",
+          files,
+          detail: `${repoPath} has uncommitted edits in files this change also touches (${files.slice(0, 10).join(", ")}${files.length > 10 ? `, +${files.length - 10} more` : ""}); they were left exactly as they are.`,
+        } satisfies LandOutcome;
+      }
       return {
         kind: "target",
         detail: `Fast-forwarding ${targetBranch} in ${repoPath} failed (usually uncommitted edits there touch the same files): ${tail(merged.stderr || merged.stdout)}`,
