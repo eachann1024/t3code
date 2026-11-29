@@ -21,7 +21,9 @@ const TECHNICAL_SENTENCE =
  * The owner-facing words of a worker report. The worker writes its summary for the Bot, so
  * sentences about commits, SHAs, rebases or checks are dropped; what is left is the outcome.
  */
-function readableWorkerReport(...sources: ReadonlyArray<string | null>): string | null {
+function readableWorkerReport(
+  ...sources: ReadonlyArray<string | null>
+): ReadonlyArray<string> | null {
   for (const source of sources) {
     if (!source) continue;
     const sentences = source
@@ -30,14 +32,24 @@ function readableWorkerReport(...sources: ReadonlyArray<string | null>): string 
       .split(/\n+|(?<=[。！？])|(?<=[.!?])\s+/)
       .map((part) => part.replace(/^[-•\d.)\s]+/, "").trim())
       .filter((part) => part.length > 0 && !TECHNICAL_SENTENCE.test(part));
-    let text = "";
+    const picked: string[] = [];
+    let length = 0;
     for (const sentence of sentences.slice(0, 3)) {
-      if (text.length > 0 && text.length + sentence.length > 220) break;
-      text = text.length > 0 ? `${text} ${sentence}` : sentence;
+      if (picked.length > 0 && length + sentence.length > 220) break;
+      picked.push(sentence);
+      length += sentence.length;
     }
-    if (text.length > 0) return text;
+    if (picked.length > 0) return picked;
   }
   return null;
+}
+
+function paragraphsOf(text: string): ReadonlyArray<string> {
+  const parts = text
+    .split(/\n\s*\n/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  return parts.length > 0 ? parts : [""];
 }
 
 function workerPhase(
@@ -101,24 +113,28 @@ export function BotWorkerMessage(props: {
   const phase = workerPhase(task, question !== undefined, gate !== undefined);
   const suffix = suffixLabel(gt, phase);
 
-  const body = (() => {
+  const bubbles = (() => {
     switch (phase) {
       case "ask":
-        return question?.question ?? "";
+        return paragraphsOf(question?.question ?? "");
       case "gate":
-        return gate?.question ?? "";
+        return paragraphsOf(gate?.question ?? "");
       case "conflict":
-        return gt("My changes collided with something that was just changed.");
+        return [gt("My changes collided with something that was just changed.")];
       case "failed":
         return (
-          readableWorkerReport(task.errorMessage, task.summary) ?? gt("This one didn't go through.")
+          readableWorkerReport(task.errorMessage, task.summary) ?? [
+            gt("This one didn't go through."),
+          ]
         );
       case "cancelled":
-        return gt("This was cancelled.");
+        return [gt("This was cancelled.")];
       case "done":
-        return readableWorkerReport(task.summary, task.result) ?? gt("All done.");
+        return readableWorkerReport(task.summary, task.result) ?? [gt("All done.")];
       case "running":
-        return isWorkerAwaitingMerge(task) ? gt("Almost done, wrapping up.") : gt("Working on it.");
+        return [
+          isWorkerAwaitingMerge(task) ? gt("Almost done, wrapping up.") : gt("Working on it."),
+        ];
     }
   })();
 
@@ -235,10 +251,17 @@ export function BotWorkerMessage(props: {
           ) : null}
         </button>
       </div>
-      <div className="relative min-w-0 rounded-2xl bg-message px-3 py-2 text-message-foreground text-sm">
-        <p className="leading-relaxed text-pretty break-words whitespace-pre-wrap">{body}</p>
-        {actions.length > 0 ? <div className="mt-2.5 flex flex-wrap gap-1.5">{actions}</div> : null}
-      </div>
+      {bubbles.map((text, index) => (
+        <div
+          key={text}
+          className="relative min-w-0 rounded-2xl bg-message px-3 py-2 text-message-foreground text-sm"
+        >
+          <p className="leading-relaxed text-pretty break-words whitespace-pre-wrap">{text}</p>
+          {index === bubbles.length - 1 && actions.length > 0 ? (
+            <div className="mt-2.5 flex flex-wrap gap-1.5">{actions}</div>
+          ) : null}
+        </div>
+      ))}
     </div>
   );
 }
