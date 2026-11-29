@@ -380,7 +380,7 @@ const BotItemTool = Tool.make("bot_item", {
 
 const BotMemoryTool = Tool.make("bot_memory", {
   description:
-    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Unless the owner's latest message asks to remember or sets a future rule, a new line is only offered to them to confirm and kind comes back as suggested. Pass kind rule for anything the owner corrected or requires from now on (a rule outranks built-in instructions); otherwise it is saved as a note. A line that repeats one already saved is merged into it; if a similar one exists nothing is saved and you get its id: call again with mergeInto (the combined line as text) or separate. Rejects secrets.",
+    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Unless the owner's latest message asks to remember or sets a future rule, a new line is only offered to them to confirm and kind comes back as suggested. Pass kind rule for anything the owner corrected or requires from now on (a rule outranks built-in instructions); otherwise it is saved as a note. A line that repeats one already saved is merged into it, but only when the owner asked; otherwise nothing changes and you get an error. If a similar one exists nothing is saved and you get its id: call again with mergeInto (the combined line as text) or separate. Rejects secrets.",
   parameters: Schema.Struct({
     action: Schema.Literals(["add"]),
     text: TrimmedNonEmptyString,
@@ -394,6 +394,7 @@ const BotMemoryTool = Tool.make("bot_memory", {
     lineId: Schema.String,
     batchId: Schema.String,
     kind: Schema.String,
+    note: Schema.optional(Schema.String),
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",

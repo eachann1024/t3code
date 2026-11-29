@@ -836,6 +836,7 @@ export class BotCollabService extends Context.Service<
         readonly lineId: string;
         readonly batchId: string;
         readonly kind: BotMemoryKind | "suggested";
+        readonly note?: string;
       },
       BotCollabError
     >;
@@ -9688,6 +9689,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
         );
       }
     }
+    // The model's own judgement misfiles questions and complaints, so the owner's words decide.
+    const suggested = !BotHome.ownerAskedToRemember(yield* latestOwnerText(bot.homeThreadId));
+    if (overlap && suggested) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        "Nothing saved or changed: the owner's latest message did not ask to remember anything, so an existing memory line is not edited. Just answer the owner, and do not tell them it was remembered.",
+      );
+    }
     if (overlap) {
       const now = yield* nowIso;
       const batchId = yield* newId("botbatch");
@@ -9729,8 +9738,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const homeShell = yield* threadManagement
       .getThreadShell(ThreadId.make(bot.homeThreadId))
       .pipe(Effect.orElseSucceed(() => null));
-    // The model's own judgement misfiles questions and complaints, so the owner's words decide.
-    const suggested = !BotHome.ownerAskedToRemember(yield* latestOwnerText(bot.homeThreadId));
     const now = yield* nowIso;
     const today = yield* todayYmd;
     const lineId = yield* newId("botmem");
@@ -9764,7 +9771,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
     yield* publishMemoryLines(ensured);
     yield* publishSnapshot;
-    return { lineId, batchId: applied.batch.id, kind: suggested ? "suggested" : kind };
+    return suggested
+      ? {
+          lineId,
+          batchId: applied.batch.id,
+          kind: "suggested" as const,
+          note: "Not saved yet: the owner did not ask to remember this, so it was only offered to them to keep or dismiss. Do not tell them it was remembered.",
+        }
+      : { lineId, batchId: applied.batch.id, kind };
   });
 
   const addMemoryLine: BotCollabService["Service"]["addMemoryLine"] = Effect.fn(

@@ -1858,7 +1858,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
         isWorkLogRow || isSubagentGroup
           ? undefined
           : row.kind === "bot-memory-note"
-            ? "-mt-2 pb-4"
+            ? "pb-4"
             : row.kind === "turn-fold" || row.kind === "working"
               ? "pb-1.5"
               : row.kind === "message" && row.groupedWithNext

@@ -462,7 +462,8 @@ export function BotMemoryNoteRow({
 
   // Lines the Bot offered without being asked; they stay archived until the owner keeps them.
   const pendingSuggestions = batch.changes.filter(
-    (change) => change.suggested === true && linesById?.get(change.lineId)?.archivedAt != null,
+    (change) =>
+      change.suggested === true && linesById?.get(change.lineId)?.archiveReason === "Suggested",
   );
   const keepSuggestions = async () => {
     if (keeping) return;
@@ -535,7 +536,7 @@ export function BotMemoryNoteRow({
   };
 
   return (
-    <div className="mt-1 flex flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2 text-xs">
+    <div className="flex flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2 text-xs">
       <div className="flex items-center justify-between gap-2">
         {pendingSuggestions.length > 0 ? (
           <span className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-2xs font-medium text-muted-foreground">

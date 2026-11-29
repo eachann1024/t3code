@@ -324,22 +324,34 @@ export function slugifyTopic(raw: string, fallback = "notes"): string {
 
 export function isStandingRuleText(text: string): boolean {
   return (
-    /\b(always|never|from now on|must always|must never|do not ever|rule:|preference:)\b/i.test(
+    /\b(always|never|from now on|must always|must never|do not ever)\b|\b(rule|preference):/i.test(
       text,
     ) || /(始终|永远|绝不|千万不要|从今以后|以后都|一律|必须)/u.test(text)
   );
 }
 
-/** Whether an owner message asks to remember something or sets how future work goes. */
+const ASKS_TO_REMEMBER_EN =
+  /\b(remember|memori[sz]e|note (this|that)|from now on|going forward|always|never again|by default)\b/i;
+// \b never matches next to CJK characters, so the Chinese keywords go in their own pattern.
+const ASKS_TO_REMEMBER_ZH =
+  /(记住|记下|记一下|记到|以后|今后|往后|之后都|从现在起|从今往后|永远|每次都|一律|别再|不要再|再也不|学习|接管|规矩|默认)/u;
+const IS_QUESTION = /[?？]$|(吗|嘛|呢|么)[。.!！]?$/u;
+const IS_DEFERRED = /再说|回头再|晚点再|改天/u;
+
+/**
+ * Whether an owner message asks to remember something or sets how future work goes.
+ * Sentence by sentence, so "你记住了吗？" or "以后再说" do not count.
+ */
 export function ownerAskedToRemember(text: string): boolean {
-  return (
-    /\b(remember|memori[sz]e|note (this|that)|from now on|going forward|always|never again|by default)\b/i.test(
-      text,
-    ) ||
-    /(记住|记下|记一下|记到|以后|今后|往后|之后都|从现在起|从今往后|永远|每次都|一律|别再|不要再|再也不|学习|接管|规矩|默认)/u.test(
-      text,
-    )
-  );
+  return text
+    .split(/(?<=[。！？!?；;\n])/u)
+    .map((sentence) => sentence.trim())
+    .some(
+      (sentence) =>
+        (ASKS_TO_REMEMBER_EN.test(sentence) || ASKS_TO_REMEMBER_ZH.test(sentence)) &&
+        !IS_QUESTION.test(sentence) &&
+        !IS_DEFERRED.test(sentence),
+    );
 }
 
 /** `rule` only when the caller says so or the wording is a standing rule. A bare date never makes one. */
