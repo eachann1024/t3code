@@ -235,6 +235,7 @@ interface RawTaskRow {
   readonly model_fallback_count?: number | null;
   readonly model_fallback_from?: string | null;
   readonly model_fallback_reason?: string | null;
+  readonly target_reason?: string | null;
   readonly queue_json: string | null;
   readonly sort_order?: number | null;
   readonly created_at: string;
@@ -543,6 +544,7 @@ function decodeTask(row: RawTaskRow): BotTaskRecord {
     modelFallbackCount: row.model_fallback_count ?? 0,
     modelFallbackFrom: row.model_fallback_from ?? null,
     modelFallbackReason: row.model_fallback_reason ?? null,
+    targetReason: row.target_reason ?? null,
     queue: parseJson<BotTaskQueue | null>(row.queue_json, null),
     sortOrder: row.sort_order ?? 0,
     createdAt: row.created_at,
@@ -899,6 +901,7 @@ export class BotCollabStore extends Context.Service<
       readonly scope: ReadonlyArray<string>;
       readonly dependsOn: ReadonlyArray<string>;
       readonly target: BotTaskTarget | null;
+      readonly targetReason: string | null;
       readonly runtimeMode: RuntimeMode | null;
       readonly interactionMode: ProviderInteractionMode | null;
       readonly now: string;
@@ -1208,6 +1211,7 @@ const make = Effect.gen(function* () {
     yield* ensureColumn("bot_collab_tasks", "model_fallback_from", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_reason", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "queue_json", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "target_reason", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_repo_settings (
@@ -2084,7 +2088,7 @@ const make = Effect.gen(function* () {
         yield* sql`
             UPDATE bot_collab_memory_lines
             SET text = ${change.text},
-                date = COALESCE(${change.date ?? null}, date),
+                date = CASE WHEN ${change.date === undefined ? 0 : 1} = 1 THEN ${change.date ?? null} ELSE date END,
                 protected_rule = CASE WHEN ${protectedFlag ? 1 : 0} = 1 THEN 1 ELSE protected_rule END,
                 batch_id = ${batchId},
                 updated_at = ${now}
@@ -2096,6 +2100,7 @@ const make = Effect.gen(function* () {
             SET text = ${change.text},
                 kind = ${nextKind!},
                 topic = ${nextTopic},
+                date = CASE WHEN ${change.date === undefined ? 0 : 1} = 1 THEN ${change.date ?? null} ELSE date END,
                 topic_title = COALESCE(${change.reason ?? null}, topic_title),
                 batch_id = ${batchId},
                 updated_at = ${now}
@@ -2733,7 +2738,7 @@ const make = Effect.gen(function* () {
                 status, dispatch_id, worker_thread_id, provider_instance_id, model,
                 worktree_path, branch, worktree_cleaned_at, result_status, summary, result,
                 changed_files_json, worker_done_submitted_at, error_message, last_activity_at,
-                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, sort_order, created_at, updated_at
+                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, target_reason, sort_order, created_at, updated_at
               ) VALUES (
                 ${task.id}, ${task.runId}, ${task.title}, ${task.spec},
                 ${encodeJson(task.dependsOn)}, ${task.gateId},
@@ -2747,6 +2752,7 @@ const make = Effect.gen(function* () {
                 ${task.errorMessage}, ${task.lastActivityAt}, ${task.stuckNotifiedAt},
                 ${task.repoPath}, ${task.repoKey ?? null}, ${task.targetBranch},
                 ${task.scope.length > 0 ? encodeJson(task.scope) : null},
+                ${task.targetReason ?? null},
                 ${sortOrder},
                 ${task.createdAt}, ${task.updatedAt}
               )
@@ -3115,6 +3121,7 @@ const make = Effect.gen(function* () {
               scope_json = ${input.scope.length > 0 ? encodeJson(input.scope) : null},
               depends_on_json = ${encodeJson(input.dependsOn)},
               target_json = ${input.target ? encodeJson(input.target) : null},
+              target_reason = ${input.targetReason},
               runtime_mode = ${input.runtimeMode},
               interaction_mode = ${input.interactionMode},
               updated_at = ${input.now}

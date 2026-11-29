@@ -9,7 +9,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as BotHome from "../bot-collab/BotHome.ts";
 import * as BotVault from "../bot-collab/BotVault.ts";
-import { type BotAvatarColor, type BotAvatarSpec } from "../bot-collab/types.ts";
+import {
+  type BotAvatarColor,
+  type BotAvatarSpec,
+  type BotMemoryKind,
+  type BotMemoryLineRecord,
+  type BotMemorySource,
+} from "../bot-collab/types.ts";
 
 const VALID_BOT_AVATAR_COLORS = new Set<BotAvatarColor>([
   "indigo",
@@ -239,11 +245,64 @@ export const layer = Layer.effect(
         selfBot.home_dir === ""
           ? { soul: selfBot.description, memory: "" }
           : yield* Effect.promise(() => BotHome.readBotFiles(selfBot.home_dir));
+      const memoryLineRows = yield* sql<{
+        readonly id: string;
+        readonly bot_id: string;
+        readonly kind: BotMemoryKind;
+        readonly topic: string | null;
+        readonly topic_title: string | null;
+        readonly text: string;
+        readonly date: string | null;
+        readonly source: BotMemorySource;
+        readonly protected_rule: number;
+        readonly source_quote: string | null;
+        readonly batch_id: string | null;
+        readonly created_at: string;
+        readonly updated_at: string;
+        readonly archived_at: string | null;
+        readonly archive_reason: string | null;
+        readonly archived_from_text: string | null;
+      }>`
+        SELECT
+          id, bot_id, kind, topic, topic_title, text, date, source, protected_rule,
+          source_quote, batch_id, created_at, updated_at, archived_at,
+          archive_reason, archived_from_text
+        FROM bot_collab_memory_lines
+        WHERE bot_id = ${selfBot.id} AND kind <> 'archived'
+        ORDER BY created_at ASC, id ASC
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => []),
+      );
+      const memoryLines: Array<BotMemoryLineRecord> = memoryLineRows.map((row) => ({
+        id: row.id,
+        botId: row.bot_id,
+        kind: row.kind,
+        topic: row.topic,
+        topicTitle: row.topic_title,
+        text: row.text,
+        date: row.date,
+        source: row.source,
+        protectedRule: row.protected_rule === 1,
+        sourceQuote: row.source_quote,
+        batchId: row.batch_id,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        archivedAt: row.archived_at,
+        archiveReason: row.archive_reason,
+        archivedFromText: row.archived_from_text,
+      }));
+      const memory =
+        memoryLines.length > 0 ? BotHome.renderMemoryForModel(memoryLines) : files.memory.trim();
+      const memoryUpdatedAt = memoryLines.reduce(
+        (latest, line) => Math.max(latest, Date.parse(line.updatedAt) || 0),
+        0,
+      );
       const filesChangedAt =
         selfBot.home_dir === ""
           ? 0
           : yield* Effect.promise(() => BotHome.botFilesChangedAt(selfBot.home_dir));
-      const recordChangedAt = Date.parse(selfBot.updated_at);
+      const recordChangedAt = Math.max(Date.parse(selfBot.updated_at) || 0, memoryUpdatedAt);
 
       const openItems = yield* sql<{
         readonly id: string;
@@ -294,12 +353,12 @@ export const layer = Layer.effect(
             homeDir: selfBot.home_dir,
             paused: selfBot.paused === 1,
             soul: files.soul,
-            memory: files.memory,
+            memory,
             vaultBin: BotVault.configuredPaths()?.vaultBin ?? null,
             items: openItems,
             peers,
           }),
-          // An edit to SOUL.md or MEMORY.md is as much a change as one to the Bot's record.
+          // A saved memory line changes what the model is told, the same as an edit to SOUL.md.
           updatedAt:
             filesChangedAt > recordChangedAt
               ? DateTime.formatIso(DateTime.makeUnsafe(filesChangedAt))

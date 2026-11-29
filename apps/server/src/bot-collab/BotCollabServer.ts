@@ -134,6 +134,7 @@ const MemoryAddBody = Schema.Struct({
   text: TrimmedNonEmptyString,
   topic: Schema.optional(Schema.NullOr(Schema.String)),
   topicTitle: Schema.optional(Schema.NullOr(Schema.String)),
+  kind: Schema.optional(Schema.Literals(["rule", "note"])),
 });
 const MemoryEditBody = Schema.Struct({
   botId: TrimmedNonEmptyString,

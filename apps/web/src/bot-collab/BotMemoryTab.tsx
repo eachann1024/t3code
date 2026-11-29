@@ -285,7 +285,14 @@ export function BotMemoryTab({
               ) : (
                 <>
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm text-foreground">{line.text}</div>
+                    <div className="text-sm text-foreground">
+                      {line.protectedRule || line.date === null ? (
+                        <span className="mr-1.5 rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary">
+                          {gt("Rule")}
+                        </span>
+                      ) : null}
+                      {line.text}
+                    </div>
                     <div className="text-2xs text-muted-foreground">
                       {isArchived
                         ? line.archiveReason

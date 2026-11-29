@@ -238,6 +238,9 @@ export interface BotTaskTarget {
   readonly interactionMode?: ProviderInteractionMode | undefined;
 }
 
+/** Where a dispatched worker's model came from. */
+export type BotTaskModelSource = "owner_configured" | "owner_named";
+
 export interface BotTaskRecord {
   readonly id: string;
   readonly runId: string;
@@ -290,6 +293,8 @@ export interface BotTaskRecord {
   readonly modelFallbackCount?: number | undefined;
   readonly modelFallbackFrom?: string | null | undefined;
   readonly modelFallbackReason?: string | null | undefined;
+  /** Set when the dispatch named a model the owner did not configure, with their words. */
+  readonly targetReason?: string | null | undefined;
   /** Why a ready task still waits; null once it starts. */
   readonly queue: BotTaskQueue | null;
   readonly sortOrder?: number | undefined;

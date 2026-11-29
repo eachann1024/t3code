@@ -27,6 +27,7 @@ import {
   BOT_NAME_MAX_LENGTH,
   BotAvatarColor,
   type BotTaskMergeState,
+  type BotTaskModelSource,
   type BotTaskQueue,
 } from "./types.ts";
 
@@ -45,6 +46,7 @@ const BotTaskSpecInput = Schema.Struct({
   gateTitle: Schema.optional(TrimmedNonEmptyString),
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
+  targetReason: Schema.optional(TrimmedNonEmptyString),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
@@ -66,6 +68,7 @@ const BotDispatchInputSchema = Schema.Struct({
   gateTitle: Schema.optional(TrimmedNonEmptyString),
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
+  targetReason: Schema.optional(TrimmedNonEmptyString),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
@@ -99,11 +102,12 @@ const BotTaskSummarySchema = Schema.Struct({
   modelFallbackCount: Schema.Int,
   modelFallbackFrom: Schema.NullOr(Schema.String),
   modelFallbackReason: Schema.NullOr(Schema.String),
+  modelSource: Schema.NullOr(Schema.Literals(["owner_configured", "owner_named"])),
 });
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Dispatch one or more new bot worker tasks; they run in parallel. Do NOT use this to add requirements to an existing queued or running task; use `bot_task` (`amend`) instead. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo; a top-level `scope`/`repo` applies to every task in `tasks` that sets none) so tasks with overlapping scopes in one repository (any checkout) queue automatically; without `scope` tasks run in parallel. Changes outside a task's scope are reported at merge and block it only when another running task's scope holds them. Use `dependsOn` only when a task needs another's result. Pass `itemId` to link an open Item you own; `autoClose: true` closes that Item once every linked task has merged and nothing is unanswered. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
+    "Dispatch one or more new bot worker tasks; they run in parallel. Do NOT use this to add requirements to an existing queued or running task; use `bot_task` (`amend`) instead. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo; a top-level `scope`/`repo` applies to every task in `tasks` that sets none) so tasks with overlapping scopes in one repository (any checkout) queue automatically; without `scope` tasks run in parallel. Changes outside a task's scope are reported at merge and block it only when another running task's scope holds them. Use `dependsOn` only when a task needs another's result. Pass `itemId` to link an open Item you own; `autoClose: true` closes that Item once every linked task has merged and nothing is unanswered. Omit `target` to use the worker model configured in Bot settings. Set `target` only when the owner named a model for that job, and then `targetReason` must quote what they said; a different model without that quote is refused. Also supports `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -376,12 +380,13 @@ const BotItemTool = Tool.make("bot_item", {
 
 const BotMemoryTool = Tool.make("bot_memory", {
   description:
-    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Rejects secrets.",
+    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Pass kind rule when the owner stated a rule to follow; otherwise it is saved as a note. A line that repeats one already saved is merged into it. Rejects secrets.",
   parameters: Schema.Struct({
     action: Schema.Literals(["add"]),
     text: TrimmedNonEmptyString,
     topic: Schema.optional(TrimmedNonEmptyString),
     topicTitle: Schema.optional(TrimmedNonEmptyString),
+    kind: Schema.optional(Schema.Literals(["rule", "note"])),
   }),
   success: Schema.Struct({
     lineId: Schema.String,
@@ -498,6 +503,7 @@ const BotTaskTool = Tool.make("bot_task", {
     scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
     dependsOn: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
     target: Schema.optional(OrchestratorMcpTarget),
+    targetReason: Schema.optional(TrimmedNonEmptyString),
     runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
     interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
     itemId: Schema.optional(TrimmedNonEmptyString),
@@ -584,6 +590,7 @@ function toTaskSummary(task: {
   readonly modelFallbackCount?: number | undefined;
   readonly modelFallbackFrom?: string | null | undefined;
   readonly modelFallbackReason?: string | null | undefined;
+  readonly targetReason?: string | null | undefined;
   readonly queue: BotTaskQueue | null;
 }) {
   return {
@@ -610,6 +617,7 @@ function toTaskSummary(task: {
     modelFallbackCount: task.modelFallbackCount ?? 0,
     modelFallbackFrom: task.modelFallbackFrom ?? null,
     modelFallbackReason: task.modelFallbackReason ?? null,
+    modelSource: (task.targetReason ? "owner_named" : "owner_configured") as BotTaskModelSource,
   };
 }
 
@@ -729,6 +737,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                   item.runtimeMode ?? input.runtimeMode,
                   item.interactionMode ?? input.interactionMode,
                 ),
+                targetReason: item.targetReason ?? input.targetReason,
               });
             }
           } else if (input.title && input.spec) {
@@ -745,6 +754,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               repo: input.repo,
               scope: input.scope,
               target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
+              targetReason: input.targetReason,
             });
           } else {
             return yield* new OrchestratorMcpFailure({
@@ -790,6 +800,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               scope: input.scope,
               dependsOn: input.dependsOn,
               target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
+              targetReason: input.targetReason,
               itemId: input.itemId,
               note: input.note,
               dependentAction: input.dependentAction,
@@ -1150,6 +1161,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               text: input.text,
               topic: input.topic,
               topicTitle: input.topicTitle,
+              kind: input.kind,
             })
             .pipe(Effect.mapError(mapCollabError));
         }),

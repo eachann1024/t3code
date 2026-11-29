@@ -19,6 +19,8 @@ export interface BotRunInfo {
   readonly cacheHitRate: number | null;
   readonly costUsd: number | null;
   readonly costEstimated: boolean;
+  /** owner_configured: the model from Bot settings. owner_named: the owner named this model. */
+  readonly modelSource: "owner_configured" | "owner_named" | null;
 }
 
 export interface BotRunHoverMeta {
@@ -69,6 +71,14 @@ export function botRunInfoForTasks(
       },
     ];
   });
+  const modelSource = (() => {
+    const named = taskIds.some((taskId) => {
+      const task = snapshot.tasks.find((entry) => entry.id === taskId);
+      return Boolean(task?.targetReason);
+    });
+    if (named) return "owner_named" as const;
+    return taskIds.length > 0 ? ("owner_configured" as const) : null;
+  })();
   if (runs.length === 0) {
     return {
       ...fallback,
@@ -79,6 +89,7 @@ export function botRunInfoForTasks(
       cacheHitRate: null,
       costUsd: null,
       costEstimated: false,
+      modelSource,
     };
   }
   const outputTokens = sumKnown(runs.map((run) => run.outputTokens));
@@ -104,6 +115,7 @@ export function botRunInfoForTasks(
         : null,
     costUsd,
     costEstimated: costUsd !== null && runs.some((run) => run.costEstimated === true),
+    modelSource,
   };
 }
 
@@ -135,7 +147,17 @@ function BotRunCard({
           ? gt("In progress", { $context: "an item that has not ended yet" })
           : formatTime(info.endedAt),
     },
-    { label: gt("Model"), value: info.models.length > 0 ? info.models.join(", ") : null },
+    {
+      label: gt("Model"),
+      value:
+        info.models.length === 0
+          ? null
+          : info.modelSource === "owner_named"
+            ? gt("{model} · named by owner", { model: info.models.join(", ") })
+            : info.modelSource === "owner_configured"
+              ? gt("{model} · configured by owner", { model: info.models.join(", ") })
+              : info.models.join(", "),
+    },
     {
       label: gt("Tokens used"),
       value: info.totalTokens === null ? null : formatTokens(info.totalTokens),

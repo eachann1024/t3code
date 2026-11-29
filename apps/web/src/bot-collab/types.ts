@@ -247,6 +247,8 @@ export interface BotTaskRecord {
   readonly errorMessage: string | null;
   readonly lastActivityAt: string | null;
   readonly stuckNotifiedAt: string | null;
+  /** The owner's words when they named a model for this task; absent means the configured worker model. */
+  readonly targetReason?: string | null;
   /** Why a ready task still waits; older servers send none. */
   readonly queue?: BotTaskQueue | null;
   readonly mergeState?: "merging" | "conflict" | "merged" | null;

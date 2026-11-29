@@ -154,6 +154,8 @@ export interface BotDispatchTaskInput {
   readonly gateTitle?: string | undefined;
   readonly gateQuestion?: string | undefined;
   readonly target?: BotTaskTarget | undefined;
+  /** The owner's words naming this model. Required when `target` is not the configured worker model. */
+  readonly targetReason?: string | undefined;
   readonly itemId?: string | undefined;
   /** Close the linked Item once every linked task has merged and nothing is unanswered. */
   readonly autoClose?: boolean | undefined;
@@ -232,6 +234,8 @@ export interface BotTaskActionInput {
   readonly scope?: ReadonlyArray<string> | undefined;
   readonly dependsOn?: ReadonlyArray<string> | undefined;
   readonly target?: BotTaskTarget | undefined;
+  /** The owner's words naming this model. Required when `target` is not the configured worker model. */
+  readonly targetReason?: string | undefined;
   readonly itemId?: string | undefined;
   readonly note?: string | undefined;
   readonly dependentAction?: "remove" | "repoint" | undefined;
@@ -365,6 +369,8 @@ export interface BotMemoryAddFromBotInput {
   readonly text: string;
   readonly topic?: string | undefined;
   readonly topicTitle?: string | undefined;
+  /** `rule` for a rule the owner wants followed; omitted stays a note unless the wording is a standing rule. */
+  readonly kind?: "rule" | "note" | undefined;
 }
 
 export interface BotPeerActionInput {
@@ -826,6 +832,7 @@ export class BotCollabService extends Context.Service<
       readonly text: string;
       readonly topic?: string | null | undefined;
       readonly topicTitle?: string | null | undefined;
+      readonly kind?: "rule" | "note" | undefined;
     }) => Effect.Effect<
       {
         readonly batch: BotMemoryBatchRecord;
@@ -1469,6 +1476,92 @@ const make = Effect.fn("BotCollabService.make")(function* (
   });
 
   /** Seeds DB memory lines from disk Markdown files if empty, keeping DB as single source of truth. */
+  /**
+   * One tidy of lines saved before rules and notes were kept apart: a standing rule loses its date,
+   * a repeated line is folded into the one it repeats, and a date stuck in the text moves onto the line.
+   */
+  const normalizeStoredMemory = Effect.fn("BotCollabService.normalizeStoredMemory")(function* (
+    bot: BotRecord,
+    lines: ReadonlyArray<BotMemoryLineRecord>,
+  ) {
+    const active = lines.filter((line) => line.kind !== "archived");
+    const changes: Array<import("./types.ts").BotMemoryChangeItem> = [];
+    const dropped = new Set<string>();
+    for (const line of active) {
+      if (dropped.has(line.id)) continue;
+      const cleaned = BotHome.stripMemoryDatePrefix(line.text);
+      const role = BotHome.resolveMemoryRole(line.protectedRule ? "rule" : null, cleaned);
+      const same = active.find(
+        (other) =>
+          other.id !== line.id &&
+          !dropped.has(other.id) &&
+          other.createdAt <= line.createdAt &&
+          memoryTextsOverlap(other.text, cleaned),
+      );
+      if (same) {
+        dropped.add(line.id);
+        changes.push({
+          op: "archive",
+          lineId: line.id,
+          text: cleaned,
+          previousText: line.text,
+          previousKind: line.kind,
+          previousTopic: line.topic,
+          date: line.date,
+          reason: "Folded into an earlier line that says the same thing",
+        });
+        const merged =
+          cleaned.length > BotHome.stripMemoryDatePrefix(same.text).length
+            ? cleaned
+            : BotHome.stripMemoryDatePrefix(same.text);
+        if (merged !== same.text) {
+          changes.push({
+            op: "merge",
+            lineId: same.id,
+            text: merged,
+            previousText: same.text,
+            topic: same.topic,
+            previousTopic: same.topic,
+            date:
+              BotHome.resolveMemoryRole(same.protectedRule ? "rule" : null, merged) === "rule"
+                ? null
+                : same.date,
+          });
+        }
+        continue;
+      }
+      const nextDate = role === "rule" ? null : line.date;
+      if (cleaned !== line.text || (role === "rule" && line.date !== null)) {
+        changes.push({
+          op: "edit",
+          lineId: line.id,
+          text: cleaned,
+          previousText: line.text,
+          date: nextDate,
+        });
+      }
+    }
+    if (changes.length === 0) return lines;
+    const now = yield* nowIso;
+    const applied = yield* store.applyMemoryChanges({
+      batch: {
+        id: yield* newId("botbatch"),
+        botId: bot.id,
+        source: "upkeep",
+        summary: "Tidied memory · split rules from notes and folded repeats",
+        threadId: bot.homeThreadId,
+        runId: null,
+        messageId: null,
+        changes,
+        revertsBatchId: null,
+        createdAt: now,
+      },
+      now,
+    });
+    if (bot.homeDir) yield* publishMemoryLines(bot.homeDir, applied.lines);
+    return applied.lines;
+  });
+
   const ensureMemorySeeded = Effect.fn("BotCollabService.ensureMemorySeeded")(function* (
     bot: BotRecord,
   ) {
@@ -2447,6 +2540,33 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
   });
 
+  const sameModel = (
+    left: ModelSelection,
+    right: {
+      readonly model?: string | undefined;
+      readonly providerInstanceId?: string | undefined;
+      readonly driverKind?: string | undefined;
+    } | null,
+  ) =>
+    right !== null &&
+    right.model === left.model &&
+    (right.providerInstanceId === undefined || right.providerInstanceId === left.instanceId);
+
+  /** A target that names a different model than the owner configured needs their words for it. */
+  const requireOwnerNamedReason = (
+    saved: ModelSelection | null,
+    target: BotTaskTarget | null | undefined,
+    reason: string | undefined,
+  ): string | null => {
+    if (!target?.model && !target?.providerInstanceId && !target?.driverKind) return null;
+    if (saved !== null && sameModel(saved, target)) return null;
+    const quote = reason?.trim() ?? "";
+    if (quote.length < 2) {
+      return "This task names a model (`target`) other than the worker model configured in Bot settings. Omit `target` to use that model, or pass `targetReason` quoting what the owner said.";
+    }
+    return null;
+  };
+
   const dispatch: BotCollabService["Service"]["dispatch"] = Effect.fn("BotCollabService.dispatch")(
     function* (input) {
       if (input.tasks.length === 0) {
@@ -2574,6 +2694,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
           saved: coordinatorIsBot ? coordinatorBot.workerModelSelection : null,
           session: shell.modelSelection,
         });
+        if (coordinatorIsBot) {
+          const refused = requireOwnerNamedReason(
+            coordinatorBot.workerModelSelection,
+            taskInput.target ?? null,
+            taskInput.targetReason,
+          );
+          if (refused !== null) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Task "${taskInput.title}": ${refused}`,
+            );
+          }
+        }
         const resolvedConfig = yield* resolveTargetConfiguration({
           projectId: shell.projectId,
           coordinatorSelection: workerDefault.selection,
@@ -2709,6 +2842,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           dependsOn: deps,
           gateId,
           target: taskInput.target ?? null,
+          targetReason: taskInput.targetReason?.trim() || null,
           runtimeMode: cfg.runtimeMode,
           interactionMode: cfg.interactionMode,
           linkOrigin: effectiveLinkOrigin,
@@ -3198,13 +3332,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
 
     const now = yield* nowIso;
+    // A worker can paste a key into its report; blank it before the database and the wake message.
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+    const safeSummary = redact(input.summary.trim());
+    const safeResult = input.result?.trim() ? redact(input.result.trim()) : null;
     const accepted = yield* store.submitWorkerDoneOnce({
       taskId: task.id,
       workerThreadId: input.callerThreadId,
       dispatchId: task.dispatchId!,
       resultStatus: input.status,
-      summary: input.summary.trim(),
-      result: input.result?.trim() ?? null,
+      summary: safeSummary,
+      result: safeResult,
       changedFiles,
       holdForMerge: mergeInto !== null,
       now,
@@ -3252,8 +3390,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
               : []),
             ...folder,
             `Changed Files: ${changedFiles.length > 0 ? changedFiles.join(", ") : "(none)"}`,
-            `Summary: ${input.summary.trim()}`,
-            ...(input.result?.trim() ? [`Result:\n${input.result.trim()}`] : []),
+            `Summary: ${safeSummary}`,
+            ...(safeResult ? [`Result:\n${safeResult}`] : []),
             `Run Status: ${runStatus}`,
           ].join("\n"),
           dedupeKey: `done:${task.id}:${task.dispatchId!}`,
@@ -4396,6 +4534,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
               saved: coordinatorIsBot ? coordinatorBot.workerModelSelection : null,
               session: shell.modelSelection,
             });
+            if (coordinatorIsBot) {
+              const refused = requireOwnerNamedReason(
+                coordinatorBot.workerModelSelection,
+                input.target,
+                input.targetReason,
+              );
+              if (refused !== null) {
+                return yield* makeBotCollabError("invalid_request", refused);
+              }
+            }
             const resolvedConfig = yield* resolveTargetConfiguration({
               projectId: shell.projectId,
               coordinatorSelection: workerDefault.selection,
@@ -4439,6 +4587,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
             scope: nextScope,
             dependsOn: nextDependsOn,
             target: nextTarget,
+            targetReason:
+              input.target !== undefined
+                ? input.targetReason?.trim() || null
+                : (current.targetReason ?? null),
             runtimeMode: nextRuntimeMode,
             interactionMode: nextInteractionMode,
             now,
@@ -8748,7 +8900,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     "BotCollabService.readBotFiles",
   )(function* (botId) {
     const bot = yield* ensureHome(yield* requireBot(botId));
-    yield* ensureMemorySeeded(bot);
+    yield* normalizeStoredMemory(bot, yield* ensureMemorySeeded(bot));
     return yield* Effect.tryPromise({
       try: () => BotHome.readBotFiles(bot.homeDir),
       catch: fileFailure("read"),
@@ -9100,6 +9252,29 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
+  /** Two lines say the same thing when one holds nearly all of the other's words. */
+  const memoryTextsOverlap = (left: string, right: string) => {
+    const grams = (value: string) => {
+      const chars = value.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
+      const out = new Set<string>();
+      for (let i = 0; i < chars.length - 1; i++) out.add(chars.slice(i, i + 2));
+      return out;
+    };
+    const a = grams(left);
+    const b = grams(right);
+    if (a.size === 0 || b.size === 0) return false;
+    let shared = 0;
+    for (const gram of a) if (b.has(gram)) shared += 1;
+    const cover = shared / Math.min(a.size, b.size);
+    return cover >= 0.8 && shared >= 4;
+  };
+
+  const publishMemoryLines = (homeDir: string, lines: ReadonlyArray<BotMemoryLineRecord>) =>
+    Effect.tryPromise({
+      try: () => BotHome.syncMemoryFilesFromLines(homeDir, lines),
+      catch: () => null,
+    }).pipe(Effect.ignoreCause({ log: true }));
+
   const memoryAddFromBot: BotCollabService["Service"]["memoryAddFromBot"] = Effect.fn(
     "BotCollabService.memoryAddFromBot",
   )(function* (input) {
@@ -9107,10 +9282,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (!bot || bot.deletedAt !== null) {
       return yield* makeBotCollabError("unauthorized", "Only a Bot may record its own memory.");
     }
-    const text = input.text
-      .trim()
-      .replace(/^-\s*\d{4}-\d{2}-\d{2}\s+/, "")
-      .trim();
+    const text = BotHome.stripMemoryDatePrefix(input.text);
     if (!text) {
       return yield* makeBotCollabError("invalid_request", "Memory line text cannot be empty.");
     }
@@ -9120,8 +9292,50 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "Secrets, keys, or tokens must NEVER be stored in memory. Use the vault instead.",
       );
     }
+    const role = BotHome.resolveMemoryRole(input.kind ?? null, text);
     const ensured = yield* ensureHome(bot);
-    yield* ensureMemorySeeded(ensured);
+    const existing = yield* normalizeStoredMemory(ensured, yield* ensureMemorySeeded(ensured));
+    const overlap = existing.find(
+      (line) => line.kind !== "archived" && memoryTextsOverlap(line.text, text),
+    );
+    if (overlap) {
+      const now = yield* nowIso;
+      const batchId = yield* newId("botbatch");
+      const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : overlap.topic;
+      const applied = yield* store.applyMemoryChanges({
+        batch: {
+          id: batchId,
+          botId: bot.id,
+          source: "chat",
+          summary: `Merged: ${text.slice(0, 60)}`,
+          threadId: bot.homeThreadId,
+          runId: null,
+          messageId: null,
+          changes: [
+            {
+              op: "merge",
+              lineId: overlap.id,
+              text,
+              previousText: overlap.text,
+              topic: topicSlug,
+              previousTopic: overlap.topic,
+              date: role === "rule" ? null : overlap.date,
+              reason: input.topicTitle?.trim() || topicSlug || undefined,
+            },
+          ],
+          revertsBatchId: null,
+          createdAt: now,
+        },
+        now,
+      });
+      yield* publishMemoryLines(ensured.homeDir, applied.lines);
+      yield* publishSnapshot;
+      return {
+        lineId: overlap.id,
+        batchId: applied.batch.id,
+        kind: topicSlug ? "topic" : "always",
+      };
+    }
     const homeShell = yield* threadManagement
       .getThreadShell(ThreadId.make(bot.homeThreadId))
       .pipe(Effect.orElseSucceed(() => null));
@@ -9146,7 +9360,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             lineId,
             text,
             topic: topicSlug,
-            date: BotHome.isStandingRuleText(text) ? null : today,
+            date: role === "rule" ? null : today,
             reason: input.topicTitle?.trim() || topicSlug || undefined,
           },
         ],
@@ -9155,10 +9369,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       },
       now,
     });
-    yield* Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(ensured.homeDir, applied.lines),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+    yield* publishMemoryLines(ensured.homeDir, applied.lines);
     yield* publishSnapshot;
     return { lineId, batchId: applied.batch.id, kind };
   });
@@ -9167,8 +9378,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     "BotCollabService.addMemoryLine",
   )(function* (input) {
     const bot = yield* ensureHome(yield* requireBot(input.botId));
-    yield* ensureMemorySeeded(bot);
-    const text = input.text.trim();
+    const existing = yield* ensureMemorySeeded(bot);
+    const text = BotHome.stripMemoryDatePrefix(input.text);
     if (!text) {
       return yield* makeBotCollabError("invalid_request", "Memory line text cannot be empty.");
     }
@@ -9178,6 +9389,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "Secrets, keys, or tokens cannot be saved to memory. Put them in the vault instead.",
       );
     }
+    const overlap = existing.find(
+      (line) => line.kind !== "archived" && memoryTextsOverlap(line.text, text),
+    );
+    if (overlap) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        "That is already remembered. Edit the existing line instead of adding it again.",
+      );
+    }
+    const role = BotHome.resolveMemoryRole(input.kind ?? null, text);
     const now = yield* nowIso;
     const today = yield* todayYmd;
     const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : null;
@@ -9198,7 +9419,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             lineId,
             text,
             topic: topicSlug,
-            date: BotHome.isStandingRuleText(text) ? null : today,
+            date: role === "rule" ? null : today,
             reason: input.topicTitle?.trim() || topicSlug || undefined,
           },
         ],
@@ -9207,10 +9428,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       },
       now,
     });
-    yield* Effect.tryPromise({
-      try: () => BotHome.syncMemoryFilesFromLines(bot.homeDir, applied.lines),
-      catch: () => null,
-    }).pipe(Effect.ignoreCause({ log: true }));
+    yield* publishMemoryLines(bot.homeDir, applied.lines);
     yield* publishSnapshot;
     return applied;
   });
@@ -9223,7 +9441,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (!existing || existing.botId !== bot.id) {
       return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
     }
-    const text = input.text.trim();
+    const text = BotHome.stripMemoryDatePrefix(input.text);
     if (!text) {
       return yield* makeBotCollabError("invalid_request", "Memory line text cannot be empty.");
     }
