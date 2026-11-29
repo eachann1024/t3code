@@ -108,6 +108,17 @@ export const GTProvider = (props) => props.children;
 export default defineConfig({
   plugins: [
     {
+      // Node 22's builtinModules omits node:sea, so Vite refuses to bundle it for jsdom tests (shared HostProcess imports it).
+      name: "node-sea-test-stub",
+      enforce: "pre",
+      resolveId(source) {
+        if (source === "node:sea") return "\0node-sea-stub";
+      },
+      load(id) {
+        if (id === "\0node-sea-stub") return "export const isSea = () => false;";
+      },
+    },
+    {
       name: "gt-react-native-test",
       enforce: "pre",
       resolveId(source, importer) {

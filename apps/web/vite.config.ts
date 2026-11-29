@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - synchronous Vite test plugin runs outside the Effect runtime.
+import * as NodeFS from "node:fs";
 import * as NodeZlib from "node:zlib";
 
 import react from "@vitejs/plugin-react";
@@ -79,8 +81,28 @@ const buildSourcemap: boolean | "hidden" =
       ? "hidden"
       : true;
 
+const allLocalesForTests: Plugin = {
+  // The fork ships only en and zh, but upstream browser tests check translations in de.
+  name: "fork-features-all-locales-for-tests",
+  enforce: "pre",
+  resolveId(source, importer) {
+    if (source === "./features.json" && importer?.endsWith("/fork/features.ts")) {
+      return `\0fork-features-all-locales:${importer}`;
+    }
+  },
+  load(id) {
+    if (!id.startsWith("\0fork-features-all-locales:")) return;
+    const file = id
+      .slice("\0fork-features-all-locales:".length)
+      .replace(/features\.ts$/, "features.json");
+    const config = JSON.parse(NodeFS.readFileSync(file, "utf8"));
+    return `export default ${JSON.stringify({ ...config, i18n: { ...config.i18n, allowedLocales: [] } })};`;
+  },
+};
+
 const unitTestProject = {
   extends: true,
+  plugins: [allLocalesForTests],
   test: {
     name: "unit",
     include: ["src/**/*.test.{ts,tsx}"],
@@ -101,6 +123,7 @@ const browserTestApiPort = 20_000 + ((Hash.string(import.meta.dirname) >>> 0) % 
 
 const browserTestProject = {
   extends: true,
+  plugins: [allLocalesForTests],
   // Pre-bundle lazy browser and worker dependencies to avoid mid-run reloads.
   optimizeDeps: {
     include: [
