@@ -46,6 +46,7 @@ import {
   getBotPendingOutgoingPeerAsk,
   isFinishedWorkerStillVisible,
   isWorkerAwaitingMerge,
+  isWorkerMergeConflict,
 } from "./botSelectors";
 import { deleteBot, patrolBotNow, updateBot, useBotCollabState } from "./botCollabClient";
 import type { BotRecord } from "./types";
@@ -436,13 +437,13 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                     task.status === "stuck" ||
                     task.status === "failed" ||
                     isWorkerAwaitingMerge(task) ||
+                    isWorkerMergeConflict(task) ||
                     isFinishedWorkerStillVisible(task, nowMs),
                 );
                 const archivedWorkerTasks = listedTasks
                   .filter(
                     (task) =>
                       (task.status === "completed" || task.status === "cancelled") &&
-                      !isWorkerAwaitingMerge(task) &&
                       !isFinishedWorkerStillVisible(task, nowMs),
                   )
                   .toSorted((left, right) => {

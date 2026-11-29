@@ -2,7 +2,7 @@ import { useGT } from "gt-react";
 import { CheckIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
-import { isWorkerAwaitingMerge } from "./botSelectors";
+import { isWorkerAwaitingMerge, isWorkerMergeConflict } from "./botSelectors";
 import type { BotTaskRecord } from "./types";
 
 export type SidebarWorkerTagKind =
@@ -16,12 +16,12 @@ export type SidebarWorkerTagKind =
   | "cancelled";
 
 /**
- * The one status a sidebar worker row shows. A worker that reported done stays
- * "merging" or "conflict" until its commits are in the target branch.
+ * The one status a sidebar worker row shows. "Merging" and "conflict" show
+ * only while the server is really merging; settled tasks read as done.
  */
 function sidebarWorkerTagKind(task: BotTaskRecord): SidebarWorkerTagKind {
-  if (task.mergeState === "conflict") return "conflict";
-  if (isWorkerAwaitingMerge(task) || task.mergeState === "merging") return "merging";
+  if (isWorkerMergeConflict(task)) return "conflict";
+  if (isWorkerAwaitingMerge(task)) return "merging";
   switch (task.status) {
     case "queued":
     case "waiting_gate":

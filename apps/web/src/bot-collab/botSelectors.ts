@@ -8,32 +8,35 @@ import type {
   BotTaskRecord,
 } from "./types";
 
-/** The worker said it was done, but the result is not in the target branch yet. */
+/**
+ * The server is merging this worker's commits right now. Only the server's own
+ * merge state counts: tasks without a repo or merge record (older ones, or ones
+ * with nothing to merge) are never "merging".
+ */
 export function isWorkerAwaitingMerge(task: BotTaskRecord): boolean {
-  return (
-    task.workerDoneSubmittedAt !== null &&
-    task.mergeState !== "merged" &&
-    (task.status === "running" || task.status === "stuck" || task.status === "completed")
-  );
+  return task.mergeState === "merging" && task.status === "running";
 }
 
-/**
- * When a finished worker leaves the open list. A worker that only reported done
- * stays open until its commits are actually in the target branch.
- */
+/** A live merge hit a conflict and the worker still has to fix it. */
+export function isWorkerMergeConflict(task: BotTaskRecord): boolean {
+  return task.mergeState === "conflict" && (task.status === "running" || task.status === "stuck");
+}
+
+/** When a finished worker leaves the open list, about a minute after it settles. */
 const FINISHED_WORKER_VISIBLE_MS = 60_000;
 
+/** When the task settled; a missing or unreadable time counts as long ago so it folds away. */
 export function finishedWorkerSettledAtMs(task: BotTaskRecord): number | null {
-  if (isWorkerAwaitingMerge(task)) return null;
+  if (isWorkerAwaitingMerge(task) || isWorkerMergeConflict(task)) return null;
   if (task.status !== "completed" && task.status !== "cancelled") return null;
   const settledMs = Date.parse(task.updatedAt);
-  return Number.isFinite(settledMs) ? settledMs : null;
+  return Number.isFinite(settledMs) ? settledMs : 0;
 }
 
 /** True while a finished worker still belongs in the open list, about a minute after it settles. */
 export function isFinishedWorkerStillVisible(task: BotTaskRecord, nowMs: number): boolean {
   const settledMs = finishedWorkerSettledAtMs(task);
-  return settledMs !== null && nowMs - settledMs < FINISHED_WORKER_VISIBLE_MS;
+  return settledMs !== null && settledMs > 0 && nowMs - settledMs < FINISHED_WORKER_VISIBLE_MS;
 }
 
 export interface ThreadHierarchyLike {
