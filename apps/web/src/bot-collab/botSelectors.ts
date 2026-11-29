@@ -7,6 +7,7 @@ import type {
   BotRecord,
   BotTaskRecord,
 } from "./types";
+import { parseBotWrapUpDetail } from "./botWrapUp";
 
 /**
  * The server is merging this worker's commits right now. Only the server's own
@@ -22,10 +23,7 @@ export function isWorkerMergeConflict(task: BotTaskRecord): boolean {
   return task.mergeState === "conflict" && (task.status === "running" || task.status === "stuck");
 }
 
-/** When a finished worker leaves the open list, about a minute after it settles. */
-const FINISHED_WORKER_VISIBLE_MS = 60_000;
-
-/** When the task settled; a missing or unreadable time counts as long ago so it folds away. */
+/** When the task settled; a missing or unreadable time counts as long ago. */
 export function finishedWorkerSettledAtMs(task: BotTaskRecord): number | null {
   if (isWorkerAwaitingMerge(task) || isWorkerMergeConflict(task)) return null;
   if (task.status !== "completed" && task.status !== "cancelled") return null;
@@ -33,10 +31,27 @@ export function finishedWorkerSettledAtMs(task: BotTaskRecord): number | null {
   return Number.isFinite(settledMs) ? settledMs : 0;
 }
 
-/** True while a finished worker still belongs in the open list, about a minute after it settles. */
-export function isFinishedWorkerStillVisible(task: BotTaskRecord, nowMs: number): boolean {
-  const settledMs = finishedWorkerSettledAtMs(task);
-  return settledMs !== null && settledMs > 0 && nowMs - settledMs < FINISHED_WORKER_VISIBLE_MS;
+/**
+ * Settled worker tasks that a wrap-up already folded into a result card: the Bot's
+ * conversation was rebuilt without them, so the sidebar no longer lists them. The
+ * tasks and their threads stay, and search still finds them.
+ */
+export function getCompactedTaskIds(snapshot: BotCollabSnapshot, botId: string): Set<string> {
+  const foldedItemIds = new Set<string>();
+  for (const record of snapshot.timelineRecords ?? []) {
+    if (record.botId !== botId || record.kind !== "wrap_up") continue;
+    if (record.status !== "completed" && record.status !== "rebuilding") continue;
+    for (const card of parseBotWrapUpDetail(record.detail).cards) foldedItemIds.add(card.itemId);
+  }
+  const taskIds = new Set<string>();
+  if (foldedItemIds.size === 0) return taskIds;
+  for (const item of snapshot.items ?? []) {
+    if (item.botId !== botId || !foldedItemIds.has(item.id)) continue;
+    for (const id of item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : [])) {
+      taskIds.add(id);
+    }
+  }
+  return taskIds;
 }
 
 export interface ThreadHierarchyLike {

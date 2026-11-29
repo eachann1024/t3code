@@ -44,7 +44,7 @@ import {
   finishedWorkerSettledAtMs,
   getBotItems,
   getBotPendingOutgoingPeerAsk,
-  isFinishedWorkerStillVisible,
+  getCompactedTaskIds,
   isWorkerAwaitingMerge,
   isWorkerMergeConflict,
 } from "./botSelectors";
@@ -423,10 +423,15 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   bot.updatedAt;
                 const timeLabel = formatRelativeTimeLabel(activityIso, nowMs, messages);
 
+                const compactedTaskIds = getCompactedTaskIds(botState.snapshot, bot.id);
                 const listedTasks = botTasks.filter(
                   (task) =>
-                    task.workerThreadId !== null ||
-                    (task.status === "queued" && task.queue != null),
+                    (task.workerThreadId !== null ||
+                      (task.status === "queued" && task.queue != null)) &&
+                    !(
+                      compactedTaskIds.has(task.id) &&
+                      (task.status === "completed" || task.status === "cancelled")
+                    ),
                 );
                 const openWorkerTasks = listedTasks.filter(
                   (task) =>
@@ -437,15 +442,10 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                     task.status === "stuck" ||
                     task.status === "failed" ||
                     isWorkerAwaitingMerge(task) ||
-                    isWorkerMergeConflict(task) ||
-                    isFinishedWorkerStillVisible(task, nowMs),
+                    isWorkerMergeConflict(task),
                 );
                 const archivedWorkerTasks = listedTasks
-                  .filter(
-                    (task) =>
-                      (task.status === "completed" || task.status === "cancelled") &&
-                      !isFinishedWorkerStillVisible(task, nowMs),
-                  )
+                  .filter((task) => task.status === "completed" || task.status === "cancelled")
                   .toSorted((left, right) => {
                     const leftMs = finishedWorkerSettledAtMs(left) ?? 0;
                     const rightMs = finishedWorkerSettledAtMs(right) ?? 0;
