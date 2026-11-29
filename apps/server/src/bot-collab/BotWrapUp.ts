@@ -108,7 +108,9 @@ function itemsForRun(input: {
   if (run.senderThreadId !== null) {
     const task = input.taskByWorkerThreadId.get(run.senderThreadId);
     if (task) {
-      const linked = items.filter((item) => item.workerTaskId === task.id);
+      const linked = items.filter(
+        (item) => item.workerTaskId === task.id || (item.workerTaskIds?.includes(task.id) ?? false),
+      );
       if (linked.length > 0) return linked;
     }
   }
@@ -154,8 +156,10 @@ export function planFold(input: {
   }
 
   const cardInputById = new Map(input.cardInputs.map((card) => [card.itemId, card]));
-  const tasksByItem = (item: BotItemRecord) =>
-    input.tasks.filter((task) => task.id === item.workerTaskId);
+  const tasksByItem = (item: BotItemRecord) => {
+    const ids = new Set(item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : []));
+    return input.tasks.filter((task) => ids.has(task.id));
+  };
   const cards: Array<WrapUpResultCard> = [];
   let foldableTokens = 0;
   for (const item of input.items) {

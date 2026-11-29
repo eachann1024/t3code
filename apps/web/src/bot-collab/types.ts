@@ -28,7 +28,8 @@ export type BotTaskStatus =
   | "waiting_gate"
   | "stuck"
   | "completed"
-  | "failed";
+  | "failed"
+  | "cancelled";
 
 export type BotRunStatus = "active" | "completed" | "failed";
 export type BotQuestionStatus = "pending" | "answered";
@@ -80,6 +81,7 @@ export interface BotItemRecord {
   readonly assigneeType: BotItemAssigneeType;
   readonly assigneeLabel: string | null;
   readonly workerTaskId: string | null;
+  readonly workerTaskIds?: ReadonlyArray<string> | undefined;
   readonly state: BotItemState;
   readonly waitingReason: string | null;
   readonly closeNote: string | null;

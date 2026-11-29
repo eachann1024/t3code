@@ -96,7 +96,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Dispatch one or more bot worker tasks; they run in parallel. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo) so tasks with overlapping scopes in one repo queue automatically; without `scope` tasks run in parallel. Use `dependsOn` only when a task needs another's result. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
+    "Dispatch one or more new bot worker tasks; they run in parallel. Do NOT use this to add requirements to an existing queued or running task; use `bot_task` (`amend`) instead. Pass `repo` (absolute path of the git repository to change) so each worker gets its own git worktree cut from the latest checked-out branch; T3 rebases and merges it back when the worker finishes (conflicts go back to the worker, never forced). Pass `scope` (paths or globs the task will touch, relative to the repo) so tasks with overlapping scopes in one repo queue automatically; without `scope` tasks run in parallel. Use `dependsOn` only when a task needs another's result. Also supports cross-provider/model `target` and `gateId`/`requiresGate`. Coordinator is woken when workers ask, finish (after the merge), or get stuck.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -216,7 +216,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect bot collaboration runs, worker statuses, pending questions, and decision gates for this coordinator thread. Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn), merging, or in merge conflict.",
+    "Inspect bot collaboration runs, worker statuses, pending questions, and decision gates for this coordinator thread. Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn; queued tasks can be amended/cancelled/merged/reordered with `bot_task`), merging, merge conflict, or cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
   }),
@@ -304,6 +304,7 @@ const BotItemSchema = Schema.Struct({
   assigneeType: Schema.String,
   assigneeLabel: Schema.NullOr(Schema.String),
   workerTaskId: Schema.NullOr(Schema.String),
+  workerTaskIds: Schema.Array(Schema.String),
   state: Schema.String,
   waitingReason: Schema.NullOr(Schema.String),
   lastMovedAt: Schema.String,
@@ -448,8 +449,49 @@ const BotWrapUpTool = Tool.make("bot_wrap_up", {
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const BotTaskTool = Tool.make("bot_task", {
+  description:
+    'Manage your own queued worker tasks without dispatching duplicates: `amend` (replace `spec` or append `appendSpec`, update `title`, `scope`, `dependsOn`, `target`, or `itemId`; if the task is already running, forwards the update as a steer message to its worker thread instead of failing), `cancel` (cancel an unstarted queued task; if downstream tasks depend on it, pass `dependentAction: "remove"` or `"repoint"` + `replaceWithTaskId`), `merge` (fold queued `sourceTaskId` into queued `taskId`, cancel `sourceTaskId`, and redirect its dependents to `taskId`), or `reorder` (re-sequence queued tasks in the same run via `taskIds` or `taskId` + `beforeTaskId`/`afterTaskId`).',
+  parameters: Schema.Struct({
+    action: Schema.Literals(["amend", "cancel", "merge", "reorder"]),
+    taskId: Schema.optional(TrimmedNonEmptyString),
+    sourceTaskId: Schema.optional(TrimmedNonEmptyString),
+    title: Schema.optional(TrimmedNonEmptyString),
+    spec: Schema.optional(TrimmedNonEmptyString),
+    appendSpec: Schema.optional(TrimmedNonEmptyString),
+    scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    dependsOn: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    target: Schema.optional(OrchestratorMcpTarget),
+    runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
+    interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+    itemId: Schema.optional(TrimmedNonEmptyString),
+    note: Schema.optional(Schema.String),
+    dependentAction: Schema.optional(Schema.Literals(["remove", "repoint"])),
+    replaceWithTaskId: Schema.optional(TrimmedNonEmptyString),
+    taskIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    beforeTaskId: Schema.optional(TrimmedNonEmptyString),
+    afterTaskId: Schema.optional(TrimmedNonEmptyString),
+  }),
+  success: Schema.Struct({
+    outcome: Schema.Literals(["amended", "forwarded", "cancelled", "merged", "reordered"]),
+    message: Schema.String,
+    task: Schema.optional(BotTaskSummarySchema),
+    cancelledTask: Schema.optional(BotTaskSummarySchema),
+    tasks: Schema.optional(Schema.Array(BotTaskSummarySchema)),
+    forwardedToThreadId: Schema.optional(Schema.String),
+    updatedDependentTaskIds: Schema.optional(Schema.Array(Schema.String)),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Amend, cancel, merge, or reorder queued bot tasks")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const BotCollabToolkit = Toolkit.make(
   BotDispatchTool,
+  BotTaskTool,
   BotAskTool,
   BotReplyTool,
   BotWorkerDoneTool,
@@ -541,12 +583,15 @@ function describeTaskState(task: {
     const names = task.queue.waitingOn.map((t) => `${t.taskId} (${t.title})`).join(", ");
     switch (task.queue.reason) {
       case "scope":
-        return `queued: scope overlaps ${names}`;
+        return `queued: scope overlaps ${names} (can amend/cancel/merge/reorder via bot_task)`;
       case "limit":
-        return `queued: parallel limit reached (running: ${names})`;
+        return `queued: parallel limit reached (running: ${names}; can amend/cancel/merge/reorder via bot_task)`;
       case "depends":
-        return `queued: waiting for dependsOn ${names}`;
+        return `queued: waiting for dependsOn ${names} (can amend/cancel/merge/reorder via bot_task)`;
     }
+  }
+  if (task.status === "queued") {
+    return "queued (can amend/cancel/merge/reorder via bot_task)";
   }
   return task.status;
 }
@@ -675,6 +720,49 @@ export const handlersLayer = McpToolAccess.toLayer(
             runId: result.run.id,
             runStatus: result.run.status,
             tasks: result.tasks.map(toTaskSummary),
+          };
+        }),
+      ),
+      bot_task: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_task");
+          const caller = yield* ThreadAccess.readCaller();
+          const service = yield* requireService();
+          const result = yield* service
+            .taskAction({
+              callerThreadId: threadScope.thread.threadId,
+              callerLimits: caller.limits,
+              action: input.action,
+              taskId: input.taskId,
+              sourceTaskId: input.sourceTaskId,
+              title: input.title,
+              spec: input.spec,
+              appendSpec: input.appendSpec,
+              scope: input.scope,
+              dependsOn: input.dependsOn,
+              target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
+              itemId: input.itemId,
+              note: input.note,
+              dependentAction: input.dependentAction,
+              replaceWithTaskId: input.replaceWithTaskId,
+              taskIds: input.taskIds,
+              beforeTaskId: input.beforeTaskId,
+              afterTaskId: input.afterTaskId,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+          return {
+            outcome: result.outcome,
+            message: result.message,
+            ...(result.task ? { task: toTaskSummary(result.task) } : {}),
+            ...(result.cancelledTask ? { cancelledTask: toTaskSummary(result.cancelledTask) } : {}),
+            ...(result.tasks ? { tasks: result.tasks.map(toTaskSummary) } : {}),
+            ...(result.forwardedToThreadId
+              ? { forwardedToThreadId: result.forwardedToThreadId }
+              : {}),
+            ...(result.updatedDependentTaskIds
+              ? { updatedDependentTaskIds: [...result.updatedDependentTaskIds] }
+              : {}),
           };
         }),
       ),
@@ -960,6 +1048,10 @@ export const handlersLayer = McpToolAccess.toLayer(
                     assigneeType: result.item.assigneeType,
                     assigneeLabel: result.item.assigneeLabel,
                     workerTaskId: result.item.workerTaskId,
+                    workerTaskIds: [
+                      ...(result.item.workerTaskIds ??
+                        (result.item.workerTaskId ? [result.item.workerTaskId] : [])),
+                    ],
                     state: result.item.state,
                     waitingReason: result.item.waitingReason,
                     lastMovedAt: result.item.lastMovedAt,
@@ -976,6 +1068,9 @@ export const handlersLayer = McpToolAccess.toLayer(
                     assigneeType: item.assigneeType,
                     assigneeLabel: item.assigneeLabel,
                     workerTaskId: item.workerTaskId,
+                    workerTaskIds: [
+                      ...(item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : [])),
+                    ],
                     state: item.state,
                     waitingReason: item.waitingReason,
                     lastMovedAt: item.lastMovedAt,

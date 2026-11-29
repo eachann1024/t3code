@@ -30,6 +30,7 @@ export const BotTaskStatus = Schema.Literals([
   "stuck",
   "completed",
   "failed",
+  "cancelled",
 ]);
 export type BotTaskStatus = typeof BotTaskStatus.Type;
 
@@ -102,6 +103,7 @@ export interface BotItemRecord {
   readonly assigneeType: BotItemAssigneeType;
   readonly assigneeLabel: string | null;
   readonly workerTaskId: string | null;
+  readonly workerTaskIds?: ReadonlyArray<string> | undefined;
   readonly state: BotItemState;
   readonly waitingReason: string | null;
   readonly closeNote: string | null;
@@ -272,6 +274,7 @@ export interface BotTaskRecord {
   readonly mergeAttempts: number;
   /** Why a ready task still waits; null once it starts. */
   readonly queue: BotTaskQueue | null;
+  readonly sortOrder?: number | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

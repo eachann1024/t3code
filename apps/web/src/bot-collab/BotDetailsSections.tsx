@@ -229,7 +229,13 @@ function itemRunInfo(
   item: BotItemRecord,
   taskStats: Readonly<Record<string, BotTaskStats>> | undefined,
 ): ItemRunInfo {
-  const runs = (item.workerTaskId ? [item.workerTaskId] : []).flatMap((taskId) => {
+  const taskIds =
+    item.workerTaskIds && item.workerTaskIds.length > 0
+      ? item.workerTaskIds
+      : item.workerTaskId
+        ? [item.workerTaskId]
+        : [];
+  const runs = taskIds.flatMap((taskId) => {
     const stats = taskStats?.[taskId];
     return stats ? [stats] : [];
   });

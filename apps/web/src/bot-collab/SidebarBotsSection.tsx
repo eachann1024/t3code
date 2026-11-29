@@ -78,6 +78,8 @@ function workerDotClass(status: BotTaskRecord["status"]): string {
       return "bg-success";
     case "failed":
       return "bg-destructive";
+    case "cancelled":
+      return "bg-muted-foreground/40";
   }
 }
 
@@ -90,6 +92,8 @@ function workerStatusLabel(
       return gt("Done");
     case "failed":
       return gt("Failed");
+    case "cancelled":
+      return gt("Cancelled");
     case "stuck":
       return gt("Stuck");
     default:

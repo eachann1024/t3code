@@ -45,6 +45,8 @@ export function botChildTaskStatus(
       return { label: gt("Done"), tone: "done" };
     case "failed":
       return { label: gt("Failed"), tone: "failed" };
+    case "cancelled":
+      return { label: gt("Cancelled"), tone: "waiting" };
   }
 }
 

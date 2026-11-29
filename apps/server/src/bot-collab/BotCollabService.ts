@@ -113,6 +113,7 @@ import type {
   BotTaskQueue,
   BotTaskRecord,
   BotTaskStats,
+  BotTaskStatus,
   BotTaskTarget,
   BotTidySettings,
   BotTimelineRecord,
@@ -209,6 +210,37 @@ export interface BotGateResolveInput {
 export interface BotCancelTaskInput {
   readonly taskId: string;
   readonly callerThreadId?: ThreadId | undefined;
+}
+
+export interface BotTaskActionInput {
+  readonly callerThreadId: ThreadId;
+  readonly callerLimits?: CallerLimits | undefined;
+  readonly action: "amend" | "cancel" | "merge" | "reorder";
+  readonly taskId?: string | undefined;
+  readonly sourceTaskId?: string | undefined;
+  readonly title?: string | undefined;
+  readonly spec?: string | undefined;
+  readonly appendSpec?: string | undefined;
+  readonly scope?: ReadonlyArray<string> | undefined;
+  readonly dependsOn?: ReadonlyArray<string> | undefined;
+  readonly target?: BotTaskTarget | undefined;
+  readonly itemId?: string | undefined;
+  readonly note?: string | undefined;
+  readonly dependentAction?: "remove" | "repoint" | undefined;
+  readonly replaceWithTaskId?: string | undefined;
+  readonly taskIds?: ReadonlyArray<string> | undefined;
+  readonly beforeTaskId?: string | undefined;
+  readonly afterTaskId?: string | undefined;
+}
+
+export interface BotTaskActionResult {
+  readonly outcome: "amended" | "forwarded" | "cancelled" | "merged" | "reordered";
+  readonly message: string;
+  readonly task?: BotTaskRecord | undefined;
+  readonly cancelledTask?: BotTaskRecord | undefined;
+  readonly tasks?: ReadonlyArray<BotTaskRecord> | undefined;
+  readonly forwardedToThreadId?: string | undefined;
+  readonly updatedDependentTaskIds?: ReadonlyArray<string> | undefined;
 }
 
 export interface BotCleanupWorktreeInput {
@@ -647,6 +679,9 @@ export class BotCollabService extends Context.Service<
     readonly cancelTask: (
       input: BotCancelTaskInput,
     ) => Effect.Effect<BotTaskRecord, BotCollabError>;
+    readonly taskAction: (
+      input: BotTaskActionInput,
+    ) => Effect.Effect<BotTaskActionResult, BotCollabError>;
     readonly cleanupWorktree: (
       input: BotCleanupWorktreeInput,
     ) => Effect.Effect<BotCleanupWorktreeResult, BotCollabError>;
@@ -818,14 +853,115 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const newId = (prefix: string) =>
     random.uuidV4().pipe(Effect.map((uuid) => makeShortId(uuid, prefix)));
 
+  const itemWorkerTaskIds = (item: BotItemRecord): ReadonlyArray<string> =>
+    item.workerTaskIds && item.workerTaskIds.length > 0
+      ? item.workerTaskIds
+      : item.workerTaskId
+        ? [item.workerTaskId]
+        : [];
+
+  const isRunningTaskStatus = (status: BotTaskStatus): boolean =>
+    status === "running" || status === "waiting_reply" || status === "stuck";
+
+  const pickPrimaryWorkerTask = (
+    taskIds: ReadonlyArray<string>,
+    taskById: ReadonlyMap<string, BotTaskRecord>,
+  ): BotTaskRecord | null => {
+    for (let i = taskIds.length - 1; i >= 0; i -= 1) {
+      const task = taskById.get(taskIds[i]!);
+      if (task && isRunningTaskStatus(task.status)) return task;
+    }
+    for (let i = taskIds.length - 1; i >= 0; i -= 1) {
+      const task = taskById.get(taskIds[i]!);
+      if (task && (task.status === "queued" || task.status === "waiting_gate")) return task;
+    }
+    for (let i = taskIds.length - 1; i >= 0; i -= 1) {
+      const task = taskById.get(taskIds[i]!);
+      if (task && task.status !== "cancelled") return task;
+    }
+    return null;
+  };
+
+  const linkTaskToItem = Effect.fn("BotCollabService.linkTaskToItem")(function* (input: {
+    readonly botId: string;
+    readonly itemId: string;
+    readonly taskId: string;
+    readonly taskTitle: string;
+    readonly now: string;
+  }) {
+    const existing = yield* store.getItem(input.itemId);
+    if (!existing || existing.botId !== input.botId) return null;
+    const nextIds = [...new Set([...itemWorkerTaskIds(existing), input.taskId])];
+    const taskById = new Map<string, BotTaskRecord>();
+    for (const id of nextIds) {
+      const task = yield* store.getTask(id);
+      if (task) taskById.set(task.id, task);
+    }
+    const primary = pickPrimaryWorkerTask(nextIds, taskById);
+    return yield* store.updateItem({
+      itemId: existing.id,
+      assigneeType: "worker",
+      assigneeLabel: primary?.title ?? input.taskTitle,
+      workerTaskId: primary?.id ?? input.taskId,
+      workerTaskIds: nextIds,
+      now: input.now,
+    });
+  });
+
+  const syncItemsAfterTaskMutation = Effect.fn("BotCollabService.syncItemsAfterTaskMutation")(
+    function* (input: {
+      readonly coordinatorThreadId: string;
+      readonly affectedTaskId: string;
+      readonly addTaskId?: string | undefined;
+      readonly now: string;
+    }) {
+      const bot = yield* store.getBotByHomeThread(input.coordinatorThreadId);
+      if (!bot || bot.deletedAt !== null) return;
+      const items = yield* store.listItemsByBot(bot.id);
+      const matched = items.filter((item) =>
+        itemWorkerTaskIds(item).includes(input.affectedTaskId),
+      );
+      if (matched.length === 0) return;
+
+      const taskById = new Map<string, BotTaskRecord>();
+      for (const item of matched) {
+        const ids = input.addTaskId
+          ? [...new Set([...itemWorkerTaskIds(item), input.addTaskId])]
+          : [...itemWorkerTaskIds(item)];
+        for (const id of ids) {
+          if (!taskById.has(id)) {
+            const loaded = yield* store.getTask(id);
+            if (loaded) taskById.set(loaded.id, loaded);
+          }
+        }
+        const primary = pickPrimaryWorkerTask(ids, taskById);
+        yield* store.updateItem({
+          itemId: item.id,
+          workerTaskIds: ids,
+          workerTaskId: primary?.id ?? null,
+          assigneeType: primary
+            ? "worker"
+            : item.assigneeType === "worker"
+              ? "bot"
+              : item.assigneeType,
+          assigneeLabel: primary
+            ? primary.title
+            : item.assigneeType === "worker"
+              ? null
+              : item.assigneeLabel,
+          bumpMovedAt: false,
+          now: input.now,
+        });
+      }
+    },
+  );
+
   // Finished tasks no longer change, so their stats are read once.
   const finishedTaskStats = new Map<string, BotTaskStats>();
   const readTaskStats = Effect.fn("BotCollabService.readTaskStats")(function* (
     raw: BotCollabSnapshot,
   ) {
-    const linked = new Set(
-      raw.items.flatMap((item) => (item.workerTaskId ? [item.workerTaskId] : [])),
-    );
+    const linked = new Set(raw.items.flatMap((item) => itemWorkerTaskIds(item)));
     const stats: Record<string, BotTaskStats> = {};
     for (const task of raw.tasks) {
       if (!linked.has(task.id) || task.workerThreadId === null) continue;
@@ -1255,6 +1391,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             !task ||
             task.status === "completed" ||
             task.status === "failed" ||
+            task.status === "cancelled" ||
             (task.workerDoneSubmittedAt !== null && task.mergeState !== "conflict")
           ) {
             yield* store.markOutboxDead(item.id, "Worker task is already settled.");
@@ -1897,9 +2034,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
               continue;
             }
 
-            const failedDep = task.dependsOn.find(
-              (depId) => taskById.get(depId)?.status === "failed",
-            );
+            const failedDep = task.dependsOn.find((depId) => {
+              const status = taskById.get(depId)?.status;
+              return status === "failed" || status === "cancelled";
+            });
             if (failedDep !== undefined) {
               const failed = yield* store.failTaskFromNonTerminal({
                 taskId: task.id,
@@ -2180,10 +2318,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
               `Dependency "${depId}" for task "${taskInput.title}" was not found in run ${runId}.`,
             );
           }
-          if (existingDep?.status === "failed") {
+          if (existingDep?.status === "failed" || existingDep?.status === "cancelled") {
             return yield* makeBotCollabError(
               "invalid_request",
-              `Dependency "${depId}" is already failed and cannot satisfy "${taskInput.title}".`,
+              `Dependency "${depId}" is already ${existingDep.status} and cannot satisfy "${taskInput.title}".`,
             );
           }
         }
@@ -2294,11 +2432,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
         for (const [index, taskInput] of input.tasks.entries()) {
           if (taskInput.itemId) {
             const taskId = preparedIds[index]!;
-            yield* store.updateItem({
+            yield* linkTaskToItem({
+              botId: coordinatorBot.id,
               itemId: taskInput.itemId,
-              assigneeType: "worker",
-              assigneeLabel: taskInput.title.trim(),
-              workerTaskId: taskId,
+              taskId,
+              taskTitle: taskInput.title.trim(),
               now,
             });
           }
@@ -3124,9 +3262,804 @@ const make = Effect.fn("BotCollabService.make")(function* (
         })
         .pipe(Effect.ignoreCause({ log: true }));
     }
+    if (run) {
+      yield* syncItemsAfterTaskMutation({
+        coordinatorThreadId: run.coordinatorThreadId,
+        affectedTaskId: input.taskId,
+        now,
+      });
+    }
     yield* scheduleReadyTasks(cancelled.task.runId);
     yield* publishSnapshot;
     return (yield* store.getTask(input.taskId)) ?? cancelled.task;
+  });
+
+  const isUnstartedQueuedTask = (task: BotTaskRecord): boolean =>
+    task.status === "queued" &&
+    task.dispatchId === null &&
+    task.workerThreadId === null &&
+    task.worktreePath === null;
+
+  const taskAction: BotCollabService["Service"]["taskAction"] = Effect.fn(
+    "BotCollabService.taskAction",
+  )(function* (input) {
+    const now = yield* nowIso;
+
+    const requireOwnedTask = Effect.fn("BotCollabService.requireOwnedTask")(function* (
+      taskId: string,
+    ) {
+      const task = yield* store.getTask(taskId);
+      if (!task) {
+        return yield* makeBotCollabError("task_not_found", `Task ${taskId} was not found.`);
+      }
+      const run = yield* store.getRun(task.runId);
+      if (!run) {
+        return yield* makeBotCollabError("run_not_found", `Run ${task.runId} was not found.`);
+      }
+      if (run.coordinatorThreadId !== input.callerThreadId) {
+        return yield* makeBotCollabError(
+          "unauthorized",
+          `Task ${taskId} belongs to a different coordinator thread.`,
+        );
+      }
+      return { task, run };
+    });
+
+    const forwardAmendToRunningTask = Effect.fn("BotCollabService.forwardAmendToRunningTask")(
+      function* (run: BotRunRecord, task: BotTaskRecord) {
+        if (task.mergeState === "merging") {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            `Task ${task.id} is currently merging and cannot be amended. Dispatch a new task with \`bot_dispatch\` instead.`,
+          );
+        }
+        if (
+          task.status === "completed" ||
+          task.status === "failed" ||
+          task.status === "cancelled"
+        ) {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            `Task ${task.id} is already ${task.status} and cannot be amended. Dispatch a new task with \`bot_dispatch\` instead.`,
+          );
+        }
+        if (task.status === "waiting_gate") {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            `Task ${task.id} is waiting on a decision gate and cannot be amended directly.`,
+          );
+        }
+        if (!task.workerThreadId) {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            `Task ${task.id} is starting up and does not have a worker thread yet; retry shortly.`,
+          );
+        }
+        const parts: Array<string> = [];
+        if (input.title?.trim()) {
+          parts.push(`Updated title: ${input.title.trim()}`);
+        }
+        if (input.appendSpec?.trim()) {
+          parts.push(input.appendSpec.trim());
+        } else if (input.spec?.trim()) {
+          parts.push(input.spec.trim());
+        }
+        if (input.note?.trim()) {
+          parts.push(`Note: ${input.note.trim()}`);
+        }
+        if (parts.length === 0) {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            `Task ${task.id} is already ${task.status}, so queue fields (scope/dependsOn/target) cannot be changed. Pass \`appendSpec\` or \`spec\` to forward updated instructions to its running worker thread.`,
+          );
+        }
+        const steerText = `[Coordinator Follow-up for ${task.id}]\n${parts.join("\n\n")}`;
+        const uuid = yield* random.uuidV4();
+        yield* threadManagement
+          .sendToThread({
+            projectId: ProjectId.make(run.projectId),
+            commandId: CommandId.make(`bot:steer:${task.id}:${uuid}`),
+            threadId: ThreadId.make(task.workerThreadId),
+            senderThreadId: input.callerThreadId,
+            messageId: MessageId.make(`bot-msg:steer:${uuid}`),
+            text: steerText,
+            attachments: [],
+            mode: "auto",
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              makeBotCollabError(
+                "orchestration_error",
+                `Failed to forward update to worker thread ${task.workerThreadId}: ${String(error)}`,
+              ),
+            ),
+          );
+        yield* store.appendEvent({
+          runId: run.id,
+          taskId: task.id,
+          eventType: "task.steered",
+          payload: {
+            workerThreadId: task.workerThreadId,
+            previousStatus: task.status,
+            message: steerText,
+            note: input.note?.trim() ?? null,
+          },
+          createdAt: now,
+        });
+        yield* publishSnapshot;
+        return {
+          outcome: "forwarded" as const,
+          message: `Task ${task.id} is already ${task.status}; forwarded the updated instructions as a steer message to worker thread ${task.workerThreadId}.`,
+          task,
+          forwardedToThreadId: task.workerThreadId,
+        };
+      },
+    );
+
+    if (input.action === "amend") {
+      if (!input.taskId) {
+        return yield* makeBotCollabError("invalid_request", "`taskId` is required for `amend`.");
+      }
+      if (input.spec !== undefined && input.appendSpec !== undefined) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "Pass either `spec` (replace) or `appendSpec` (append), not both.",
+        );
+      }
+      const hasMutation =
+        input.title !== undefined ||
+        input.spec !== undefined ||
+        input.appendSpec !== undefined ||
+        input.scope !== undefined ||
+        input.dependsOn !== undefined ||
+        input.target !== undefined ||
+        input.itemId !== undefined;
+      if (!hasMutation) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "Provide at least one field to amend (`title`, `spec`, `appendSpec`, `scope`, `dependsOn`, `target`, or `itemId`).",
+        );
+      }
+      const { task: initialTask, run } = yield* requireOwnedTask(input.taskId);
+
+      const lockOutcome = yield* withRunLock(
+        run.id,
+        Effect.gen(function* () {
+          const current = yield* store.getTask(initialTask.id);
+          if (!current) {
+            return yield* makeBotCollabError(
+              "task_not_found",
+              `Task ${initialTask.id} was not found.`,
+            );
+          }
+          if (!isUnstartedQueuedTask(current)) {
+            return { kind: "forward" as const, task: current };
+          }
+
+          const allTasks = yield* store.listTasksByRun(run.id);
+          const taskById = new Map(allTasks.map((t) => [t.id, t]));
+          const nextTitle = input.title?.trim() || current.title;
+          const nextSpec =
+            input.spec !== undefined
+              ? input.spec.trim()
+              : input.appendSpec !== undefined
+                ? `${current.spec}\n\n${input.appendSpec.trim()}`
+                : current.spec;
+          const nextScope =
+            input.scope !== undefined
+              ? BotWorktreeMerge.normalizeScope(input.scope, current.repoPath)
+              : current.scope;
+
+          let nextDependsOn = current.dependsOn;
+          if (input.dependsOn !== undefined) {
+            const deduped = [...new Set(input.dependsOn)];
+            for (const depId of deduped) {
+              if (depId === current.id) {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  `Task ${current.id} cannot depend on itself.`,
+                );
+              }
+              const dep = taskById.get(depId);
+              if (!dep) {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  `Dependency "${depId}" was not found in run ${run.id}.`,
+                );
+              }
+              if (dep.status === "failed" || dep.status === "cancelled") {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  `Dependency "${depId}" is already ${dep.status} and cannot satisfy ${current.id}.`,
+                );
+              }
+            }
+            const adjacency = new Map<string, ReadonlyArray<string>>();
+            for (const t of allTasks) {
+              adjacency.set(t.id, t.id === current.id ? deduped : t.dependsOn);
+            }
+            const cycle = detectCycleInDag(adjacency);
+            if (cycle !== null) {
+              return yield* makeBotCollabError(
+                "invalid_request",
+                `Cyclic dependency detected in task graph: ${cycle}`,
+              );
+            }
+            nextDependsOn = deduped;
+          }
+
+          let nextTarget = current.target;
+          let nextRuntimeMode = current.runtimeMode;
+          let nextInteractionMode = current.interactionMode;
+          if (input.target !== undefined) {
+            const shell = yield* threadManagement
+              .getThreadShell(input.callerThreadId)
+              .pipe(
+                Effect.mapError((error) =>
+                  makeBotCollabError("orchestration_error", String(error)),
+                ),
+              );
+            if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) {
+              return yield* makeBotCollabError(
+                "thread_not_found",
+                `Coordinator thread ${input.callerThreadId} was not found.`,
+              );
+            }
+            const coordinatorBot = yield* store.getBotByHomeThread(input.callerThreadId);
+            const coordinatorIsBot = coordinatorBot !== null && coordinatorBot.deletedAt === null;
+            const activeLimit = yield* DispatchModeLimit;
+            const effectiveParentRuntime = coordinatorIsBot
+              ? BOT_RUNTIME_MODE
+              : minRuntimeMode(
+                  minRuntimeMode(shell.runtimeMode, input.callerLimits?.runtimeMode),
+                  activeLimit?.runtimeMode,
+                );
+            const effectiveParentInteraction = minInteractionMode(
+              minInteractionMode(shell.interactionMode, input.callerLimits?.interactionMode),
+              activeLimit?.interactionMode,
+            );
+            const workerDefault = yield* pickWorkerDefault({
+              projectId: shell.projectId,
+              saved: coordinatorIsBot ? coordinatorBot.workerModelSelection : null,
+              session: shell.modelSelection,
+            });
+            const resolvedConfig = yield* resolveTargetConfiguration({
+              projectId: shell.projectId,
+              coordinatorSelection: workerDefault.selection,
+              parentRuntimeMode: effectiveParentRuntime,
+              parentInteractionMode: effectiveParentInteraction,
+              target: coordinatorIsBot ? { ...input.target, runtimeMode: undefined } : input.target,
+            });
+            nextTarget = input.target;
+            nextRuntimeMode = coordinatorIsBot ? BOT_RUNTIME_MODE : resolvedConfig.runtimeMode;
+            nextInteractionMode = resolvedConfig.interactionMode;
+          }
+
+          const coordinatorBot = yield* store.getBotByHomeThread(input.callerThreadId);
+          if (input.itemId !== undefined) {
+            if (!coordinatorBot || coordinatorBot.deletedAt !== null) {
+              return yield* makeBotCollabError(
+                "invalid_request",
+                "`itemId` can only be linked from a Bot coordinator thread.",
+              );
+            }
+            const item = yield* store.getItem(input.itemId);
+            if (!item || item.botId !== coordinatorBot.id) {
+              return yield* makeBotCollabError(
+                "item_not_found",
+                `Item ${input.itemId} was not found for this Bot.`,
+              );
+            }
+          }
+
+          const amended = yield* store.amendQueuedTaskAtomically({
+            taskId: current.id,
+            runId: run.id,
+            title: nextTitle,
+            spec: nextSpec,
+            scope: nextScope,
+            dependsOn: nextDependsOn,
+            target: nextTarget,
+            runtimeMode: nextRuntimeMode,
+            interactionMode: nextInteractionMode,
+            now,
+            eventPayload: {
+              mode: input.appendSpec !== undefined ? "append" : "replace",
+              note: input.note?.trim() ?? null,
+              before: {
+                title: current.title,
+                spec: current.spec,
+                scope: current.scope,
+                dependsOn: current.dependsOn,
+                target: current.target,
+              },
+              after: {
+                title: nextTitle,
+                spec: nextSpec,
+                scope: nextScope,
+                dependsOn: nextDependsOn,
+                target: nextTarget,
+              },
+              itemId: input.itemId ?? null,
+            },
+          });
+          if (!amended.updated || !amended.task) {
+            const latest = amended.task ?? (yield* store.getTask(current.id));
+            if (!latest) {
+              return yield* makeBotCollabError(
+                "task_not_found",
+                `Task ${current.id} was not found.`,
+              );
+            }
+            return { kind: "forward" as const, task: latest };
+          }
+
+          if (coordinatorBot && coordinatorBot.deletedAt === null) {
+            if (input.itemId !== undefined) {
+              yield* linkTaskToItem({
+                botId: coordinatorBot.id,
+                itemId: input.itemId,
+                taskId: current.id,
+                taskTitle: nextTitle,
+                now,
+              });
+            } else if (nextTitle !== current.title) {
+              yield* syncItemsAfterTaskMutation({
+                coordinatorThreadId: run.coordinatorThreadId,
+                affectedTaskId: current.id,
+                now,
+              });
+            }
+          }
+
+          return { kind: "amended" as const, task: amended.task };
+        }),
+      );
+
+      if (lockOutcome.kind === "forward") {
+        return yield* forwardAmendToRunningTask(run, lockOutcome.task);
+      }
+      yield* scheduleReadyTasks(run.id);
+      const latest = (yield* store.getTask(lockOutcome.task.id)) ?? lockOutcome.task;
+      return {
+        outcome: "amended" as const,
+        message: `Amended queued task ${latest.id} (${latest.title}).`,
+        task: latest,
+      };
+    }
+
+    if (input.action === "cancel") {
+      if (!input.taskId) {
+        return yield* makeBotCollabError("invalid_request", "`taskId` is required for `cancel`.");
+      }
+      const { task: initialTask, run } = yield* requireOwnedTask(input.taskId);
+      const note = input.note?.trim() || "Cancelled by coordinator.";
+
+      const cancelOutcome = yield* withRunLock(
+        run.id,
+        Effect.gen(function* () {
+          const current = yield* store.getTask(initialTask.id);
+          if (!current) {
+            return yield* makeBotCollabError(
+              "task_not_found",
+              `Task ${initialTask.id} was not found.`,
+            );
+          }
+          if (!isUnstartedQueuedTask(current)) {
+            return yield* makeBotCollabError(
+              "invalid_state",
+              `Only unstarted queued tasks can be cancelled with \`bot_task\`. Task ${current.id} is currently ${current.status}.`,
+            );
+          }
+
+          const allTasks = yield* store.listTasksByRun(run.id);
+          const taskById = new Map(allTasks.map((t) => [t.id, t]));
+          const dependents = allTasks.filter(
+            (t) =>
+              t.id !== current.id &&
+              ACTIVE_TASK_STATUSES.has(t.status) &&
+              t.dependsOn.includes(current.id),
+          );
+
+          const dependentUpdates: Array<{
+            readonly taskId: string;
+            readonly dependsOn: ReadonlyArray<string>;
+          }> = [];
+
+          if (dependents.length > 0) {
+            if (input.dependentAction === undefined) {
+              const list = dependents.map((t) => `${t.id} (${t.title})`).join(", ");
+              return yield* makeBotCollabError(
+                "invalid_request",
+                `Cannot cancel ${current.id} because downstream tasks depend on it: ${list}. Pass \`dependentAction: "remove"\` or \`dependentAction: "repoint"\` with \`replaceWithTaskId\` in the same call.`,
+              );
+            }
+            if (input.dependentAction === "repoint") {
+              const replacementId = input.replaceWithTaskId?.trim();
+              if (!replacementId) {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  "`replaceWithTaskId` is required when `dependentAction` is `repoint`.",
+                );
+              }
+              if (replacementId === current.id) {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  "`replaceWithTaskId` cannot be the task being cancelled.",
+                );
+              }
+              const replacement = taskById.get(replacementId);
+              if (!replacement) {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  `Replacement task ${replacementId} was not found in run ${run.id}.`,
+                );
+              }
+              if (replacement.status === "failed" || replacement.status === "cancelled") {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  `Replacement task ${replacementId} is already ${replacement.status}.`,
+                );
+              }
+              const updatedById = new Map<string, ReadonlyArray<string>>();
+              for (const depTask of dependents) {
+                if (depTask.id === replacementId) {
+                  return yield* makeBotCollabError(
+                    "invalid_request",
+                    `Repointing ${depTask.id} to ${replacementId} would create a self-dependency.`,
+                  );
+                }
+                const nextDeps = [
+                  ...new Set(
+                    depTask.dependsOn.map((id) => (id === current.id ? replacementId : id)),
+                  ),
+                ];
+                updatedById.set(depTask.id, nextDeps);
+                dependentUpdates.push({ taskId: depTask.id, dependsOn: nextDeps });
+              }
+              const adjacency = new Map<string, ReadonlyArray<string>>();
+              for (const t of allTasks) {
+                if (t.id === current.id) continue;
+                adjacency.set(t.id, updatedById.get(t.id) ?? t.dependsOn);
+              }
+              const cycle = detectCycleInDag(adjacency);
+              if (cycle !== null) {
+                return yield* makeBotCollabError(
+                  "invalid_request",
+                  `Repointing dependents to ${replacementId} would create a dependency cycle: ${cycle}`,
+                );
+              }
+            } else {
+              for (const depTask of dependents) {
+                const nextDeps = depTask.dependsOn.filter((id) => id !== current.id);
+                dependentUpdates.push({ taskId: depTask.id, dependsOn: nextDeps });
+              }
+            }
+          }
+
+          const cancelled = yield* store.cancelQueuedTaskAtomically({
+            taskId: current.id,
+            runId: run.id,
+            note,
+            dependentUpdates,
+            now,
+            eventPayload: {
+              note,
+              dependentAction: input.dependentAction ?? null,
+              replaceWithTaskId: input.replaceWithTaskId ?? null,
+              updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
+            },
+          });
+          if (!cancelled.updated || !cancelled.task) {
+            return yield* makeBotCollabError(
+              "invalid_state",
+              `Task ${current.id} was already started or settled before it could be cancelled.`,
+            );
+          }
+
+          yield* syncItemsAfterTaskMutation({
+            coordinatorThreadId: run.coordinatorThreadId,
+            affectedTaskId: current.id,
+            now,
+          });
+          return {
+            task: cancelled.task,
+            updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
+          };
+        }),
+      );
+
+      yield* scheduleReadyTasks(run.id);
+      const latest = (yield* store.getTask(cancelOutcome.task.id)) ?? cancelOutcome.task;
+      return {
+        outcome: "cancelled" as const,
+        message: `Cancelled queued task ${latest.id} (${latest.title}).`,
+        task: latest,
+        updatedDependentTaskIds: cancelOutcome.updatedDependentTaskIds,
+      };
+    }
+
+    if (input.action === "merge") {
+      if (!input.taskId || !input.sourceTaskId) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "`taskId` (target task to keep) and `sourceTaskId` (task to fold in and cancel) are required for `merge`.",
+        );
+      }
+      if (input.taskId === input.sourceTaskId) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "`taskId` and `sourceTaskId` must be different tasks.",
+        );
+      }
+      const { task: initialTarget, run } = yield* requireOwnedTask(input.taskId);
+      const { task: initialSource, run: sourceRun } = yield* requireOwnedTask(input.sourceTaskId);
+      if (sourceRun.id !== run.id) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          `Tasks ${initialTarget.id} and ${initialSource.id} belong to different runs and cannot be merged.`,
+        );
+      }
+
+      const mergeOutcome = yield* withRunLock(
+        run.id,
+        Effect.gen(function* () {
+          const targetTask = yield* store.getTask(initialTarget.id);
+          const sourceTask = yield* store.getTask(initialSource.id);
+          if (!targetTask || !sourceTask) {
+            return yield* makeBotCollabError("task_not_found", "Target or source task not found.");
+          }
+          if (!isUnstartedQueuedTask(targetTask) || !isUnstartedQueuedTask(sourceTask)) {
+            return yield* makeBotCollabError(
+              "invalid_state",
+              `Both tasks must be unstarted queued tasks to merge (${targetTask.id}: ${targetTask.status}, ${sourceTask.id}: ${sourceTask.status}).`,
+            );
+          }
+          if (
+            targetTask.repoPath !== null &&
+            sourceTask.repoPath !== null &&
+            targetTask.repoPath !== sourceTask.repoPath
+          ) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Cannot merge tasks targeting different repositories (${targetTask.repoPath} vs ${sourceTask.repoPath}).`,
+            );
+          }
+
+          const allTasks = yield* store.listTasksByRun(run.id);
+          const nextTitle = input.title?.trim() || targetTask.title;
+          const noteSuffix = input.note?.trim() ? `\n\nMerge note: ${input.note.trim()}` : "";
+          const nextSpec = `${targetTask.spec}\n\n---\nMerged from ${sourceTask.id} (${sourceTask.title}):\n${sourceTask.spec}${noteSuffix}`;
+          const nextScope = [...new Set([...targetTask.scope, ...sourceTask.scope])];
+          const nextTargetDeps = [
+            ...new Set(
+              [...targetTask.dependsOn, ...sourceTask.dependsOn].filter(
+                (depId) => depId !== targetTask.id && depId !== sourceTask.id,
+              ),
+            ),
+          ];
+
+          const dependentUpdates: Array<{
+            readonly taskId: string;
+            readonly dependsOn: ReadonlyArray<string>;
+          }> = [];
+          const updatedById = new Map<string, ReadonlyArray<string>>();
+          updatedById.set(targetTask.id, nextTargetDeps);
+
+          for (const candidate of allTasks) {
+            if (candidate.id === targetTask.id || candidate.id === sourceTask.id) continue;
+            if (!candidate.dependsOn.includes(sourceTask.id)) continue;
+            const nextDeps = [
+              ...new Set(
+                candidate.dependsOn.map((id) => (id === sourceTask.id ? targetTask.id : id)),
+              ),
+            ];
+            updatedById.set(candidate.id, nextDeps);
+            dependentUpdates.push({ taskId: candidate.id, dependsOn: nextDeps });
+          }
+
+          const adjacency = new Map<string, ReadonlyArray<string>>();
+          for (const t of allTasks) {
+            if (t.id === sourceTask.id) continue;
+            adjacency.set(t.id, updatedById.get(t.id) ?? t.dependsOn);
+          }
+          const cycle = detectCycleInDag(adjacency);
+          if (cycle !== null) {
+            return yield* makeBotCollabError(
+              "invalid_request",
+              `Merging ${sourceTask.id} into ${targetTask.id} would create a dependency cycle: ${cycle}`,
+            );
+          }
+
+          const sourceSummary = `Merged into ${targetTask.id} (${nextTitle}).`;
+          const merged = yield* store.mergeQueuedTasksAtomically({
+            targetTaskId: targetTask.id,
+            sourceTaskId: sourceTask.id,
+            runId: run.id,
+            title: nextTitle,
+            spec: nextSpec,
+            scope: nextScope,
+            dependsOn: nextTargetDeps,
+            sourceSummary,
+            dependentUpdates,
+            now,
+            eventPayload: {
+              targetTaskId: targetTask.id,
+              sourceTaskId: sourceTask.id,
+              sourceTitle: sourceTask.title,
+              note: input.note?.trim() ?? null,
+              redirectedDependents: dependentUpdates.map((d) => d.taskId),
+            },
+          });
+          if (!merged.updated || !merged.targetTask || !merged.sourceTask) {
+            return yield* makeBotCollabError(
+              "invalid_state",
+              "One of the tasks started running before the merge could complete.",
+            );
+          }
+
+          yield* syncItemsAfterTaskMutation({
+            coordinatorThreadId: run.coordinatorThreadId,
+            affectedTaskId: sourceTask.id,
+            addTaskId: targetTask.id,
+            now,
+          });
+          if (nextTitle !== targetTask.title) {
+            yield* syncItemsAfterTaskMutation({
+              coordinatorThreadId: run.coordinatorThreadId,
+              affectedTaskId: targetTask.id,
+              now,
+            });
+          }
+
+          return {
+            targetTask: merged.targetTask,
+            sourceTask: merged.sourceTask,
+            updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
+          };
+        }),
+      );
+
+      yield* scheduleReadyTasks(run.id);
+      const latestTarget =
+        (yield* store.getTask(mergeOutcome.targetTask.id)) ?? mergeOutcome.targetTask;
+      const latestSource =
+        (yield* store.getTask(mergeOutcome.sourceTask.id)) ?? mergeOutcome.sourceTask;
+      return {
+        outcome: "merged" as const,
+        message: `Merged ${latestSource.id} into ${latestTarget.id} and cancelled ${latestSource.id}.`,
+        task: latestTarget,
+        cancelledTask: latestSource,
+        updatedDependentTaskIds: mergeOutcome.updatedDependentTaskIds,
+      };
+    }
+
+    // action === "reorder"
+    const hasExplicitList = input.taskIds !== undefined && input.taskIds.length > 0;
+    const hasRelativeMove =
+      input.taskId !== undefined &&
+      (input.beforeTaskId !== undefined || input.afterTaskId !== undefined);
+    if (!hasExplicitList && !hasRelativeMove) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        "For `reorder`, pass either `taskIds` (desired order) or `taskId` with `beforeTaskId`/`afterTaskId`.",
+      );
+    }
+    if (hasExplicitList && hasRelativeMove) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        "Pass either `taskIds` or `taskId` with `beforeTaskId`/`afterTaskId`, not both.",
+      );
+    }
+    if (input.beforeTaskId !== undefined && input.afterTaskId !== undefined) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        "Pass either `beforeTaskId` or `afterTaskId`, not both.",
+      );
+    }
+
+    const referencedIds = hasExplicitList
+      ? [...new Set(input.taskIds!)]
+      : [input.taskId!, (input.beforeTaskId ?? input.afterTaskId)!];
+    if (hasExplicitList && referencedIds.length !== input.taskIds!.length) {
+      return yield* makeBotCollabError("invalid_request", "`taskIds` contains duplicate task IDs.");
+    }
+    if (hasRelativeMove && referencedIds[0] === referencedIds[1]) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        "`taskId` cannot match `beforeTaskId` or `afterTaskId`.",
+      );
+    }
+
+    const firstOwned = yield* requireOwnedTask(referencedIds[0]!);
+    const run = firstOwned.run;
+    for (const id of referencedIds.slice(1)) {
+      const owned = yield* requireOwnedTask(id);
+      if (owned.run.id !== run.id) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          `All reordered tasks must belong to the same run (${run.id}).`,
+        );
+      }
+    }
+
+    const reorderOutcome = yield* withRunLock(
+      run.id,
+      Effect.gen(function* () {
+        const allTasks = yield* store.listTasksByRun(run.id);
+        const queuedTasks = allTasks.filter(isUnstartedQueuedTask);
+        const queuedById = new Map(queuedTasks.map((t) => [t.id, t]));
+        for (const id of referencedIds) {
+          if (!queuedById.has(id)) {
+            const current = allTasks.find((t) => t.id === id);
+            return yield* makeBotCollabError(
+              "invalid_state",
+              `Task ${id} is not an unstarted queued task (current status: ${current?.status ?? "unknown"}).`,
+            );
+          }
+        }
+
+        let orderedIds: Array<string>;
+        if (hasExplicitList) {
+          const explicitSet = new Set(referencedIds);
+          const rest = queuedTasks.map((t) => t.id).filter((id) => !explicitSet.has(id));
+          orderedIds = [...referencedIds, ...rest];
+        } else {
+          const movingId = input.taskId!;
+          const anchorId = (input.beforeTaskId ?? input.afterTaskId)!;
+          const remaining = queuedTasks.map((t) => t.id).filter((id) => id !== movingId);
+          const anchorIndex = remaining.indexOf(anchorId);
+          const insertAt = input.beforeTaskId !== undefined ? anchorIndex : anchorIndex + 1;
+          remaining.splice(insertAt, 0, movingId);
+          orderedIds = remaining;
+        }
+
+        const positionById = new Map(orderedIds.map((id, idx) => [id, idx]));
+        for (const id of orderedIds) {
+          const task = queuedById.get(id)!;
+          const pos = positionById.get(id)!;
+          for (const depId of task.dependsOn) {
+            const depPos = positionById.get(depId);
+            if (depPos !== undefined && pos < depPos) {
+              return yield* makeBotCollabError(
+                "invalid_request",
+                `Cannot place ${id} before its dependency ${depId}.`,
+              );
+            }
+          }
+        }
+
+        const reordered = yield* store.reorderQueuedTasksAtomically({
+          runId: run.id,
+          orderedTaskIds: orderedIds,
+          now,
+          eventPayload: {
+            taskIds: orderedIds,
+            note: input.note?.trim() ?? null,
+          },
+        });
+        if (!reordered.updated) {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            "Queue changed concurrently (a task started running) before reordering completed.",
+          );
+        }
+        return reordered.tasks;
+      }),
+    );
+
+    yield* scheduleReadyTasks(run.id);
+    const refreshed: Array<BotTaskRecord> = [];
+    for (const t of reorderOutcome) {
+      refreshed.push((yield* store.getTask(t.id)) ?? t);
+    }
+    return {
+      outcome: "reordered" as const,
+      message: `Reordered ${refreshed.length} queued task(s) in run ${run.id}.`,
+      tasks: refreshed,
+    };
   });
 
   const cleanupWorktree: BotCollabService["Service"]["cleanupWorktree"] = Effect.fn(
@@ -3146,10 +4079,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
         `Only coordinator thread ${run.coordinatorThreadId} may clean up task ${task.id}.`,
       );
     }
-    if (task.status !== "completed" && task.status !== "failed") {
+    if (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled") {
       return yield* makeBotCollabError(
         "invalid_state",
-        `Task ${task.id} must be completed or failed before cleaning up its worktree.`,
+        `Task ${task.id} must be completed, failed, or cancelled before cleaning up its worktree.`,
       );
     }
     if (!task.worktreePath) {
@@ -3739,7 +4672,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           itemProblems.push(`#${item.number} closed without a conclusion`);
       } else if (item.state === "waiting") {
         if (!item.waitingReason) itemProblems.push(`#${item.number} waits without a reason`);
-      } else if (!(item.workerTaskId !== null && activeIds.has(item.workerTaskId))) {
+      } else if (!itemWorkerTaskIds(item).some((taskId) => activeIds.has(taskId))) {
         itemProblems.push(`#${item.number} is ${item.state} with no running worker`);
       }
     }
@@ -7384,6 +8317,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     gateCreate,
     gateResolve,
     cancelTask,
+    taskAction,
     cleanupWorktree,
     wrapUp,
     createBot,
