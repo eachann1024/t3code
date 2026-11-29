@@ -375,6 +375,10 @@ export interface BotMemoryAddFromBotInput {
   readonly topicTitle?: string | undefined;
   /** `rule` for a rule the owner wants followed; omitted stays a note unless the wording is a standing rule. */
   readonly kind?: "rule" | "note" | undefined;
+  /** Id of a saved line this one belongs with; the line becomes `text` instead of a second line being added. */
+  readonly mergeInto?: string | undefined;
+  /** Save as its own line although a similar one exists. */
+  readonly separate?: boolean | undefined;
 }
 
 export interface BotPeerActionInput {
@@ -2597,6 +2601,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return null;
   };
 
+  /** The owner's quote is kept only for a model they named; the configured model has none. */
+  const keptNamedReason = (
+    saved: ModelSelection | null,
+    target: BotTaskTarget | null | undefined,
+    reason: string | undefined,
+  ): string | null => {
+    if (!target?.model && !target?.providerInstanceId && !target?.driverKind) return null;
+    if (saved !== null && sameModel(saved, target)) return null;
+    return reason?.trim() || null;
+  };
+
   const dispatch: BotCollabService["Service"]["dispatch"] = Effect.fn("BotCollabService.dispatch")(
     function* (input) {
       if (input.tasks.length === 0) {
@@ -2905,7 +2920,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
           dependsOn: deps,
           gateId,
           target: taskInput.target ?? null,
-          targetReason: taskInput.targetReason?.trim() || null,
+          targetReason: coordinatorIsBot
+            ? keptNamedReason(
+                coordinatorBot.workerModelSelection,
+                taskInput.target ?? null,
+                taskInput.targetReason,
+              )
+            : taskInput.targetReason?.trim() || null,
           runtimeMode: cfg.runtimeMode,
           interactionMode: cfg.interactionMode,
           linkOrigin: effectiveLinkOrigin,
@@ -4571,6 +4592,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           }
 
           let nextTarget = current.target;
+          let nextTargetReason = current.targetReason ?? null;
           let nextRuntimeMode = current.runtimeMode;
           let nextInteractionMode = current.interactionMode;
           if (input.target !== undefined) {
@@ -4623,6 +4645,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
               target: coordinatorIsBot ? { ...input.target, runtimeMode: undefined } : input.target,
             });
             nextTarget = input.target;
+            nextTargetReason = coordinatorIsBot
+              ? keptNamedReason(
+                  coordinatorBot.workerModelSelection,
+                  input.target,
+                  input.targetReason,
+                )
+              : input.targetReason?.trim() || null;
             nextRuntimeMode = coordinatorIsBot ? BOT_RUNTIME_MODE : resolvedConfig.runtimeMode;
             nextInteractionMode = resolvedConfig.interactionMode;
           }
@@ -4658,10 +4687,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             scope: nextScope,
             dependsOn: nextDependsOn,
             target: nextTarget,
-            targetReason:
-              input.target !== undefined
-                ? input.targetReason?.trim() || null
-                : (current.targetReason ?? null),
+            targetReason: nextTargetReason,
             runtimeMode: nextRuntimeMode,
             interactionMode: nextInteractionMode,
             now,
@@ -9473,6 +9499,30 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return cover >= 0.8 && shared >= 4;
   };
 
+  /** Looser than overlap: the lines share a lot of wording or at least two named things (a model, a path). */
+  const memoryTextsSimilar = (left: string, right: string) => {
+    const words = (value: string) =>
+      new Set(
+        (value.toLowerCase().match(/[a-z0-9][a-z0-9.]*/g) ?? []).filter((w) => w.length >= 3),
+      );
+    const a = words(left);
+    let shared = 0;
+    for (const word of words(right)) if (a.has(word)) shared += 1;
+    if (shared >= 2) return true;
+    const grams = (value: string) => {
+      const chars = value.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
+      const out = new Set<string>();
+      for (let i = 0; i < chars.length - 1; i++) out.add(chars.slice(i, i + 2));
+      return out;
+    };
+    const x = grams(left);
+    const y = grams(right);
+    if (x.size === 0 || y.size === 0) return false;
+    let common = 0;
+    for (const gram of x) if (y.has(gram)) common += 1;
+    return common >= 6 && common / Math.min(x.size, y.size) >= 0.5;
+  };
+
   const memoryMirrorLocks = new Map<string, Semaphore.Semaphore>();
   const memoryEditLocks = new Map<string, Semaphore.Semaphore>();
   // Bots whose files are behind the saved record because the last write failed.
@@ -9576,9 +9626,31 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const role = BotHome.resolveMemoryRole(input.kind ?? null, text);
     const ensured = yield* ensureHome(bot);
     const existing = yield* normalizeStoredMemory(ensured, yield* ensureMemorySeeded(ensured));
-    const overlap = existing.find(
-      (line) => line.kind !== "archived" && memoryTextsOverlap(line.text, text),
-    );
+    const active = existing.filter((line) => line.kind !== "archived");
+    const chosen =
+      input.mergeInto === undefined
+        ? undefined
+        : (active.find((line) => line.id === input.mergeInto) ?? null);
+    if (chosen === null) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        `mergeInto ${input.mergeInto} is not one of your saved memory lines. Leave it out to save a new line.`,
+      );
+    }
+    const overlap = chosen ?? active.find((line) => memoryTextsOverlap(line.text, text));
+    if (!overlap && input.separate !== true) {
+      const similar = active.filter((line) => memoryTextsSimilar(line.text, text)).slice(0, 3);
+      if (similar.length > 0) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          `Nothing saved yet. A similar line is already saved:\n${similar
+            .map((line) => `- ${line.id}: ${line.text}`)
+            .join(
+              "\n",
+            )}\nIf it is the same matter, call again with mergeInto set to its id and text set to the one combined line. If it is a different matter, call again with separate: true.`,
+        );
+      }
+    }
     if (overlap) {
       const now = yield* nowIso;
       const batchId = yield* newId("botbatch");

@@ -380,13 +380,15 @@ const BotItemTool = Tool.make("bot_item", {
 
 const BotMemoryTool = Tool.make("bot_memory", {
   description:
-    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Pass kind rule when the owner stated a rule to follow; otherwise it is saved as a note. A line that repeats one already saved is merged into it. Rejects secrets.",
+    "Record one concise line only when the owner explicitly asks you to remember it or states a rule, preference or fact for all future work. Not for questions, complaints or one-off feedback; when unsure, do not save. Pass kind rule for anything the owner corrected or requires from now on (a rule outranks built-in instructions); otherwise it is saved as a note. A line that repeats one already saved is merged into it; if a similar one exists nothing is saved and you get its id: call again with mergeInto (the combined line as text) or separate. Rejects secrets.",
   parameters: Schema.Struct({
     action: Schema.Literals(["add"]),
     text: TrimmedNonEmptyString,
     topic: Schema.optional(TrimmedNonEmptyString),
     topicTitle: Schema.optional(TrimmedNonEmptyString),
     kind: Schema.optional(Schema.Literals(["rule", "note"])),
+    mergeInto: Schema.optional(TrimmedNonEmptyString),
+    separate: Schema.optional(Schema.Boolean),
   }),
   success: Schema.Struct({
     lineId: Schema.String,
@@ -1162,6 +1164,8 @@ export const handlersLayer = McpToolAccess.toLayer(
               topic: input.topic,
               topicTitle: input.topicTitle,
               kind: input.kind,
+              mergeInto: input.mergeInto,
+              separate: input.separate,
             })
             .pipe(Effect.mapError(mapCollabError));
         }),
