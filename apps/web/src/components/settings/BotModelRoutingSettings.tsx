@@ -351,9 +351,9 @@ export function BotModelRoutingSettings({
       setLoaded(response);
       setDraftRules(orderRulesForDisplay(response.table));
       setSavedBanner("saved");
+      setSaving(false);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
-    } finally {
       setSaving(false);
     }
   };
@@ -368,9 +368,9 @@ export function BotModelRoutingSettings({
       setDraftRules(orderRulesForDisplay(response.table));
       setAddingFallbackForKind(null);
       setSavedBanner("reset");
+      setResetting(false);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
-    } finally {
       setResetting(false);
     }
   };
