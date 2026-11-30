@@ -215,6 +215,10 @@ function workerDoneDetailLines(input: {
   ];
 }
 
+function isPatrolWorkerTask(task: { readonly title: string }): boolean {
+  return task.title.startsWith(BotHome.PATROL_WORKER_TITLE_PREFIX);
+}
+
 function patrolTaskId(botId: string): ScheduledTaskId {
   return ScheduledTaskId.make(`bot-patrol:${botId}`);
 }
@@ -2973,7 +2977,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           ? yield* store.getLatestRunningPatrolTimeline(coordinatorBot.id)
           : null;
         for (const [index, taskInput] of input.tasks.entries()) {
-          if (taskInput.itemId !== undefined) continue;
+          if (taskInput.itemId !== undefined || isPatrolWorkerTask(taskInput)) continue;
           const opened = yield* store.openItem({
             id: yield* newId("botitem"),
             botId: coordinatorBot.id,
@@ -3533,6 +3537,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const runStatus = yield* recomputeRunStatus(task.runId);
     const run = yield* store.getRun(task.runId);
     const updatedTask = (yield* store.getTask(task.id)) ?? task;
+    if (run && isPatrolWorkerTask(task)) {
+      yield* finishPatrolWorker({
+        task: updatedTask,
+        run,
+        status: input.status,
+        summary: safeSummary,
+        needsCoordinator,
+        needsReason: safeNeedsReason,
+      });
+      yield* flushOutbox;
+      yield* publishSnapshot;
+      return { task: updatedTask, runStatus };
+    }
     if (run) {
       const notify = (folder: ReadonlyArray<string>) =>
         enqueueWake({
@@ -7803,6 +7820,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           if (
             runningPatrol &&
             runningPatrol.anchorRunId === null &&
+            runningPatrol.anchorMessageId !== null &&
             runningPatrol.anchorMessageId === event.payload.userMessageId
           ) {
             yield* store.updateTimelineRecord({
@@ -8640,6 +8658,140 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return lines;
   });
 
+  /** Repositories and leftover worker folders the patrol worker should look at. */
+  const patrolWorkerPlaces = Effect.fn("BotCollabService.patrolWorkerPlaces")(function* (
+    bot: BotRecord,
+  ) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const tasks = yield* store.listTasksByCoordinator(bot.homeThreadId);
+    const repos = [
+      ...new Set(
+        tasks
+          .filter(
+            (task) =>
+              task.repoPath !== null && Date.parse(task.updatedAt) >= nowMs - 3 * 86_400_000,
+          )
+          .map((task) => task.repoPath!),
+      ),
+    ].slice(0, 8);
+    const folders = tasks
+      .filter(
+        (task) =>
+          task.worktreePath !== null &&
+          task.worktreeCleanedAt === null &&
+          !ACTIVE_TASK_STATUSES.has(task.status) &&
+          Date.parse(task.updatedAt) >= nowMs - 14 * 86_400_000,
+      )
+      .slice(0, 10)
+      .map(
+        (task) =>
+          `${task.worktreePath} (task ${task.id} "${clipText(task.title, 60)}", ${task.status})`,
+      );
+    return { repos, folders };
+  });
+
+  /** Closes the running patrol line the way a patrol report would; false when none was running. */
+  const recordPatrolOutcome = Effect.fn("BotCollabService.recordPatrolOutcome")(function* (input: {
+    readonly bot: BotRecord;
+    readonly lookedAt: number;
+    readonly found: number;
+    readonly summary: string | null;
+    readonly failed?: boolean | undefined;
+  }) {
+    const now = yield* nowIso;
+    if (input.found === 0 && input.failed !== true) emptyPatrolBotIds.add(input.bot.id);
+    else emptyPatrolBotIds.delete(input.bot.id);
+    const timelineId =
+      activePatrolTimelineByBotId.get(input.bot.id) ??
+      (yield* store.getLatestRunningPatrolTimeline(input.bot.id))?.id ??
+      null;
+    if (timelineId) {
+      yield* store.updateTimelineRecord({
+        id: timelineId,
+        detail: input.summary,
+        lookedAt: input.lookedAt,
+        found: input.found,
+        status: input.failed === true ? "failed" : "completed",
+        now,
+      });
+    }
+    yield* store.recordPatrolRunCompletion({
+      botId: input.bot.id,
+      lastPatrolAt: now,
+      lastPatrolLookedAt: input.lookedAt,
+      lastPatrolFound: input.found,
+      lastPatrolSummary: input.summary,
+      updatedAt: now,
+    });
+    if (timelineId && activePatrolTimelineByBotId.get(input.bot.id) === timelineId) {
+      activePatrolTimelineByBotId.delete(input.bot.id);
+    }
+    yield* publishSnapshot;
+    return timelineId;
+  });
+
+  /**
+   * A patrol worker is done. Only a problem that needs a decision (or the owner) wakes the Bot's
+   * AI with one sentence; everything else is a line for its next turn.
+   */
+  const finishPatrolWorker = Effect.fn("BotCollabService.finishPatrolWorker")(function* (input: {
+    readonly task: BotTaskRecord;
+    readonly run: BotRunRecord;
+    readonly status: "completed" | "failed";
+    readonly summary: string;
+    readonly needsCoordinator: boolean;
+    readonly needsReason: string | null;
+  }) {
+    const { task, run } = input;
+    const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+    if (!bot || bot.deletedAt !== null) return;
+    const dedupeKey = `done:${task.id}:${task.dispatchId ?? ""}`;
+    if ((yield* store.getLatestRunningPatrolTimeline(bot.id)) !== null) {
+      // The worker ended without reporting counts.
+      yield* recordPatrolOutcome({
+        bot,
+        lookedAt: 0,
+        found: 0,
+        summary: clipText(input.summary, 400),
+        failed: input.status === "failed",
+      });
+    }
+    if (input.status === "failed") {
+      yield* recordQuiet({
+        threadId: run.coordinatorThreadId,
+        dedupeKey,
+        line: `Patrol worker failed: ${input.summary}`,
+        notice: {
+          title: "Patrol",
+          detail: clipText(input.summary, 240),
+          status: "failed",
+          taskId: task.id,
+        },
+      });
+      return;
+    }
+    if (input.needsCoordinator) {
+      yield* enqueueAndFlushWake({
+        run,
+        taskId: task.id,
+        dedupeKey,
+        senderThreadId: task.workerThreadId,
+        text: [
+          `[Patrol Report]`,
+          `A patrol worker looked around and found something that needs you: ${input.needsReason ?? clipText(input.summary, 240)}`,
+          `Details: ${clipText(input.summary, 400)}`,
+        ].join("\n"),
+      });
+      return;
+    }
+    yield* recordQuiet({
+      threadId: run.coordinatorThreadId,
+      dedupeKey,
+      line: `Patrol checked by worker: ${clipText(input.summary, 200)}`,
+    });
+    yield* parkPatrolIfIdle(bot.id).pipe(Effect.ignoreCause({ log: true }));
+  });
+
   // Register live prompt resolvers on ScheduledTaskService BEFORE scheduler loop starts.
   if (scheduledTasks.registerPromptResolver) {
     yield* scheduledTasks.registerPromptResolver("bot-patrol:", (task, context) =>
@@ -8723,55 +8875,68 @@ const make = Effect.fn("BotCollabService.make")(function* (
             skipReason: "Checked by script: nothing needs a look.",
           };
         }
-        const items = yield* store.listItemsByBot(bot.id);
-        const prompt = BotHome.buildPatrolPrompt({
-          botName: bot.name,
-          focus: bot.patrol.focus,
-          startedAtIso: context.startedAtIso,
-          items,
-          checkup,
+        // The look-around goes to a light worker; the coordinator's AI only wakes if it reports a problem.
+        const timelineId = yield* newId("bottl");
+        activePatrolTimelineByBotId.set(bot.id, timelineId);
+        yield* store.insertTimelineRecord({
+          id: timelineId,
+          botId: bot.id,
+          threadId: bot.homeThreadId,
+          kind: "patrol_divider",
+          anchorRunId: null,
+          anchorMessageId: null,
+          title: "Patrol",
+          detail: null,
+          secondaryDetail: null,
+          status: "running",
+          noActionNeeded: true,
+          relatedTaskId: null,
+          relatedPeerBotId: null,
+          relatedPeerRequestId: null,
+          relatedBatchId: null,
+          lookedAt: null,
+          found: null,
+          createdAt: context.startedAtIso,
+          updatedAt: context.startedAtIso,
         });
-        const resolution: ScheduledTaskService.ScheduledTaskPromptResolution = {
-          prompt,
-          onDispatched: Effect.fn("onPatrolDispatched")(
-            function* ({
-              threadId,
-              messageId,
-            }: {
-              readonly threadId: ThreadId;
-              readonly messageId: MessageId;
-            }) {
-              const stillBot = yield* store.getBot(bot.id);
-              if (!stillBot || stillBot.deletedAt !== null || deletedBotIds.has(bot.id)) return;
-              const timelineId = yield* newId("bottl");
-              activePatrolTimelineByBotId.set(bot.id, timelineId);
-              yield* store.insertTimelineRecord({
-                id: timelineId,
-                botId: bot.id,
-                threadId,
-                kind: "patrol_divider",
-                anchorRunId: null,
-                anchorMessageId: messageId,
-                title: "Patrol",
-                detail: null,
-                secondaryDetail: null,
-                status: "running",
-                noActionNeeded: true,
-                relatedTaskId: null,
-                relatedPeerBotId: null,
-                relatedPeerRequestId: null,
-                relatedBatchId: null,
-                lookedAt: null,
-                found: null,
-                createdAt: context.startedAtIso,
-                updatedAt: context.startedAtIso,
-              });
-              yield* publishSnapshot;
+        const places = yield* patrolWorkerPlaces(bot);
+        const dispatched = yield* dispatch({
+          coordinatorThreadId: ThreadId.make(bot.homeThreadId),
+          newRun: true,
+          objective: "Scheduled patrol",
+          tasks: [
+            {
+              title: `${BotHome.PATROL_WORKER_TITLE_PREFIX}${bot.name}`,
+              spec: BotHome.buildPatrolWorkerSpec({
+                botName: bot.name,
+                focus: bot.patrol.focus,
+                startedAtIso: context.startedAtIso,
+                checkup,
+                repos: places.repos,
+                folders: places.folders,
+              }),
             },
-            Effect.ignoreCause({ log: true }),
-          ),
+          ],
+        }).pipe(Effect.result);
+        if (Result.isFailure(dispatched)) {
+          yield* store.updateTimelineRecord({
+            id: timelineId,
+            detail: `The patrol worker did not start: ${dispatched.failure.message}`,
+            lookedAt: 0,
+            found: 0,
+            status: "failed",
+            now: yield* nowIso,
+          });
+          activePatrolTimelineByBotId.delete(bot.id);
+        }
+        yield* publishSnapshot;
+        return {
+          prompt: task.prompt,
+          skip: true,
+          skipReason: Result.isFailure(dispatched)
+            ? "The patrol worker did not start."
+            : "Handed to a patrol worker.",
         };
-        return resolution;
       }).pipe(
         Effect.orElseSucceed(() => ({
           prompt: task.prompt,
@@ -9975,45 +10140,24 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const patrolReport: BotCollabService["Service"]["patrolReport"] = Effect.fn(
     "BotCollabService.patrolReport",
   )(function* (input) {
-    const bot = yield* store.getBotByHomeThread(input.callerThreadId);
+    const homeBot = yield* store.getBotByHomeThread(input.callerThreadId);
+    // A patrol worker reports on behalf of the Bot whose patrol it runs.
+    const workerTask = homeBot ? null : yield* store.getTaskByWorkerThread(input.callerThreadId);
+    const workerRun =
+      workerTask && isPatrolWorkerTask(workerTask) ? yield* store.getRun(workerTask.runId) : null;
+    const bot =
+      homeBot ??
+      (workerRun ? yield* store.getBotByHomeThread(workerRun.coordinatorThreadId) : null);
     if (!bot || bot.deletedAt !== null) {
       return yield* makeBotCollabError(
         "unauthorized",
-        "Only a Bot thread may report patrol counts.",
+        "Only a Bot thread or its patrol worker may report patrol counts.",
       );
     }
-    const now = yield* nowIso;
     const lookedAt = Math.max(0, Math.round(input.lookedAt));
     const found = Math.max(0, Math.round(input.found));
     const summary = input.summary?.trim() || null;
-    if (found === 0) emptyPatrolBotIds.add(bot.id);
-    else emptyPatrolBotIds.delete(bot.id);
-    const timelineId =
-      activePatrolTimelineByBotId.get(bot.id) ??
-      (yield* store.getLatestRunningPatrolTimeline(bot.id))?.id ??
-      null;
-    if (timelineId) {
-      yield* store.updateTimelineRecord({
-        id: timelineId,
-        detail: summary,
-        lookedAt,
-        found,
-        status: "completed",
-        now,
-      });
-    }
-    yield* store.recordPatrolRunCompletion({
-      botId: bot.id,
-      lastPatrolAt: now,
-      lastPatrolLookedAt: lookedAt,
-      lastPatrolFound: found,
-      lastPatrolSummary: summary,
-      updatedAt: now,
-    });
-    if (timelineId && activePatrolTimelineByBotId.get(bot.id) === timelineId) {
-      activePatrolTimelineByBotId.delete(bot.id);
-    }
-    yield* publishSnapshot;
+    const timelineId = yield* recordPatrolOutcome({ bot, lookedAt, found, summary });
     return { ok: true, timelineId };
   });
 

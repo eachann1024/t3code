@@ -886,6 +886,39 @@ export function buildPatrolPrompt(input: {
   ].join("\n");
 }
 
+/** Title prefix of the worker a scheduled patrol hands its look-around to. */
+export const PATROL_WORKER_TITLE_PREFIX = "Patrol · ";
+
+/** The task spec of the light worker that does a scheduled patrol; the coordinator's AI sleeps meanwhile. */
+export function buildPatrolWorkerSpec(input: {
+  readonly botName: string;
+  readonly focus: string;
+  readonly startedAtIso: string;
+  readonly checkup: ReadonlyArray<string>;
+  readonly repos: ReadonlyArray<string>;
+  readonly folders: ReadonlyArray<string>;
+}): string {
+  const list = (title: string, lines: ReadonlyArray<string>) =>
+    lines.length > 0 ? [title, ...lines.map((line) => `- ${line}`)] : [];
+  return [
+    `[Scheduled Patrol · ${input.startedAtIso}]`,
+    `You do the routine patrol for the Bot "${input.botName}", so its own (expensive) AI does not have to. Look only; do not change anything.`,
+    ...(input.focus.trim() ? [`Focus requested by owner: ${input.focus.trim()}`] : []),
+    ...list("A script already checked and found these:", input.checkup),
+    ...list("Repositories to check (git status, uncommitted or unpushed work):", input.repos),
+    ...list(
+      "Worker folders that may be left behind (still there after the task ended; also check their install marker `$(git rev-parse --git-dir)/t3-install` is not stuck on `running` or `failed`):",
+      input.folders,
+    ),
+    "",
+    "What to do:",
+    "1. Verify each finding above with read-only commands (git status/log, ls, reading files). Drop the ones that turn out fine.",
+    "2. Do not edit files, commit, merge, push, clean up folders, or dispatch anything.",
+    "3. Call `bot_patrol_report` with `{ lookedAt: <integer places checked>, found: <integer real problems>, summary: <short plain summary> }`.",
+    '4. Then call `bot_worker_done`. Set `needsCoordinator: true` with a ONE-sentence `needsCoordinatorReason` (the conclusion, in the language the owner uses) only when a decision or action is needed: an Item is stuck with nobody on it, a worker failed or is stuck, or the owner must handle something. Routine findings and everything-is-fine reports must NOT set it. Use `status: "failed"` only if you could not finish the checks.',
+  ].join("\n");
+}
+
 export interface UpkeepOwnerTurn {
   readonly id: string;
   readonly createdAt: string;
