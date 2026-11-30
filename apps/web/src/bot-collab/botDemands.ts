@@ -8,6 +8,9 @@ import {
   type BotPublicStatus,
 } from "@t3tools/shared/botItemStatus";
 
+import { msg } from "gt-react";
+
+import { m, type MessageResolver } from "../i18n/messages";
 import { getWrappedUpItemIds, isCancelledTask } from "./botSelectors";
 import { readableWorkerReport } from "./botWorkerReport";
 import type {
@@ -80,11 +83,23 @@ function firstSentences(text: string | null | undefined): string | null {
   );
 }
 
-function stepLine(task: BotTaskRecord): string | null {
+const KNOWN_TASK_FAILURE_MESSAGES: Readonly<Record<string, string>> = {
+  "Worker thread deleted.": msg("The worker conversation was deleted before this step finished."),
+  "Worker thread no longer exists.": msg(
+    "The worker conversation was deleted before this step finished.",
+  ),
+};
+
+function stepLine(task: BotTaskRecord, resolve: MessageResolver): string | null {
   if (task.status === "completed")
     return firstSentences(task.summary) ?? firstSentences(task.result);
-  if (task.status === "failed")
+  if (task.status === "failed") {
+    const known =
+      (task.errorMessage ? KNOWN_TASK_FAILURE_MESSAGES[task.errorMessage.trim()] : undefined) ??
+      (task.summary ? KNOWN_TASK_FAILURE_MESSAGES[task.summary.trim()] : undefined);
+    if (known !== undefined) return resolve(known);
     return firstSentences(task.errorMessage) ?? firstSentences(task.summary);
+  }
   return null;
 }
 
@@ -103,6 +118,7 @@ export function selectBotDemands(
   snapshot: BotCollabSnapshot,
   bot: BotRecord,
   nowMs: number,
+  resolve: MessageResolver = m,
 ): BotDemands {
   const runIds = new Set(
     snapshot.runs.filter((run) => run.coordinatorThreadId === bot.homeThreadId).map((r) => r.id),
@@ -177,7 +193,7 @@ export function selectBotDemands(
             : "run";
       // A failure the Bot is still handling, or already replaced, is not the owner's to read.
       const hidden = task.status === "failed" && state !== "wait";
-      return { task, state, line: hidden ? null : stepLine(task) };
+      return { task, state, line: hidden ? null : stepLine(task, resolve) };
     });
 
   const demands: Array<BotDemand> = [];

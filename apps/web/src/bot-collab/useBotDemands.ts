@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import { useMessages } from "gt-react";
 import { useState } from "react";
 
 import type { BotDemandAnchor } from "../components/chat/MessagesTimeline.logic";
@@ -12,9 +13,10 @@ const NO_DEMANDS: BotDemands = { all: [], listed: [], nextDueAtMs: null };
 /** The Bot's demands, looked at again when a grace period or a seen window runs out. */
 export function useBotDemands(environmentId: EnvironmentId, bot: BotRecord | null): BotDemands {
   const { snapshot } = useBotCollabState(environmentId);
+  const messages = useMessages();
   const [dueAtMs, setDueAtMs] = useState<number | null>(null);
   const nowMs = useNowAfter(dueAtMs);
-  const demands = bot ? selectBotDemands(snapshot, bot, nowMs) : NO_DEMANDS;
+  const demands = bot ? selectBotDemands(snapshot, bot, nowMs, messages) : NO_DEMANDS;
   if (dueAtMs !== demands.nextDueAtMs) setDueAtMs(demands.nextDueAtMs);
   return demands;
 }

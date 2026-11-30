@@ -1884,6 +1884,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
           if (sendExit._tag === "Success") {
             yield* store.markOutboxDelivered(item.id, now);
+            if (item.kind === "coordinator_wake" && item.taskId !== null) {
+              const linkedItem = yield* store.getItemByWorkerTask(item.taskId);
+              if (linkedItem && linkedItem.state !== "dropped") {
+                yield* store.linkItemRun({
+                  botId: linkedItem.botId,
+                  itemId: linkedItem.id,
+                  runId: String(sendExit.value.run.id),
+                  now,
+                });
+              }
+            }
           } else {
             const errMsg = String(sendExit.cause);
             if (isPermanentDeliveryError(errMsg) || item.attempts >= 12) {
