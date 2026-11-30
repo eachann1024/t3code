@@ -70,6 +70,10 @@ import * as Stream from "effect/Stream";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+// Under Electron's node (ELECTRON_RUN_AS_NODE) fs treats *.app/Contents/Resources/app.asar as a
+// directory, so cleaning a staged .app fails with ENOTEMPTY. Treat archives as plain files.
+process.noAsar = true;
+
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
 const DESKTOP_APP_ID = FORK_APP_ID;
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
