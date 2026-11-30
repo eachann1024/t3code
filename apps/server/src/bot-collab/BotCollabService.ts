@@ -93,6 +93,7 @@ import * as BotAvatarImage from "./BotAvatarImage.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
 import * as BotDesktopRestart from "./BotDesktopRestart.ts";
 import * as BotHome from "./BotHome.ts";
+import { ownerStartedTurn } from "./BotTurnOrigin.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
@@ -12125,22 +12126,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
           Effect.ignoreCause({ log: true }),
         );
 
-  /** Whether the Bot's latest turn was started by its owner typing, not by a worker, a peer, a schedule or T3. */
+  /** Whether the turn running now was started by its owner typing, not by a worker, a peer, a schedule or T3. */
   const ownerStartedLatestTurn = Effect.fn("BotCollabService.ownerStartedLatestTurn")(function* (
     homeThreadId: string,
   ) {
-    const records = yield* threadManagement
-      .getThreadRecords(ThreadId.make(homeThreadId), ["messages"])
+    const threadId = ThreadId.make(homeThreadId);
+    const shell = yield* threadManagement
+      .getThreadShell(threadId)
       .pipe(Effect.orElseSucceed(() => null));
-    const latest = (records?.messages ?? []).filter((msg) => msg.role === "user").at(-1);
-    return (
-      latest !== undefined &&
-      latest.createdBy === "user" &&
-      latest.creationSource !== "server" &&
-      latest.creationSource !== "mcp" &&
-      latest.scheduledTaskId === undefined &&
-      latest.senderThreadId === undefined
-    );
+    if (shell?.activeRunId == null) return false;
+    const turn = yield* threadManagement
+      .getThreadRecords(threadId, ["messages"], {
+        messageRunIds: [RunId.make(shell.activeRunId)],
+        messageRoles: ["user"],
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    return ownerStartedTurn(turn?.messages ?? []);
   });
 
   const memoryAddFromBot: BotCollabService["Service"]["memoryAddFromBot"] = Effect.fn(
