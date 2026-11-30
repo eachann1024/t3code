@@ -43,7 +43,6 @@ export const makeItemsOps = (ctx: StoreCtx) => {
               ${input.waitingReason}, NULL, ${input.now}, ${input.now}, ${input.now}, ${closedAt}
             )
           `;
-          yield* sql`DELETE FROM bot_collab_pending_wrap_ups WHERE bot_id = ${input.botId}`;
           const rows = yield* sql<RawItemRow>`
             SELECT * FROM bot_collab_items WHERE id = ${input.id} LIMIT 1
           `;
@@ -118,21 +117,22 @@ export const makeItemsOps = (ctx: StoreCtx) => {
           if (existing.closedAt === null && next.closedAt !== null) {
             yield* sql`
               INSERT INTO bot_collab_pending_wrap_ups (bot_id, request_id)
-              SELECT ${next.botId}, lower(hex(randomblob(16)))
-              WHERE NOT EXISTS (
-                SELECT 1 FROM bot_collab_items
-                WHERE bot_id = ${next.botId} AND state NOT IN ('done', 'dropped')
-              )
+              SELECT ${next.botId}, lower(hex(randomblob(16))) WHERE true
               ON CONFLICT(bot_id) DO UPDATE SET request_id = excluded.request_id, ready_record_id = NULL
             `;
-          } else if (next.closedAt === null) {
-            yield* sql`DELETE FROM bot_collab_pending_wrap_ups WHERE bot_id = ${next.botId}`;
+          } else if (existing.closedAt !== null && next.closedAt === null) {
+            // A reopened Item may be inside a ready fold; one that is not ready yet is just recomputed.
+            yield* sql`
+              DELETE FROM bot_collab_pending_wrap_ups
+              WHERE bot_id = ${next.botId} AND ready_record_id IS NOT NULL
+            `;
           } else if (
-            next.closeNote !== existing.closeNote ||
-            next.title !== existing.title ||
-            next.state !== existing.state ||
-            nextWorkerTaskIds.length !== existingTaskIds.length ||
-            nextWorkerTaskIds.some((id, index) => id !== existingTaskIds[index])
+            next.closedAt !== null &&
+            (next.closeNote !== existing.closeNote ||
+              next.title !== existing.title ||
+              next.state !== existing.state ||
+              nextWorkerTaskIds.length !== existingTaskIds.length ||
+              nextWorkerTaskIds.some((id, index) => id !== existingTaskIds[index]))
           ) {
             yield* sql`
               UPDATE bot_collab_pending_wrap_ups

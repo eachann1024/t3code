@@ -20,6 +20,7 @@ export interface BotWrapUpCardView extends BotWrapUpCardSummary {
 export interface BotWrapUpDetail {
   readonly summary: string | null;
   readonly cards: ReadonlyArray<BotWrapUpCardView>;
+  readonly looseRunIds: ReadonlyArray<string>;
   readonly throughOrdinal: number | null;
   readonly commits: number;
   readonly beforeTokens: number | null;
@@ -59,6 +60,7 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
   const empty: BotWrapUpDetail = {
     summary: null,
     cards: [],
+    looseRunIds: [],
     throughOrdinal: null,
     commits: 0,
     beforeTokens: null,
@@ -69,6 +71,7 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
     const parsed = JSON.parse(detail) as {
       readonly summary?: unknown;
       readonly cards?: unknown;
+      readonly looseRuns?: { readonly runIds?: unknown } | null;
       readonly throughOrdinal?: unknown;
       readonly commits?: unknown;
       readonly beforeTokens?: unknown;
@@ -81,6 +84,9 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
       summary:
         typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : null,
       cards,
+      looseRunIds: Array.isArray(parsed.looseRuns?.runIds)
+        ? parsed.looseRuns.runIds.filter((id): id is string => typeof id === "string")
+        : [],
       throughOrdinal: typeof parsed.throughOrdinal === "number" ? parsed.throughOrdinal : null,
       commits: Array.isArray(parsed.commits) ? parsed.commits.length : 0,
       beforeTokens: typeof parsed.beforeTokens === "number" ? parsed.beforeTokens : null,

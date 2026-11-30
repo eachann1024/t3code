@@ -17,6 +17,39 @@ export const makeTimelineOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
+  const requestPendingWrapUp: BotCollabStore["Service"]["requestPendingWrapUp"] = (botId) =>
+    sql`
+      INSERT INTO bot_collab_pending_wrap_ups (bot_id, request_id)
+      VALUES (${botId}, lower(hex(randomblob(16))))
+      ON CONFLICT(bot_id) DO UPDATE SET request_id = excluded.request_id, ready_record_id = NULL
+      WHERE ready_record_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM bot_collab_timeline t
+        WHERE t.id = bot_collab_pending_wrap_ups.ready_record_id AND t.status = 'ready'
+      )
+    `.pipe(Effect.orDie, Effect.andThen(getPendingWrapUp(botId)));
+
+  const discardReadyWrapUp: BotCollabStore["Service"]["discardReadyWrapUp"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const changed = yield* sql`
+            UPDATE bot_collab_timeline
+            SET status = 'failed', updated_at = ${input.now},
+                detail = json_set(COALESCE(detail, '{}'), '$.error', ${input.reason})
+            WHERE id = ${input.recordId} AND kind = 'wrap_up' AND status = 'ready'
+            RETURNING id
+          `;
+          yield* sql`
+            DELETE FROM bot_collab_pending_wrap_ups WHERE ready_record_id = ${input.recordId}
+          `;
+          return changed.length > 0;
+        }),
+      )
+      .pipe(
+        Effect.tap((changed) => (changed ? bumpSnapshot : Effect.void)),
+        Effect.orDie,
+      );
+
   const listPendingWrapUpBotIds = sql<{ readonly bot_id: string }>`
     SELECT bot_id FROM bot_collab_pending_wrap_ups WHERE ready_record_id IS NULL
   `.pipe(
@@ -184,10 +217,6 @@ export const makeTimelineOps = (ctx: StoreCtx) => {
       JOIN bot_collab_timeline t ON t.id = w.ready_record_id AND t.status = 'ready'
       WHERE b.home_thread_id = ${threadId} AND b.deleted_at IS NULL AND b.paused = 0
         AND COALESCE(json_extract(b.wrap_up_json, '$.on'), 1) = 1
-        AND NOT EXISTS (
-          SELECT 1 FROM bot_collab_items i
-          WHERE i.bot_id = b.id AND i.state NOT IN ('done', 'dropped')
-        )
     `.pipe(
       Effect.map((rows) => (rows[0] ? decodeTimeline(rows[0]) : null)),
       Effect.orDie,
@@ -218,6 +247,8 @@ export const makeTimelineOps = (ctx: StoreCtx) => {
 
   return {
     getPendingWrapUp,
+    requestPendingWrapUp,
+    discardReadyWrapUp,
     listPendingWrapUpBotIds,
     finishPendingWrapUp,
     insertTimelineRecord,

@@ -221,6 +221,14 @@ export class BotCollabStore extends Context.Service<
     readonly getItemByWorkerTask: (workerTaskId: string) => Effect.Effect<BotItemRecord | null>;
     readonly listItemsByBot: (botId: string) => Effect.Effect<ReadonlyArray<BotItemRecord>>;
     readonly getPendingWrapUp: (botId: string) => Effect.Effect<string | null>;
+    /** Registers a wrap-up request without an Item closing; null when one is already waiting or ready. */
+    readonly requestPendingWrapUp: (botId: string) => Effect.Effect<string | null>;
+    /** Retires a ready record that can no longer apply, so a new one can replace it. */
+    readonly discardReadyWrapUp: (input: {
+      readonly recordId: string;
+      readonly reason: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
     readonly listPendingWrapUpBotIds: Effect.Effect<ReadonlyArray<string>>;
     readonly finishPendingWrapUp: (input: {
       readonly botId: string;

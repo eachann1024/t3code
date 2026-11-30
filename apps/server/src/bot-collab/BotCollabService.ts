@@ -7464,6 +7464,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
           userMessageId: run.userMessageId,
           senderThreadId: prompt?.senderThreadId ?? null,
           previousHandoff: handoffByRun.get(run.id),
+          completed: run.status === "completed",
+          ownerPrompt:
+            prompt !== undefined &&
+            prompt.createdBy === "user" &&
+            (prompt.senderThreadId ?? null) === null &&
+            prompt.notification === undefined,
+          replied: messages.some(
+            (message) => message.role === "assistant" && message.text.trim().length > 0,
+          ),
           messages: messages.map((message) => ({
             id: message.id,
             role: message.role,
@@ -8070,6 +8079,93 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return false;
   });
 
+  /**
+   * Folds what can be folded now and records it ready for the next real turn. Checks of the
+   * repositories and Items run only when the last Item closed and nothing is in flight; their
+   * findings go to the Bot as a separate report and never hold the fold back.
+   */
+  const autoFoldUnlocked = Effect.fn("BotCollabService.autoFoldUnlocked")(function* (
+    bot: BotRecord,
+    requestId: string,
+    source: "items" | "idle",
+  ): Effect.fn.Return<"handled" | "wake" | "folded"> {
+    const botId = bot.id;
+    const items = yield* store.listItemsByBot(botId);
+    const lastItem = !items.some((item) => item.state !== "done" && item.state !== "dropped");
+    const busy = yield* hasActiveWork(bot);
+    // The last Item closing waits for quiet so its checks see settled repositories.
+    if (source === "items" && lastItem && busy) return "handled";
+    const inspect = source === "items" && lastItem && !busy;
+    const skipReason: BotWrapUp.WrapUpReason =
+      source === "idle" ? "context_threshold" : lastItem ? "last_item_closed" : "item_closed";
+    const running = yield* latestWrapUp(bot.id);
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (
+      running &&
+      (running.status === "pending" || running.status === "rebuilding") &&
+      nowMs - Date.parse(running.updatedAt) < WRAP_UP_REQUEST_COOLDOWN_MS
+    ) {
+      return "handled";
+    }
+
+    const result = yield* BotWrapUp.runWrapUp(wrapUpDeps, {
+      botId,
+      mode: "full",
+      memorySaved: false,
+      repos: [],
+      trigger: "auto",
+      inspect,
+      foldLoose: !busy,
+      ...(source === "idle" ? { reason: "context_threshold" as const } : {}),
+    });
+    const record = result.fold === null ? undefined : yield* makeWrapUpRecord(bot, result.fold);
+    const wake =
+      result.blockers.length === 0
+        ? undefined
+        : {
+            ...(yield* makeOutboxInput({
+              dedupeKey: `wrap-up-blocked:${requestId}`,
+              kind: "coordinator_wake",
+              runId: (yield* store.getActiveRunByCoordinator(bot.homeThreadId))?.id ?? requestId,
+              projectId: bot.projectId,
+              targetThreadId: bot.homeThreadId,
+              text: BotWrapUp.formatWrapUpBlockedPrompt(result.blockers, yield* nowIso),
+              mode: "queue",
+              createdAt: yield* nowIso,
+            })),
+            messageId: `${BotWrapUp.WRAP_UP_PROMPT_MESSAGE_PREFIX}${bot.id}:${requestId}`,
+          };
+    // The same lock admits new messages. The store also compares the request ID, which
+    // changes if another Item opens, closes or edits the results while we check Git.
+    const saved = yield* threadCommands.withLock(
+      ThreadId.make(bot.homeThreadId),
+      Effect.gen(function* () {
+        const currentBot = yield* store.getBot(botId);
+        if (
+          currentBot === null ||
+          currentBot.deletedAt !== null ||
+          currentBot.paused ||
+          !(currentBot.wrapUp ?? DEFAULT_BOT_WRAP_UP).on ||
+          (inspect && (yield* hasActiveWork(bot)))
+        )
+          return false;
+        return yield* store.finishPendingWrapUp({ botId, requestId, record, wake });
+      }),
+    );
+    if (!saved) return "handled";
+    if (record === undefined) {
+      yield* recordWrapUpSkip(botId, skipReason, "not_worth_folding", result.message);
+    } else {
+      lastWrapUpSkipByBotId.delete(botId);
+      yield* publishSnapshot;
+    }
+    if (wake !== undefined) {
+      wrapUpRequestedAtByBotId.set(botId, { atMs: nowMs, reason: "last_item_closed" });
+      return "wake";
+    }
+    return record === undefined ? "handled" : "folded";
+  });
+
   const maybeRunPendingWrapUp = Effect.fn("BotCollabService.maybeRunPendingWrapUp")(
     function* (botId: string): Effect.fn.Return<boolean> {
       const outcome = yield* withKeyedLock(
@@ -8094,72 +8190,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             );
             return "handled";
           }
-          if (yield* hasActiveWork(bot)) return "handled";
-          const running = yield* latestWrapUp(bot.id);
-          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-          if (
-            running &&
-            (running.status === "pending" || running.status === "rebuilding") &&
-            nowMs - Date.parse(running.updatedAt) < WRAP_UP_REQUEST_COOLDOWN_MS
-          ) {
-            return "handled";
-          }
-
-          const result = yield* BotWrapUp.runWrapUp(wrapUpDeps, {
-            botId: bot.id,
-            mode: "full",
-            memorySaved: false,
-            repos: [],
-            trigger: "auto",
-          });
-          const record =
-            result.fold === null ? undefined : yield* makeWrapUpRecord(bot, result.fold);
-          const wake = result.ok
-            ? undefined
-            : {
-                ...(yield* makeOutboxInput({
-                  dedupeKey: `wrap-up-blocked:${requestId}`,
-                  kind: "coordinator_wake",
-                  runId:
-                    (yield* store.getActiveRunByCoordinator(bot.homeThreadId))?.id ?? requestId,
-                  projectId: bot.projectId,
-                  targetThreadId: bot.homeThreadId,
-                  text: BotWrapUp.formatWrapUpBlockedPrompt(result.blockers, yield* nowIso),
-                  mode: "queue",
-                  createdAt: yield* nowIso,
-                })),
-                messageId: `${BotWrapUp.WRAP_UP_PROMPT_MESSAGE_PREFIX}${bot.id}:${requestId}`,
-              };
-          // The same lock admits new messages. The store also compares the request ID, which
-          // changes if another Item opens, closes or edits the results while we check Git.
-          const saved = yield* threadCommands.withLock(
-            ThreadId.make(bot.homeThreadId),
-            Effect.gen(function* () {
-              const currentBot = yield* store.getBot(botId);
-              if (
-                currentBot === null ||
-                currentBot.deletedAt !== null ||
-                currentBot.paused ||
-                !(currentBot.wrapUp ?? DEFAULT_BOT_WRAP_UP).on ||
-                (yield* hasActiveWork(bot))
-              )
-                return false;
-              return yield* store.finishPendingWrapUp({ botId, requestId, record, wake });
-            }),
-          );
-          if (!saved) return "handled";
-          if (wake !== undefined) {
-            lastWrapUpSkipByBotId.delete(botId);
-            wrapUpRequestedAtByBotId.set(botId, { atMs: nowMs, reason: "last_item_closed" });
-            return "wake";
-          }
-          if (record === undefined) {
-            yield* recordWrapUpSkip(botId, "last_item_closed", "not_worth_folding", result.message);
-          } else {
-            lastWrapUpSkipByBotId.delete(botId);
-            yield* publishSnapshot;
-          }
-          return "handled";
+          return yield* autoFoldUnlocked(bot, requestId, "items");
         }),
       );
       if (outcome === "wake") yield* flushOutbox;
@@ -8217,6 +8248,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const usage = yield* readContextUsage(bot.homeThreadId);
       const percent = usage?.percent ?? null;
       const estTag = usage?.estimated ? " (估算)" : "";
+      // Finished Items, and older turns of an idle Bot, fold silently: no prompt, no model call.
+      if (
+        reason === "context_threshold" &&
+        usage !== null &&
+        usage.used >= BotWrapUp.WRAP_UP_FOLD_MIN_TOKENS
+      ) {
+        const requestId = yield* store.requestPendingWrapUp(bot.id);
+        if (requestId !== null && (yield* autoFoldUnlocked(bot, requestId, "idle")) === "folded") {
+          return;
+        }
+      }
       const active = yield* activeTasksForBot(bot);
       let mode: BotWrapUp.WrapUpMode = "full";
       if (active.length > 0) {
@@ -8234,7 +8276,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       } else {
         if (reason === "context_threshold") {
           // An idle Bot folds by itself when its last Item closes; context size no longer starts it.
-          yield* recordSkip("handled_on_wrap_up", "Idle folding runs when the last Item closes.");
+          yield* recordSkip("not_worth_folding", "Nothing old enough to fold yet.");
           return;
         }
         const inputs = yield* readFoldInputs(bot);

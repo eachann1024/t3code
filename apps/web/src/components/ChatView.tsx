@@ -1735,11 +1735,21 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
-  const activeContextWindow = deriveLatestContextWindowSnapshot(
-    serverVisibleTurnItems ?? [],
-    activeThreadLiveTokenUsage,
-    activeProviderThread,
-  );
+  // A ready wrap-up replaces the conversation when the next turn starts, so the size before it is stale.
+  const botWrapUpReady =
+    activeBot !== undefined &&
+    activeBot !== null &&
+    botCollab.snapshot.timelineRecords?.some(
+      (record) =>
+        record.kind === "wrap_up" && record.status === "ready" && record.botId === activeBot.id,
+    );
+  const activeContextWindow = botWrapUpReady
+    ? null
+    : deriveLatestContextWindowSnapshot(
+        serverVisibleTurnItems ?? [],
+        activeThreadLiveTokenUsage,
+        activeProviderThread,
+      );
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??

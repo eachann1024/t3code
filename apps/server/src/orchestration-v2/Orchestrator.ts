@@ -2001,26 +2001,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection: OrchestrationV2ThreadProjection,
       message: Pick<
         OrchestrationV2ConversationMessage,
-        | "text"
-        | "attachments"
-        | "context"
-        | "createdBy"
-        | "notification"
-        | "scheduledTaskId"
-        | "senderThreadId"
+        "text" | "attachments" | "context" | "scheduledTaskId"
       >,
+      messageId: string,
       modelSelection: ModelSelection,
       runId: RunId,
       ordinal: number,
       now: DateTime.Utc,
     ) {
+      // Any real turn takes a ready fold: the owner's message, a worker's wake-up, a message from
+      // another Bot. The wrap-up's own prompts, a running turn, a slash command and a scheduled
+      // side conversation do not.
       if (
         Option.isNone(botStore) ||
-        message.createdBy !== "user" ||
-        message.senderThreadId !== undefined ||
-        message.notification !== undefined ||
         message.scheduledTaskId !== undefined ||
+        messageId.startsWith(BotWrapUp.WRAP_UP_PROMPT_MESSAGE_PREFIX) ||
+        messageId.startsWith(BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX) ||
         isSlashCommand(message) ||
+        projection.runs.some(
+          (run) =>
+            run.id !== runId &&
+            (run.status === "starting" || run.status === "running" || run.status === "waiting"),
+        ) ||
         projection.contextTransfers.some((transfer) => transfer.status === "pending") ||
         projection.runtimeRequests.some((request) => request.status === "pending")
       )
@@ -2030,7 +2032,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (record === null) return null;
       const payload = BotWrapUp.readWrapUpPayload(record.detail);
       const boundary = contextBoundaryOrdinal(projection);
-      if (!payload?.throughOrdinal || boundary > payload.throughOrdinal) return null;
+      // A record the conversation moved past can never apply; retire it so a new one replaces it.
+      const retire = (reason: string) =>
+        botStore.value
+          .discardReadyWrapUp({ recordId: record.id, reason, now: DateTime.formatIso(now) })
+          .pipe(Effect.as(null));
+      if (!payload?.throughOrdinal || boundary > payload.throughOrdinal) {
+        return yield* retire("Obsolete: the conversation was rebuilt first");
+      }
       const active = conversationProviderThread(projection);
       if (
         active === undefined ||
@@ -2064,10 +2073,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const eligible = runs.filter(
         (run) => run.ordinal >= boundary && run.ordinal < ordinal && isHandoffSourceRun(run),
       );
-      if (!eligible.some((run) => run.ordinal === payload.throughOrdinal)) return null;
-      const folded = new Set<string>(payload.cards.flatMap((card) => card.runIds));
+      if (!eligible.some((run) => run.ordinal === payload.throughOrdinal)) {
+        return yield* retire("Obsolete: its last turn is no longer part of the conversation");
+      }
+      const folded = new Set<string>([
+        ...payload.cards.flatMap((card) => card.runIds),
+        ...(payload.looseRuns?.runIds ?? []),
+      ]);
       const kept = eligible.filter((run) => !folded.has(run.id)).map((run) => run.id);
-      if (folded.size === 0 || eligible.length - kept.length !== folded.size) return null;
+      if (folded.size === 0 || eligible.length - kept.length !== folded.size) {
+        return yield* retire("Obsolete: the folded turns changed");
+      }
+      // The message that starts this turn is sent whole as the prompt, never folded away.
+      if (eligible.some((run) => folded.has(run.id) && run.userMessageId === messageId))
+        return null;
       const records = yield* projectionStore.getThreadRecords(threadId, ["turnItems", "messages"], {
         turnItemRunIds: [
           ...kept,
@@ -2949,6 +2968,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : yield* prepareBotWrapUpHandoff(
               projection,
               queuedMessage,
+              queuedRun.userMessageId,
               queuedRun.modelSelection,
               queuedRun.id,
               ordinal,
@@ -8915,6 +8935,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : yield* prepareBotWrapUpHandoff(
             projection,
             { ...command, text: dispatchText },
+            command.messageId,
             modelSelection,
             runId,
             ordinal,

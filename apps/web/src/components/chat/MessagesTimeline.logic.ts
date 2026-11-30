@@ -2991,7 +2991,8 @@ function hideBotWrapUpFoldedRows(
   for (const record of records) {
     if (record.kind !== "wrap_up" || (record.status !== "completed" && record.status !== "ready"))
       continue;
-    const { cards, throughOrdinal } = parseBotWrapUpDetail(record.detail);
+    const { cards, looseRunIds, throughOrdinal } = parseBotWrapUpDetail(record.detail);
+    for (const runId of looseRunIds) foldedRunIds.add(runId);
     if (throughOrdinal === null) {
       const settledMs = Date.parse(record.updatedAt);
       if (Number.isFinite(settledMs)) compactedBeforeMs = Math.max(compactedBeforeMs, settledMs);

@@ -18,7 +18,7 @@ import type { BotItemRecord, BotRecord, BotTaskRecord } from "./types.ts";
  */
 
 /** Below this many foldable tokens a rebuild costs a cold prompt cache for little saving. */
-const WRAP_UP_FOLD_MIN_TOKENS = 20_000;
+export const WRAP_UP_FOLD_MIN_TOKENS = 20_000;
 /** The latest runs always stay word for word. */
 const WRAP_UP_RECENT_RUNS = 4;
 /** Message ids the wrap-up sends, so its own turns never count as work or trigger another wrap-up. */
@@ -53,6 +53,7 @@ const MAX_SUMMARY_CHARS = 800;
 export type WrapUpMode = "full" | "soft";
 export type WrapUpReason =
   | "last_item_closed"
+  | "item_closed"
   | "memory_upkeep"
   | "context_threshold"
   | "context_busy"
@@ -64,6 +65,12 @@ export interface WrapUpRunInput {
   readonly userMessageId: string;
   readonly senderThreadId: string | null;
   readonly previousHandoff?: string | undefined;
+  /** Whether the turn ended normally; a failed or interrupted turn may hold something unfinished. */
+  readonly completed: boolean;
+  /** The prompt came from the owner, so the turn must have answered it before it can fold. */
+  readonly ownerPrompt: boolean;
+  /** The turn produced a written reply. */
+  readonly replied: boolean;
   readonly messages: ReadonlyArray<{
     readonly id: string;
     readonly role: string;
@@ -108,8 +115,17 @@ export interface WrapUpFoldPlan {
     readonly runs: ReadonlyArray<WrapUpRunInput>;
   }>;
   readonly keptLoose: ReadonlyArray<WrapUpRunInput>;
+  /** Older turns that belong to no Item, answered and ended, folded to a reference only. */
+  readonly looseFolded: ReadonlyArray<WrapUpRunInput>;
   readonly recent: ReadonlyArray<WrapUpRunInput>;
   readonly foldableTokens: number;
+}
+
+export interface WrapUpLooseRuns {
+  readonly runIds: ReadonlyArray<string>;
+  readonly fromOrdinal: number;
+  readonly toOrdinal: number;
+  readonly foldedTokens: number;
 }
 
 const estimateTokens = (chars: number) => Math.ceil(chars / 4);
@@ -148,14 +164,26 @@ export function describeActivityItem(item: OrchestrationV2TurnItem): string | nu
   }
 }
 
-/** Commit hashes a worker reported in its result, or the Bot wrote in the close note. */
-function extractCommitHashes(...texts: ReadonlyArray<string | null | undefined>) {
+/**
+ * Commit hashes: the recorded merge commits as they are, plus hashes a worker or the Bot wrote in
+ * prose. A prose hash must stand alone, so the hex inside `bottask_55f1945d…`, UUIDs or file names
+ * is never taken, and it must hold a digit so words such as "defaced" are not commits.
+ */
+function extractCommitHashes(
+  trusted: ReadonlyArray<string | null | undefined>,
+  texts: ReadonlyArray<string | null | undefined>,
+) {
   const found = new Set<string>();
+  for (const sha of trusted) {
+    if (sha && /^[0-9a-f]{7,40}$/i.test(sha.trim()))
+      found.add(sha.trim().toLowerCase().slice(0, 10));
+  }
   for (const text of texts) {
     if (!text) continue;
-    for (const match of text.matchAll(/(?<![0-9a-zA-Z])[0-9a-f]{7,40}(?![0-9a-zA-Z])/g)) {
-      // A pure number is a count, not a hash.
-      if (/[a-f]/.test(match[0])) found.add(match[0].slice(0, 10));
+    for (const match of text.matchAll(
+      /(?<![0-9a-zA-Z_\-./])[0-9a-f]{7,40}(?![0-9a-zA-Z_-]|\.[0-9a-zA-Z])/g,
+    )) {
+      if (/[a-f]/.test(match[0]) && /[0-9]/.test(match[0])) found.add(match[0].slice(0, 10));
     }
   }
   return [...found].slice(0, 12);
@@ -191,6 +219,8 @@ export function planFold(input: {
   readonly tasks: ReadonlyArray<BotTaskRecord>;
   readonly itemRunLinks: ReadonlyArray<{ readonly itemId: string; readonly runId: string }>;
   readonly cardInputs: ReadonlyArray<WrapUpCardInput>;
+  /** Also fold older turns that belong to no Item; only when nothing of the Bot is in flight. */
+  readonly foldLoose?: boolean | undefined;
 }): WrapUpFoldPlan {
   const taskIdsByWorkerThreadId = new Map<string, Set<string>>();
   for (const task of input.tasks) {
@@ -215,6 +245,7 @@ export function planFold(input: {
   const closedRuns = new Map<string, Array<WrapUpRunInput>>();
   const openRuns = new Map<string, Array<WrapUpRunInput>>();
   const keptLoose: Array<WrapUpRunInput> = [];
+  const looseFolded: Array<WrapUpRunInput> = [];
   for (const run of older) {
     const owners = itemsForRun({
       run,
@@ -232,6 +263,8 @@ export function planFold(input: {
         (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
       )[0]!;
       closedRuns.set(owner.id, [...(closedRuns.get(owner.id) ?? []), run]);
+    } else if (input.foldLoose === true && isLooseFoldable(run)) {
+      looseFolded.push(run);
     } else {
       keptLoose.push(run);
     }
@@ -263,9 +296,8 @@ export function planFold(input: {
       state: item.state === "dropped" ? "dropped" : "done",
       conclusion: clipLine(conclusion, 600),
       commits: extractCommitHashes(
-        ...tasks.map((task) => task.mergedCommitSha ?? null),
-        item.closeNote,
-        ...tasks.flatMap((task) => [task.summary, task.result]),
+        tasks.map((task) => task.mergedCommitSha),
+        [item.closeNote, ...tasks.flatMap((task) => [task.summary, task.result])],
       ),
       changedFiles: [...new Set(tasks.flatMap((task) => task.changedFiles))].slice(0, 30),
       leftovers: extra?.leftovers?.trim() ? clipLine(extra.leftovers) : null,
@@ -285,10 +317,26 @@ export function planFold(input: {
       .filter((item) => isOpen(item) && (openRuns.get(item.id)?.length ?? 0) > 0)
       .map((item) => ({ item, runs: openRuns.get(item.id)! })),
     keptLoose,
+    looseFolded,
     recent,
-    foldableTokens,
+    foldableTokens:
+      foldableTokens + estimateTokens(looseFolded.reduce((sum, run) => sum + run.chars, 0)),
   };
 }
+
+/** An owner's message that got no reply, or a turn that did not end normally, is never folded away. */
+const isLooseFoldable = (run: WrapUpRunInput) => run.completed && (!run.ownerPrompt || run.replied);
+
+const looseRunsOf = (plan: WrapUpFoldPlan): WrapUpLooseRuns | undefined => {
+  const runs = plan.looseFolded;
+  if (runs.length === 0) return undefined;
+  return {
+    runIds: runs.map((run) => run.id),
+    fromOrdinal: runs[0]!.ordinal,
+    toOrdinal: runs.at(-1)!.ordinal,
+    foldedTokens: estimateTokens(runs.reduce((sum, run) => sum + run.chars, 0)),
+  };
+};
 
 const clipMessage = (text: string, max: number, messageId: string) =>
   text.length > max
@@ -361,8 +409,8 @@ function renderCardLine(input: {
     tasks.map((task) => task.summary ?? "").find((summary) => summary.trim()) ||
     (item.state === "dropped" ? "Dropped." : "Done.");
   const commit = extractCommitHashes(
-    ...tasks.map((task) => task.mergedCommitSha ?? null),
-    item.closeNote,
+    tasks.map((task) => task.mergedCommitSha),
+    [item.closeNote],
   )[0];
   return `- #${item.number} ${clipLine(item.title, 60)}${item.state === "dropped" ? " (dropped)" : ""}: ${clipLine(conclusion, MAX_CARD_CONCLUSION_CHARS)}${commit ? ` (${commit})` : ""}`;
 }
@@ -557,6 +605,11 @@ export function renderFoldedItemContext(
     ...(capped.omitted > 0
       ? [`(${capped.omitted} earlier turn items not shown; read them with \`t3_thread_read\`)`]
       : []),
+    ...(payload.looseRuns
+      ? [
+          `(Turns ${payload.looseRuns.fromOrdinal}–${payload.looseRuns.toOrdinal} that belong to no Item were folded, ${payload.looseRuns.runIds.length} turns, ~${payload.looseRuns.foldedTokens} tokens; read them with \`t3_thread_read\`)`,
+        ]
+      : []),
     ...(payload.commits.length > 0
       ? [
           "Recent commits",
@@ -566,7 +619,6 @@ export function renderFoldedItemContext(
             .join("\n"),
         ]
       : []),
-    ...(payload.request?.next ? [`Next: ${clipLine(payload.request.next, 600)}`] : []),
   ].join("\n\n");
   return [cards, ...capped.messages.map(renderHandoffMessage)].join("\n\n");
 }
@@ -743,6 +795,8 @@ export interface WrapUpPayload {
   readonly mode: WrapUpMode;
   readonly reason: WrapUpReason;
   readonly cards: ReadonlyArray<WrapUpResultCard>;
+  /** Older turns without an Item, kept only as a reference. */
+  readonly looseRuns?: WrapUpLooseRuns | undefined;
   readonly foldableTokens: number;
   readonly beforeTokens: number | null;
   readonly afterTokens: number | null;
@@ -781,6 +835,10 @@ export interface WrapUpInput {
   readonly cards?: ReadonlyArray<WrapUpCardInput> | undefined;
   readonly next?: string | null | undefined;
   readonly trigger: WrapUpTrigger;
+  /** Automatic runs only: run the repository and Item checks and report their blockers. */
+  readonly inspect?: boolean | undefined;
+  readonly foldLoose?: boolean | undefined;
+  readonly reason?: WrapUpReason | undefined;
 }
 
 export interface WrapUpResult {
@@ -872,11 +930,14 @@ export function foldWorthIt(input: {
   readonly reason: WrapUpReason;
   readonly foldableTokens: number;
   readonly cards: number;
+  readonly looseRuns?: number | undefined;
   readonly percent: number | null;
 }): boolean {
   if ((input.percent ?? 0) >= BOT_WRAP_UP_BUSY_PERCENT) return true;
   if (input.reason === "manual" || input.reason === "last_item_closed") return input.cards > 0;
-  return input.cards > 0 && input.foldableTokens >= WRAP_UP_FOLD_MIN_TOKENS;
+  return (
+    input.cards + (input.looseRuns ?? 0) > 0 && input.foldableTokens >= WRAP_UP_FOLD_MIN_TOKENS
+  );
 }
 
 export function formatWrapUpBlockedPrompt(
@@ -885,7 +946,7 @@ export function formatWrapUpBlockedPrompt(
 ): string {
   return [
     `[Wrap-up blocked · ${nowIso}]`,
-    "Auto wrap-up was blocked by the following issue(s); fix what you can and call `bot_wrap_up` to retry (or tell your owner in one short line what blocks it):",
+    "Auto wrap-up found the following issue(s) (the context cleanup itself went ahead); fix what you can and call `bot_wrap_up` to check again (or tell your owner in one short line what blocks it):",
     ...blockers.map((blocker, index) => `${index + 1}. ${blocker.message}`),
   ].join("\n");
 }
@@ -917,7 +978,7 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
   let finished: Array<BotTaskRecord> = [];
   let repoScan: WrapUpRepoScan | null = null;
 
-  if (input.mode === "full") {
+  if (input.mode === "full" && input.inspect !== false) {
     const active = yield* deps.activeTasksForBot(bot);
     if (active.length > 0) {
       const detail = `${active.length} worker(s) still run: ${active.map((task) => task.id).join(", ")}. Wait for them, or use mode "soft" if context is nearly full.`;
@@ -1201,37 +1262,39 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
 ) {
   const usage = yield* deps.readContextUsage(bot.homeThreadId);
   const cardInputs = input.cards ?? [];
-  const plan = planFold({ ...fold, cardInputs });
-  const reason: WrapUpReason =
-    input.trigger === "auto"
-      ? "last_item_closed"
-      : (deps.requestedReasonForBot(bot.id) ?? "manual");
-  const throughOrdinal = input.trigger === "auto" ? plan.recent.at(-1)?.ordinal : undefined;
+  const auto = input.trigger === "auto";
+  const plan = planFold({ ...fold, cardInputs, foldLoose: auto && input.foldLoose === true });
+  const reason: WrapUpReason = auto
+    ? (input.reason ?? (fold.items.some(isOpen) ? "item_closed" : "last_item_closed"))
+    : (deps.requestedReasonForBot(bot.id) ?? "manual");
+  const throughOrdinal = auto ? plan.recent.at(-1)?.ordinal : undefined;
   if (
-    (input.trigger === "auto" && (plan.cards.length === 0 || throughOrdinal === undefined)) ||
+    (auto &&
+      ((plan.cards.length === 0 && plan.looseFolded.length === 0) ||
+        throughOrdinal === undefined)) ||
     !foldWorthIt({
       reason,
       foldableTokens: plan.foldableTokens,
       cards: plan.cards.length,
+      looseRuns: plan.looseFolded.length,
       percent: usage?.percent ?? null,
     })
   ) {
     return { fold: null, blockers: [], foldableTokens: plan.foldableTokens };
   }
 
-  if (input.trigger === "auto") {
+  // An automatic fold never waits on these: they are reported next to it, not instead of it.
+  const notes: Array<WrapUpBlocker> = [];
+  if (auto && input.inspect !== false) {
     const cardIds = new Set(plan.cards.map((card) => card.itemId));
-    const blockers = fold.items.flatMap((item): ReadonlyArray<WrapUpBlocker> =>
-      cardIds.has(item.id) && !item.closeNote?.trim()
-        ? [
-            {
-              kind: "items",
-              message: `Item #${item.number} needs a close note before it can fold.`,
-            },
-          ]
-        : [],
-    );
-    if (blockers.length > 0) return { fold: null, blockers, foldableTokens: plan.foldableTokens };
+    for (const item of fold.items) {
+      if (cardIds.has(item.id) && !item.closeNote?.trim()) {
+        notes.push({
+          kind: "items",
+          message: `Item #${item.number} needs a close note before it can fold.`,
+        });
+      }
+    }
   }
 
   const scan = repoScan ?? (yield* deps.repoRootsFor(bot, input.repos));
@@ -1240,25 +1303,32 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
     scan.targetRefByRoot,
     lastDone?.createdAt ?? null,
   );
-  const blockers = [...scan.unreadable, ...commits.unreadable].map((repo): WrapUpBlocker => ({
+  const unreadable = [...scan.unreadable, ...commits.unreadable].map((repo): WrapUpBlocker => ({
     kind: "workspace",
     message: `Could not read the branch or commit history of ${repo}`,
   }));
-  if (blockers.length > 0) return { fold: null, blockers, foldableTokens: plan.foldableTokens };
+  if (!auto && unreadable.length > 0) {
+    return { fold: null, blockers: unreadable, foldableTokens: plan.foldableTokens };
+  }
+  if (input.inspect !== false) notes.push(...unreadable);
 
   const openItems = fold.items.filter(isOpen);
-  const next = input.next === undefined ? (lastDone?.next ?? null) : input.next;
+  // A Next from an earlier wrap-up is a stale picture of the work; only one given now is written.
+  const next = input.next ?? null;
   const flat = flatCardLines({ items: fold.items, tasks: fold.tasks, cardInputs });
-  const summary = deps.summarizeFold
-    ? yield* deps.summarizeFold(
-        bot,
-        buildFoldSummaryPrompt({ cards: plan.cards, commits: commits.lines, next }),
-      )
-    : null;
+  const summary =
+    deps.summarizeFold && plan.cards.length > 0
+      ? yield* deps.summarizeFold(
+          bot,
+          buildFoldSummaryPrompt({ cards: plan.cards, commits: commits.lines, next }),
+        )
+      : null;
+  const looseRuns = looseRunsOf(plan);
   const payload: WrapUpPayload = {
     mode: input.mode,
     reason,
     cards: plan.cards,
+    ...(looseRuns === undefined ? {} : { looseRuns }),
     foldableTokens: plan.foldableTokens,
     beforeTokens: usage?.used ?? null,
     afterTokens: null,
@@ -1277,7 +1347,7 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
   };
   return {
     fold: { payload, now: yield* deps.nowIso() },
-    blockers,
+    blockers: notes,
     foldableTokens: plan.foldableTokens,
   };
 });
@@ -1304,7 +1374,9 @@ export const runWrapUp = Effect.fn("BotWrapUp.runWrapUp")(function* (
     fold: null,
     message: `Wrap-up blocked. ${blockers.map((blocker) => blocker.message).join(" ")}`,
   });
-  if (checked.blockers.length > 0 || bot === null || history === null) {
+  // The Bot's own call stops at its checks; an automatic fold goes on and reports them beside it.
+  const auto = input.trigger === "auto";
+  if (bot === null || history === null || (!auto && checked.blockers.length > 0)) {
     return blocked(checked.blockers, checked.steps);
   }
 
@@ -1317,15 +1389,26 @@ export const runWrapUp = Effect.fn("BotWrapUp.runWrapUp")(function* (
     checked.lastDone,
   );
   const steps = [...checked.steps];
-  if (prepared.blockers.length > 0) {
+  if (!auto && prepared.blockers.length > 0) {
     const detail = prepared.blockers.map((blocker) => blocker.message).join(" ");
     steps.push({ step: prepared.blockers[0]?.kind ?? "workspace", ok: false, detail });
     return blocked(prepared.blockers, steps);
   }
-  if (checked.finished.length > 0) {
+  const blockers: Array<WrapUpBlocker> = [...checked.blockers, ...prepared.blockers];
+  if (checked.finished.length > 0 && checked.blockers.length === 0) {
     const reclaimed = yield* cleanFinishedWorkerFolders(deps, checked.finished);
     steps.push(reclaimed.step);
-    if (reclaimed.blockers.length > 0) return blocked(reclaimed.blockers, steps);
+    if (!auto && reclaimed.blockers.length > 0) return blocked(reclaimed.blockers, steps);
+    blockers.push(...reclaimed.blockers);
+  }
+  if (auto && blockers.length > 0) {
+    return {
+      ok: false,
+      blockers,
+      steps,
+      fold: prepared.fold,
+      message: `Wrap-up blocked. ${blockers.map((blocker) => blocker.message).join(" ")}`,
+    };
   }
 
   return {
