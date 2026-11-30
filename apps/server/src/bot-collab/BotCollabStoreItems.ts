@@ -90,6 +90,9 @@ export const makeItemsOps = (ctx: StoreCtx) => {
             waitingReason:
               input.waitingReason === undefined ? existing.waitingReason : input.waitingReason,
             closeNote: input.closeNote === undefined ? existing.closeNote : input.closeNote,
+            conclusion: input.conclusion === undefined ? existing.conclusion : input.conclusion,
+            // Finishing again after a reopen is a new thing to look at.
+            seenAt: nextClosedAt === null || existing.closedAt === null ? null : existing.seenAt,
             lastMovedAt: nextLastMovedAt,
             updatedAt: input.now,
             closedAt: nextClosedAt,
@@ -105,6 +108,8 @@ export const makeItemsOps = (ctx: StoreCtx) => {
                 state = ${next.state},
                 waiting_reason = ${next.waitingReason},
                 close_note = ${next.closeNote},
+                conclusion = ${next.conclusion ?? null},
+                seen_at = ${next.seenAt ?? null},
                 last_moved_at = ${next.lastMovedAt},
                 updated_at = ${next.updatedAt},
                 closed_at = ${next.closedAt}
@@ -139,6 +144,18 @@ export const makeItemsOps = (ctx: StoreCtx) => {
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const markItemSeen: BotCollabStore["Service"]["markItemSeen"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_items
+      SET seen_at = ${input.now}
+      WHERE id = ${input.itemId} AND closed_at IS NOT NULL AND seen_at IS NULL
+      RETURNING id
+    `.pipe(
+      Effect.tap((rows) => bumpSnapshotIf(rows.length > 0)),
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
 
   const getItem: BotCollabStore["Service"]["getItem"] = (itemId) =>
     sql<RawItemRow>`SELECT * FROM bot_collab_items WHERE id = ${itemId} LIMIT 1`.pipe(
@@ -242,6 +259,7 @@ export const makeItemsOps = (ctx: StoreCtx) => {
   return {
     openItem,
     updateItem,
+    markItemSeen,
     getItem,
     getItemByWorkerTask,
     listOpenItemsForTask,

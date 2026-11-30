@@ -619,6 +619,17 @@ export const isDelegatedAppThread = (
   // MCP-launched threads store `delegatedFrom: null` at runtime, so check both absent shapes.
   thread.lineage.relationshipToParent === "subagent" || thread.delegatedFrom != null;
 
+/**
+ * A worker a Bot launched. Read from the thread itself, so lists leave it out in every environment
+ * and before any Bot data has loaded.
+ */
+export const isBotWorkerThread = (
+  thread: Pick<OrchestrationV2AppThread, "createdBy" | "creationSource" | "title">,
+): boolean =>
+  thread.createdBy === "agent" &&
+  thread.creationSource === "mcp" &&
+  thread.title.startsWith("[Bot] ");
+
 /** Provider-native children cannot receive messages; T3 delegate_task children can. */
 export function isProviderNativeSubagentThread(
   thread: Pick<OrchestrationV2AppThread, "lineage" | "creationSource">,

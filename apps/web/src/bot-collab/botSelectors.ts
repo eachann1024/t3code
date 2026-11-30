@@ -1,60 +1,26 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { type EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { BotCollabSnapshot, BotItemRecord, BotRecord, BotTaskRecord } from "./types";
 import { parseBotWrapUpDetail } from "./botWrapUp";
 
-/**
- * The server is merging this worker's commits right now. Only the server's own
- * merge state counts: tasks without a repo or merge record (older ones, or ones
- * with nothing to merge) are never "merging".
- */
-export function isWorkerAwaitingMerge(task: BotTaskRecord): boolean {
-  return task.mergeState === "merging" && task.status === "running";
+/** A worker cancelled by the owner or the Bot is stored as a failure with this fixed note. */
+export function isCancelledTask(task: BotTaskRecord): boolean {
+  return task.status === "cancelled" || task.errorMessage === "Cancelled.";
 }
 
-/** A live merge hit a conflict and the worker still has to fix it. */
-export function isWorkerMergeConflict(task: BotTaskRecord): boolean {
-  return task.mergeState === "conflict" && (task.status === "running" || task.status === "stuck");
-}
-
-/** A finished worker stays in the sidebar this long after it settles, then leaves it for good. */
-const FINISHED_WORKER_LISTED_MS = 30 * 60_000;
-
-/**
- * When the task settled, from the worker's own done time. updatedAt is not used for a
- * completed task: it is rewritten by later bookkeeping. A cancelled task never submits
- * a done time, so its last write is when it settled. A missing or unreadable time counts
- * as long ago.
- */
-export function finishedWorkerSettledAtMs(task: BotTaskRecord): number | null {
-  if (isWorkerAwaitingMerge(task) || isWorkerMergeConflict(task)) return null;
-  if (task.status !== "completed" && task.status !== "cancelled") return null;
-  const settledMs = Date.parse(
-    task.workerDoneSubmittedAt ?? (task.status === "cancelled" ? task.updatedAt : ""),
-  );
-  return Number.isFinite(settledMs) ? settledMs : 0;
-}
-
-/**
- * Settled worker tasks that a wrap-up already folded into a result card: the Bot's
- * conversation was rebuilt without them, so the sidebar no longer lists them.
- */
-export function getCompactedTaskIds(snapshot: BotCollabSnapshot, botId: string): Set<string> {
-  const foldedItemIds = new Set<string>();
+/** Every Item whose conversation a wrap-up folded away; they have no card left to look at. */
+export function getWrappedUpItemIds(
+  snapshot: BotCollabSnapshot,
+  botId: string,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
   for (const record of snapshot.timelineRecords ?? []) {
     if (record.botId !== botId || record.kind !== "wrap_up") continue;
     if (record.status !== "completed" && record.status !== "rebuilding") continue;
-    for (const card of parseBotWrapUpDetail(record.detail).cards) foldedItemIds.add(card.itemId);
+    for (const card of parseBotWrapUpDetail(record.detail).cards) ids.add(card.itemId);
   }
-  const taskIds = new Set<string>();
-  if (foldedItemIds.size === 0) return taskIds;
-  for (const item of snapshot.items ?? []) {
-    if (item.botId !== botId || !foldedItemIds.has(item.id)) continue;
-    for (const id of item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : [])) {
-      taskIds.add(id);
-    }
-  }
-  return taskIds;
+  return ids;
 }
 
 export interface ThreadHierarchyLike {
@@ -142,10 +108,15 @@ export function isBotOwnedThreadId(
 export function getBotManagedThreadKeys(
   environmentId: EnvironmentId | null,
   snapshot: BotCollabSnapshot,
-  threads?: ReadonlyArray<ThreadHierarchyLike>,
+  threads: ReadonlyArray<EnvironmentThreadShell>,
 ): ReadonlySet<string> {
-  if (environmentId === null) return new Set();
   const keys = new Set<string>();
+  for (const thread of threads) {
+    if (thread.isBotWorker === true) {
+      keys.add(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)));
+    }
+  }
+  if (environmentId === null) return keys;
   for (const id of getAllBotOwnedThreadIds(snapshot, threads)) {
     keys.add(scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(id))));
   }
@@ -179,23 +150,4 @@ export function getBotChildThreadOwner(
     if (bot) return { bot, kind: "worker" };
   }
   return null;
-}
-
-/** Worker tasks of a Bot's runs that have a thread, oldest first. */
-export function getBotWorkerTasks(
-  snapshot: BotCollabSnapshot,
-  bot: BotRecord,
-): ReadonlyArray<BotTaskRecord> {
-  const runIds = new Set(
-    snapshot.runs
-      .filter((run) => run.coordinatorThreadId === bot.homeThreadId)
-      .map((run) => run.id),
-  );
-  return snapshot.tasks.filter((task) => runIds.has(task.runId) && task.workerThreadId !== null);
-}
-
-/** True while a finished worker is still inside its listed window. */
-export function isFinishedWorkerListed(task: BotTaskRecord, nowMs: number): boolean {
-  const settledMs = finishedWorkerSettledAtMs(task);
-  return settledMs !== null && settledMs > 0 && nowMs - settledMs < FINISHED_WORKER_LISTED_MS;
 }

@@ -201,7 +201,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
                 status, dispatch_id, worker_thread_id, provider_instance_id, model,
                 worktree_path, branch, worktree_cleaned_at, result_status, summary, result,
                 changed_files_json, worker_done_submitted_at, error_message, last_activity_at,
-                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, target_reason, sort_order, created_at, updated_at
+                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, target_reason, kind, sort_order, created_at, updated_at
               ) VALUES (
                 ${task.id}, ${task.runId}, ${task.title}, ${task.spec},
                 ${encodeJson(task.dependsOn)}, ${task.gateId},
@@ -216,6 +216,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
                 ${task.repoPath}, ${task.repoKey ?? null}, ${task.targetBranch},
                 ${task.scope.length > 0 ? encodeJson(task.scope) : null},
                 ${task.targetReason ?? null},
+                ${task.kind ?? null},
                 ${sortOrder},
                 ${task.createdAt}, ${task.updatedAt}
               )
@@ -242,12 +243,22 @@ export const makeTasksOps = (ctx: StoreCtx) => {
             const item = itemRows[0] ? decodeItem(itemRows[0]) : null;
             if (!item) continue;
             const taskIds = [...new Set([...(item.workerTaskIds ?? []), ...link.taskIds])];
+            const iterations = [
+              ...(item.iterations ?? []),
+              {
+                number: (item.iterations?.length ?? 0) + 1,
+                title: link.iterationTitle,
+                taskIds: link.taskIds,
+                createdAt: input.now,
+              },
+            ];
             yield* sql`
               UPDATE bot_collab_items
               SET assignee_type = 'worker',
                   assignee_label = ${link.assigneeLabel},
                   worker_task_id = ${link.workerTaskId},
                   worker_task_ids_json = ${encodeJson(taskIds)},
+                  iterations_json = ${encodeJson(iterations)},
                   auto_close = CASE WHEN ${link.autoClose ? 1 : 0} = 1 THEN 1 ELSE auto_close END,
                   state = CASE WHEN state = 'stale' THEN 'in_progress' ELSE state END,
                   last_moved_at = ${input.now},

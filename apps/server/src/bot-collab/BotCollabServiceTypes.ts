@@ -10,6 +10,7 @@ import {
 import * as Schema from "effect/Schema";
 import { type CallerLimits } from "../mcp/threadAccess.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
+import { type BotTaskKind } from "./BotModelRouting.ts";
 import { type BotAvatarColor } from "./types.ts";
 import {
   type BotAvatarSpec,
@@ -42,6 +43,8 @@ export interface BotDispatchTaskInput {
   readonly target?: BotTaskTarget | undefined;
   /** The owner's words naming this model. Required when `target` is not the configured worker model. */
   readonly targetReason?: string | undefined;
+  /** The kind of work; without `target` it picks the worker model from the routing table. */
+  readonly kind?: BotTaskKind | undefined;
   readonly itemId?: string | undefined;
   /** Close the linked Item once every linked task has merged and nothing is unanswered. */
   readonly autoClose?: boolean | undefined;
@@ -300,7 +303,19 @@ export interface BotRepoStatus {
   readonly postMergeEnabled: boolean;
 }
 
+/** One demand (Item) as the owner counts it: iterations are versions of it, not more demands. */
+export interface BotDemandStatus {
+  readonly itemId: string;
+  readonly number: number;
+  readonly title: string;
+  readonly iterations: number;
+  readonly status: "in_progress" | "accepted" | "needs_you";
+}
+
 export interface BotStatusExtras {
+  /** Every demand that was not dropped, also the finished ones `demands` leaves out. */
+  readonly demandCount: number;
+  readonly demands: ReadonlyArray<BotDemandStatus>;
   readonly desktopInstall: BotDesktopInstallStatus | null;
   readonly repos: ReadonlyArray<BotRepoStatus>;
   readonly wrapUpDiagnostic: {

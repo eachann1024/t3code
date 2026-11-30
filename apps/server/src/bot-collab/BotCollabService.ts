@@ -40,6 +40,7 @@ import {
   type ScheduledTask,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { botItemPublicStatus } from "@t3tools/shared/botItemStatus";
 import { modelSelectionsEqual, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { LEADING_ORDER_TIER, pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -95,6 +96,7 @@ import * as BotHome from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
+import { classifyBotTask, loadBotModelRouting, routedModelsFor } from "./BotModelRouting.ts";
 import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH } from "./types.ts";
 import type {
   BotAvatarSpec,
@@ -148,6 +150,7 @@ import {
   type BotDeleteInput,
   type BotDesktopInstallStatus,
   type BotRepoStatus,
+  type BotDemandStatus,
   type BotStatusExtras,
 } from "./BotCollabServiceTypes.ts";
 
@@ -252,11 +255,8 @@ function clipText(text: string, max: number): string {
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
+/** Ids are left out on purpose: `bot_ask` and `bot_worker_done` find the task from the worker's thread. */
 function buildWorkerPreamble(input: {
-  readonly runId: string;
-  readonly taskId: string;
-  readonly dispatchId: string;
-  readonly coordinatorThreadId: string;
   readonly title: string;
   readonly spec: string;
   readonly workspace?:
@@ -272,33 +272,25 @@ function buildWorkerPreamble(input: {
   const ws = input.workspace;
   const folderLines = ws
     ? [
-        `- Your working directory is ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. It is not a branch. Other workers run in parallel in their own directories. Edit, build and commit ONLY here; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
+        `- Work ONLY in ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath} (not a branch; other workers have their own). Never edit, commit, stash, reset or check out in ${ws.repoPath} or another checkout, even if the spec says so.`,
         ws.installing
-          ? `- The directory starts without build output, and T3 is already installing its dependencies here in the background (\`pnpm install --frozen-lockfile --prefer-offline\`); do not start a second install. Before you need \`node_modules\`, wait for it: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. If it still says \`running\`, keep waiting; install them yourself only when it says \`failed\`.`
-          : `- The directory starts without installed dependencies or build output; install them here first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
-        `- Commit here (hooks must pass) and leave the directory clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself, and do not create a branch: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this directory (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
-        `- Do NOT run \`desktop-install\` or other post-merge repo-wide install steps yourself when working in a \`repo\` worktree; T3 runs post-merge verification (\`check:changed\`) and \`desktop-install\` automatically on \`${ws.targetBranch}\` once the repo's batch finishes merging.`,
+          ? `- T3 is installing dependencies here in the background; do not start another install. Before you need \`node_modules\`, wait: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. Keep waiting while it says \`running\`; install yourself only when it says \`failed\`.`
+          : `- Dependencies and build output are not installed; install them here first if needed (e.g. \`pnpm install --frozen-lockfile --prefer-offline\`).`,
+        `- Commit here and leave the directory clean. Never bypass hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`); if a hook fails, fix the cause, or \`bot_ask\` if you cannot. Do not create a branch, or merge, rebase onto or push \`${ws.targetBranch}\`: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto \`${ws.targetBranch}\`, runs the hook and fast-forwards it. On a conflict or failing hook you get a message here: fix it (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
+        `- Do not run \`desktop-install\` or other post-merge install steps; T3 runs them after merging.`,
       ]
     : [
-        `- Your working folder is yours alone: a git worktree for a git project, or a scratch folder for a Bot without one. When the spec names a repository and branch, work there directly, commit there, and leave its working tree clean; never leave changes only in your own folder or as a patch file.`,
-        `- If the repository's AGENTS.md defines an install or build step after changes (for example a desktop install), run it after your last commit and put its outcome in \`bot_worker_done\`.`,
+        `- Your working folder is yours alone. When the spec names a repository and branch, work and commit there directly and leave its working tree clean; never leave changes only in your own folder or as a patch. Never bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`).`,
+        `- If the repository's AGENTS.md defines an install or build step after changes, run it after your last commit and put its outcome in \`bot_worker_done\`.`,
       ];
   return [
-    `[Bot Worker Assignment]`,
-    `Run ID: ${input.runId}`,
-    `Task ID: ${input.taskId}`,
-    `Dispatch ID: ${input.dispatchId}`,
-    `Coordinator Thread ID: ${input.coordinatorThreadId}`,
-    `Task Title: ${input.title}`,
+    `[Bot Worker Assignment] ${input.title.replace(/\s+/g, " ").trim()}`,
     ``,
-    `Instructions:`,
     ...folderLines,
-    `- Never bypass git hooks (no \`--no-verify\`, no \`-n\`, no \`HUSKY=0\` or similar). If a pre-commit or other hook fails, fix the cause and commit again; if you cannot, call \`bot_ask\`.`,
     `- Do not start subagents unless explicitly asked.`,
-    `- If you need a decision or clarification before continuing, call \`bot_ask\` (if MCP tools are deferred, run \`tool_search("bot")\` then \`tool_call\`) with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, and \`question\`, then END YOUR TURN IMMEDIATELY. You will be automatically woken up when answered.`,
-    `- When finished (whether succeeded or failed), you MUST call \`bot_worker_done\` ONCE with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, \`status: "completed" | "failed"\`, \`summary\`, \`result\`, and \`changedFiles\`. The \`summary\` is shown to the owner exactly as written: plain everyday words, at most 3 lines, no commit ids, file paths or jargon. The coordinator is not woken by a clean finish; set \`needsCoordinator: true\` with a one-line \`needsCoordinatorReason\` only when it must act on your report.`,
+    `- To ask the coordinator, call \`bot_ask\` (if MCP tools are deferred, \`tool_search("bot")\` first), then end your turn.`,
+    `- When finished, success or failure, call \`bot_worker_done\` once.`,
     ``,
-    `Task Spec:`,
     input.spec,
   ].join("\n");
 }
@@ -326,7 +318,7 @@ function queueBlockers(
 }
 
 interface RetryableModelError {
-  readonly category: "quota" | "auth" | "model_not_found";
+  readonly category: "quota" | "auth" | "model_not_found" | "server";
   readonly detail: string;
 }
 
@@ -353,6 +345,13 @@ function classifyRetryableModelError(rawError: string): RetryableModelError | nu
     )
   ) {
     return { category: "model_not_found", detail };
+  }
+  if (
+    /\b(?:500|502|503|504|529)\b|internal[\s_-]?server[\s_-]?error|server[\s_-]?error|bad gateway|service[\s_-]?unavailable|gateway[\s_-]?time-?out/i.test(
+      detail,
+    )
+  ) {
+    return { category: "server", detail };
   }
   return null;
 }
@@ -643,6 +642,10 @@ export class BotCollabService extends Context.Service<
       readonly itemId: string;
       readonly note?: string | undefined;
     }) => Effect.Effect<BotItemRecord, BotCollabError>;
+    /** The owner looked at a finished Item; the lists drop it a while later. */
+    readonly markItemSeen: (input: {
+      readonly itemId: string;
+    }) => Effect.Effect<void, BotCollabError>;
     readonly memoryAddFromBot: (input: BotMemoryAddFromBotInput) => Effect.Effect<
       {
         readonly lineId: string;
@@ -871,6 +874,105 @@ const make = Effect.fn("BotCollabService.make")(function* (
   });
 
   const OPEN_ITEM_STATES = new Set<BotItemRecord["state"]>(["in_progress", "waiting", "stale"]);
+
+  /** What an Item ends with: the newest worker summary on it, as the worker wrote it. */
+  const latestItemConclusion = Effect.fn("BotCollabService.latestItemConclusion")(function* (
+    item: BotItemRecord,
+  ) {
+    const tasks: Array<BotTaskRecord> = [];
+    for (const id of itemWorkerTaskIds(item)) {
+      const task = yield* store.getTask(id);
+      if (task?.status === "completed" && task.summary?.trim()) tasks.push(task);
+    }
+    const newest = tasks.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    return newest?.summary?.trim().slice(0, 2000) ?? null;
+  });
+
+  /**
+   * The Item the owner's quote points at. The owner quoted one of the Bot's earlier messages in
+   * the message that started this turn; that message's turn worked on exactly one Item, or none.
+   */
+  const resolveQuotedItemId = Effect.fn("BotCollabService.resolveQuotedItemId")(function* (
+    bot: BotRecord,
+    activeRunId: string | null | undefined,
+  ) {
+    if (activeRunId == null) return null;
+    const threadId = ThreadId.make(bot.homeThreadId);
+    const turn = yield* threadManagement
+      .getThreadRecords(threadId, ["messages"], {
+        messageRunIds: [RunId.make(activeRunId)],
+        messageRoles: ["user"],
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    const quotedMessageIds = (turn?.messages ?? []).flatMap((message) =>
+      (message.context?.records ?? []).flatMap((record) =>
+        record.kind === "response" && "citation" in record ? [record.citation.messageId] : [],
+      ),
+    );
+    if (quotedMessageIds.length === 0) return null;
+    const quoted = yield* threadManagement
+      .getMessagesById(threadId, quotedMessageIds)
+      .pipe(Effect.orElseSucceed(() => null));
+    const quotedRunIds = new Set(
+      [...(quoted?.values() ?? [])].flatMap((message) =>
+        message.runId === null ? [] : [String(message.runId)],
+      ),
+    );
+    if (quotedRunIds.size === 0) return null;
+    const itemIds = new Set(
+      (yield* store.listItemRunsByBot(bot.id))
+        .filter((link) => quotedRunIds.has(link.runId))
+        .map((link) => link.itemId),
+    );
+    const [itemId] = itemIds;
+    if (itemId === undefined || itemIds.size > 1) return null;
+    const item = yield* store.getItem(itemId);
+    return item && item.state !== "dropped" ? item.id : null;
+  });
+
+  /**
+   * A task that names no Item still belongs to one when it builds on a task of that Item or the
+   * owner quoted that Item: a revision is another iteration of the same demand, not a new one.
+   */
+  const inferTaskItemIds = Effect.fn("BotCollabService.inferTaskItemIds")(function* (input: {
+    readonly bot: BotRecord;
+    readonly activeRunId: string | null | undefined;
+    readonly tasks: ReadonlyArray<{
+      readonly title: string;
+      readonly alias?: string | undefined;
+      readonly itemId?: string | undefined;
+      readonly dependsOn?: ReadonlyArray<string> | undefined;
+    }>;
+  }) {
+    const itemIds: Array<string | undefined> = input.tasks.map((task) => task.itemId);
+    const indexByAlias = new Map<string, number>();
+    for (const [index, task] of input.tasks.entries()) {
+      if (task.alias) indexByAlias.set(task.alias, index);
+    }
+    let quotedItemId: string | null | undefined;
+    for (const [index, task] of input.tasks.entries()) {
+      if (itemIds[index] !== undefined || isPatrolWorkerTask(task)) continue;
+      let inferred: string | undefined;
+      for (const dep of task.dependsOn ?? []) {
+        const depIndex = indexByAlias.get(dep);
+        if (depIndex !== undefined) {
+          inferred = itemIds[depIndex];
+        } else {
+          const linked = yield* store.getItemByWorkerTask(dep);
+          if (linked && linked.botId === input.bot.id && linked.state !== "dropped") {
+            inferred = linked.id;
+          }
+        }
+        if (inferred !== undefined) break;
+      }
+      if (inferred === undefined) {
+        quotedItemId ??= yield* resolveQuotedItemId(input.bot, input.activeRunId);
+        inferred = quotedItemId ?? undefined;
+      }
+      itemIds[index] = inferred;
+    }
+    return itemIds;
+  });
 
   const linkTaskToItem = Effect.fn("BotCollabService.linkTaskToItem")(function* (input: {
     readonly botId: string;
@@ -1773,6 +1875,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
           readonly detail?: string | null | undefined;
           readonly status: "info" | "failed";
           readonly taskId?: string | null | undefined;
+          readonly kind?: "renamed" | undefined;
+          readonly secondaryDetail?: string | null | undefined;
         }
       | undefined;
   }) {
@@ -1792,12 +1896,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
           id: yield* newId("bottl"),
           botId: bot.id,
           threadId: input.threadId,
-          kind: "notice",
+          kind: input.notice.kind ?? "notice",
           anchorRunId: null,
           anchorMessageId: null,
           title: input.notice.title,
           detail: input.notice.detail ?? null,
-          secondaryDetail: null,
+          secondaryDetail: input.notice.secondaryDetail ?? null,
           status: input.notice.status,
           noActionNeeded: true,
           relatedTaskId: input.notice.taskId ?? null,
@@ -2158,12 +2262,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
         activeLimit?.interactionMode,
       );
 
+      const fallbackCount = activeTask.modelFallbackCount ?? 0;
+      const modelQueue =
+        isBotOwner && coordinatorBot !== null
+          ? yield* workerModelQueue(
+              activeTask,
+              coordinatorBot.workerModelSelection,
+              coordinatorShell.modelSelection,
+            )
+          : null;
+      const nextModel = modelQueue?.next ?? null;
       const workerDefault = yield* pickWorkerDefault({
         projectId: ProjectId.make(run.projectId),
-        saved: isBotOwner ? coordinatorBot.workerModelSelection : null,
+        saved: modelQueue?.current ?? null,
         session: coordinatorShell.modelSelection,
       });
-      const alreadyFellBack = (activeTask.modelFallbackCount ?? 0) > 0;
+      const alreadyFellBack = fallbackCount > 0;
       const effectiveTaskTarget =
         alreadyFellBack && isBotOwner
           ? activeTask.target
@@ -2194,7 +2308,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       let fallbackNotice: { readonly from: string; readonly reason: string } | null = null;
       const initialResolved = yield* resolveForTarget(
-        alreadyFellBack ? coordinatorShell.modelSelection : workerDefault.selection,
+        workerDefault.selection,
         effectiveTaskTarget,
       ).pipe(Effect.result);
 
@@ -2206,11 +2320,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
               ? `${effectiveTaskTarget.providerInstanceId ?? effectiveTaskTarget.driverKind ?? workerDefault.selection.instanceId} / ${effectiveTaskTarget.model}`
               : `${workerDefault.selection.instanceId} / ${workerDefault.selection.model}`;
             const canFallback =
-              isBotOwner &&
-              !alreadyFellBack &&
+              nextModel !== null &&
               classified !== null &&
-              requestedFrom !==
-                `${coordinatorShell.modelSelection.instanceId} / ${coordinatorShell.modelSelection.model}`;
+              requestedFrom !== `${nextModel.instanceId} / ${nextModel.model}`;
             if (!canFallback) {
               return yield* initialResolved.failure;
             }
@@ -2219,13 +2331,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
               taskId: activeTask.id,
               from: requestedFrom,
               reason,
+              expectedCount: fallbackCount,
               now: yield* nowIso,
             });
             if (!recorded) {
               return yield* initialResolved.failure;
             }
             fallbackNotice = { from: requestedFrom, reason };
-            return yield* resolveForTarget(coordinatorShell.modelSelection, null);
+            return yield* resolveForTarget(nextModel, null);
           });
 
       const taskRuntimeMode = isBotOwner
@@ -2331,10 +2444,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
             initialMessage: {
               senderThreadId: coordinatorThreadId,
               text: buildWorkerPreamble({
-                runId: run.id,
-                taskId: activeTask.id,
-                dispatchId: activeDispatchId,
-                coordinatorThreadId: run.coordinatorThreadId,
                 title: activeTask.title,
                 spec: activeTask.spec,
                 workspace: taskWorkspace,
@@ -2362,21 +2471,26 @@ const make = Effect.fn("BotCollabService.make")(function* (
         launchResult = firstLaunch.success;
       } else {
         const classified = classifyRetryableModelError(firstLaunch.failure.detail);
-        const sameAsBot = modelSelectionsEqual(activeSelection, coordinatorShell.modelSelection);
-        if (isBotOwner && !alreadyFellBack && fallbackNotice === null && classified && !sameAsBot) {
+        if (
+          nextModel !== null &&
+          fallbackNotice === null &&
+          classified &&
+          !modelSelectionsEqual(activeSelection, nextModel)
+        ) {
           const from = `${activeSelection.instanceId} / ${activeSelection.model}`;
           const reason = `${classified.category}: ${classified.detail}`;
           const recorded = yield* store.recordTaskModelFallback({
             taskId: activeTask.id,
             from,
             reason,
+            expectedCount: fallbackCount,
             now: yield* nowIso,
           });
           if (!recorded) {
             return yield* firstLaunch.failure;
           }
           fallbackNotice = { from, reason };
-          activeSelection = coordinatorShell.modelSelection;
+          activeSelection = nextModel;
           launchResult = yield* runLaunch(activeSelection, ":fallback");
         } else {
           return yield* firstLaunch.failure;
@@ -2411,7 +2525,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* recordQuiet({
           threadId: run.coordinatorThreadId,
           dedupeKey: `worker-model-fallback:${activeTask.id}:${effectiveFallback.from}`,
-          line: `Task ${activeTask.id} (${activeTask.title}) could not use ${effectiveFallback.from} (${effectiveFallback.reason}); T3 fell back once to your own model (${to}) and started it.`,
+          line: `Task ${activeTask.id} (${activeTask.title}) is in progress on ${to}: T3 started it there because ${effectiveFallback.from} was unavailable (${effectiveFallback.reason}). Do not dispatch it again.`,
         });
       }
       return attached;
@@ -2638,6 +2752,34 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return reason?.trim() || null;
   };
 
+  /**
+   * The models a task may run on, in order: the table's row for its kind (else the Bot's worker
+   * model), then the Bot's own. Each fallback moves one on; an explicit target comes before them all.
+   */
+  const workerModelQueue = Effect.fn("BotCollabService.workerModelQueue")(function* (
+    task: BotTaskRecord,
+    saved: ModelSelection | null,
+    session: ModelSelection,
+  ) {
+    const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
+    const routed = routedModelsFor(table, task.kind ?? classifyBotTask(table, task));
+    const list = [...(routed.length > 0 ? routed : saved ? [saved] : []), session];
+    const hasTarget = Boolean(
+      task.target?.model ?? task.target?.providerInstanceId ?? task.target?.driverKind,
+    );
+    const models = list.filter(
+      (model, index) =>
+        list.findIndex((other) =>
+          sameModel(other, { model: model.model, providerInstanceId: model.instanceId }),
+        ) === index && !(hasTarget && sameModel(model, task.target)),
+    );
+    const index = (task.modelFallbackCount ?? 0) - (hasTarget ? 1 : 0);
+    return {
+      current: models[Math.max(index, 0)] ?? session,
+      next: models[index + 1] ?? null,
+    };
+  });
+
   const dispatch: BotCollabService["Service"]["dispatch"] = Effect.fn("BotCollabService.dispatch")(
     function* (input) {
       if (input.tasks.length === 0) {
@@ -2672,10 +2814,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const coordinatorBot = yield* store.getBotByHomeThread(input.coordinatorThreadId);
       const coordinatorIsBot = coordinatorBot !== null && coordinatorBot.deletedAt === null;
 
+      const effectiveItemIds = coordinatorIsBot
+        ? yield* inferTaskItemIds({
+            bot: coordinatorBot,
+            activeRunId: shell.activeRunId == null ? null : String(shell.activeRunId),
+            tasks: input.tasks,
+          })
+        : input.tasks.map((task) => task.itemId);
+
       // Every Item a task names is checked before anything is created: a bad id must not leave
       // queued tasks behind that a later scheduling pass would launch.
-      for (const taskInput of input.tasks) {
-        if (taskInput.itemId === undefined) {
+      for (const [index, taskInput] of input.tasks.entries()) {
+        const itemId = effectiveItemIds[index];
+        if (taskInput.itemId === undefined && itemId === undefined) {
           if (taskInput.autoClose === true && !coordinatorIsBot) {
             return yield* makeBotCollabError(
               "invalid_request",
@@ -2690,17 +2841,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
             "`itemId` can only be used from a Bot coordinator thread.",
           );
         }
-        const item = yield* store.getItem(taskInput.itemId);
+        const item = yield* store.getItem(itemId!);
         if (!item || item.botId !== coordinatorBot.id) {
           return yield* makeBotCollabError(
             "item_not_found",
-            `Item ${taskInput.itemId} was not found for this Bot. Open it with \`bot_item\` first, or leave \`itemId\` out.`,
+            `Item ${itemId} was not found for this Bot. Open it with \`bot_item\` first, or leave \`itemId\` out.`,
           );
         }
-        if (!OPEN_ITEM_STATES.has(item.state)) {
+        if (item.state === "dropped") {
           return yield* makeBotCollabError(
             "invalid_state",
-            `Item #${item.number} is already ${item.state} and cannot take a new worker. Reopen it with \`bot_item\` \`update\` (\`state: "in_progress"\`) first.`,
+            `Item #${item.number} was dropped and cannot take a new worker. Reopen it with \`bot_item\` \`update\` (\`state: "in_progress"\`) first.`,
           );
         }
       }
@@ -2933,6 +3084,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           dependsOn: deps,
           gateId,
           target: taskInput.target ?? null,
+          kind: taskInput.kind ?? null,
           targetReason: coordinatorIsBot
             ? keptNamedReason(
                 coordinatorBot.workerModelSelection,
@@ -2977,11 +3129,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (coordinatorIsBot) {
         // A task that names no Item gets its own, titled like the task and closing by itself.
         const autoItemIdByIndex = new Map<number, string>();
-        const runningPatrol = input.tasks.some((entry) => entry.itemId === undefined)
+        const runningPatrol = effectiveItemIds.some((entry) => entry === undefined)
           ? yield* store.getLatestRunningPatrolTimeline(coordinatorBot.id)
           : null;
         for (const [index, taskInput] of input.tasks.entries()) {
-          if (taskInput.itemId !== undefined || isPatrolWorkerTask(taskInput)) continue;
+          if (effectiveItemIds[index] !== undefined || isPatrolWorkerTask(taskInput)) continue;
           const opened = yield* store.openItem({
             id: yield* newId("botitem"),
             botId: coordinatorBot.id,
@@ -3002,13 +3154,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const newTaskById = new Map(tasksToCreate.map((task) => [task.id, task]));
         const batchByItem = new Map<
           string,
-          { readonly taskIds: Array<string>; autoClose: boolean }
+          { readonly taskIds: Array<string>; readonly titles: Array<string>; autoClose: boolean }
         >();
         for (const [index, taskInput] of input.tasks.entries()) {
-          const itemId = taskInput.itemId ?? autoItemIdByIndex.get(index);
+          const itemId = effectiveItemIds[index] ?? autoItemIdByIndex.get(index);
           if (itemId === undefined) continue;
-          const entry = batchByItem.get(itemId) ?? { taskIds: [], autoClose: false };
+          const entry = batchByItem.get(itemId) ?? {
+            taskIds: [],
+            titles: [],
+            autoClose: false,
+          };
           entry.taskIds.push(preparedIds[index]!);
+          entry.titles.push(taskInput.title.trim());
           entry.autoClose ||= taskInput.itemId === undefined || taskInput.autoClose === true;
           batchByItem.set(itemId, entry);
         }
@@ -3030,7 +3187,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
             taskIds: entry.taskIds,
             workerTaskId: primary.id,
             assigneeLabel: primary.title,
+            iterationTitle: entry.titles[0] ?? primary.title,
             autoClose: entry.autoClose,
+          });
+        }
+      }
+
+      // More work on a finished Item reopens it; accepting it again is a new close.
+      for (const link of itemLinks) {
+        const linked = yield* store.getItem(link.itemId);
+        if (linked?.state === "done") {
+          yield* store.updateItem({
+            itemId: link.itemId,
+            state: "in_progress",
+            waitingReason: null,
+            bumpMovedAt: true,
+            now,
           });
         }
       }
@@ -3672,6 +3844,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           assigneeType: "bot",
           assigneeLabel: null,
           closeNote: note,
+          conclusion: yield* latestItemConclusion(item),
           now: yield* nowIso,
         });
         if (updated && updated.state === "done") closed.push(updated);
@@ -6088,7 +6261,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
 
         const run = yield* store.getRun(task.runId);
-        if (input.runStatus === "failed" && run && (task.modelFallbackCount ?? 0) === 0) {
+        if (input.runStatus === "failed" && run) {
           const classified = classifyRetryableModelError(runtimeFailureText);
           if (classified !== null) {
             const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
@@ -6099,23 +6272,30 @@ const make = Effect.fn("BotCollabService.make")(function* (
                     .pipe(Effect.orElseSucceed(() => null))
                 : null;
             const currentModelKey = `${task.providerInstanceId ?? ""} / ${task.model ?? ""}`;
-            const botModelKey = coordinatorShell
-              ? `${coordinatorShell.modelSelection.instanceId} / ${coordinatorShell.modelSelection.model}`
-              : null;
-            if (coordinatorShell && botModelKey !== null && currentModelKey !== botModelKey) {
+            const nextModel =
+              coordinatorBot && coordinatorShell
+                ? (yield* workerModelQueue(
+                    task,
+                    coordinatorBot.workerModelSelection,
+                    coordinatorShell.modelSelection,
+                  )).next
+                : null;
+            const nextModelKey = nextModel ? `${nextModel.instanceId} / ${nextModel.model}` : null;
+            if (nextModelKey !== null && currentModelKey !== nextModelKey) {
               const fallbackReason = `${classified.category}: ${classified.detail}`;
               const reset = yield* store.recordTaskModelFallback({
                 taskId: task.id,
                 from: currentModelKey,
                 reason: fallbackReason,
                 resetForRelaunch: true,
+                expectedCount: task.modelFallbackCount ?? 0,
                 now,
               });
               if (reset) {
                 yield* recordQuiet({
                   threadId: run.coordinatorThreadId,
                   dedupeKey: `worker-model-fallback-runtime:${task.id}:${currentModelKey}`,
-                  line: `Task ${task.id} (${task.title}) failed at runtime on ${currentModelKey} (${fallbackReason}); T3 fell back once to your own model (${botModelKey}) and re-launched it.`,
+                  line: `Task ${task.id} (${task.title}) is still in progress: T3 moved the same task to ${nextModelKey} and it continues there with a new worker. Do not dispatch it again. Its previous worker stopped on ${currentModelKey} (${fallbackReason}); that does not count as a failure.`,
                 });
                 yield* scheduleReadyTasks(task.runId);
                 yield* publishSnapshot;
@@ -9332,6 +9512,33 @@ const make = Effect.fn("BotCollabService.make")(function* (
           if (root) repoCandidates.add(root);
         }
       }
+      const demands: Array<BotDemandStatus> = [];
+      if (bot && bot.deletedAt === null) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const tasksById = new Map(tasks.map((task) => [task.id, task]));
+        const gates: Array<BotGateRecord> = [];
+        for (const runId of new Set(tasks.map((task) => task.runId))) {
+          gates.push(...(yield* store.listGatesByRun(runId)));
+        }
+        const questions = yield* store.listPendingQuestionsForCoordinator(input.callerThreadId);
+        for (const item of yield* store.listItemsByBot(bot.id)) {
+          const { status } = botItemPublicStatus({
+            item,
+            tasksById,
+            questions: questions.map((question) => ({ ...question, status: "pending" })),
+            gates,
+            nowMs,
+          });
+          if (status === null) continue;
+          demands.push({
+            itemId: item.id,
+            number: item.number,
+            title: item.title,
+            iterations: Math.max(1, item.iterations?.length ?? 0),
+            status,
+          });
+        }
+      }
       const repos: Array<BotRepoStatus> = [];
       for (const repoPath of repoCandidates) {
         const [branch, headSha, porcelain, postMergeEnabled] = yield* Effect.all([
@@ -9364,7 +9571,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
           contextEstimated: usage?.estimated ?? false,
         };
       }
-      return { desktopInstall, repos, wrapUpDiagnostic };
+      const demandCount = demands.length;
+      const acceptedShown = new Set(
+        demands
+          .filter((demand) => demand.status === "accepted")
+          .toSorted((a, b) => b.number - a.number)
+          .slice(0, 20)
+          .map((demand) => demand.itemId),
+      );
+      const listedDemands = demands.filter(
+        (demand) => demand.status !== "accepted" || acceptedShown.has(demand.itemId),
+      );
+      return { demandCount, demands: listedDemands, desktopInstall, repos, wrapUpDiagnostic };
     });
 
   const setRepoPostMergeEnabled: BotCollabService["Service"]["setRepoPostMergeEnabled"] = Effect.fn(
@@ -9841,6 +10059,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
       updated = patrolSync.success;
     }
     if (nextName && nextName !== existing.name) {
+      // A quiet line: the owner sees the status row and the Bot reads it next turn, with no wake.
+      yield* recordQuiet({
+        threadId: updated.homeThreadId,
+        dedupeKey: `renamed:${updated.id}:${now}`,
+        line: `Your name was changed from "${existing.name}" to "${nextName}" at ${now}. Use the new name from now on.`,
+        notice: {
+          kind: "renamed",
+          title: "Renamed",
+          detail: existing.name,
+          secondaryDetail: nextName,
+          status: "info",
+        },
+      }).pipe(Effect.ignoreCause({ log: true }));
       const cmdUuid = yield* random.uuidV4();
       const title = yield* decodeTrimmedNonEmptyString(nextName).pipe(
         Effect.mapError(() => makeBotCollabError("invalid_request", "Bot name cannot be empty.")),
@@ -10308,6 +10539,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
             ? null
             : undefined,
       closeNote: input.note?.trim() ?? undefined,
+      ...(nextState === "done" && existing.state !== "done"
+        ? { conclusion: yield* latestItemConclusion(existing) }
+        : {}),
       bumpMovedAt: true,
       now,
     });
@@ -10397,6 +10631,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
       return updated ?? item;
     },
   );
+
+  const markItemSeen: BotCollabService["Service"]["markItemSeen"] = Effect.fn(
+    "BotCollabService.markItemSeen",
+  )(function* (input) {
+    const marked = yield* store.markItemSeen({ itemId: input.itemId, now: yield* nowIso });
+    if (marked) yield* publishSnapshot;
+  });
 
   /** Two lines say the same thing when one holds nearly all of the other's words. */
   const memoryTextsOverlap = (left: string, right: string) => {
@@ -11299,6 +11540,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     itemAction,
     continueStaleItem,
     dropItem,
+    markItemSeen,
     memoryAddFromBot,
     addMemoryLine,
     editMemoryLine,

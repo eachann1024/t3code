@@ -44,7 +44,8 @@ import {
 } from "./threadDetailsItems";
 import { ThreadDetailsBlocks } from "./ThreadDetailsBlocks";
 import { BotItemsSection, BotStatusSection } from "../../bot-collab/BotDetailsSections";
-import type { BotItemRecord, BotRecord } from "../../bot-collab/types";
+import type { BotDemand } from "../../bot-collab/botDemands";
+import type { BotRecord } from "../../bot-collab/types";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useProject, useServerConfigs } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
@@ -106,12 +107,12 @@ interface ThreadDetailsPanelProps extends Pick<
   /** Set on a Bot's home thread, which shows the Bot's own set of details. */
   bot?: {
     record: BotRecord;
-    items: ReadonlyArray<BotItemRecord>;
+    /** The demands the Items list shows, one row each. */
+    demands: ReadonlyArray<BotDemand>;
+    homeThreadKey: string;
     patrolNextRunAt: string | null;
     isWorking: boolean;
     onOpenSettings: () => void;
-    workerThreadIdByTaskId: ReadonlyMap<string, string>;
-    onOpenWorkerThread: (threadId: string) => void;
   };
 }
 
@@ -385,9 +386,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <BotItemsSection
                   environmentId={props.environmentId}
                   bot={bot.record}
-                  items={bot.items}
-                  workerThreadIdByTaskId={bot.workerThreadIdByTaskId}
-                  onOpenWorkerThread={bot.onOpenWorkerThread}
+                  demands={bot.demands}
+                  homeThreadKey={bot.homeThreadKey}
                 />
               ) : null}
 

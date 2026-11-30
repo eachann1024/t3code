@@ -12,6 +12,7 @@ import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   OrchestrationV2ThreadShell,
+  isBotWorkerThread,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
@@ -728,14 +729,14 @@ export function createEnvironmentThreadShellAtoms(input: {
     ),
   ).pipe(Atom.withLabel("environment-any-hiding-thread-tags"));
 
-  /** threadShellsAtom without the threads the tag filter hides, for pickers and palettes. */
+  /** threadShellsAtom without Bot workers and what the tag filter hides, for pickers and palettes. */
   let previousVisibleThreadShells: ReadonlyArray<EnvironmentThreadShell> = [];
   const visibleThreadShellsAtom = Atom.make((get) => {
     const threads = get(threadShellsAtom);
     const hidden = get(hiddenThreadKeysAtom);
-    if (hidden.size === 0) return threads;
     const next = threads.filter(
       (thread) =>
+        thread.isBotWorker !== true &&
         !hidden.has(threadKey({ environmentId: thread.environmentId, threadId: thread.id })),
     );
     if (arrayElementsEqual(previousVisibleThreadShells, next)) return previousVisibleThreadShells;
@@ -798,6 +799,7 @@ export function createEnvironmentThreadShellAtoms(input: {
       for (const thread of get(environmentThreadsAtom(environmentId))) {
         if (
           thread.archivedAt !== null ||
+          isBotWorkerThread(thread) ||
           isShownUnderParent({ environmentId, threadId: thread.id }, thread.lineage, underParent) ||
           hidden.has(threadKey({ environmentId, threadId: thread.id }))
         ) {

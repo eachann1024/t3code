@@ -70,6 +70,13 @@ export type BotItemOrigin = "owner" | "patrol" | "handover";
 export type BotItemState = "in_progress" | "waiting" | "stale" | "done" | "dropped";
 export type BotItemAssigneeType = "bot" | "worker";
 
+export interface BotItemIteration {
+  readonly number: number;
+  readonly title: string;
+  readonly taskIds: ReadonlyArray<string>;
+  readonly createdAt: string;
+}
+
 export interface BotItemRecord {
   readonly id: string;
   readonly botId: string;
@@ -87,6 +94,12 @@ export interface BotItemRecord {
   readonly state: BotItemState;
   readonly waitingReason: string | null;
   readonly closeNote: string | null;
+  /** What the Item ended with, in the worker's words. */
+  readonly conclusion?: string | null | undefined;
+  /** Dispatches to this Item in order; the server counts them. */
+  readonly iterations?: ReadonlyArray<BotItemIteration> | undefined;
+  /** When the owner first saw this Item finished. */
+  readonly seenAt?: string | null | undefined;
   readonly lastMovedAt: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -180,7 +193,8 @@ export type BotTimelineRecordKind =
   | "upkeep_summary"
   | "upkeep_run"
   | "wrap_up"
-  | "notice";
+  | "notice"
+  | "renamed";
 
 export interface BotTimelineRecord {
   readonly id: string;
@@ -316,6 +330,7 @@ export interface BotOwnedThreadRecord {
   readonly threadId: string;
   readonly botId: string;
   readonly kind: BotOwnedThreadKind;
+  readonly taskId?: string | undefined;
 }
 
 export interface BotCollabSnapshot {

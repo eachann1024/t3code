@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./botItemStatus": {
+      "types": "./src/botItemStatus.ts",
+      "import": "./src/botItemStatus.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"

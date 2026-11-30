@@ -46,8 +46,7 @@ import { Button, InlineButton } from "../ui/button";
 import { FreshSessionRow, ModelSwitchRow } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
-import { BotNoticeRow } from "../../bot-collab/BotNoticeRow";
-import { parseBotNotice, parseBotWorkerAssignment } from "../../bot-collab/botNotice";
+import { parseBotWorkerAssignment } from "../../bot-collab/botNotice";
 import type { BotWorkerAssignment } from "../../bot-collab/botNotice";
 import { useBotCollabState } from "../../bot-collab/botCollabClient";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
@@ -285,7 +284,6 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
 
 function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
-  const botNotice = ctx.isBotChat === true ? parseBotNotice(row.message.text) : null;
   const workerAssignment = parseBotWorkerAssignment(row.message.text);
   return ctx.workflowOpening?.messageId === row.message.id ? (
     <WorkflowOpeningBlock
@@ -294,13 +292,6 @@ function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "messag
       onOpenThread={(threadId, intent) =>
         ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
       }
-    />
-  ) : botNotice !== null ? (
-    <BotNoticeRow
-      environmentId={ctx.activeThreadEnvironmentId}
-      notice={botNotice}
-      latestInstall={ctx.latestBotInstallMessageId === row.message.id}
-      onOpenWorker={ctx.onOpenBotChildThread}
     />
   ) : workerAssignment !== null ? (
     <WorkerAssignmentRow row={row} assignment={workerAssignment} />
@@ -325,10 +316,17 @@ function WorkerAssignmentRow({
   const revealRef = findRevealRef(() => setExpanded(true));
   const { snapshot } = useBotCollabState(ctx.activeThreadEnvironmentId);
   const botName = (() => {
+    const workerThreadId = ctx.threadRef?.threadId;
     const run = snapshot.runs.find((candidate) =>
-      snapshot.tasks.some((task) => task.id === assignment.taskId && task.runId === candidate.id),
+      snapshot.tasks.some(
+        (task) =>
+          task.runId === candidate.id &&
+          (task.id === assignment.taskId ||
+            (workerThreadId !== undefined && task.workerThreadId === workerThreadId)),
+      ),
     );
-    const coordinatorThreadId = run?.coordinatorThreadId ?? assignment.coordinatorThreadId;
+    const coordinatorThreadId =
+      run?.coordinatorThreadId ?? assignment.coordinatorThreadId ?? row.message.senderThreadId;
     return snapshot.bots?.find((bot) => bot.homeThreadId === coordinatorThreadId)?.name ?? null;
   })();
   const bodyMounted = expanded || ctx.findActive;

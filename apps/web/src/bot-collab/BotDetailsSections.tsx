@@ -1,7 +1,6 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 import {
-  ArrowUpRightIcon,
   CheckIcon,
   CircleCheckIcon,
   CircleSlashIcon,
@@ -33,27 +32,15 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { cn } from "../lib/utils";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFormat";
-import { continueBotItem, dropBotItem, patrolBotNow, useBotCollabState } from "./botCollabClient";
-import { botLiveStateLabel, botStatusWordCountLabel, botStatusWordLabel } from "./botStatusWords";
-import {
-  BotRunHoverCard,
-  botRunInfoForTasks,
-  type BotRunHoverMeta,
-  type BotRunInfo,
-} from "./BotRunCard";
-import type { BotCollabSnapshot, BotItemRecord, BotRecord } from "./types";
+import { patrolBotNow, useBotCollabState } from "./botCollabClient";
+import { BotDemandRow } from "./BotDemandRow";
+import { openBotDemand } from "./BotDemandCard";
+import type { BotDemand } from "./botDemands";
+import { getBotItems } from "./botSelectors";
+import { botLiveStateLabel, botPublicStatusLabel } from "./botStatusWords";
+import type { BotItemRecord, BotRecord } from "./types";
 
-const DAY_MS = 86_400_000;
-const WEEK_MS = 7 * DAY_MS;
-const OPEN_PREVIEW_LIMIT = 6;
-
-const ITEM_STATE_DOT_CLASS: Record<BotItemRecord["state"], string> = {
-  in_progress: "bg-info",
-  waiting: "bg-warning",
-  stale: "bg-warning",
-  done: "bg-success",
-  dropped: "bg-muted-foreground/40",
-};
+const OPEN_PREVIEW_LIMIT = 8;
 
 function originLabel(gt: ReturnType<typeof useGT>, item: BotItemRecord): string {
   switch (item.origin) {
@@ -210,208 +197,28 @@ export function BotStatusSection({
   );
 }
 
-type ItemRunInfo = BotRunInfo;
-type ItemHoverMeta = BotRunHoverMeta;
-
-function itemRunInfo(
-  item: BotItemRecord,
-  snapshot: Pick<BotCollabSnapshot, "tasks" | "taskStatsByTaskId">,
-): ItemRunInfo {
-  const taskIds =
-    item.workerTaskIds && item.workerTaskIds.length > 0
-      ? item.workerTaskIds
-      : item.workerTaskId
-        ? [item.workerTaskId]
-        : [];
-  const closed = item.state === "done" || item.state === "dropped";
-  return botRunInfoForTasks(taskIds, snapshot, {
-    startedAt: item.createdAt,
-    endedAt: closed ? (item.closedAt ?? item.updatedAt) : null,
-  });
-}
-
-function ItemRow({
-  item,
-  trailing,
-  runInfo,
-  hoverMeta,
-  workerThreadId,
-  onOpenWorkerThread,
-  children,
-}: {
-  readonly item: BotItemRecord;
-  readonly trailing?: React.ReactNode;
-  readonly runInfo: ItemRunInfo;
-  readonly hoverMeta?: ItemHoverMeta | undefined;
-  /** The worker thread doing this Item, when a dispatched worker has it. */
-  readonly workerThreadId?: string | null | undefined;
-  readonly onOpenWorkerThread?: ((threadId: string) => void) | undefined;
-  readonly children?: React.ReactNode;
-}) {
-  const gt = useGT();
-  const [expanded, setExpanded] = useState(false);
-  const opensWorker = workerThreadId != null && onOpenWorkerThread !== undefined;
-  const extra = [
-    item.originDetail && item.origin !== "handover" ? item.originDetail : null,
-    item.state === "waiting" ? item.waitingReason : null,
-    item.closeNote,
-  ].filter((text): text is string => typeof text === "string" && text.trim().length > 0);
-  const row = (
-    <button
-      type="button"
-      aria-expanded={opensWorker ? undefined : expanded}
-      onClick={() => {
-        if (opensWorker) onOpenWorkerThread(workerThreadId);
-        else setExpanded((value) => !value);
-      }}
-      className={cn(
-        "flex min-h-8 cursor-pointer flex-col justify-center gap-0.5 rounded-lg py-1 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-        THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-      )}
-    >
-      <span className="flex min-w-0 items-center gap-2 text-sm">
-        <span className="inline-flex size-2 shrink-0 items-center justify-center" aria-hidden>
-          <span className={cn("size-1.5 rounded-full", ITEM_STATE_DOT_CLASS[item.state])} />
-        </span>
-        <span className="shrink-0 text-xs text-muted-foreground/70 tabular-nums">
-          #{item.number}
-        </span>
-        <span
-          className={cn(
-            "min-w-0 flex-1 font-medium text-foreground/80",
-            expanded ? "whitespace-normal" : "truncate",
-          )}
-        >
-          {item.title}
-        </span>
-        {trailing}
-      </span>
-      {expanded ? (
-        <span className="flex flex-col gap-0.5 pt-0.5 text-2xs leading-relaxed text-foreground/80">
-          {extra.length > 0 ? (
-            extra.map((text) => <span key={text}>{text}</span>)
-          ) : (
-            <span className="text-muted-foreground">{gt("No more details on this item.")}</span>
-          )}
-        </span>
-      ) : null}
-    </button>
-  );
-  return (
-    <li className="flex flex-col">
-      <BotRunHoverCard render={row} side="left" info={runInfo} meta={hoverMeta} />
-      {children ? <div className={THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS}>{children}</div> : null}
-    </li>
-  );
-}
-
-/** What the Bot is tracking: open work first, then a collapsible list of recent completions. */
+/** What the Bot is tracking: one row per demand, in the three words the owner sees. */
 export function BotItemsSection({
   environmentId,
   bot,
-  items,
-  workerThreadIdByTaskId,
-  onOpenWorkerThread,
+  demands,
+  homeThreadKey,
 }: {
   readonly environmentId: EnvironmentId;
   readonly bot: BotRecord;
-  readonly items: ReadonlyArray<BotItemRecord>;
-  readonly workerThreadIdByTaskId?: ReadonlyMap<string, string> | undefined;
-  readonly onOpenWorkerThread?: ((threadId: string) => void) | undefined;
+  readonly demands: ReadonlyArray<BotDemand>;
+  readonly homeThreadKey: string;
 }) {
   const gt = useGT();
-  const time = useTimeFormatting(environmentId);
-  const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [allClosedOpen, setAllClosedOpen] = useState(false);
-  const [showAllOpen, setShowAllOpen] = useState(false);
-
-  const needsYou = items
-    .filter((item) => item.state === "stale" || item.state === "waiting")
-    .toSorted((left, right) => Number(right.state === "stale") - Number(left.state === "stale"));
-  const working = items.filter((item) => item.state === "in_progress");
-  const done = items.filter((item) => item.state === "done");
-  const closed = items.filter((item) => item.state === "done" || item.state === "dropped");
-  const openCount = needsYou.length + working.length;
-  const doneThisWeek = done
-    .filter((item) => {
-      const closedMs = Date.parse(item.closedAt ?? item.updatedAt);
-      return Number.isFinite(closedMs) && time.nowMs - closedMs <= WEEK_MS;
-    })
-    .toSorted(
-      (left, right) =>
-        Date.parse(right.closedAt ?? right.updatedAt) - Date.parse(left.closedAt ?? left.updatedAt),
-    );
-
-  const limited = <T,>(list: ReadonlyArray<T>) =>
-    showAllOpen ? list : list.slice(0, OPEN_PREVIEW_LIMIT);
-  const hiddenCount = (list: ReadonlyArray<unknown>) =>
-    showAllOpen ? 0 : Math.max(0, list.length - OPEN_PREVIEW_LIMIT);
-
-  const workerThreadOf = (item: BotItemRecord) =>
-    item.workerTaskId ? (workerThreadIdByTaskId?.get(item.workerTaskId) ?? null) : null;
-  const botSnapshot = useBotCollabState(environmentId).snapshot;
-
-  const itemHoverMeta = (item: BotItemRecord): ItemHoverMeta => {
-    const source = item.origin !== "owner" ? originLabel(gt, item) : null;
-    let waitingText: string | null = null;
-    if (item.state === "waiting") {
-      const movedMs = Date.parse(item.lastMovedAt);
-      const waitDays = Number.isFinite(movedMs)
-        ? Math.max(0, Math.floor((time.nowMs - movedMs) / DAY_MS))
-        : 0;
-      const reason = item.waitingReason ?? gt("Waiting on external reply");
-      waitingText =
-        waitDays >= 1
-          ? gt("{reason} · waited {days, plural, one {{days} day} other {{days} days}}", {
-              reason,
-              days: waitDays,
-            })
-          : reason;
-    }
-    let idleText: string | null = null;
-    if (item.state === "stale") {
-      const movedMs = Date.parse(item.lastMovedAt);
-      const idleDays = Number.isFinite(movedMs)
-        ? Math.max(1, Math.floor((time.nowMs - movedMs) / DAY_MS))
-        : 1;
-      idleText = gt("{count, plural, one {{count} day idle} other {{count} days idle}}", {
-        count: idleDays,
-      });
-    }
-    return { source, waiting: waitingText, idle: idleText };
-  };
-
-  const runItemAction = async (
-    itemId: string,
-    action: typeof continueBotItem,
-    failureTitle: string,
-  ) => {
-    if (busyItemId !== null) return;
-    setBusyItemId(itemId);
-    try {
-      await action(environmentId, itemId);
-      setBusyItemId(null);
-    } catch (error) {
-      setBusyItemId(null);
-      toastManager.add({
-        type: "error",
-        title: failureTitle,
-        description: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  const groupHeading = (label: string, urgent = false) => (
-    <li
-      className={cn(
-        "pt-1.5 pb-0.5 text-2xs font-medium select-none",
-        urgent ? "text-warning-foreground" : "text-muted-foreground",
-        THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-      )}
-    >
-      {label}
-    </li>
+  const [showAll, setShowAll] = useState(false);
+  const { snapshot } = useBotCollabState(environmentId);
+  const closed = getBotItems(snapshot, bot.id).filter(
+    (item) => item.state === "done" || item.state === "dropped",
   );
+  const openCount = demands.filter((demand) => demand.status !== "accepted").length;
+  const shown = showAll ? demands : demands.slice(0, OPEN_PREVIEW_LIMIT);
+  const hidden = demands.length - shown.length;
 
   return (
     <>
@@ -438,7 +245,7 @@ export function BotItemsSection({
         }
       >
         <div>
-          {items.length === 0 ? (
+          {demands.length === 0 ? (
             <p
               className={cn(
                 "py-1.5 text-2xs leading-relaxed text-muted-foreground",
@@ -449,109 +256,26 @@ export function BotItemsSection({
             </p>
           ) : (
             <ul className="m-0 list-none p-0">
-              {needsYou.length > 0
-                ? groupHeading(botStatusWordCountLabel(gt, "needs_you", needsYou.length), true)
-                : null}
-              {limited(needsYou).map((item) => {
-                const hoverMeta = itemHoverMeta(item);
-                const stale = item.state === "stale";
-                return (
-                  <ItemRow
-                    key={item.id}
-                    item={item}
-                    workerThreadId={workerThreadOf(item)}
-                    onOpenWorkerThread={onOpenWorkerThread}
-                    runInfo={itemRunInfo(item, botSnapshot)}
-                    hoverMeta={hoverMeta}
-                    trailing={
-                      stale && hoverMeta.idle ? (
-                        <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-                          {hoverMeta.idle}
-                        </span>
-                      ) : null
-                    }
-                  >
-                    {stale ? (
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="compact"
-                          disabled={busyItemId === item.id || bot.paused}
-                          onClick={() =>
-                            void runItemAction(
-                              item.id,
-                              continueBotItem,
-                              gt("Could not resume item"),
-                            )
-                          }
-                        >
-                          {gt("Let it continue")}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="compact"
-                          disabled={busyItemId === item.id}
-                          onClick={() =>
-                            void runItemAction(item.id, dropBotItem, gt("Could not drop item"))
-                          }
-                        >
-                          {gt("Drop it")}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </ItemRow>
-                );
-              })}
-
-              {working.length > 0
-                ? groupHeading(botStatusWordCountLabel(gt, "working", working.length))
-                : null}
-              {limited(working).map((item) => (
-                <ItemRow
-                  key={item.id}
-                  item={item}
-                  workerThreadId={workerThreadOf(item)}
-                  onOpenWorkerThread={onOpenWorkerThread}
-                  runInfo={itemRunInfo(item, botSnapshot)}
-                  hoverMeta={itemHoverMeta(item)}
-                />
+              {shown.map((demand) => (
+                <li key={demand.key}>
+                  <BotDemandRow
+                    demand={demand}
+                    onOpen={() => openBotDemand(environmentId, homeThreadKey, demand)}
+                    className={THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS}
+                  />
+                </li>
               ))}
-
-              {doneThisWeek.length > 0
-                ? groupHeading(botStatusWordCountLabel(gt, "done", doneThisWeek.length))
-                : null}
-              {limited(doneThisWeek).map((item) => (
-                <ItemRow
-                  key={item.id}
-                  item={item}
-                  workerThreadId={workerThreadOf(item)}
-                  onOpenWorkerThread={onOpenWorkerThread}
-                  runInfo={itemRunInfo(item, botSnapshot)}
-                  hoverMeta={itemHoverMeta(item)}
-                  trailing={
-                    <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-                      {time.past(item.closedAt ?? item.updatedAt)}
-                    </span>
-                  }
-                />
-              ))}
-
-              {hiddenCount(needsYou) + hiddenCount(working) + hiddenCount(doneThisWeek) > 0 ? (
+              {hidden > 0 ? (
                 <li>
                   <button
                     type="button"
-                    onClick={() => setShowAllOpen(true)}
+                    onClick={() => setShowAll(true)}
                     className={cn(
                       "flex min-h-8 w-full cursor-pointer items-center rounded-lg py-1 text-left text-2xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                       THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
                     )}
                   >
-                    {gt("More {count}", {
-                      count:
-                        hiddenCount(needsYou) + hiddenCount(working) + hiddenCount(doneThisWeek),
-                    })}
+                    {gt("More {count}", { count: hidden })}
                   </button>
                 </li>
               ) : null}
@@ -566,8 +290,6 @@ export function BotItemsSection({
         environmentId={environmentId}
         botName={bot.name}
         items={closed}
-        workerThreadOf={workerThreadOf}
-        onOpenWorkerThread={onOpenWorkerThread}
       />
     </>
   );
@@ -586,16 +308,12 @@ function ClosedItemsDialog({
   environmentId,
   botName,
   items,
-  workerThreadOf,
-  onOpenWorkerThread,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId: EnvironmentId;
   readonly botName: string;
   readonly items: ReadonlyArray<BotItemRecord>;
-  readonly workerThreadOf: (item: BotItemRecord) => string | null;
-  readonly onOpenWorkerThread?: ((threadId: string) => void) | undefined;
 }) {
   const gt = useGT();
   const time = useTimeFormatting(environmentId);
@@ -671,7 +389,7 @@ function ClosedItemsDialog({
                     }}
                   >
                     <Toggle value="all">{gt("All · {count}", { count: items.length })}</Toggle>
-                    <Toggle value="done">{botStatusWordCountLabel(gt, "done", doneCount)}</Toggle>
+                    <Toggle value="done">{`${botPublicStatusLabel(gt, "accepted")} · ${doneCount}`}</Toggle>
                     <Toggle value="dropped">
                       {gt("Dropped · {count}", { count: droppedCount })}
                     </Toggle>
@@ -710,7 +428,6 @@ function ClosedItemsDialog({
                 {visible.map((item) => {
                   const expanded = expandedIds.has(item.id);
                   const dropped = item.state === "dropped";
-                  const workerThreadId = onOpenWorkerThread ? workerThreadOf(item) : null;
                   const note = item.closeNote?.trim() ?? "";
                   const copied = isCopied && copiedId === item.id;
                   const meta = [
@@ -737,7 +454,7 @@ function ClosedItemsDialog({
                           />
                         ) : (
                           <CircleCheckIcon
-                            aria-label={botStatusWordLabel(gt, "done")}
+                            aria-label={botPublicStatusLabel(gt, "accepted")}
                             className="mt-0.5 size-4 shrink-0 text-success-foreground"
                           />
                         )}
@@ -785,25 +502,6 @@ function ClosedItemsDialog({
                               </Button>
                             }
                             label={<T>Copy note</T>}
-                          />
-                        ) : null}
-                        {workerThreadId && onOpenWorkerThread ? (
-                          <SharedTooltipTrigger
-                            render={
-                              <Button
-                                type="button"
-                                size="icon-xs"
-                                variant="ghost"
-                                aria-label={gt("Open worker thread")}
-                                onClick={() => {
-                                  handleOpenChange(false);
-                                  onOpenWorkerThread(workerThreadId);
-                                }}
-                              >
-                                <ArrowUpRightIcon className="size-3.5" />
-                              </Button>
-                            }
-                            label={<T>Open worker thread</T>}
                           />
                         ) : null}
                       </div>

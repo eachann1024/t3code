@@ -5403,7 +5403,7 @@ describe("Bot timeline records and memory batches", () => {
     ...overrides,
   });
 
-  it("hides synthetic patrol prompts, places patrol dividers before patrol runs, coalesces consecutive quiet records, and attaches memory notes by runId and messageId", () => {
+  it("hides synthetic patrol prompts and dividers, coalesces consecutive quiet records, and attaches memory notes by runId and messageId", () => {
     const patrolRunId = RunId.make("run-patrol");
     const chatRunId = RunId.make("run-chat");
     const patrolPromptId = MessageId.make("patrol-prompt");
@@ -5600,7 +5600,6 @@ describe("Bot timeline records and memory batches", () => {
     );
 
     expect(rows.map((row) => row.kind)).toEqual([
-      "bot-patrol-divider",
       "message",
       "bot-quiet-group",
       "bot-peer-request",
@@ -5611,22 +5610,22 @@ describe("Bot timeline records and memory batches", () => {
       "bot-upkeep-summary",
     ]);
 
-    const firstGroup = rows[2];
+    const firstGroup = rows[1];
     expect(
       firstGroup?.kind === "bot-quiet-group" ? firstGroup.records.map((r) => r.id) : [],
     ).toEqual(["rec-qa", "rec-secret"]);
-    const peerRow = rows[3];
+    const peerRow = rows[2];
     expect(peerRow).toMatchObject({
       kind: "bot-peer-request",
       peerRequest,
       peerBot,
     });
-    const memoryRow = rows[7];
+    const memoryRow = rows[6];
     expect(memoryRow).toMatchObject({
       kind: "bot-memory-note",
       batch: chatBatch,
     });
-    const upkeepRow = rows[8];
+    const upkeepRow = rows[7];
     expect(upkeepRow).toMatchObject({
       kind: "bot-upkeep-summary",
       batch: upkeepBatch,

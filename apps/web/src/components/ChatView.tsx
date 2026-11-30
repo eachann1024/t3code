@@ -5,16 +5,15 @@ import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
 import { openBotChildThread } from "../bot-collab/BotChildThreads";
 import { BotSettingsDialog } from "../bot-collab/BotDialogs";
-import { BotNeedsYouCard } from "../bot-collab/BotNeedsYouCard";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
+import { openBotDemand } from "../bot-collab/BotDemandCard";
+import { BotDemandDetail } from "../bot-collab/BotDemandDetail";
 import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
-import { useBotAttention } from "../bot-collab/botAttention";
+import { useBotDemands } from "../bot-collab/useBotDemands";
 import { undoBotMemoryBatch, useBotCollabState } from "../bot-collab/botCollabClient";
 import {
   getBotChildThreadOwner,
   getBotForHomeThread,
-  getBotWorkerTasks,
-  getBotItems,
   isBotOwnedThreadId,
 } from "../bot-collab/botSelectors";
 import {
@@ -515,7 +514,10 @@ export default function ChatView(props: ChatViewProps) {
   const allThreadShells = useQuietThreadShells();
   const botCollab = useBotCollabState(environmentId);
   const activeBot = getBotForHomeThread(botCollab.snapshot, threadId);
-  const botAttention = useBotAttention(environmentId, activeBot);
+  const botDemands = useBotDemands(environmentId, activeBot);
+  const botHomeThreadKey = activeBot
+    ? scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(activeBot.homeThreadId)))
+    : null;
   const isBotOwnedThread = isBotOwnedThreadId(botCollab.snapshot, allThreadShells, threadId);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
@@ -3874,11 +3876,19 @@ export default function ChatView(props: ChatViewProps) {
               setThreadError={setThreadError}
               setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
             />
-            {activeBot ? (
-              <BotStatusBar
-                attention={botAttention}
-                onOpenWorker={handleOpenBotChildThreadStable}
-              />
+            {activeBot && botHomeThreadKey ? (
+              <>
+                <BotStatusBar
+                  demands={botDemands.all}
+                  onOpenDemand={(demand) => openBotDemand(environmentId, botHomeThreadKey, demand)}
+                />
+                <BotDemandDetail
+                  environmentId={environmentId}
+                  bot={activeBot}
+                  homeThreadKey={botHomeThreadKey}
+                  onOpenWorker={handleOpenBotChildThreadStable}
+                />
+              </>
             ) : null}
             <div
               {...conversationArea}
@@ -4000,18 +4010,16 @@ export default function ChatView(props: ChatViewProps) {
                         botMemoryBatches: botCollab.snapshot.memoryBatches,
                         botPeerRequests: botCollab.snapshot.peerRequests,
                         botTasks: botCollab.snapshot.tasks,
-                        botRuns: botCollab.snapshot.runs,
+                        botDemands: botDemands.all.filter(
+                          (demand) => demand.inChat || demand.decision !== null,
+                        ),
+                        ...(botHomeThreadKey ? { botHomeThreadKey } : {}),
                         botMemoryLines: botCollab.snapshot.memoryLines,
                         bots: botCollab.snapshot.bots,
                         undoingBotMemoryBatchId,
                         onUndoBotMemoryBatch: handleUndoBotMemoryBatchStable,
                         onOpenBotPeerThread: handleOpenBotPeerThreadStable,
-                        onOpenBotChildThread: handleOpenBotChildThreadStable,
                         onUseBotExample: fillBotExampleStable,
-                        activeBotChildThreadId:
-                          rightPanelState.isOpen && activeRightPanelSurface?.kind === "thread"
-                            ? activeRightPanelSurface.threadId
-                            : null,
                       }
                     : {})}
                 />
@@ -4076,13 +4084,6 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    {activeBot ? (
-                      <BotNeedsYouCard
-                        environmentId={environmentId}
-                        items={botAttention.waiting}
-                        onOpenWorker={handleOpenBotChildThreadStable}
-                      />
-                    ) : null}
                     {isBotOwnedThread ? null : (
                       <>
                         <ChildThreadApprovals threadRef={activeThreadRef} />
@@ -4484,17 +4485,12 @@ export default function ChatView(props: ChatViewProps) {
                     ? {
                         bot: {
                           record: activeBot,
-                          items: getBotItems(botCollab.snapshot, activeBot.id),
+                          demands: botDemands.listed,
+                          homeThreadKey: botHomeThreadKey ?? "",
                           patrolNextRunAt:
                             botCollab.snapshot.patrolNextRunByBotId?.[activeBot.id] ?? null,
                           isWorking,
                           onOpenSettings: openBotSettingsStable,
-                          workerThreadIdByTaskId: new Map(
-                            getBotWorkerTasks(botCollab.snapshot, activeBot).map(
-                              (task) => [task.id, task.workerThreadId!] as const,
-                            ),
-                          ),
-                          onOpenWorkerThread: handleOpenBotChildThreadStable,
                         },
                       }
                     : {})}

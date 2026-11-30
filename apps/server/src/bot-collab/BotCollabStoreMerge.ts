@@ -162,7 +162,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
                   last_activity_at = ${input.now},
                   updated_at = ${input.now}
                 WHERE id = ${input.taskId}
-                  AND COALESCE(model_fallback_count, 0) = 0
+                  AND COALESCE(model_fallback_count, 0) = ${input.expectedCount}
                 RETURNING *
               `
             : yield* sql<RawTaskRow>`
@@ -173,7 +173,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
                   model_fallback_reason = ${input.reason},
                   updated_at = ${input.now}
                 WHERE id = ${input.taskId}
-                  AND COALESCE(model_fallback_count, 0) = 0
+                  AND COALESCE(model_fallback_count, 0) = ${input.expectedCount}
                 RETURNING *
               `;
           const row = rows[0];

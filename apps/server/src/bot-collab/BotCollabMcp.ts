@@ -18,6 +18,7 @@ import * as LinkOrigin from "../mcp/linkOrigin.ts";
 import * as ThreadAccess from "../mcp/threadAccess.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { BotCollabService } from "./BotCollabService.ts";
+import { BOT_TASK_KINDS } from "./BotModelRouting.ts";
 import type { BotCollabError, BotDispatchTaskInput } from "./BotCollabServiceTypes.ts";
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
@@ -33,6 +34,8 @@ const dependencies = [
   ThreadManagementService.ThreadManagementService,
 ];
 
+const BotTaskKindInput = Schema.Literals(BOT_TASK_KINDS);
+
 const BotTaskSpecInput = Schema.Struct({
   alias: Schema.optional(TrimmedNonEmptyString),
   title: TrimmedNonEmptyString,
@@ -44,6 +47,7 @@ const BotTaskSpecInput = Schema.Struct({
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
   targetReason: Schema.optional(TrimmedNonEmptyString),
+  kind: Schema.optional(BotTaskKindInput),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
@@ -66,6 +70,7 @@ const BotDispatchInputSchema = Schema.Struct({
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
   targetReason: Schema.optional(TrimmedNonEmptyString),
+  kind: Schema.optional(BotTaskKindInput),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
@@ -106,7 +111,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own detached checkout of the latest branch, which T3 rebases and merges when the worker finishes. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an open Item you own instead of a new one, and `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target` the worker model from Bot settings runs it; `target` picks another and `targetReason` records why. Change a task that exists with `bot_task`.",
+    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own detached checkout of the latest branch, which T3 rebases and merges when the worker finishes. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target` the model table picks the worker model by `kind` (implement, fix, investigate, chore, review, web, design, hard; read from the title when omitted), and a kind it leaves empty uses the Bot's worker model; `target` picks another and `targetReason` records why. Change a task that exists with `bot_task`.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -228,7 +233,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, repo HEADs, wrap-up diagnostics and `desktopInstall` (running, staged and main SHA). A task's `state` line says whether it runs, waits (and why: parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
+    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, `demandCount` and `demands` (one per Item, with iteration count and status; finished ones only the newest 20: use these, never count tasks), repo HEADs, wrap-up diagnostics and `desktopInstall` (running, staged and main SHA). A task's `state` line says whether it runs, waits (and why: parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
     /** Reads one task, including its full stored `result` that the wake message leaves out. */
@@ -261,6 +266,17 @@ const BotStatusTool = Tool.make("bot_status", {
       }),
     ),
     gates: Schema.Array(BotGateSchema),
+    /** One entry per demand (Item), counted by the server. Iterations are versions of one demand. */
+    demandCount: Schema.Int,
+    demands: Schema.Array(
+      Schema.Struct({
+        itemId: Schema.String,
+        number: Schema.Int,
+        title: Schema.String,
+        iterations: Schema.Int,
+        status: Schema.Literals(["in_progress", "accepted", "needs_you"]),
+      }),
+    ),
     desktopInstall: Schema.NullOr(
       Schema.Struct({
         receiptPath: Schema.String,
@@ -753,6 +769,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                   item.interactionMode ?? input.interactionMode,
                 ),
                 targetReason: item.targetReason ?? input.targetReason,
+                kind: item.kind ?? input.kind,
               });
             }
           } else if (input.title && input.spec) {
@@ -770,6 +787,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               scope: input.scope,
               target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
               targetReason: input.targetReason,
+              kind: input.kind,
             });
           } else {
             return yield* new OrchestratorMcpFailure({
@@ -1070,6 +1088,8 @@ export const handlersLayer = McpToolAccess.toLayer(
               status: gate.status,
               resolutionNote: gate.resolutionNote,
             })),
+            demandCount: extras.demandCount,
+            demands: [...extras.demands],
             desktopInstall: extras.desktopInstall,
             repos: [...extras.repos],
             wrapUpDiagnostic: extras.wrapUpDiagnostic,

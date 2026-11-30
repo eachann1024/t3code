@@ -3596,9 +3596,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               }
               routeRowThreadKey={routeRowThreadKey}
               revealActiveRow={revealActiveRow}
-              onThreadClick={handleThreadClick}
               onThreadActivate={navigateToThread}
-              onContextMenu={handleThreadContextMenu}
               onBotDeleted={(homeThreadKey) => {
                 const navigateAfterDelete = planForwardNavigation(homeThreadKey);
                 navigateAfterDelete?.();

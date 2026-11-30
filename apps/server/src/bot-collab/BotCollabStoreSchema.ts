@@ -78,6 +78,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_tasks", "model_fallback_reason", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "queue_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "target_reason", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "kind", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "needs_coordinator", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "needs_coordinator_reason", "TEXT");
@@ -272,6 +273,9 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     `;
     yield* ensureColumn("bot_collab_items", "worker_task_ids_json", "TEXT");
     yield* ensureColumn("bot_collab_items", "auto_close", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_items", "conclusion", "TEXT");
+    yield* ensureColumn("bot_collab_items", "iterations_json", "TEXT");
+    yield* ensureColumn("bot_collab_items", "seen_at", "TEXT");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_item_runs (
         item_id TEXT NOT NULL,
