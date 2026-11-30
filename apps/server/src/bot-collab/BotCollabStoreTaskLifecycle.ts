@@ -124,6 +124,7 @@ export const makeTaskLifecycleOps = (
             WHERE id = ${input.taskId}
               AND ${sql.in("status", [...input.expectedStatuses])}
               AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
+              AND takeover_state IS NULL
             RETURNING *
           `;
           const row = rows[0];
@@ -217,6 +218,193 @@ export const makeTaskLifecycleOps = (
           if (input.outbox) {
             yield* insertOutboxRow(input.outbox);
           }
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const syncWorkClock: BotCollabStore["Service"]["syncWorkClock"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<{
+            readonly run_id: string;
+            readonly dispatch_id: string | null;
+            readonly work_elapsed_ms: number | null;
+            readonly work_counting_since: string | null;
+            readonly work_alerts_sent: number | null;
+          }>`
+            SELECT run_id, dispatch_id, work_elapsed_ms, work_counting_since, work_alerts_sent
+            FROM bot_collab_tasks
+            WHERE id = ${input.taskId}
+            LIMIT 1
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          if (input.dispatchId !== null && row.dispatch_id !== input.dispatchId) return null;
+          let elapsed = row.work_elapsed_ms ?? 0;
+          const sinceMs = row.work_counting_since
+            ? Date.parse(row.work_counting_since)
+            : Number.NaN;
+          if (input.countable && Number.isFinite(sinceMs) && input.nowMs > sinceMs) {
+            elapsed += input.nowMs - sinceMs;
+          }
+          const nextSince = input.countable ? input.now : null;
+          const alerts = row.work_alerts_sent ?? 0;
+          const bucket = input.thresholdMs > 0 ? Math.floor(elapsed / input.thresholdMs) : 0;
+          const alerted = input.outbox !== null && bucket > alerts;
+          const nextAlerts = alerted ? bucket : alerts;
+          const updated = yield* sql<{ readonly id: string }>`
+            UPDATE bot_collab_tasks
+            SET
+              work_elapsed_ms = ${elapsed},
+              work_counting_since = ${nextSince},
+              work_alerts_sent = ${nextAlerts}
+            WHERE id = ${input.taskId}
+              AND COALESCE(work_alerts_sent, 0) = ${alerts}
+              AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
+            RETURNING id
+          `;
+          if (!updated[0]) return { elapsedMs: elapsed, alerted: false };
+          if (alerted && input.outbox) {
+            yield* insertOutboxRow(input.outbox);
+            yield* insertEventRow({
+              runId: row.run_id,
+              taskId: input.taskId,
+              eventType: "task.work_limit",
+              payload: { elapsedMs: elapsed, bucket },
+              createdAt: input.now,
+            });
+          }
+          return { elapsedMs: elapsed, alerted };
+        }),
+      )
+      .pipe(
+        Effect.tap((res) => bumpSnapshotIf(res?.alerted === true)),
+        Effect.orDie,
+      );
+
+  const noteMergeStarted: BotCollabStore["Service"]["noteMergeStarted"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks
+      SET merge_started_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND status = 'running'
+        AND merge_state = 'merging'
+        AND merge_started_at IS NULL
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
+
+  const claimMergeLimit: BotCollabStore["Service"]["claimMergeLimit"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET merge_alerts_sent = ${input.nextAlerts}
+            WHERE id = ${input.taskId}
+              AND status = 'running'
+              AND merge_state = 'merging'
+              AND COALESCE(merge_alerts_sent, 0) = ${input.expectedAlerts}
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertOutboxRow(input.outbox);
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.merge_limit",
+            payload: { alerts: input.nextAlerts },
+            createdAt: input.now,
+          });
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const beginTakeover: BotCollabStore["Service"]["beginTakeover"] = (input) =>
+    sql<RawTaskRow>`
+      UPDATE bot_collab_tasks
+      SET
+        takeover_state = 'stopping',
+        work_counting_since = NULL,
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND status IN ('running', 'stuck', 'waiting_reply')
+        AND worker_thread_id IS NOT NULL
+        AND (merge_state IS NULL OR merge_state != 'merging')
+        AND takeover_state IS NULL
+      RETURNING *
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTask(rows[0]) : null)),
+      Effect.tap(bumpSnapshotIf),
+      Effect.orDie,
+    );
+
+  const clearTakeover: BotCollabStore["Service"]["clearTakeover"] = (taskId) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks
+      SET takeover_state = NULL
+      WHERE id = ${taskId}
+        AND takeover_state = 'stopping'
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.tap(bumpSnapshotIf),
+      Effect.orDie,
+    );
+
+  const releaseTakeoverForRelaunch: BotCollabStore["Service"]["releaseTakeoverForRelaunch"] = (
+    input,
+  ) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'queued',
+              dispatch_id = NULL,
+              worker_thread_id = NULL,
+              takeover_state = NULL,
+              stuck_notified_at = NULL,
+              queue_json = NULL,
+              worker_done_submitted_at = NULL,
+              error_message = NULL,
+              work_counting_since = NULL,
+              spec = ${input.spec},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND takeover_state = 'stopping'
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* sql`
+            UPDATE bot_collab_questions
+            SET
+              status = 'answered',
+              answer = COALESCE(answer, '[takeover]'),
+              answered_by = COALESCE(answered_by, 'coordinator'),
+              answered_at = COALESCE(answered_at, ${input.now})
+            WHERE task_id = ${input.taskId} AND status = 'pending'
+          `;
+          yield* sql`
+            UPDATE bot_collab_outbox
+            SET status = 'dead', last_error = 'Worker replaced by takeover.'
+            WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
+          `;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.takeover",
+            payload: { worktreePath: row.worktree_path },
+            createdAt: input.now,
+          });
           return decodeTask(row);
         }),
       )
@@ -618,6 +806,9 @@ export const makeTaskLifecycleOps = (
               error_message = ${input.resultStatus === "failed" ? input.summary : null},
               last_activity_at = ${input.now},
               stuck_notified_at = NULL,
+              work_counting_since = NULL,
+              merge_started_at = ${input.holdForMerge ? input.now : null},
+              merge_alerts_sent = 0,
               merge_state = ${input.holdForMerge ? "merging" : null},
               merge_stage = NULL,
               merge_expected_tip = NULL,
@@ -690,6 +881,12 @@ export const makeTaskLifecycleOps = (
     failTaskFromNonTerminal,
     touchTaskActivity,
     markTaskStuckIfIdle,
+    syncWorkClock,
+    noteMergeStarted,
+    claimMergeLimit,
+    beginTakeover,
+    clearTakeover,
+    releaseTakeoverForRelaunch,
     cancelTaskAtomically,
     amendQueuedTaskAtomically,
     cancelQueuedTaskAtomically,

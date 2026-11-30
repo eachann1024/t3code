@@ -319,6 +319,21 @@ export interface BotTaskRecord {
   readonly errorMessage: string | null;
   readonly lastActivityAt: string | null;
   readonly stuckNotifiedAt: string | null;
+  /**
+   * Counted working time for this task, in milliseconds. Waiting on the owner, a reply, a gate,
+   * the queue, or a model cooldown is not included. A model change keeps the same total.
+   */
+  readonly workElapsedMs?: number | undefined;
+  /** When the current counted segment started; null while the task is not counting. */
+  readonly workCountingSince?: string | null | undefined;
+  /** How many work-limit notices have already been sent. One per full period, never repeated. */
+  readonly workAlertsSent?: number | undefined;
+  /** Set while takeover is stopping the old run, so that ending cannot fail or replace the task. */
+  readonly takeoverState?: "stopping" | null | undefined;
+  /** When this merge phase started; null when the task is not merging. */
+  readonly mergeStartedAt?: string | null | undefined;
+  /** How many merge-phase notices have already been sent. */
+  readonly mergeAlertsSent?: number | undefined;
   /** Git repository the worker's own worktree is cut from; null keeps the old shared-folder flow. */
   readonly repoPath: string | null;
   /** Branch of `repoPath` the worker starts from and is merged back into. */

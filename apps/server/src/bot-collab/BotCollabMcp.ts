@@ -521,9 +521,9 @@ const BotWrapUpTool = Tool.make("bot_wrap_up", {
 
 const BotTaskTool = Tool.make("bot_task", {
   description:
-    "Change a task of yours: `amend` (set `spec`, `appendSpec`, `title`, `scope`, `dependsOn`, `target` or `itemId`; on a running task the change reaches its worker as a message), `cancel` (a queued task; when others depend on it pass `dependentAction` `remove`, or `repoint` with `replaceWithTaskId`), `merge` (queued `sourceTaskId` into queued `taskId`; its dependents move to `taskId`) or `reorder` (queued tasks of one run via `taskIds`, or `taskId` with `beforeTaskId` or `afterTaskId`).",
+    "Change a task of yours: `amend` (set `spec`, `appendSpec`, `title`, `scope`, `dependsOn`, `target` or `itemId`; on a running task the change reaches its worker as a message), `cancel` (a queued task; when others depend on it pass `dependentAction` `remove`, or `repoint` with `replaceWithTaskId`), `merge` (queued `sourceTaskId` into queued `taskId`; its dependents move to `taskId`), `reorder` (queued tasks of one run via `taskIds`, or `taskId` with `beforeTaskId` or `afterTaskId`) or `takeover` (stop the running worker, then continue the same task in the same folder and Item once that run has stopped; uncommitted changes and commits stay; if the old run cannot be stopped, no new worker starts). `appendSpec` or `note` on takeover is added to the continuation.",
   parameters: Schema.Struct({
-    action: Schema.Literals(["amend", "cancel", "merge", "reorder"]),
+    action: Schema.Literals(["amend", "cancel", "merge", "reorder", "takeover"]),
     taskId: Schema.optional(TrimmedNonEmptyString),
     sourceTaskId: Schema.optional(TrimmedNonEmptyString),
     title: Schema.optional(TrimmedNonEmptyString),
@@ -544,7 +544,14 @@ const BotTaskTool = Tool.make("bot_task", {
     afterTaskId: Schema.optional(TrimmedNonEmptyString),
   }),
   success: Schema.Struct({
-    outcome: Schema.Literals(["amended", "forwarded", "cancelled", "merged", "reordered"]),
+    outcome: Schema.Literals([
+      "amended",
+      "forwarded",
+      "cancelled",
+      "merged",
+      "reordered",
+      "taken_over",
+    ]),
     message: Schema.String,
     task: Schema.optional(BotTaskSummarySchema),
     cancelledTask: Schema.optional(BotTaskSummarySchema),
@@ -556,7 +563,7 @@ const BotTaskTool = Tool.make("bot_task", {
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Amend, cancel, merge, or reorder queued bot tasks")
+  .annotate(Tool.Title, "Amend, cancel, merge, reorder, or take over bot tasks")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 

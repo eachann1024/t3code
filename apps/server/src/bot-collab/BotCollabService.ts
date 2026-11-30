@@ -259,6 +259,33 @@ function readRunningToolWatchdogTimeoutMs(execTimeoutMs: number): number {
   return Math.max(execTimeoutMs, RUNNING_TOOL_WATCHDOG_MIN_MS);
 }
 
+/** Counted working time, and a merge or post-merge phase, before the coordinator is woken. */
+const DEFAULT_WORK_LIMIT_MS = 30 * 60_000;
+
+function readWorkLimitMs(): number {
+  const raw = process.env["T3_FORK_BOT_WORK_LIMIT_MS"];
+  if (!raw) return DEFAULT_WORK_LIMIT_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : DEFAULT_WORK_LIMIT_MS;
+}
+
+const TAKEOVER_CONTINUATION =
+  "[Takeover continuation] The previous worker was stopped. Continue in this same folder. Keep every uncommitted change and commit. Do not reset, clean, check out another branch, or delete the folder.";
+
+function withTakeoverSpec(spec: string, note: string | undefined): string {
+  const extra = note?.trim() ? `\n\n${note.trim()}` : "";
+  if (spec.includes("[Takeover continuation]")) {
+    return extra === "" ? spec : `${spec}${extra}`;
+  }
+  return `${spec}\n\n${TAKEOVER_CONTINUATION}${extra}`;
+}
+
+function formatWorkSpan(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  const min = Math.floor(sec / 60);
+  return min > 0 ? `${min} min (${sec}s)` : `${sec}s`;
+}
+
 function clipText(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
@@ -4335,6 +4362,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
   >();
   const postMergeRunningThreadByRepo = new Map<string, string>();
+  interface PostMergeProgress {
+    readonly run: BotRunRecord;
+    readonly targetBranch: string;
+    readonly taskIds: ReadonlyArray<string>;
+    readonly startedAtMs: number;
+    step: string;
+    alertsSent: number;
+  }
+  const postMergeProgressByRepo = new Map<string, PostMergeProgress>();
   // The commit each repository's post-merge checks last passed on: the next run checks only what
   // merged since, instead of every unpushed commit again.
   const lastCheckedShaByRepo = new Map<string, string>();
@@ -4519,6 +4555,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (!batch) return;
       pendingPostMergeByRepo.delete(repoPath);
       const taskIds = [...batch.mergedTaskIds];
+      const progress: PostMergeProgress = {
+        run: batch.run,
+        targetBranch: batch.targetBranch,
+        taskIds,
+        startedAtMs: yield* Clock.currentTimeMillis,
+        step: "starting",
+        alertsSent: 0,
+      };
+      postMergeProgressByRepo.set(repoPath, progress);
       const pkgText = yield* fs
         .readFileString(pathService.join(repoPath, "package.json"))
         .pipe(Effect.orElseSucceed(() => null));
@@ -4537,6 +4582,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const fastBuildPath = pathService.join(repoPath, "fork", "fast-build.mjs");
       const hasFastBuild = yield* fs.exists(fastBuildPath).pipe(Effect.orElseSucceed(() => false));
+      progress.step =
+        hasFastBuild && typeof scripts["check:changed"] === "string"
+          ? "check:changed and desktop-app build"
+          : typeof scripts["check:changed"] === "string"
+            ? "check:changed"
+            : "post-merge checks";
       // The build does not depend on the checks, so it runs beside them; the install below then
       // finds everything cached. A failed check still skips the install.
       const prebuild =
@@ -4587,11 +4638,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
       }
 
-      if (prebuild !== null) yield* Fiber.await(prebuild);
+      if (prebuild !== null) {
+        progress.step = "desktop-app build";
+        yield* Fiber.await(prebuild);
+      }
       let installSummary = "skipped";
       if (!checkOk) {
         installSummary = "skipped (checks failed)";
       } else if (hasFastBuild) {
+        progress.step = "desktop-install";
         const res = yield* runShellCommand(
           repoPath,
           process.execPath,
@@ -4674,6 +4729,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           Effect.gen(function* () {
             const threadId = postMergeRunningThreadByRepo.get(repoPath);
             postMergeRunningThreadByRepo.delete(repoPath);
+            postMergeProgressByRepo.delete(repoPath);
             yield* maybeTriggerPostMergeForRepo(repoPath);
             if (threadId) yield* maybeRunPendingWrapUpByThread(threadId);
           }),
@@ -6183,6 +6239,171 @@ const make = Effect.fn("BotCollabService.make")(function* (
       };
     }
 
+    if (input.action === "takeover") {
+      if (!input.taskId) {
+        return yield* makeBotCollabError("invalid_request", "`taskId` is required for `takeover`.");
+      }
+      const { task: initialTask, run } = yield* requireOwnedTask(input.taskId);
+      if (initialTask.mergeState === "merging") {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${initialTask.id} is merging. Takeover does not stop a git merge or start another worker in that folder.`,
+        );
+      }
+      if (
+        initialTask.status !== "running" &&
+        initialTask.status !== "stuck" &&
+        initialTask.status !== "waiting_reply" &&
+        initialTask.takeoverState !== "stopping"
+      ) {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${initialTask.id} is ${initialTask.status}. Takeover only replaces a worker that is running, stuck, or waiting for a reply.`,
+        );
+      }
+      const workerThreadId = initialTask.workerThreadId;
+      if (workerThreadId === null && initialTask.takeoverState !== "stopping") {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${initialTask.id} has no worker thread yet, so there is nothing to stop.`,
+        );
+      }
+      const began =
+        initialTask.takeoverState === "stopping"
+          ? initialTask
+          : yield* store.beginTakeover({ taskId: initialTask.id, now });
+      if (!began) {
+        const current = yield* store.getTask(initialTask.id);
+        if (current?.takeoverState !== "stopping") {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            `Task ${initialTask.id} changed before takeover could start. No new worker was started.`,
+          );
+        }
+      }
+      const stoppingThreadId = (began ?? initialTask).workerThreadId ?? workerThreadId;
+      if (stoppingThreadId === null) {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${initialTask.id} has no worker thread to stop. No new worker was started.`,
+        );
+      }
+
+      const projectId = ProjectId.make(run.projectId);
+      const threadId = ThreadId.make(stoppingThreadId);
+      const readBusy = threadManagement.getThreadShell(threadId).pipe(
+        Effect.map(
+          (shell) =>
+            shell !== null &&
+            shell.deletedAt === null &&
+            (shell.activeRunId !== null ||
+              shell.pendingRuntimeRequest !== null ||
+              (shell.pendingBackgroundTasks?.length ?? 0) > 0),
+        ),
+        Effect.orElseSucceed(() => null as boolean | null),
+      );
+      const waitIdle = function* () {
+        const deadline = (yield* Clock.currentTimeMillis) + 12_000;
+        while ((yield* Clock.currentTimeMillis) < deadline) {
+          const busy = yield* readBusy;
+          if (busy === false) return "idle" as const;
+          yield* Effect.sleep(Duration.millis(400));
+        }
+        const busy = yield* readBusy;
+        if (busy === false) return "idle" as const;
+        if (busy === null) return "unknown" as const;
+        return "busy" as const;
+      };
+
+      const uuid = yield* random.uuidV4();
+      const interrupted = yield* threadManagement
+        .interruptThread({
+          projectId,
+          commandId: CommandId.make(`bot:takeover-stop:${initialTask.id}:${uuid}`),
+          threadId,
+          reason: "Coordinator takeover is replacing this worker.",
+        })
+        .pipe(Effect.result);
+      let settled = yield* Effect.gen(waitIdle);
+      if (settled !== "idle") {
+        const shell = yield* threadManagement
+          .getThreadShell(threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        yield* threadManagement
+          .forceStopThread({
+            threadId,
+            ...(shell?.activeRunId ? { runId: shell.activeRunId } : {}),
+          })
+          .pipe(Effect.ignoreCause({ log: true }));
+        settled = yield* Effect.gen(waitIdle);
+      }
+      if (settled !== "idle") {
+        if (settled === "busy") yield* store.clearTakeover(initialTask.id);
+        const why =
+          settled === "unknown"
+            ? "The worker thread could not be read."
+            : interrupted._tag === "Failure"
+              ? `Interrupt failed (${String(interrupted.failure)}).`
+              : "The old run was still active after interrupt and force-stop.";
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Task ${initialTask.id} was not taken over. ${why} No new worker was started, and the folder was not reset, cleaned, or deleted.`,
+        );
+      }
+
+      const note = [input.appendSpec?.trim(), input.note?.trim()]
+        .filter((part): part is string => part !== undefined && part.length > 0)
+        .join("\n\n");
+      const launched = yield* withRunLock(
+        run.id,
+        Effect.gen(function* () {
+          const current = yield* store.getTask(initialTask.id);
+          if (!current || current.takeoverState !== "stopping") {
+            return {
+              kind: "skipped" as const,
+              task: current,
+            };
+          }
+          const released = yield* store.releaseTakeoverForRelaunch({
+            taskId: current.id,
+            spec: withTakeoverSpec(current.spec, note || undefined),
+            now: yield* nowIso,
+          });
+          if (!released) {
+            return { kind: "skipped" as const, task: current };
+          }
+          return yield* launchWorkerTask(run, released);
+        }),
+      );
+
+      if (launched.kind === "launched" && launched.task) {
+        yield* publishSnapshot;
+        const folder = launched.task.worktreePath ?? "the same folder";
+        return {
+          outcome: "taken_over" as const,
+          message: `Stopped the previous worker on task ${launched.task.id} and started a new one in ${folder}. Uncommitted changes and commits were kept.`,
+          task: launched.task,
+        };
+      }
+      if (launched.kind === "cooldown_wait") {
+        yield* scheduleCooldownRetry(run.id, launched.wakeAtMs);
+        yield* publishSnapshot;
+        return {
+          outcome: "taken_over" as const,
+          message: `Stopped the previous worker on task ${initialTask.id}. The replacement waits for a model cooldown, then continues in the same folder. Nothing in the folder was reset or deleted.`,
+          ...(launched.task ? { task: launched.task } : {}),
+        };
+      }
+      const detail =
+        launched.kind === "failed"
+          ? (launched.task?.errorMessage ?? "The replacement failed to start.")
+          : "A replacement was not started.";
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `The previous worker on task ${initialTask.id} was stopped, but ${detail} The folder was not reset, cleaned, or deleted.`,
+      );
+    }
+
     // action === "reorder"
     const hasExplicitList = input.taskIds !== undefined && input.taskIds.length > 0;
     const hasRelativeMove =
@@ -6689,7 +6910,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (run) yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
         return;
       }
-      if (task.status !== "running" && task.status !== "stuck") return;
+      // The copy on the event can predate a takeover. A replaced worker must not fail the new one.
+      const liveTask = yield* store.getTask(task.id);
+      if (!liveTask || liveTask.takeoverState === "stopping") return;
+      if (liveTask.workerDoneSubmittedAt !== null) return;
+      if (
+        liveTask.workerThreadId !== task.workerThreadId ||
+        liveTask.dispatchId !== task.dispatchId
+      ) {
+        return;
+      }
+      if (liveTask.status !== "running" && liveTask.status !== "stuck") return;
 
       const now = yield* nowIso;
       if (input.runStatus === "failed" || input.runStatus === "interrupted") {
@@ -8791,6 +9022,144 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
   });
 
+  const isWorkCountable = Effect.fn("BotCollabService.isWorkCountable")(function* (
+    task: BotTaskRecord,
+  ) {
+    if (task.takeoverState === "stopping" || task.mergeState === "merging") return false;
+    if (task.status !== "running" && task.status !== "stuck") return false;
+    if (task.dispatchId === null) return false;
+    if (task.workerThreadId === null) return true;
+    const workerThreadId = ThreadId.make(task.workerThreadId);
+    const shell = yield* threadManagement
+      .getThreadShell(workerThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (shell === null || shell.deletedAt !== null || shell.pendingRuntimeRequest !== null) {
+      return false;
+    }
+    const records = yield* threadManagement
+      .getThreadRecords(workerThreadId, ["runtimeRequests"], {
+        runtimeRequestStatuses: ["pending"],
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    return !(records?.runtimeRequests.some((req) => req.status === "pending") ?? false);
+  });
+
+  const workLimitFacts = Effect.fn("BotCollabService.workLimitFacts")(function* (
+    task: BotTaskRecord,
+    elapsedMs: number,
+    nowMs: number,
+  ) {
+    let runLine = "no worker thread yet (workspace preparation)";
+    const lines: Array<string> = [];
+    if (task.workerThreadId !== null) {
+      const workerThreadId = ThreadId.make(task.workerThreadId);
+      const shell = yield* threadManagement
+        .getThreadShell(workerThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      const runId = shell?.activeRunId ?? null;
+      if (shell === null || shell.deletedAt !== null) {
+        runLine = "worker thread is missing";
+      } else if (runId === null) {
+        runLine = "not running";
+      } else {
+        runLine = `alive (${shell.activityRunStatus ?? "running"})`;
+      }
+      if (shell && shell.deletedAt === null && runId !== null) {
+        const records = yield* threadManagement
+          .getThreadRecords(workerThreadId, ["turnItems"], {
+            turnItemRunId: runId,
+            turnItemTypes: [...WORKER_TOOL_ITEM_TYPES, "assistant_message"],
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        const items = (records?.turnItems ?? []).toSorted((a, b) => b.ordinal - a.ordinal);
+        const running = items.filter(
+          (item) =>
+            item.status === "running" &&
+            (item.type === "command_execution" ||
+              item.type === "dynamic_tool" ||
+              item.type === "subagent"),
+        );
+        const runningLines = running.slice(0, 6).map((item) => {
+          const started = item.startedAt === null ? null : DateTime.toEpochMillis(item.startedAt);
+          const dur =
+            started === null ? "" : ` for ${formatWorkSpan(Math.max(0, nowMs - started))}`;
+          return `- ${describeToolItem(item) ?? item.type}${dur}`;
+        });
+        lines.push(`Running tools:`, ...(runningLines.length > 0 ? runningLines : ["- (none)"]));
+        const recent = items.slice(0, 5).flatMap((item) => {
+          if (item.type === "assistant_message" && item.text.trim().length > 0) {
+            return [`- message "${clipText(item.text, 160)}"`];
+          }
+          const described = describeToolItem(item);
+          return described ? [`- ${described}`] : [];
+        });
+        lines.push(`Recent:`, ...(recent.length > 0 ? recent : ["- (none)"]));
+      }
+    }
+    lines.unshift(`Run: ${runLine}`);
+    lines.unshift(`Counted work: ${formatWorkSpan(elapsedMs)}`);
+
+    if (task.worktreePath === null) {
+      lines.push(`Worktree: (none)`, `Uncommitted files: n/a`, `Commits ahead of target: n/a`);
+    } else {
+      const status = yield* gitDriver
+        .execute({
+          operation: "BotCollab.workLimit",
+          cwd: task.worktreePath,
+          args: ["status", "--porcelain"],
+          allowNonZeroExit: true,
+          timeoutMs: 15_000,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      const uncommitted =
+        status !== null && status.exitCode === 0
+          ? status.stdout.split("\n").filter((line) => line.trim().length > 0).length
+          : null;
+      const ahead =
+        task.targetBranch === null
+          ? null
+          : yield* gitDriver
+              .execute({
+                operation: "BotCollab.workLimit",
+                cwd: task.worktreePath,
+                args: ["rev-list", "--count", `refs/heads/${task.targetBranch}..HEAD`],
+                allowNonZeroExit: true,
+                timeoutMs: 15_000,
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+      const commits = ahead !== null && ahead.exitCode === 0 ? ahead.stdout.trim() || "0" : null;
+      lines.push(
+        `Worktree: ${task.worktreePath}`,
+        `Uncommitted files: ${uncommitted === null ? "unreadable" : String(uncommitted)}`,
+        `Commits ahead of ${task.targetBranch ?? "target"}: ${commits === null ? "unreadable" : commits}`,
+      );
+    }
+
+    const siblings = yield* store.listTasksByRun(task.runId);
+    const blocked = siblings.filter(
+      (other) =>
+        other.id !== task.id &&
+        (other.status === "queued" ||
+          other.status === "running" ||
+          other.status === "waiting_reply" ||
+          other.status === "waiting_gate" ||
+          other.status === "stuck") &&
+        (other.dependsOn.includes(task.id) ||
+          (other.queue?.waitingOn.some((waiting) => waiting.taskId === task.id) ?? false)),
+    );
+    lines.push(
+      `Blocked tasks: ${
+        blocked.length === 0
+          ? "(none)"
+          : blocked
+              .slice(0, 8)
+              .map((other) => `${other.id} (${other.title}) ${other.status}`)
+              .join("; ")
+      }`,
+    );
+    return lines;
+  });
+
   const runWatchdogPass = Effect.gen(function* () {
     yield* drainVaultLogPass;
     let totalMarkedStale = 0;
@@ -8834,6 +9203,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
     for (const task of activeTasks) {
       if (task.status !== "running" || task.dispatchId === null) continue;
+      // Takeover owns this run until it has stopped. Silence must not fail it or start another.
+      if (task.takeoverState === "stopping") continue;
       // T3 itself is merging; the worker has nothing left to do until it hears back.
       if (task.mergeState === "merging") continue;
       const anchorStr = task.lastActivityAt ?? task.updatedAt;
@@ -9039,6 +9410,131 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* publishSnapshot;
       }
     }
+
+    const workLimitMs = readWorkLimitMs();
+    let flushedLimit = false;
+    for (const task of activeTasks) {
+      if (task.takeoverState === "stopping") continue;
+      const countable = yield* isWorkCountable(task);
+      const sinceMs = task.workCountingSince ? Date.parse(task.workCountingSince) : Number.NaN;
+      const openSegment = Number.isFinite(sinceMs);
+      if (countable || openSegment) {
+        let projected = task.workElapsedMs ?? 0;
+        if (countable && openSegment && nowMs > sinceMs) projected += nowMs - sinceMs;
+        const bucket = workLimitMs > 0 ? Math.floor(projected / workLimitMs) : 0;
+        const shouldAlert = bucket > (task.workAlertsSent ?? 0);
+        const run = shouldAlert ? yield* store.getRun(task.runId) : null;
+        const facts = shouldAlert && run ? yield* workLimitFacts(task, projected, nowMs) : null;
+        const outbox =
+          facts && run
+            ? yield* makeOutboxInput({
+                dedupeKey: `work-limit:${task.id}:${bucket}`,
+                kind: "coordinator_wake",
+                runId: run.id,
+                taskId: task.id,
+                projectId: run.projectId,
+                targetThreadId: run.coordinatorThreadId,
+                senderThreadId: task.workerThreadId,
+                text: [
+                  `[Bot Work Limit]`,
+                  `Task ${task.id} (${task.title}) has counted ${formatWorkSpan(projected)} of work (dispatch ${task.dispatchId ?? "?"}, notice ${bucket}). The worker was not stopped.`,
+                  ...facts,
+                  `Optional actions: T3 will not stop the worker or change its model.`,
+                  `- Narrow the rest and give it a time limit: \`bot_task\` amend with \`appendSpec\`.`,
+                  `- Stop this worker and continue in the same folder: \`bot_task\` takeover.`,
+                  `- If this is real progress, leave it running.`,
+                ].join("\n"),
+                mode: "queue",
+                createdAt: now,
+              })
+            : null;
+        const synced = yield* store.syncWorkClock({
+          taskId: task.id,
+          dispatchId: task.dispatchId,
+          now,
+          nowMs,
+          countable,
+          thresholdMs: workLimitMs,
+          outbox,
+        });
+        if (synced?.alerted) flushedLimit = true;
+      }
+
+      if (task.mergeState !== "merging" || task.status !== "running") continue;
+      if (!task.mergeStartedAt) {
+        yield* store.noteMergeStarted({ taskId: task.id, now });
+        continue;
+      }
+      const mergeStartedMs = Date.parse(task.mergeStartedAt);
+      if (!Number.isFinite(mergeStartedMs) || nowMs - mergeStartedMs < workLimitMs) continue;
+      const mergeBucket = Math.floor((nowMs - mergeStartedMs) / workLimitMs);
+      const mergeSent = task.mergeAlertsSent ?? 0;
+      if (mergeBucket <= mergeSent) continue;
+      const mergeRun = yield* store.getRun(task.runId);
+      if (!mergeRun) continue;
+      const retryAtMs = task.mergeRetryAt ? Date.parse(task.mergeRetryAt) : Number.NaN;
+      const mergeStep =
+        Number.isFinite(retryAtMs) && retryAtMs > nowMs
+          ? `waiting on uncommitted files in the main checkout; T3 retries at ${task.mergeRetryAt}. ${task.mergeNote ?? ""}`.trim()
+          : task.mergeStage === "landing"
+            ? "fast-forwarding the target branch (landing)"
+            : task.mergeStage === "checking"
+              ? "rebasing onto the target branch and running the pre-commit hook (checking)"
+              : "merging (rebase or hook; the stage is not recorded yet)";
+      const mergeOutbox = yield* makeOutboxInput({
+        dedupeKey: `merge-limit:${task.id}:${mergeBucket}`,
+        kind: "coordinator_wake",
+        runId: mergeRun.id,
+        taskId: task.id,
+        projectId: mergeRun.projectId,
+        targetThreadId: mergeRun.coordinatorThreadId,
+        text: [
+          `[Bot Merge Still Running]`,
+          `Task ${task.id} (${task.title}) has been merging for ${formatWorkSpan(nowMs - mergeStartedMs)} (notice ${mergeBucket}).`,
+          `Step: ${mergeStep}`,
+          `Worktree: ${task.worktreePath ?? "(none)"}`,
+          `Target: ${task.targetBranch ?? "?"} of ${task.repoPath ?? "?"}`,
+          `Git commands already time out (about 2 min, the pre-commit hook at 15 min) and a dirty main checkout is retried for about 30 min, then handed back. T3 has not killed git.`,
+          `Optional: wait for that fallback, or look at the worktree. Do not start another worker in that folder while it is merging.`,
+        ].join("\n"),
+        mode: "queue",
+        createdAt: now,
+      });
+      const claimed = yield* store.claimMergeLimit({
+        taskId: task.id,
+        expectedAlerts: mergeSent,
+        nextAlerts: mergeBucket,
+        now,
+        outbox: mergeOutbox,
+      });
+      if (claimed) flushedLimit = true;
+    }
+    for (const [repoPath, progress] of postMergeProgressByRepo) {
+      const elapsed = nowMs - progress.startedAtMs;
+      if (elapsed < workLimitMs) continue;
+      const bucket = Math.floor(elapsed / workLimitMs);
+      if (bucket <= progress.alertsSent) continue;
+      const sent = yield* enqueueAndFlushWake({
+        run: progress.run,
+        taskId: progress.taskIds[0] ?? null,
+        dedupeKey: `post-merge-limit:${repoPath}:${progress.taskIds.join(",")}:${bucket}`,
+        text: [
+          `[Bot Post-Merge Still Running]`,
+          `Repo: ${repoPath} (${progress.targetBranch})`,
+          `Step: ${progress.step}`,
+          `Elapsed: ${formatWorkSpan(elapsed)} (notice ${bucket})`,
+          `Merged tasks: ${progress.taskIds.join(", ") || "(none)"}`,
+          `check:changed is stopped after 15 min and desktop-install after 20 min when they exceed that. This notice is because the phase itself has lasted this long. T3 has not killed the current command.`,
+          `Optional: wait for that timeout, or decide what to do if this step is the one that is stuck.`,
+        ].join("\n"),
+      }).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (sent) progress.alertsSent = bucket;
+    }
+    if (flushedLimit) yield* flushOutbox;
+
     for (const botId of yield* store.listPendingWrapUpBotIds) {
       yield* maybeRunPendingWrapUp(botId);
     }
@@ -9073,6 +9569,29 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const activeTasks = yield* store.listActiveTasks();
     for (const task of activeTasks) {
       runIds.add(task.runId);
+      if (task.takeoverState === "stopping") {
+        const workerThreadId = task.workerThreadId ? ThreadId.make(task.workerThreadId) : null;
+        const shell = workerThreadId
+          ? yield* threadManagement
+              .getThreadShell(workerThreadId)
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+        const stillActive =
+          shell !== null && shell.deletedAt === null && shell.activeRunId !== null;
+        if (stillActive) {
+          yield* store.clearTakeover(task.id);
+        } else {
+          const released = yield* store.releaseTakeoverForRelaunch({
+            taskId: task.id,
+            spec: withTakeoverSpec(
+              task.spec,
+              "The previous takeover was interrupted by a restart. Continue in this same folder.",
+            ),
+            now,
+          });
+          if (released) continue;
+        }
+      }
       // A merging task needs no worker; the merge recovery below settles it from Git.
       if (task.mergeState === "merging" && task.status === "running") continue;
       if ((task.status === "running" || task.status === "stuck") && task.workerThreadId) {

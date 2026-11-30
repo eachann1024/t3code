@@ -22,6 +22,8 @@ export const makeMergeOps = (ctx: StoreCtx) => {
               merge_blocked_since = NULL,
               merge_retry_at = NULL,
               merge_blocked_count = 0,
+              merge_started_at = NULL,
+              merge_alerts_sent = 0,
               merge_attempts = COALESCE(merge_attempts, 0) + 1,
               pre_commit_exit_code = COALESCE(${input.preCommitExitCode ?? null}, pre_commit_exit_code),
               last_activity_at = ${input.now},
@@ -64,6 +66,8 @@ export const makeMergeOps = (ctx: StoreCtx) => {
               merged_commit_sha = ${input.mergedCommitSha ?? null},
               pre_commit_exit_code = ${input.preCommitExitCode ?? null},
               merge_stage = NULL,
+              merge_started_at = NULL,
+              merge_alerts_sent = 0,
               worktree_cleaned_at = CASE
                 WHEN ${input.removedPaths ? 1 : 0} = 1 THEN COALESCE(worktree_cleaned_at, ${input.now})
                 ELSE worktree_cleaned_at
@@ -181,6 +185,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
                   stuck_notified_at = NULL,
                   queue_json = NULL,
                   last_activity_at = ${input.now},
+                  work_counting_since = NULL,
                   updated_at = ${input.now}
                 WHERE id = ${input.taskId}
                   AND COALESCE(model_fallback_count, 0) = ${input.expectedCount}
@@ -225,6 +230,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         worker_thread_id = NULL,
         queue_json = NULL,
         stuck_notified_at = NULL,
+        work_counting_since = NULL,
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
         AND status = 'running'

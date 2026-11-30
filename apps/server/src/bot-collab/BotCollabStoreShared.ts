@@ -238,6 +238,12 @@ export interface RawTaskRow {
   readonly sort_order?: number | null;
   readonly needs_coordinator?: number | null;
   readonly needs_coordinator_reason?: string | null;
+  readonly work_elapsed_ms?: number | null;
+  readonly work_counting_since?: string | null;
+  readonly work_alerts_sent?: number | null;
+  readonly takeover_state?: string | null;
+  readonly merge_started_at?: string | null;
+  readonly merge_alerts_sent?: number | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -561,6 +567,12 @@ export function decodeTask(row: RawTaskRow): BotTaskRecord {
     errorMessage: row.error_message,
     lastActivityAt: row.last_activity_at,
     stuckNotifiedAt: row.stuck_notified_at,
+    workElapsedMs: row.work_elapsed_ms ?? 0,
+    workCountingSince: row.work_counting_since ?? null,
+    workAlertsSent: row.work_alerts_sent ?? 0,
+    takeoverState: row.takeover_state === "stopping" ? "stopping" : null,
+    mergeStartedAt: row.merge_started_at ?? null,
+    mergeAlertsSent: row.merge_alerts_sent ?? 0,
     repoPath: row.repo_path ?? null,
     targetBranch: row.target_branch ?? null,
     scope: parseJson<string[]>(row.scope_json, []),

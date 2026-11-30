@@ -373,6 +373,48 @@ export class BotCollabStore extends Context.Service<
       readonly idleMs: number;
       readonly outbox: NewOutboxInput | null;
     }) => Effect.Effect<BotTaskRecord | null>;
+    /**
+     * Adds the open counted segment when `countable`, or closes it without adding when not.
+     * Sends `outbox` once when the stored total crosses another full period.
+     */
+    readonly syncWorkClock: (input: {
+      readonly taskId: string;
+      readonly dispatchId: string | null;
+      readonly now: string;
+      readonly nowMs: number;
+      readonly countable: boolean;
+      readonly thresholdMs: number;
+      readonly outbox: NewOutboxInput | null;
+    }) => Effect.Effect<{ readonly elapsedMs: number; readonly alerted: boolean } | null>;
+    /** Records the start of a merge phase once. False when it was already recorded or it is not merging. */
+    readonly noteMergeStarted: (input: {
+      readonly taskId: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
+    /** Sends one merge-phase notice and remembers it. Null when that notice was already sent. */
+    readonly claimMergeLimit: (input: {
+      readonly taskId: string;
+      readonly expectedAlerts: number;
+      readonly nextAlerts: number;
+      readonly now: string;
+      readonly outbox: NewOutboxInput;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    /** Marks a running worker so its run ending cannot fail the task. Null when it cannot be taken. */
+    readonly beginTakeover: (input: {
+      readonly taskId: string;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    /** Clears a takeover mark while the old run is still going, so the worker can finish normally. */
+    readonly clearTakeover: (taskId: string) => Effect.Effect<boolean>;
+    /**
+     * Queues the same task for a new worker after the old run has stopped.
+     * Keeps the folder, counted time, and commits. Does not touch the worktree.
+     */
+    readonly releaseTakeoverForRelaunch: (input: {
+      readonly taskId: string;
+      readonly spec: string;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
     readonly cancelTaskAtomically: (input: {
       readonly taskId: string;
       readonly now: string;

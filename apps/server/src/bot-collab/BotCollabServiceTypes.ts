@@ -117,7 +117,7 @@ export interface BotCancelTaskInput {
 export interface BotTaskActionInput {
   readonly callerThreadId: ThreadId;
   readonly callerLimits?: CallerLimits | undefined;
-  readonly action: "amend" | "cancel" | "merge" | "reorder";
+  readonly action: "amend" | "cancel" | "merge" | "reorder" | "takeover";
   readonly taskId?: string | undefined;
   readonly sourceTaskId?: string | undefined;
   readonly title?: string | undefined;
@@ -138,7 +138,7 @@ export interface BotTaskActionInput {
 }
 
 export interface BotTaskActionResult {
-  readonly outcome: "amended" | "forwarded" | "cancelled" | "merged" | "reordered";
+  readonly outcome: "amended" | "forwarded" | "cancelled" | "merged" | "reordered" | "taken_over";
   readonly message: string;
   readonly task?: BotTaskRecord | undefined;
   readonly cancelledTask?: BotTaskRecord | undefined;
