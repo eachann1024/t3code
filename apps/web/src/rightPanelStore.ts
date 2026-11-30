@@ -32,6 +32,7 @@ const RIGHT_PANEL_KINDS = [
   "issue",
   "thread",
   "linked-thread",
+  "bot-demand",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -109,9 +110,29 @@ export type RightPanelSurface =
    */
   | ThreadSurface
   /** A linked environment's thread, read through `viaEnvironmentId`; it has no thread here. */
-  | LinkedThreadSurface;
+  | LinkedThreadSurface
+  /**
+   * One Bot item's detail, beside the Bot's own chat. The id is the demand key, so the same item
+   * is one tab and a second click only activates it.
+   */
+  | BotDemandSurface;
 
 export type ThreadSurface = { id: `thread:${string}`; kind: "thread"; threadId: ThreadId };
+
+export type BotDemandSurface = {
+  id: `bot-demand:${string}`;
+  kind: "bot-demand";
+  demandKey: string;
+  /** The item's name when the tab was opened, until collab state supplies a newer one. */
+  title: string;
+};
+
+const botDemandSurface = (demandKey: string, title: string): BotDemandSurface => ({
+  id: `bot-demand:${demandKey}`,
+  kind: "bot-demand",
+  demandKey,
+  title,
+});
 
 const threadSurface = (threadId: ThreadId): ThreadSurface => ({
   id: `thread:${threadId}`,
@@ -130,7 +151,7 @@ export function decodeThreadSurface(surface: object): ThreadSurface | null {
 }
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
-const RIGHT_PANEL_STORAGE_VERSION = 16;
+const RIGHT_PANEL_STORAGE_VERSION = 17;
 
 export const PULL_REQUESTS_PANEL_REF = scopeThreadRef(
   EnvironmentId.make("pull-requests-panel"),
@@ -187,11 +208,13 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "bot-demand"
     >,
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
   openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
+  /** Opens one Bot item's detail as a tab. An open tab for that item is activated, not duplicated. */
+  openBotDemand: (ref: ScopedThreadRef, demandKey: string, title: string) => void;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
   /** Records the title the linked environment gave, so the tab and a reopened one show it. */
   setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
@@ -263,7 +286,7 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "bot-demand"
     >,
   ) => void;
   setThreadPanelOpen: (
@@ -289,7 +312,14 @@ const DEFAULT_THREAD_PANEL_VISIBILITY: ThreadPanelVisibility = {
 const singletonSurface = (
   kind: Exclude<
     RightPanelKind,
-    "file" | "preview" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+    | "file"
+    | "preview"
+    | "terminal"
+    | "pull-request"
+    | "issue"
+    | "thread"
+    | "linked-thread"
+    | "bot-demand"
   >,
 ): RightPanelSurface => {
   switch (kind) {
@@ -679,6 +709,17 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                         }),
                       ];
                     }
+                    if (surface.kind === "bot-demand") {
+                      if (typeof surface.demandKey !== "string" || surface.demandKey === "") {
+                        return [];
+                      }
+                      return [
+                        botDemandSurface(
+                          surface.demandKey,
+                          typeof surface.title === "string" ? surface.title : "",
+                        ),
+                      ];
+                    }
                     if (surface.kind !== "terminal") return [surface];
                     if (
                       !("resourceId" in surface) ||
@@ -885,6 +926,22 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 upsertSurface(current, threadSurface(threadId)),
               ),
         ),
+      openBotDemand: (ref, demandKey, title) =>
+        set((state) => {
+          if (demandKey === "") return state;
+          return userAction(state, scopedThreadKey(ref), (current) => {
+            const surface = botDemandSurface(demandKey, title);
+            const next = upsertSurface(current, surface);
+            const surfaces = next.surfaces.map((entry) =>
+              entry.kind === "bot-demand" && entry.id === surface.id && entry.title !== title
+                ? { ...entry, title }
+                : entry,
+            );
+            return surfaces.some((entry, index) => entry !== next.surfaces[index])
+              ? { ...next, surfaces }
+              : next;
+          });
+        }),
       openLinkedThread: (ref, target) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {

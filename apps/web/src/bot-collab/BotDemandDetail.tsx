@@ -1,17 +1,17 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { useGT, useMessages } from "gt-react";
 
-import { Sheet, SheetPopup, SheetTitle } from "../components/ui/sheet";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { formatDayAwareTimestamp } from "../timestampFormat";
+import { openBotChildThread } from "./BotChildThreads";
 import { BotDecisionOptions, BotStepIcon, botDemandConclusion } from "./BotDemandCard";
 import { botRunInfoForTasks } from "./BotRunCard";
 import { useBotCollabState } from "./botCollabClient";
-import { useBotDemandDetailStore } from "./botDemandDetailStore";
 import type { BotDemand, BotDemandStep } from "./botDemands";
+import { getBotForHomeThread } from "./botSelectors";
 import { BotStatusBadge } from "./BotStatusBadge";
 import type { BotRecord } from "./types";
 import { useBotDemands } from "./useBotDemands";
@@ -37,46 +37,43 @@ function costText(costUsd: number | null): string | null {
 }
 
 /**
- * The side detail of one demand: where it ended up, the Bot's acceptance note, and every step
- * with its model, time and cost. A step opens its original conversation beside the chat.
+ * One Bot item's detail inside a right-panel tab: where it ended up, the acceptance note, and
+ * every step. A step opens that worker's conversation as another tab in the same bar.
  */
-export function BotDemandDetail(props: {
+export function BotDemandDetailPane(props: {
   readonly environmentId: EnvironmentId;
-  readonly bot: BotRecord;
-  readonly homeThreadKey: string;
-  readonly onOpenWorker: (threadId: string) => void;
+  readonly threadRef: ScopedThreadRef;
+  readonly demandKey: string;
+  readonly title: string;
 }) {
-  const open = useBotDemandDetailStore((state) => state.open);
-  const close = useBotDemandDetailStore((state) => state.close);
-  const { all } = useBotDemands(props.environmentId, props.bot);
-  const demand =
-    open && open.homeThreadKey === props.homeThreadKey
-      ? (all.find((entry) => entry.key === open.demandKey) ?? null)
-      : null;
+  const gt = useGT();
+  const { snapshot, loading, error } = useBotCollabState(props.environmentId);
+  const bot = getBotForHomeThread(snapshot, props.threadRef.threadId);
+  const { all } = useBotDemands(props.environmentId, bot);
+  const demand = all.find((entry) => entry.key === props.demandKey) ?? null;
+  if (!demand || !bot) {
+    const detail =
+      (snapshot.version ?? 0) > 0
+        ? gt("This item is no longer here.")
+        : error !== null && !loading
+          ? gt("This item could not be loaded.")
+          : gt("Loading this item.");
+    return (
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex shrink-0 items-center gap-2.5 border-b px-4 py-3.5">
+          <h2 className="min-w-0 flex-1 truncate text-base font-semibold">{props.title}</h2>
+        </div>
+        <p className="px-4 py-3.5 text-sm text-muted-foreground">{detail}</p>
+      </div>
+    );
+  }
   return (
-    <Sheet
-      open={demand !== null}
-      onOpenChange={(next) => {
-        if (!next) close();
-      }}
-    >
-      <SheetPopup
-        side="right"
-        className="mt-(--workspace-topbar-height) h-[calc(100%-var(--workspace-topbar-height))] max-h-[calc(100%-var(--workspace-topbar-height))] max-w-[460px]"
-      >
-        {demand ? (
-          <DemandDetailBody
-            environmentId={props.environmentId}
-            bot={props.bot}
-            demand={demand}
-            onOpenWorker={(threadId) => {
-              close();
-              props.onOpenWorker(threadId);
-            }}
-          />
-        ) : null}
-      </SheetPopup>
-    </Sheet>
+    <DemandDetailBody
+      environmentId={props.environmentId}
+      bot={bot}
+      demand={demand}
+      onOpenWorker={(threadId) => openBotChildThread(props.threadRef, threadId)}
+    />
   );
 }
 
@@ -145,24 +142,20 @@ function DemandDetailBody(props: {
       : [{ number: 1, title: null, conclusion: null, steps: demand.steps }];
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-2.5 border-b px-4 py-3.5 pe-12">
-        <div className="min-w-0 flex-1">
-          <SheetTitle>
-            <span className="block truncate text-base">{demand.title}</span>
-          </SheetTitle>
-        </div>
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center gap-2.5 border-b px-4 py-3.5">
+        <h2 className="min-w-0 flex-1 truncate text-base font-semibold">{demand.title}</h2>
         <BotStatusBadge status={demand.status} />
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
         <section className="px-4 py-3.5">
           <p className="mb-1.5 text-xs text-muted-foreground">{gt("Conclusion")}</p>
-          <p className="text-sm leading-relaxed whitespace-pre-wrap">
+          <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
             {demand.status === "accepted" && item?.conclusion
               ? item.conclusion
               : botDemandConclusion(gt, demand)}
           </p>
-          <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+          <p className="mt-0.5 text-xs break-words text-muted-foreground tabular-nums">
             {metaLine.join(" · ")}
           </p>
           {demand.decision ? (
@@ -175,8 +168,8 @@ function DemandDetailBody(props: {
             <div
               className={
                 demand.status === "accepted"
-                  ? "rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap"
-                  : "rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed text-muted-foreground"
+                  ? "rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap"
+                  : "rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed break-words text-muted-foreground"
               }
             >
               {review}
@@ -221,9 +214,11 @@ function DemandDetailBody(props: {
                     >
                       <BotStepIcon state={step.state} />
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm leading-snug font-medium">{step.task.title}</p>
+                        <p className="text-sm leading-snug font-medium break-words">
+                          {step.task.title}
+                        </p>
                         {step.line ? (
-                          <p className="mt-px text-xs leading-snug text-muted-foreground">
+                          <p className="mt-px text-xs leading-snug break-words text-muted-foreground">
                             {step.line}
                           </p>
                         ) : null}

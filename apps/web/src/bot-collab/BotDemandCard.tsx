@@ -1,3 +1,4 @@
+import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { ChevronDownIcon, MessageCircleIcon } from "lucide-react";
@@ -5,6 +6,7 @@ import { useState, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import { Input } from "../components/ui/input";
+import { useRightPanelStore } from "../rightPanelStore";
 import {
   continueBotItem,
   dismissBotTask,
@@ -15,20 +17,20 @@ import {
   resolveBotGate,
   retryBotTask,
 } from "./botCollabClient";
-import { useBotDemandDetailStore } from "./botDemandDetailStore";
 import type { BotDecision, BotDemand, BotStepState } from "./botDemands";
 import { BotStatusBadge } from "./BotStatusBadge";
 import { useBotAction } from "./useBotAction";
 
 type Gt = ReturnType<typeof useGT>;
 
-/** Opens a demand's side detail; looking at a finished one counts as having seen it. */
+/** Opens a demand as a right-panel tab; looking at a finished one counts as having seen it. */
 export function openBotDemand(
   environmentId: EnvironmentId,
   homeThreadKey: string,
   demand: BotDemand,
 ): void {
-  useBotDemandDetailStore.getState().show(homeThreadKey, demand.key);
+  const ref = parseScopedThreadKey(homeThreadKey);
+  if (ref) useRightPanelStore.getState().openBotDemand(ref, demand.key, demand.title);
   markBotDemandSeen(environmentId, demand);
 }
 

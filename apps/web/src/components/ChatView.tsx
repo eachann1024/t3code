@@ -3,11 +3,9 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
-import { openBotChildThread } from "../bot-collab/BotChildThreads";
 import { BotSettingsDialog } from "../bot-collab/BotDialogs";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { openBotDemand } from "../bot-collab/BotDemandCard";
-import { BotDemandDetail } from "../bot-collab/BotDemandDetail";
 import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
 import { useBotDemands } from "../bot-collab/useBotDemands";
 import { undoBotMemoryBatch, useBotCollabState } from "../bot-collab/botCollabClient";
@@ -3652,11 +3650,6 @@ export default function ChatView(props: ChatViewProps) {
     });
   });
 
-  // A Bot's worker and upkeep threads open beside its chat, which stays on screen.
-  const handleOpenBotChildThreadStable = useStableCallback((childThreadId: string) => {
-    openBotChildThread(scopeThreadRef(environmentId, threadId), childThreadId);
-  });
-
   if (!activeThread) {
     return embedded ? null : <NoActiveThreadState />;
   }
@@ -3877,18 +3870,10 @@ export default function ChatView(props: ChatViewProps) {
               setThreadErrorBannerDismissTick={setThreadErrorBannerDismissTick}
             />
             {activeBot && botHomeThreadKey ? (
-              <>
-                <BotStatusBar
-                  demands={botDemands.all}
-                  onOpenDemand={(demand) => openBotDemand(environmentId, botHomeThreadKey, demand)}
-                />
-                <BotDemandDetail
-                  environmentId={environmentId}
-                  bot={activeBot}
-                  homeThreadKey={botHomeThreadKey}
-                  onOpenWorker={handleOpenBotChildThreadStable}
-                />
-              </>
+              <BotStatusBar
+                demands={botDemands.all}
+                onOpenDemand={(demand) => openBotDemand(environmentId, botHomeThreadKey, demand)}
+              />
             ) : null}
             <div
               {...conversationArea}

@@ -15,6 +15,7 @@ import {
   useThreadShells,
 } from "~/state/entities";
 import { useBotCollabState } from "~/bot-collab/botCollabClient";
+import { botDemandTabTitle } from "~/bot-collab/botDemands";
 import { isBotOwnedThreadId } from "~/bot-collab/botSelectors";
 import {
   threadPullRequestKeysEqual,
@@ -646,6 +647,8 @@ function surfaceTitle(
         surface,
         resolve(msg("Thread on {label}", { label: surface.label })),
       );
+    case "bot-demand":
+      return surface.title.trim() || resolve(msg("Item", { $context: "bot demand tab" }));
     case "preview": {
       const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;
       if (!snapshot || snapshot.navStatus._tag === "Idle") return resolve(msg("Browser"));
@@ -740,6 +743,8 @@ function SurfaceIcon({
       return <SideChatTabIcon environmentId={environmentId} threadId={surface.threadId} />;
     case "linked-thread":
       return <MessagesSquare className="size-3 shrink-0" />;
+    case "bot-demand":
+      return <Bot className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
         <AppleIcon className="size-3 shrink-0" />
@@ -1061,12 +1066,15 @@ function RightPanelTab(
     surface.kind === "thread"
       ? isBotOwnedThreadId(botCollab.snapshot, allThreadShells, surface.threadId)
       : false;
+  const demandTitle =
+    surface.kind === "bot-demand" ? botDemandTabTitle(botCollab.snapshot, surface.demandKey) : null;
   const title =
-    sideChatShell === null
+    demandTitle ??
+    (sideChatShell === null
       ? props.title
       : sideChatShell.lineage.sideChat === true
         ? sideChatShell.title
-        : formatSubagentDisplayTitle(sideChatShell.title);
+        : formatSubagentDisplayTitle(sideChatShell.title));
   const sideChatState = sideChatTabState(sideChatShell, isBotOwned);
   const content = (
     <>

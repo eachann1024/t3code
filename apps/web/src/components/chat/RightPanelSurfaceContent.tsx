@@ -12,6 +12,7 @@ import type {
 } from "@t3tools/contracts";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { lazy, Suspense } from "react";
+import { BotDemandDetailPane } from "../../bot-collab/BotDemandDetail";
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
@@ -250,6 +251,16 @@ export function RightPanelSurfaceContent(props: {
           panelRef={threadRef}
           surface={surface}
           visible={visible && props.activeSurfaceId === surface.id}
+        />
+      );
+    case "bot-demand":
+      return (
+        <BotDemandDetailPane
+          key={surface.id}
+          environmentId={props.environmentId}
+          threadRef={threadRef}
+          demandKey={surface.demandKey}
+          title={surface.title}
         />
       );
     case "device":

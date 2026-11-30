@@ -22,6 +22,15 @@ import type {
   BotTaskRecord,
 } from "./types";
 
+/** The item or loose task name a demand tab shows once collab state has it. */
+export function botDemandTabTitle(snapshot: BotCollabSnapshot, demandKey: string): string | null {
+  const item = (snapshot.items ?? []).find((entry) => entry.id === demandKey);
+  if (item && item.title.trim() !== "") return item.title;
+  if (!demandKey.startsWith("task:")) return null;
+  const task = snapshot.tasks.find((entry) => entry.id === demandKey.slice("task:".length));
+  return task && task.title.trim() !== "" ? task.title : null;
+}
+
 /** How one worker task reads inside a demand: done, working, or waiting on the owner. */
 export type BotStepState = "done" | "run" | "wait" | "retried";
 
