@@ -4,7 +4,7 @@
  */
 export type BotPublicStatus = "in_progress" | "accepted" | "needs_you";
 
-/** A question or approval the Bot gets this long to answer before it becomes the owner's. */
+/** A question the Bot gets this long to answer before it becomes the owner's. */
 const BOT_OWNER_GRACE_MS = 60_000;
 /** A failed worker or merge conflict gets this long for the Bot's own retries before it does. */
 const BOT_AUTO_HANDLING_MS = 3 * 60_000;
@@ -32,12 +32,6 @@ export interface BotStatusTaskLike {
 export interface BotStatusQuestionLike {
   readonly taskId: string;
   readonly status: string;
-  readonly createdAt: string;
-}
-
-export interface BotStatusGateLike {
-  readonly status: string;
-  readonly blockedTaskIds: ReadonlyArray<string>;
   readonly createdAt: string;
 }
 
@@ -72,13 +66,13 @@ export function botTaskTrouble(
 }
 
 /**
- * Whether the owner has to decide something for these tasks. `nextDueAtMs` is when a grace
+ * Whether the owner has to decide something for these tasks. A decision gate is the Bot's to
+ * settle with `bot_gate`, so a pending one is never the owner's. `nextDueAtMs` is when a grace
  * period ends, so a caller can look again then.
  */
 export function botTasksNeedOwner(input: {
   readonly tasks: ReadonlyArray<BotStatusTaskLike>;
   readonly questions: ReadonlyArray<BotStatusQuestionLike>;
-  readonly gates: ReadonlyArray<BotStatusGateLike>;
   readonly nowMs: number;
 }): { readonly needsOwner: boolean; readonly nextDueAtMs: number | null } {
   const { tasks, nowMs } = input;
@@ -98,11 +92,6 @@ export function botTasksNeedOwner(input: {
       if (due(question.createdAt, BOT_OWNER_GRACE_MS)) needsOwner = true;
     }
   }
-  for (const gate of input.gates) {
-    if (gate.status === "pending" && gate.blockedTaskIds.some((id) => ids.has(id))) {
-      if (due(gate.createdAt, BOT_OWNER_GRACE_MS)) needsOwner = true;
-    }
-  }
   for (const task of tasks) {
     const trouble = botTaskTrouble(task, tasks);
     if (trouble === null) continue;
@@ -119,7 +108,6 @@ export function botItemPublicStatus(input: {
   readonly item: BotStatusItemLike;
   readonly tasksById: ReadonlyMap<string, BotStatusTaskLike>;
   readonly questions: ReadonlyArray<BotStatusQuestionLike>;
-  readonly gates: ReadonlyArray<BotStatusGateLike>;
   readonly nowMs: number;
 }): { readonly status: BotPublicStatus | null; readonly nextDueAtMs: number | null } {
   const { item } = input;
@@ -135,7 +123,6 @@ export function botItemPublicStatus(input: {
   const { needsOwner, nextDueAtMs } = botTasksNeedOwner({
     tasks,
     questions: input.questions,
-    gates: input.gates,
     nowMs: input.nowMs,
   });
   return { status: needsOwner ? "needs_you" : "in_progress", nextDueAtMs };

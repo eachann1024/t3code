@@ -196,6 +196,7 @@ export const layer = Layer.effect(
         readonly home_dir: string;
         readonly paused: number;
         readonly role: string | null;
+        readonly work_limit_minutes: number | null;
         readonly updated_at: string;
       }>`
         SELECT
@@ -208,6 +209,7 @@ export const layer = Layer.effect(
           home_dir,
           paused,
           role,
+          work_limit_minutes,
           updated_at
         FROM bot_collab_bots
         WHERE home_thread_id = ${threadId} AND deleted_at IS NULL
@@ -427,6 +429,7 @@ export const layer = Layer.effect(
             threadId: selfBot.home_thread_id,
             homeDir: selfBot.home_dir,
             vaultBin: BotVault.configuredPaths()?.vaultBin ?? null,
+            workLimitMinutes: selfBot.work_limit_minutes ?? 0,
           }),
           updatedAt: selfBot.updated_at,
           system: true as const,

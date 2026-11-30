@@ -254,6 +254,8 @@ export function BotRoutineTab({
   onStaleDaysInputChange,
   wrapUpOn,
   onWrapUpOnChange,
+  workLimitInput,
+  onWorkLimitInputChange,
 }: {
   readonly part: "patrol" | "tidy" | "behavior";
   readonly environmentId: EnvironmentId;
@@ -295,6 +297,8 @@ export function BotRoutineTab({
   readonly onStaleDaysInputChange: (value: string) => void;
   readonly wrapUpOn: boolean;
   readonly onWrapUpOnChange: (on: boolean) => void;
+  readonly workLimitInput: string;
+  readonly onWorkLimitInputChange: (value: string) => void;
 }) {
   const gt = useGT();
   const locale = useLocale();
@@ -973,6 +977,37 @@ export function BotRoutineTab({
           aria-label={gt("Enable wrap-up when idle")}
           checked={wrapUpOn}
           onCheckedChange={onWrapUpOnChange}
+        />
+      </section>
+
+      <section className="flex items-center gap-3 px-4 py-3.5">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <h2 className="text-sm font-medium text-foreground">
+            {gt("Wake me when a worker runs long")}
+          </h2>
+          <p className="m-0 text-xs text-muted-foreground">
+            {gt("Minutes of work before a worker wakes this Bot; 0 turns it off")}
+          </p>
+        </div>
+        <Input
+          nativeInput
+          size="sm"
+          font="mono"
+          min={0}
+          max={1440}
+          step={1}
+          aria-label={gt("Minutes of work before a worker wakes this Bot")}
+          className="w-16 text-center"
+          value={workLimitInput}
+          onChange={(event) => onWorkLimitInputChange(event.target.value)}
+          onBlur={() => {
+            const parsed = Number(workLimitInput);
+            onWorkLimitInputChange(
+              !Number.isFinite(parsed) || workLimitInput.trim() === ""
+                ? String(bot.workLimitMinutes ?? 0)
+                : String(Math.min(1440, Math.max(0, Math.round(parsed)))),
+            );
+          }}
         />
       </section>
     </div>

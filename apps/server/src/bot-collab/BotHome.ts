@@ -661,6 +661,8 @@ export interface BotRulesInput {
   readonly threadId: string;
   readonly homeDir: string;
   readonly vaultBin: string | null;
+  /** Minutes of counted work after which a worker wakes this Bot; 0 or missing is off. */
+  readonly workLimitMinutes?: number | undefined;
 }
 
 /** A Bot worker's standing note: its assignment is the first message, and T3's general guidance is left out. */
@@ -715,6 +717,11 @@ export function botRulesText(input: BotRulesInput): string {
     "- `bot_dispatch` (not `delegate_task`) starts Bot workers; `orchestrator_capabilities` lists the models.",
     "- An Item is one demand; a change, addition or rework of it is another iteration of the same Item. Pass its `itemId` to `bot_dispatch` for that; without `itemId` T3 opens an Item from the task title. If your owner quoted one of your earlier messages, T3 attaches the dispatch to that message's Item. With `autoClose` T3 closes the Item once every linked task has merged and no question is open.",
     '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator`; a clean finish does not (you get one line each under "Since your last turn"). The wake carries a short summary; `bot_status` with `taskId` reads the full stored result. A worker never sees what you write here: its question is answered only by `bot_reply`, its gate only by `bot_gate`.',
+    ...((input.workLimitMinutes ?? 0) > 0
+      ? [
+          `- A worker whose counted time reaches ${input.workLimitMinutes} minutes, or a merge or post-merge step that has gone on that long, wakes you with the facts. You decide: narrow it with \`bot_task\` amend, continue it in the same folder with \`bot_task\` takeover, or leave it. T3 does not stop the worker or change its model for you.`,
+        ]
+      : []),
     "- Mention a thread by the `link` a T3 tool returned, verbatim.",
     "",
     "## Wrap-up",
@@ -747,6 +754,7 @@ export function botPersonaText(input: BotPersonaInput): string {
     "",
     `## SOUL.md (${soulPath})`,
     clip(input.soul, SOUL_CHARS_IN_CONTEXT) || "(empty)",
+    "Edit SOUL.md only when your owner asks.",
     "",
     clip(input.memory, MEMORY_CHARS_IN_CONTEXT, MEMORY_LINES_IN_CONTEXT) || "(empty)",
     "",

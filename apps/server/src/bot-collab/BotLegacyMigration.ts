@@ -29,6 +29,11 @@ const readScripts = async (repoPath: string): Promise<Record<string, unknown>> =
   }
 };
 
+const PNPM_INSTALL = "pnpm install --frozen-lockfile --prefer-offline";
+// Earlier versions fell back to corepack only when pnpm itself was not found.
+const SETUP_COMMAND = `if command -v pnpm >/dev/null 2>&1; then ${PNPM_INSTALL}; else corepack ${PNPM_INSTALL}; fi`;
+const BUILD_COMMAND = "node fork/fast-build.mjs --target desktop-app";
+
 /** What earlier versions did for this project without being asked, written as settings. */
 const legacySettingsFor = async (
   repoPath: string,
@@ -57,10 +62,14 @@ const legacySettingsFor = async (
   return {
     repoPath,
     autoMerge: true,
-    setupCommand: hasLock ? "pnpm install --frozen-lockfile --prefer-offline" : "",
+    setupCommand: hasLock ? SETUP_COMMAND : "",
     checkCommand,
     installCommand:
       postMerge && hasFastBuild ? "node fork/fast-build.mjs --target desktop-install" : "",
+    prebuildCommand:
+      postMerge && hasFastBuild && typeof scripts["check:changed"] === "string"
+        ? BUILD_COMMAND
+        : "",
   };
 };
 
@@ -134,7 +143,23 @@ const backUpRepoFlags = async (
   );
 };
 
+const backUpRepoSettings = async (
+  backupDir: string,
+  stamp: string,
+  before: ReadonlyArray<BotRepoSettings>,
+) => {
+  await NodeFSP.mkdir(backupDir, { recursive: true });
+  await NodeFSP.writeFile(
+    NodePath.join(backupDir, `bot-repo-settings-v2.${stamp}.json`),
+    JSON.stringify({ before }, null, 2),
+  );
+};
+
 const MIGRATION_ID = "legacy-automatic-behavior-v1";
+// Settings that came after the first migration: what a project built beside its check, the
+// corepack fallback of the setup step, and each Bot's 30-minute worker wake.
+const MIGRATION_ID_V2 = "legacy-automatic-behavior-v2";
+const WORK_LIMIT_MINUTES = 30;
 
 /**
  * Runs once. Keeps what the owner already had: every project a Bot worked in keeps merging by
@@ -142,7 +167,7 @@ const MIGRATION_ID = "legacy-automatic-behavior-v1";
  * stays as it was behaving. What it replaces is copied to `backups/` first; it only adds settings
  * rows and never removes a column, so an earlier version still reads the same data.
  */
-export const migrateLegacyBehavior = (
+const migrateFirst = (
   store: BotCollabStore["Service"],
   input: { readonly stateDir: string; readonly now: string },
 ) =>
@@ -166,3 +191,58 @@ export const migrateLegacyBehavior = (
       yield* Effect.promise(() => materializeRoutingFile(input.stateDir, backupDir, stamp));
     }),
   );
+
+/**
+ * Fills in what the first migration left out, on data where it already ran: it only sets a
+ * value that is still empty or still the first migration's own text, so a second run, or a
+ * value the owner has since changed, is left alone.
+ */
+const migrateSecond = (
+  store: BotCollabStore["Service"],
+  input: { readonly stateDir: string; readonly now: string },
+) =>
+  store.runMigrationOnce(
+    MIGRATION_ID_V2,
+    input.now,
+    Effect.gen(function* () {
+      yield* store.setWorkLimitWhereUnset(WORK_LIMIT_MINUTES);
+      const saved = yield* store.listRepoSettings();
+      const changes: Array<{ readonly before: BotRepoSettings; readonly after: BotRepoSettings }> =
+        [];
+      for (const before of saved) {
+        const legacy = yield* Effect.promise(() => legacySettingsFor(before.repoPath, true));
+        const postMerge = before.checkCommand !== "" || before.installCommand !== "";
+        const after: BotRepoSettings = {
+          ...before,
+          setupCommand: before.setupCommand === PNPM_INSTALL ? SETUP_COMMAND : before.setupCommand,
+          prebuildCommand:
+            before.prebuildCommand === "" && before.autoMerge && postMerge
+              ? legacy.prebuildCommand
+              : before.prebuildCommand,
+        };
+        if (
+          after.setupCommand !== before.setupCommand ||
+          after.prebuildCommand !== before.prebuildCommand
+        ) {
+          changes.push({ before, after });
+        }
+      }
+      if (changes.length === 0) return;
+      const backupDir = NodePath.join(input.stateDir, "backups");
+      yield* Effect.promise(() =>
+        backUpRepoSettings(
+          backupDir,
+          input.now.replace(/[:.]/g, "-"),
+          changes.map((change) => change.before),
+        ),
+      );
+      for (const change of changes) {
+        yield* store.setRepoSettings({ settings: change.after, now: input.now });
+      }
+    }),
+  );
+
+export const migrateLegacyBehavior = (
+  store: BotCollabStore["Service"],
+  input: { readonly stateDir: string; readonly now: string },
+) => migrateFirst(store, input).pipe(Effect.andThen(migrateSecond(store, input)));

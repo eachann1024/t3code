@@ -28,7 +28,8 @@ function ProjectRow(props: {
     draft.autoMerge !== props.saved.autoMerge ||
     draft.setupCommand !== props.saved.setupCommand ||
     draft.checkCommand !== props.saved.checkCommand ||
-    draft.installCommand !== props.saved.installCommand;
+    draft.installCommand !== props.saved.installCommand ||
+    draft.prebuildCommand !== props.saved.prebuildCommand;
   const save = async () => {
     setSaving(true);
     try {
@@ -45,7 +46,7 @@ function ProjectRow(props: {
   };
   const field = (
     label: string,
-    key: "setupCommand" | "checkCommand" | "installCommand",
+    key: "setupCommand" | "checkCommand" | "installCommand" | "prebuildCommand",
     placeholder: string,
   ) => (
     <label className="flex flex-col gap-1 text-xs text-muted-foreground">
@@ -86,6 +87,7 @@ function ProjectRow(props: {
       {draft.autoMerge ? (
         <>
           {field(gt("Run after a merge to check it"), "checkCommand", "npm test")}
+          {field(gt("Run beside the check"), "prebuildCommand", "npm run build")}
           {field(gt("Run after the check passes"), "installCommand", "npm run build")}
         </>
       ) : null}

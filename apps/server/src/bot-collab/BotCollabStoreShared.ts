@@ -65,6 +65,7 @@ export interface RawBotRow {
   readonly stale_after_days: number | null;
   readonly stale_items_on?: number | null | undefined;
   readonly wrap_up_json?: string | null | undefined;
+  readonly work_limit_minutes?: number | null | undefined;
   readonly next_item_number: number;
   readonly paused: number;
   readonly sidebar_order?: number | null;
@@ -409,6 +410,7 @@ export function decodeBot(row: RawBotRow): BotRecord {
     staleAfterDays: staleItems.on ? staleItems.days : null,
     staleItems,
     wrapUp: decodeBotWrapUpSettings(parseJson<unknown>(row.wrap_up_json, {})),
+    workLimitMinutes: row.work_limit_minutes ?? 0,
     nextItemNumber: row.next_item_number ?? 1,
     paused: row.paused === 1,
     sidebarOrder: row.sidebar_order ?? 0,

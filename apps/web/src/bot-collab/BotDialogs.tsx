@@ -621,6 +621,7 @@ function BotSettingsForm({
   const [staleDaysInput, setStaleDaysInput] = useState(String(initialStaleItems.days));
   const initialWrapUp = decodeBotWrapUpSettings(bot.wrapUp);
   const [wrapUpOn, setWrapUpOn] = useState(initialWrapUp.on);
+  const [workLimitInput, setWorkLimitInput] = useState(String(bot.workLimitMinutes ?? 0));
   const [files, setFiles] = useState<BotFiles | null>(null);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -765,6 +766,12 @@ function BotSettingsForm({
         workerModelSelection: workerModel,
         ...(supportsCustomRoutine ? { staleItems: { on: staleOn, days: parsedStaleDays } } : {}),
         ...(supportsCustomRoutine ? { wrapUp: { on: wrapUpOn } } : {}),
+        workLimitMinutes: (() => {
+          const parsed = Number(workLimitInput);
+          return Number.isFinite(parsed) && workLimitInput.trim() !== ""
+            ? Math.min(1440, Math.max(0, Math.round(parsed)))
+            : (bot.workLimitMinutes ?? 0);
+        })(),
       });
       setSubmitting(false);
       onClose();
@@ -883,6 +890,8 @@ function BotSettingsForm({
     onStaleDaysInputChange: setStaleDaysInput,
     wrapUpOn,
     onWrapUpOnChange: setWrapUpOn,
+    workLimitInput,
+    onWorkLimitInputChange: setWorkLimitInput,
   } as const;
 
   const navGroups: ReadonlyArray<{

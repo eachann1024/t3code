@@ -273,14 +273,28 @@ function readRunningToolWatchdogTimeoutMs(execTimeoutMs: number): number {
   return Math.max(execTimeoutMs, RUNNING_TOOL_WATCHDOG_MIN_MS);
 }
 
-/** Counted working time, and a merge or post-merge phase, before the coordinator is woken. */
-const DEFAULT_WORK_LIMIT_MS = Number.POSITIVE_INFINITY;
+/** A pending gate is the Bot's to settle; this is what wakes it, again every few minutes until it does. */
+const GATE_REWAKE_MS = 10 * 60_000;
 
-function readWorkLimitMs(): number {
+function gateWakeText(gate: {
+  readonly id: string;
+  readonly title: string;
+  readonly question: string;
+}): string {
+  return `[Bot Worker Gate]\nGate ID: ${gate.id} (${gate.title})\nQuestion: ${gate.question}\nDecide this gate yourself using \`bot_gate\` (\`action: "approve" | "reject"\`, \`gateId: "${gate.id}"\`). Do NOT ask the owner.`;
+}
+
+/**
+ * Counted working time, and a merge or post-merge phase, before the coordinator is woken. A
+ * Bot's own setting decides for its workers (off until set); a chat that is not a Bot keeps 30 minutes.
+ */
+const CHAT_WORK_LIMIT_MS = 30 * 60_000;
+
+function readWorkLimitOverrideMs(): number | null {
   const raw = process.env["T3_FORK_BOT_WORK_LIMIT_MS"];
-  if (!raw) return DEFAULT_WORK_LIMIT_MS;
+  if (!raw) return null;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : DEFAULT_WORK_LIMIT_MS;
+  return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : null;
 }
 
 const TAKEOVER_CONTINUATION =
@@ -357,6 +371,7 @@ function buildWorkerPreamble(input: {
         readonly branch: string | null;
         /** A setup command is running in the background; its status file says when it ends. */
         readonly installing?: boolean | undefined;
+        readonly installStep?: boolean | undefined;
       }
     | undefined;
 }): string {
@@ -364,8 +379,11 @@ function buildWorkerPreamble(input: {
   const folderLines = ws
     ? [
         ws.branch === null
-          ? `- Work ONLY in ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. Never edit, commit or check out in ${ws.repoPath} or another checkout. Commit here and leave the directory clean; do not create a branch, merge, rebase onto or push \`${ws.targetBranch}\`: after \`bot_worker_done\` with \`completed\` T3 rebases your commits onto \`${ws.targetBranch}\` and fast-forwards it. On a conflict or a failing hook you get a message here: fix it and call \`bot_worker_done\` again.`
+          ? `- Work ONLY in ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. Never edit, commit or check out in ${ws.repoPath} or another checkout. Commit here and leave the directory clean; do not create a branch, merge, rebase onto or push \`${ws.targetBranch}\`: after \`bot_worker_done\` with \`completed\` T3 rebases your commits onto \`${ws.targetBranch}\` and fast-forwards it. On a conflict or a failing hook you get a message here: fix it and call \`bot_worker_done\` again. Never bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`); if a hook fails, fix the cause, or \`bot_ask\` if you cannot.`
           : `- Work ONLY in ${ws.worktreePath}, a checkout of branch \`${ws.branch}\`, made from \`${ws.targetBranch}\` of ${ws.repoPath}. Never edit, commit or check out in ${ws.repoPath} or another checkout. Commit here and leave the directory clean; nothing is merged for you, the commits stay on \`${ws.branch}\`.`,
+        ...(ws.branch === null && ws.installStep === true
+          ? [`- Do not run the project's install step yourself; T3 runs it after merging.`]
+          : []),
         ...(ws.installing
           ? [
               `- A setup command is running here in the background. Before you need what it installs, wait: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/bot-setup" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/bot-setup"\`. Keep waiting while it says \`running\`.`,
@@ -377,6 +395,7 @@ function buildWorkerPreamble(input: {
     `[Bot Worker Assignment] ${input.title.replace(/\s+/g, " ").trim()}`,
     ``,
     ...folderLines,
+    `- Do not start subagents unless explicitly asked.`,
     `- To ask the coordinator, call \`bot_ask\` (if MCP tools are deferred, \`tool_search("bot")\` first), then end your turn.`,
     `- When finished, success or failure, call \`bot_worker_done\` once.`,
     ``,
@@ -2616,6 +2635,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
                   readonly worktreePath: string;
                   readonly installing: boolean;
                   readonly branch: string | null;
+                  /** The project has an install command that T3 runs after a merge. */
+                  readonly installStep: boolean;
                 }
               | undefined;
           }
@@ -2631,6 +2652,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
               readonly worktreePath: string;
               readonly installing: boolean;
               readonly branch: string | null;
+              /** The project has an install command that T3 runs after a merge. */
+              readonly installStep: boolean;
             }
           | undefined;
         if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
@@ -2667,6 +2690,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             worktreePath,
             installing,
             branch: ownBranch ?? null,
+            installStep: repoSettings.installCommand !== "",
           };
           // The launch must not name a branch: the folder is already checked out.
           workspaceStrategy = { type: "existing_worktree", worktreePath };
@@ -2711,6 +2735,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 readonly worktreePath: string;
                 readonly installing: boolean;
                 readonly branch: string | null;
+                /** The project has an install command that T3 runs after a merge. */
+                readonly installStep: boolean;
               }
             | undefined;
         },
@@ -2768,6 +2794,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
             readonly worktreePath: string;
             readonly installing: boolean;
             readonly branch: string | null;
+            /** The project has an install command that T3 runs after a merge. */
+            readonly installStep: boolean;
           }
         | undefined;
       let cooldownWaitAtMs: number | null = null;
@@ -3786,7 +3814,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             run: updatedRun,
             taskId: gate.blockedTaskIds[0] ?? null,
             dedupeKey: `gate-wake:${gate.id}`,
-            text: `[Bot Worker Gate]\nGate ID: ${gate.id} (${gate.title})\nQuestion: ${gate.question}\nDecide this gate yourself using \`bot_gate\` (\`action: "approve" | "reject"\`, \`gateId: "${gate.id}"\`). Do NOT ask the owner.`,
+            text: gateWakeText(gate),
           });
         }
       }
@@ -4670,7 +4698,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const runCommand = (command: string, timeoutMs: number) =>
         runTracked(repoPath, "/bin/sh", ["-c", command], timeoutMs);
 
-      yield* setStep(settings.checkCommand !== "" ? "check" : "install");
+      yield* setStep(
+        settings.checkCommand !== ""
+          ? settings.prebuildCommand !== ""
+            ? "check and build"
+            : "check"
+          : "install",
+      );
+      // The build does not depend on the check, so it runs beside it; a failed build is not judged here.
+      const prebuild =
+        settings.prebuildCommand !== ""
+          ? yield* runCommand(settings.prebuildCommand, 20 * 60_000).pipe(
+              Effect.forkIn(serviceScope),
+            )
+          : null;
       let checkSummary = "skipped (no check command)";
       let checkOk = true;
       let failedStep: { readonly step: string; readonly log: string } | null = null;
@@ -4694,7 +4735,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
           : `check failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
       }
 
+      if (prebuild !== null) {
+        yield* setStep("build");
+        yield* Fiber.await(prebuild);
+      }
       let installSummary = "skipped";
+      let installTail = "";
       if (settings.installCommand === "") {
         installSummary = "skipped (no install command)";
       } else if (!checkOk) {
@@ -4703,6 +4749,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* setStep("install");
         const res = yield* runCommand(settings.installCommand, 20 * 60_000);
         const lastLines = res.output.split("\n").filter(Boolean).slice(-4).join(" | ");
+        installTail = res.ok ? clipText(lastLines, 240) : "";
         installSummary = res.ok
           ? lastLines || "install completed"
           : `install failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
@@ -4733,6 +4780,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 : zh
                   ? `合入后检查通过（${sha}）`
                   : `Post-merge checks passed (${sha}).`,
+              ...(installed && installTail !== "" ? { detail: installTail } : {}),
               status: "info",
               taskId: taskIds[0] ?? null,
             },
@@ -5339,6 +5387,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
         found: null,
         createdAt: now,
         updatedAt: now,
+      });
+      yield* enqueueAndFlushWake({
+        run,
+        taskId: gate.blockedTaskIds[0] ?? null,
+        dedupeKey: `gate-wake:${gate.id}`,
+        text: gateWakeText(gate),
       });
     }
     yield* publishSnapshot;
@@ -9182,12 +9236,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return lines;
   });
 
+  const workLimitMsForThread = Effect.fn("BotCollabService.workLimitMsForThread")(function* (
+    coordinatorThreadId: string,
+  ) {
+    const override = readWorkLimitOverrideMs();
+    if (override !== null) return override;
+    const bot = yield* store.getBotByHomeThread(coordinatorThreadId);
+    if (!bot || bot.deletedAt !== null) return CHAT_WORK_LIMIT_MS;
+    const minutes = bot.workLimitMinutes ?? 0;
+    return minutes > 0 ? minutes * 60_000 : Number.POSITIVE_INFINITY;
+  });
+
   const sweepPostMergeClocks = Effect.fn("BotCollabService.sweepPostMergeClocks")(function* () {
     const rows = yield* store.listRunningPostMerge();
     if (rows.length === 0) return false;
     const nowMs = yield* Clock.currentTimeMillis;
     const now = yield* nowIso;
-    const workLimitMs = readWorkLimitMs();
     let flushed = false;
     for (const row of rows) {
       const local = postMergeProgressByRepo.get(row.repoPath);
@@ -9228,6 +9292,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const startedMs = Date.parse(row.startedAt);
       if (!Number.isFinite(startedMs)) continue;
       const elapsed = nowMs - startedMs;
+      const workLimitMs = yield* workLimitMsForThread(row.coordinatorThreadId);
       if (elapsed < workLimitMs) continue;
       const bucket = Math.floor(elapsed / workLimitMs);
       if (bucket <= row.alertsSent) continue;
@@ -9290,6 +9355,30 @@ const make = Effect.fn("BotCollabService.make")(function* (
         .pipe(Effect.orElseSucceed(() => null));
       if (shell !== null && shell.deletedAt === null && shell.activeRunId !== null) continue;
       yield* reclaimSettledWorkerFolder(task);
+    }
+
+    // A pending gate is only the Bot's to settle, so it keeps being woken until it does.
+    const gateIdsChecked = new Set<string>();
+    for (const task of activeTasks) {
+      if (task.status !== "waiting_gate" || task.gateId === null) continue;
+      if (gateIdsChecked.has(task.gateId)) continue;
+      gateIdsChecked.add(task.gateId);
+      const gate = yield* store.getGate(task.gateId);
+      if (gate === null || gate.status !== "pending") continue;
+      const createdMs = Date.parse(gate.createdAt);
+      if (!Number.isFinite(createdMs)) continue;
+      const bucket = Math.floor((nowMs - createdMs) / GATE_REWAKE_MS);
+      if (bucket < 1) continue;
+      const gateRun = yield* store.getRun(gate.runId);
+      if (!gateRun) continue;
+      const gateBot = yield* store.getBotByHomeThread(gateRun.coordinatorThreadId);
+      if (!gateBot || gateBot.deletedAt !== null || gateBot.paused) continue;
+      yield* enqueueAndFlushWake({
+        run: gateRun,
+        taskId: task.id,
+        dedupeKey: `gate-wake:${gate.id}:${bucket}`,
+        text: gateWakeText(gate),
+      });
     }
 
     const queuedRunIds = new Set(
@@ -9513,10 +9602,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
     }
 
-    const workLimitMs = readWorkLimitMs();
     let flushedLimit = false;
+    const workLimitByRun = new Map<string, number>();
     for (const task of activeTasks) {
       if (task.takeoverState === "stopping") continue;
+      let workLimitMs = workLimitByRun.get(task.runId);
+      if (workLimitMs === undefined) {
+        const limitRun = yield* store.getRun(task.runId);
+        workLimitMs = limitRun
+          ? yield* workLimitMsForThread(limitRun.coordinatorThreadId)
+          : Number.POSITIVE_INFINITY;
+        workLimitByRun.set(task.runId, workLimitMs);
+      }
       const countable = yield* isWorkCountable(task);
       const sinceMs = task.workCountingSince ? Date.parse(task.workCountingSince) : Number.NaN;
       const openSegment = Number.isFinite(sinceMs);
@@ -10699,17 +10796,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (bot && bot.deletedAt === null) {
         const nowMs = yield* Clock.currentTimeMillis;
         const tasksById = new Map(tasks.map((task) => [task.id, task]));
-        const gates: Array<BotGateRecord> = [];
-        for (const runId of new Set(tasks.map((task) => task.runId))) {
-          gates.push(...(yield* store.listGatesByRun(runId)));
-        }
         const questions = yield* store.listPendingQuestionsForCoordinator(input.callerThreadId);
         for (const item of yield* store.listItemsByBot(bot.id)) {
           const { status } = botItemPublicStatus({
             item,
             tasksById,
             questions: questions.map((question) => ({ ...question, status: "pending" })),
-            gates,
             nowMs,
           });
           if (status === null) continue;
@@ -10779,6 +10871,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       setupCommand: input.setupCommand.trim(),
       checkCommand: input.checkCommand.trim(),
       installCommand: input.installCommand.trim(),
+      prebuildCommand: input.prebuildCommand.trim(),
     };
     yield* store.setRepoSettings({ settings, now: yield* nowIso });
     yield* maybeTriggerPostMergeForRepo(settings.repoPath).pipe(Effect.ignoreCause({ log: true }));
@@ -11249,6 +11342,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
         input.wrapUp === undefined
           ? undefined
           : applyBotWrapUpPatch(existing.wrapUp ?? DEFAULT_BOT_WRAP_UP, input.wrapUp),
+      workLimitMinutes:
+        input.workLimitMinutes === undefined
+          ? undefined
+          : Math.min(1440, Math.max(0, input.workLimitMinutes)),
       updatedAt: now,
     });
     if (!stored) {

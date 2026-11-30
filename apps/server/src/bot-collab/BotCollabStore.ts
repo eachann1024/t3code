@@ -142,6 +142,7 @@ export class BotCollabStore extends Context.Service<
       readonly staleAfterDays?: BotStaleAfterDays | undefined;
       readonly staleItems?: BotStaleItemsSettings | undefined;
       readonly wrapUp?: BotWrapUpSettings | undefined;
+      readonly workLimitMinutes?: number | undefined;
       readonly paused?: boolean | undefined;
       readonly role?: BotRole | undefined;
       readonly updatedAt: string;
@@ -634,6 +635,8 @@ export class BotCollabStore extends Context.Service<
     readonly listLegacyPostMergeFlags: () => Effect.Effect<
       ReadonlyArray<{ readonly repoPath: string; readonly enabled: boolean }>
     >;
+    /** Sets the worker work limit of every Bot that has none; returns how many changed. */
+    readonly setWorkLimitWhereUnset: (minutes: number) => Effect.Effect<number>;
     /** Every repository a Bot task ever ran in. */
     readonly listTaskRepoPaths: () => Effect.Effect<ReadonlyArray<string>>;
     /** Runs `apply` once per `id`; true when it ran now, false when it had already run. */

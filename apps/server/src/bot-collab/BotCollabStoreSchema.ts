@@ -111,6 +111,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_repo_settings", "setup_command", "TEXT");
     yield* ensureColumn("bot_collab_repo_settings", "check_command", "TEXT");
     yield* ensureColumn("bot_collab_repo_settings", "install_command", "TEXT");
+    yield* ensureColumn("bot_collab_repo_settings", "prebuild_command", "TEXT");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_migrations (
         id TEXT PRIMARY KEY,
@@ -272,6 +273,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_bots", "stale_after_days", "INTEGER DEFAULT 5");
     yield* ensureColumn("bot_collab_bots", "stale_items_on", "INTEGER");
     yield* ensureColumn("bot_collab_bots", "wrap_up_json", "TEXT");
+    yield* ensureColumn("bot_collab_bots", "work_limit_minutes", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_bots", "next_item_number", "INTEGER NOT NULL DEFAULT 1");
     // 0 keeps bots created before this column in created_at order. A later reorder writes 10, 20, 30…
     yield* ensureColumn("bot_collab_bots", "sidebar_order", "INTEGER NOT NULL DEFAULT 0");

@@ -126,6 +126,7 @@ const UpdateBotBody = Schema.Struct({
   staleAfterDays: Schema.optional(BotStaleAfterDays),
   staleItems: Schema.optional(BotStaleItemsUpdatePatch),
   wrapUp: Schema.optional(BotWrapUpUpdatePatch),
+  workLimitMinutes: Schema.optional(Schema.Int),
 });
 const WriteBotFilesBody = Schema.Struct({
   botId: TrimmedNonEmptyString,
@@ -172,6 +173,7 @@ const RepoSettingsBody = Schema.Struct({
   setupCommand: Schema.String,
   checkCommand: Schema.String,
   installCommand: Schema.String,
+  prebuildCommand: Schema.String,
 });
 
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);

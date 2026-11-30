@@ -74,15 +74,16 @@ export const makeBotsOps = (ctx: StoreCtx) => {
             INSERT INTO bot_collab_bots (
               id, name, avatar_json, description, instructions, project_id, home_thread_id,
               home_dir, tidy_json, patrol_json, worker_model_json, stale_after_days, stale_items_on,
-              wrap_up_json, next_item_number, paused, sidebar_order, role, created_by_bot_id,
-              created_at, updated_at, deleted_at
+              wrap_up_json, work_limit_minutes, next_item_number, paused, sidebar_order, role,
+              created_by_bot_id, created_at, updated_at, deleted_at
             ) VALUES (
               ${stored.id}, ${stored.name}, ${encodeJson(stored.avatar)}, ${stored.description},
               ${stored.instructions}, ${stored.projectId}, ${stored.homeThreadId},
               ${stored.homeDir}, ${encodeJson(stored.tidy)}, ${encodeJson(stored.patrol)},
               ${stored.workerModelSelection ? encodeJson(stored.workerModelSelection) : null},
               ${staleItems.days}, ${staleItems.on ? 1 : 0},
-              ${stored.wrapUp ? encodeJson(stored.wrapUp) : null}, ${stored.nextItemNumber},
+              ${stored.wrapUp ? encodeJson(stored.wrapUp) : null}, ${stored.workLimitMinutes ?? 0},
+              ${stored.nextItemNumber},
               ${stored.paused ? 1 : 0}, ${stored.sidebarOrder ?? 0},
               ${stored.role === "lead" ? "lead" : "member"}, ${stored.createdByBotId ?? null},
               ${stored.createdAt},
@@ -241,6 +242,7 @@ export const makeBotsOps = (ctx: StoreCtx) => {
               staleAfterDays: nextStaleItems.on ? nextStaleItems.days : null,
               staleItems: nextStaleItems,
               wrapUp: input.wrapUp ?? existing.wrapUp,
+              workLimitMinutes: input.workLimitMinutes ?? existing.workLimitMinutes ?? 0,
               paused: input.paused ?? existing.paused,
               role: input.role ?? existing.role ?? "member",
               updatedAt: input.updatedAt,
@@ -268,6 +270,7 @@ export const makeBotsOps = (ctx: StoreCtx) => {
                   stale_after_days = ${nextStaleItems.days},
                   stale_items_on = ${nextStaleItems.on ? 1 : 0},
                   wrap_up_json = ${updated.wrapUp ? encodeJson(updated.wrapUp) : null},
+                  work_limit_minutes = ${updated.workLimitMinutes ?? 0},
                   paused = ${updated.paused ? 1 : 0},
                   role = ${updated.role === "lead" ? "lead" : "member"},
                   updated_at = ${updated.updatedAt}

@@ -90,6 +90,8 @@ export interface BotRecord {
   readonly staleAfterDays: BotStaleAfterDays;
   readonly staleItems?: import("@t3tools/contracts").BotStaleItemsSettings | undefined;
   readonly wrapUp?: import("@t3tools/contracts").BotWrapUpSettings | undefined;
+  /** Wake this Bot when a worker has counted this many minutes of work; 0 or missing is off. */
+  readonly workLimitMinutes?: number | undefined;
   readonly nextItemNumber: number;
   readonly paused: boolean;
   /** Sidebar position. 0 means "not reordered yet", so created_at still decides. */
@@ -558,6 +560,8 @@ export interface BotRepoSettings {
   readonly checkCommand: string;
   /** Run after the check passes. */
   readonly installCommand: string;
+  /** Run beside the check, so the install after it finds the build ready; its outcome is not judged. */
+  readonly prebuildCommand: string;
 }
 
 export const defaultRepoSettings = (repoPath: string): BotRepoSettings => ({
@@ -566,4 +570,5 @@ export const defaultRepoSettings = (repoPath: string): BotRepoSettings => ({
   setupCommand: "",
   checkCommand: "",
   installCommand: "",
+  prebuildCommand: "",
 });

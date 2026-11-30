@@ -377,6 +377,15 @@ export function BotModelRoutingSettings({
 
   const sectionMeta = searchableSetting("bot-model-routing");
 
+  // Nothing to show until a model table exists: no models listed, nothing being edited, no error.
+  const unconfigured =
+    canReadRouting &&
+    loadError === null &&
+    !loaded?.fellBackToDefault &&
+    !isDirty &&
+    !savedRules.some((rule) => rule.models.length > 0);
+  if (unconfigured) return null;
+
   return (
     <SettingsSection
       {...sectionMeta}

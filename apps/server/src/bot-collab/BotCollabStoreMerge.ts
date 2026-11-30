@@ -402,6 +402,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     readonly setup_command: string | null;
     readonly check_command: string | null;
     readonly install_command: string | null;
+    readonly prebuild_command: string | null;
   }
   const decodeRepoSettings = (row: RepoSettingsRow): BotRepoSettings => ({
     repoPath: row.repo_path,
@@ -409,11 +410,12 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     setupCommand: row.setup_command ?? "",
     checkCommand: row.check_command ?? "",
     installCommand: row.install_command ?? "",
+    prebuildCommand: row.prebuild_command ?? "",
   });
 
   const getRepoSettings: BotCollabStore["Service"]["getRepoSettings"] = (repoPath) =>
     sql<RepoSettingsRow>`
-      SELECT repo_path, auto_merge, setup_command, check_command, install_command
+      SELECT repo_path, auto_merge, setup_command, check_command, install_command, prebuild_command
       FROM bot_collab_repo_settings WHERE repo_path = ${repoPath} LIMIT 1
     `.pipe(
       Effect.map((rows) => (rows[0] ? decodeRepoSettings(rows[0]) : null)),
@@ -422,7 +424,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
 
   const listRepoSettings: BotCollabStore["Service"]["listRepoSettings"] = () =>
     sql<RepoSettingsRow>`
-      SELECT repo_path, auto_merge, setup_command, check_command, install_command
+      SELECT repo_path, auto_merge, setup_command, check_command, install_command, prebuild_command
       FROM bot_collab_repo_settings ORDER BY repo_path ASC
     `.pipe(
       Effect.map((rows) => rows.map(decodeRepoSettings)),
@@ -433,7 +435,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     sql`
       INSERT INTO bot_collab_repo_settings (
         repo_path, post_merge_enabled, auto_merge, setup_command, check_command, install_command,
-        updated_at
+        prebuild_command, updated_at
       ) VALUES (
         ${settings.repoPath},
         ${settings.checkCommand !== "" || settings.installCommand !== "" ? 1 : 0},
@@ -441,6 +443,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         ${settings.setupCommand},
         ${settings.checkCommand},
         ${settings.installCommand},
+        ${settings.prebuildCommand},
         ${now}
       )
       ON CONFLICT(repo_path) DO UPDATE SET
@@ -449,6 +452,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         setup_command = excluded.setup_command,
         check_command = excluded.check_command,
         install_command = excluded.install_command,
+        prebuild_command = excluded.prebuild_command,
         updated_at = excluded.updated_at
     `.pipe(Effect.asVoid, Effect.orDie);
 
@@ -459,6 +463,16 @@ export const makeMergeOps = (ctx: StoreCtx) => {
       Effect.map((rows) =>
         rows.map((row) => ({ repoPath: row.repo_path, enabled: row.post_merge_enabled === 1 })),
       ),
+      Effect.orDie,
+    );
+
+  const setWorkLimitWhereUnset: BotCollabStore["Service"]["setWorkLimitWhereUnset"] = (minutes) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_bots SET work_limit_minutes = ${minutes}
+      WHERE work_limit_minutes = 0 AND deleted_at IS NULL
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length),
       Effect.orDie,
     );
 
@@ -511,6 +525,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     listRepoSettings,
     setRepoSettings,
     listLegacyPostMergeFlags,
+    setWorkLimitWhereUnset,
     listTaskRepoPaths,
     runMigrationOnce,
     listMergingTasks,

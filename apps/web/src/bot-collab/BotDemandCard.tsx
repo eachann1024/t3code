@@ -97,8 +97,6 @@ export function BotDecisionOptions(props: {
           label: option,
           act: () => replyBotQuestion(environmentId, decision.question.id, option),
         }));
-      case "gate":
-        return [];
       case "failed":
         return [
           { label: gt("Try it again"), act: () => retryBotTask(environmentId, decision.task.id) },

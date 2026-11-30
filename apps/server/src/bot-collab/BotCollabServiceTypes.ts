@@ -203,6 +203,7 @@ export interface BotUpdateInput {
   readonly staleAfterDays?: BotStaleAfterDays | undefined;
   readonly staleItems?: BotStaleItemsUpdatePatch | undefined;
   readonly wrapUp?: BotWrapUpUpdatePatch | undefined;
+  readonly workLimitMinutes?: number | undefined;
 }
 
 export interface BotSelfProfileUpdateInput {

@@ -15,7 +15,6 @@ import { isCancelledTask } from "./botSelectors";
 import { readableWorkerReport } from "./botWorkerReport";
 import type {
   BotCollabSnapshot,
-  BotGateRecord,
   BotItemRecord,
   BotQuestionRecord,
   BotRecord,
@@ -51,7 +50,6 @@ export interface BotDemandIteration {
 
 export type BotDecision =
   | { readonly kind: "question"; readonly question: BotQuestionRecord }
-  | { readonly kind: "gate"; readonly gate: BotGateRecord }
   /** The Bot ran out of ways to handle this one itself. */
   | { readonly kind: "failed" | "conflict"; readonly task: BotTaskRecord }
   /** Nothing moved for a long while: let it continue or drop it. */
@@ -159,7 +157,6 @@ export function selectBotDemands(
   );
   const tasksById = new Map(snapshot.tasks.map((task) => [task.id, task] as const));
   const questions = snapshot.questions;
-  const gates = snapshot.gates;
   let nextDueAtMs: number | null = null;
   const due = (ms: number | null) => {
     if (ms !== null && ms > nowMs)
@@ -172,10 +169,6 @@ export function selectBotDemands(
       .filter((q) => q.status === "pending" && ids.has(q.taskId))
       .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
     if (question) return { kind: "question", question };
-    const gate = gates
-      .filter((g) => g.status === "pending" && g.blockedTaskIds.some((id) => ids.has(id)))
-      .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
-    if (gate) return { kind: "gate", gate };
     for (const task of tasks) {
       const trouble = botTaskTrouble(task, tasks);
       if (trouble !== null) return { kind: trouble, task };
@@ -193,8 +186,6 @@ export function selectBotDemands(
         switch (decision?.kind) {
           case "question":
             return decision.question.taskId === task.id;
-          case "gate":
-            return decision.gate.blockedTaskIds.includes(task.id);
           case "failed":
           case "conflict":
             return decision.task.id === task.id;
@@ -235,7 +226,6 @@ export function selectBotDemands(
       item,
       tasksById,
       questions,
-      gates,
       nowMs,
     });
     due(itemDue);
@@ -287,11 +277,9 @@ export function selectBotDemands(
         : status === "needs_you"
           ? decision?.kind === "question"
             ? decision.question.question
-            : decision?.kind === "gate"
-              ? decision.gate.question
-              : (item.waitingReason ??
-                steps.find((step) => step.state === "wait" && step.line !== null)?.line ??
-                null)
+            : (item.waitingReason ??
+              steps.find((step) => step.state === "wait" && step.line !== null)?.line ??
+              null)
           : (liveLine ?? newestDone?.line ?? null);
     const closedMs = Date.parse(item.closedAt ?? "");
     const listedSeenAt = status === "accepted" ? (item.seenAt ?? null) : null;
@@ -326,7 +314,6 @@ export function selectBotDemands(
     const { needsOwner, nextDueAtMs: taskDue } = botTasksNeedOwner({
       tasks: [task],
       questions,
-      gates,
       nowMs,
     });
     due(taskDue);
@@ -344,11 +331,7 @@ export function selectBotDemands(
       steps,
       decision,
       conclusion:
-        decision?.kind === "question"
-          ? decision.question.question
-          : decision?.kind === "gate"
-            ? decision.gate.question
-            : (steps[0]?.line ?? null),
+        decision?.kind === "question" ? decision.question.question : (steps[0]?.line ?? null),
       review: null,
       autoAccepted: false,
       listedSeenAt: null,

@@ -328,6 +328,18 @@ export async function resolveBotConflictWithWorker(
   void refreshBotSnapshot(environmentId);
 }
 
+export async function resolveBotGate(
+  environmentId: EnvironmentId | null,
+  gateId: string,
+  decision: "approved" | "rejected",
+  note?: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/gate/resolve", {
+    method: "POST",
+    body: JSON.stringify({ gateId, decision, ...(note?.trim() ? { note: note.trim() } : {}) }),
+  });
+}
+
 export async function createBot(
   environmentId: EnvironmentId | null,
   input: {
@@ -370,6 +382,7 @@ export async function updateBot(
     readonly staleAfterDays?: BotStaleAfterDays;
     readonly staleItems?: BotStaleItemsUpdatePatch;
     readonly wrapUp?: BotWrapUpUpdatePatch;
+    readonly workLimitMinutes?: number;
   },
 ): Promise<BotRecord> {
   const result = await requestJson<{ readonly bot: BotRecord }>(
@@ -496,6 +509,7 @@ export interface BotRepoSettings {
   readonly setupCommand: string;
   readonly checkCommand: string;
   readonly installCommand: string;
+  readonly prebuildCommand: string;
 }
 
 export async function readBotRepoSettings(

@@ -63,6 +63,8 @@ export interface BotRecord {
   readonly staleAfterDays: BotStaleAfterDays;
   readonly staleItems?: BotStaleItemsSettings | undefined;
   readonly wrapUp?: BotWrapUpSettings | undefined;
+  /** Minutes of counted work after which a worker wakes this Bot; 0 or missing is off. */
+  readonly workLimitMinutes?: number | undefined;
   readonly nextItemNumber: number;
   readonly paused: boolean;
   /** Sidebar position. Missing or 0 keeps the historical created-at order. */

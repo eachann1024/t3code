@@ -6,6 +6,7 @@ import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
 import { BotSettingsDialog } from "../bot-collab/BotDialogs";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { openBotDemand } from "../bot-collab/BotDemandCard";
+import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
 import { useBotDemands } from "../bot-collab/useBotDemands";
 import { undoBotMemoryBatch, useBotCollabState } from "../bot-collab/botCollabClient";
 import {
@@ -4056,6 +4057,7 @@ export default function ChatView(props: ChatViewProps) {
                     {isBotOwnedThread ? null : (
                       <>
                         <ChildThreadApprovals threadRef={activeThreadRef} />
+                        <BotThreadApprovals threadRef={activeThreadRef} />
                       </>
                     )}
                     <div className="relative">
