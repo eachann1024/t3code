@@ -268,7 +268,7 @@ export interface BotTaskRecord {
 }
 
 export interface BotTaskQueue {
-  readonly reason: "scope" | "limit" | "depends";
+  readonly reason: "limit" | "depends";
   readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 

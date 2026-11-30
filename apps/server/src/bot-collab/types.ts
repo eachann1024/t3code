@@ -324,8 +324,8 @@ export type BotTaskMergeState = "merging" | "conflict" | "merged";
 export type BotTaskMergeStage = "checking" | "landing";
 
 export interface BotTaskQueue {
-  /** limit: the run is at its parallel cap; depends: dependsOn. `scope` is no longer assigned. */
-  readonly reason: "scope" | "limit" | "depends";
+  /** limit: the run is at its parallel cap; depends: dependsOn. */
+  readonly reason: "limit" | "depends";
   readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 

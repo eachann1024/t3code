@@ -231,7 +231,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, repo HEADs, wrap-up diagnostics and `desktopInstall` (running, staged and main SHA). A task's `state` line says whether it runs, waits (and why: overlapping scope, parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
+    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, repo HEADs, wrap-up diagnostics and `desktopInstall` (running, staged and main SHA). A task's `state` line says whether it runs, waits (and why: parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
     /** Reads one task, including its full stored `result` that the wake message leaves out. */
@@ -656,8 +656,6 @@ function describeTaskState(task: {
   if (task.status === "queued" && task.queue) {
     const names = task.queue.waitingOn.map((t) => `${t.taskId} (${t.title})`).join(", ");
     switch (task.queue.reason) {
-      case "scope":
-        return `queued: scope overlaps ${names} (can amend/cancel/merge/reorder via bot_task)`;
       case "limit":
         return `queued: parallel limit reached (running: ${names}; can amend/cancel/merge/reorder via bot_task)`;
       case "depends":
