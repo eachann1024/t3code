@@ -1838,6 +1838,7 @@
   "ebf51245eecc2572": "工人提问",
   "e24dec89410ec7c7": "工人：{title}",
   "bfb06dce42cd9beb": "决策关卡",
+  "35dee771f662e796": "已改名：{from} → {to} · {when}",
   "40e837881bbc137e": "巡视 · {time} · 正在看一圈…",
   "f16dd801b90ae442": "巡视 · {time} · 未能完成",
   "5001c5a60cbec7fa": "巡视 · {time} · 看了 {checked}，发现 {found}",

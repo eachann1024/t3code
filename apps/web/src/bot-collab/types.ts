@@ -180,7 +180,8 @@ export type BotTimelineRecordKind =
   | "upkeep_summary"
   | "upkeep_run"
   | "wrap_up"
-  | "notice";
+  | "notice"
+  | "renamed";
 
 export interface BotTimelineRecord {
   readonly id: string;

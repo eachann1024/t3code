@@ -1839,6 +1839,7 @@
   "ebf51245eecc2572": "Bot question",
   "e24dec89410ec7c7": "Worker: {title}",
   "bfb06dce42cd9beb": "Decision gate",
+  "35dee771f662e796": "이름 변경: {from} → {to} · {when}",
   "40e837881bbc137e": "Patrol · {time} · Looking around…",
   "f16dd801b90ae442": "Patrol · {time} · Could not complete",
   "5001c5a60cbec7fa": "Patrol · {time} · Checked {checked}, found {found}",

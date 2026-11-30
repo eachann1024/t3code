@@ -37,6 +37,12 @@ function parseVaultSecretName(detail: string | null): string | null {
   return match?.[1] ?? null;
 }
 
+function formatLocalMinute(iso: string): string {
+  const date = new Date(iso);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function BotPatrolDividerRow({
   environmentId,
   record,
@@ -58,7 +64,13 @@ export function BotPatrolDividerRow({
   );
 
   let label: string;
-  if (record.status === "running") {
+  if (record.kind === "renamed") {
+    label = gt("Renamed: {from} → {to} · {when}", {
+      from: record.detail ?? "",
+      to: record.secondaryDetail ?? "",
+      when: formatLocalMinute(record.createdAt),
+    });
+  } else if (record.status === "running") {
     label = gt("Patrol · {time} · Looking around…", { time });
   } else if (record.status === "failed") {
     label = gt("Patrol · {time} · Could not complete", { time });

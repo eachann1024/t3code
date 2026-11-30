@@ -2813,10 +2813,15 @@ function attachBotTimelineRows(
   }
 
   for (const record of records) {
-    if (record.kind === "patrol_divider") {
+    if (record.kind === "patrol_divider" || record.kind === "renamed") {
       const firstRunIdx =
         record.anchorRunId !== null ? firstIndexByRunId.get(record.anchorRunId) : undefined;
-      const slot = firstRunIdx !== undefined ? firstRunIdx : slotBeforeTimestamp(record.createdAt);
+      const slot =
+        record.kind === "renamed"
+          ? slotAfterTimestamp(record.createdAt)
+          : firstRunIdx !== undefined
+            ? firstRunIdx
+            : slotBeforeTimestamp(record.createdAt);
       pending.push({
         slot,
         priority: -1,

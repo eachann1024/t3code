@@ -441,7 +441,20 @@ it.effect(
       assert.isUndefined(untouchedBot2.avatar.image);
 
       // Snapshot size delta is purely the avatar image payload + updated string fields.
-      const afterJsonBytes = Buffer.byteLength(JSON.stringify(snapAfter), "utf8");
+      // The rename status row is expected growth; exclude it from the avatar-size check.
+      const afterJsonBytes = Buffer.byteLength(
+        JSON.stringify({
+          ...snapAfter,
+          timelineRecords: snapAfter.timelineRecords.filter((r) => r.kind !== "renamed"),
+        }),
+        "utf8",
+      );
+      assert.isTrue(
+        snapAfter.timelineRecords.some(
+          (r) =>
+            r.kind === "renamed" && r.detail === "专业团队" && r.secondaryDetail === "雪鸮团队",
+        ),
+      );
       const imageFieldBytes = Buffer.byteLength(updatedBot1.avatar.image!, "utf8");
       assert.isBelow(Math.abs(afterJsonBytes - beforeJsonBytes - imageFieldBytes), 128);
 

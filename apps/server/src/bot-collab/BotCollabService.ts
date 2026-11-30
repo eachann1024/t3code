@@ -1762,6 +1762,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
           readonly detail?: string | null | undefined;
           readonly status: "info" | "failed";
           readonly taskId?: string | null | undefined;
+          readonly kind?: "renamed" | undefined;
+          readonly secondaryDetail?: string | null | undefined;
         }
       | undefined;
   }) {
@@ -1781,12 +1783,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
           id: yield* newId("bottl"),
           botId: bot.id,
           threadId: input.threadId,
-          kind: "notice",
+          kind: input.notice.kind ?? "notice",
           anchorRunId: null,
           anchorMessageId: null,
           title: input.notice.title,
           detail: input.notice.detail ?? null,
-          secondaryDetail: null,
+          secondaryDetail: input.notice.secondaryDetail ?? null,
           status: input.notice.status,
           noActionNeeded: true,
           relatedTaskId: input.notice.taskId ?? null,
@@ -9826,6 +9828,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
       updated = patrolSync.success;
     }
     if (nextName && nextName !== existing.name) {
+      // A quiet line: the owner sees the status row and the Bot reads it next turn, with no wake.
+      yield* recordQuiet({
+        threadId: updated.homeThreadId,
+        dedupeKey: `renamed:${updated.id}:${now}`,
+        line: `Your name was changed from "${existing.name}" to "${nextName}" at ${now}. Use the new name from now on.`,
+        notice: {
+          kind: "renamed",
+          title: "Renamed",
+          detail: existing.name,
+          secondaryDetail: nextName,
+          status: "info",
+        },
+      }).pipe(Effect.ignoreCause({ log: true }));
       const cmdUuid = yield* random.uuidV4();
       const title = yield* decodeTrimmedNonEmptyString(nextName).pipe(
         Effect.mapError(() => makeBotCollabError("invalid_request", "Bot name cannot be empty.")),
