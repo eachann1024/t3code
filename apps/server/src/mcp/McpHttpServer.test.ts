@@ -1,3 +1,4 @@
+import { BotCollabService } from "../bot-collab/BotCollabService.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -2375,6 +2376,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         ["deferringToken", scopeFor("deferringToken")],
         ["proxyToken", scopeFor("proxyToken")],
         ["otherToken", scopeFor("otherToken")],
+        ["botToken", scopeFor("botToken")],
       ]);
       const tool = (name: string, description: string) =>
         Tool.make(name, {
@@ -2407,6 +2409,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         failureMode: "return",
       });
       const OptionalToolkit = Toolkit.make(
+        tool("bot_item", "Manages Items."),
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
@@ -2423,6 +2426,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           McpHttpServer.toolkitRegistration(
             OptionalToolkit,
             McpToolAccess.toLayer(OptionalToolkit, {
+              bot_item: reads,
               delegate_task: reads,
               preview_open: reads,
               schedule_task: reads,
@@ -2467,6 +2471,11 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         ),
         Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
         Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-proxy-test-" })),
+        Layer.provide(
+          Layer.mock(BotCollabService)({
+            isCoordinatorThread: (threadId) => Effect.succeed(threadId === "thread-botToken"),
+          }),
+        ),
         Layer.provide(
           Layer.mock(McpSessionRegistry.McpSessionRegistry)({
             resolve: (token) => Effect.succeed(scopes.get(token)),
@@ -2552,7 +2561,18 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       const other = yield* session("otherToken");
       expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
       expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
+      // A Bot's own conversation lists its own tools up front instead of the default few.
+      expect(yield* (yield* session("botToken", "deferred")).listed).toEqual([
+        "bot_item",
+        "tool_search",
+      ]);
+      expect(yield* (yield* session("botToken", "deferred-proxy")).listed).toEqual([
+        "bot_item",
+        "tool_call",
+        "tool_search",
+      ]);
       expect(yield* other.listed).toEqual([
+        "bot_item",
         "delegate_task",
         "device_close",
         "device_list",
@@ -2655,6 +2675,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       expect(badArgs.result?.isError).toBe(true);
       expect(badArgs.result?.content?.[0]?.text).toContain("Expected inputSchema:");
       expect(yield* other.listed).toEqual([
+        "bot_item",
         "delegate_task",
         "device_close",
         "device_list",

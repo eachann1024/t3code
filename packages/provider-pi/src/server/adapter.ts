@@ -3440,9 +3440,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       ) {
         const systemEntries = (appContext ?? []).filter((entry) => entry.system === true);
         const joined = systemEntries.map((entry) => entry.text).join("\n\n");
+        const residentTools = systemEntries.find(
+          (entry) => entry.lean === true && entry.residentTools !== undefined,
+        )?.residentTools;
         const text =
           joined !== "" && systemEntries.some((entry) => entry.lean === true)
-            ? `${PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX}${joined}`
+            ? `${PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX}${
+                residentTools === undefined ? "" : `[t3-resident ${residentTools.join(",")}]\n`
+              }${joined}`
             : joined;
         if (text === "" && !systemContextMayBeSet) return;
         systemContextMayBeSet = true;

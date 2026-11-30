@@ -171,6 +171,8 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
+  /** A Bot coordinator's own up front list for a deferring client; unset lists the default few. */
+  readonly residentTools?: ReadonlySet<string> | undefined;
 }
 
 /**

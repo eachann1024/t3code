@@ -121,6 +121,8 @@ import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import * as BotCollabMcp from "../bot-collab/BotCollabMcp.ts";
+import { BotCollabService } from "../bot-collab/BotCollabService.ts";
+import { BOT_COORDINATOR_RESIDENT_TOOLS } from "../bot-collab/BotHome.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -362,6 +364,21 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             Effect.orElseSucceed(() => undefined),
           ),
   });
+  const botCollab = yield* Effect.serviceOption(BotCollabService);
+  // A Bot's own conversation lists its own tools up front; one lookup a minute per thread.
+  const residentOfThread = yield* Cache.make({
+    capacity: 1_000,
+    timeToLive: Duration.minutes(1),
+    lookup: (threadId: ThreadId): Effect.Effect<ReadonlySet<string> | undefined> =>
+      Option.isNone(botCollab)
+        ? Effect.undefined
+        : botCollab.value.isCoordinatorThread(threadId).pipe(
+            Effect.map((coordinator) =>
+              coordinator ? new Set(BOT_COORDINATOR_RESIDENT_TOOLS) : undefined,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          ),
+  });
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
@@ -407,6 +424,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             Effect.map(Option.getOrUndefined),
           );
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
+    const residentTools =
+      toolExposure === undefined || limited.thread === undefined
+        ? undefined
+        : yield* Cache.get(residentOfThread, limited.thread.threadId);
     return {
       ...limited,
       linkedEnvironments,
@@ -415,6 +436,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       origin,
       ...(forge === undefined ? {} : { forge }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
+      ...(residentTools === undefined ? {} : { residentTools }),
     };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
@@ -1810,7 +1832,12 @@ const layerDeferredListing = McpServer.visibility(
       if (mode === undefined || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH && target !== McpToolExposure.TOOL_CALL;
       }
-      return exposure.isListed(providerSessionId, target, mode);
+      return exposure.isListed(
+        providerSessionId,
+        target,
+        mode,
+        Option.getOrUndefined(scope)?.residentTools,
+      );
     });
   }),
   { global: true },

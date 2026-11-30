@@ -400,6 +400,37 @@ describe("Pi MCP tool exposure", () => {
     assert.notInclude(bridge.declaredTools(), "mcp__t3_code__preview_snapshot");
   });
 
+  it.each([true, false])(
+    "lists a Bot coordinator's own tools up front when tool search is available: %s",
+    async (toolSearchAvailable) => {
+      const bridge = await loadMcpBridge({
+        modern: true,
+        toolSearchAvailable,
+        activatesOnRegistration: true,
+      });
+      await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);
+      await bridge.setSystemContext(
+        "[t3-lean]\n[t3-resident task_status,preview_snapshot]\nBot rules",
+      );
+      const start = bridge.handlers.get("before_agent_start")!;
+      const prompt = await start({ systemPrompt: "Pi system prompt" }, discoveryContext);
+      assert.equal(prompt?.systemPrompt, "Pi system prompt\n\nBot rules");
+      const everyTool = [
+        "mcp__t3-code__orchestrator_capabilities",
+        "mcp__t3-code__delegate_task",
+        "mcp__t3-code__task_status",
+        "mcp__t3-code__preview_snapshot",
+      ];
+      // Without tool search nothing can be found later, so the whole list stays up front.
+      assert.sameMembers(
+        bridge.declaredTools().filter((name) => name.startsWith("mcp__t3-code__")),
+        toolSearchAvailable
+          ? ["mcp__t3-code__task_status", "mcp__t3-code__preview_snapshot"]
+          : everyTool,
+      );
+    },
+  );
+
   it.each(["legacy Pi", "disabled tool search"])(
     "keeps tool execution available with %s",
     async (mode) => {

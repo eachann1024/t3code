@@ -12,6 +12,8 @@ export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 export const PI_T3_SYSTEM_CONTEXT_COMMAND = "t3-system-context";
 /** Leads the standing instructions of a Bot thread, which gets only them and none of T3's general guidance. */
 export const PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX = "[t3-lean]\n";
+/** After the lean line: the T3 tools this thread lists up front, comma separated. The rest are deferred. */
+const PI_T3_RESIDENT_TOOLS_LINE = /^\[t3-resident ([^\]\n]*)\]\n/;
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
 export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
@@ -32,6 +34,7 @@ const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const SYSTEM_CONTEXT_COMMAND = ${JSON.stringify(PI_T3_SYSTEM_CONTEXT_COMMAND)};
 const LEAN_SYSTEM_CONTEXT_PREFIX = ${JSON.stringify(PI_T3_LEAN_SYSTEM_CONTEXT_PREFIX)};
+const RESIDENT_TOOLS_LINE = ${PI_T3_RESIDENT_TOOLS_LINE.toString()};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -309,6 +312,10 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   let serviceTier: string | undefined;
   // T3's standing instructions for this thread, base64 so Pi's input expansion leaves them alone.
   let systemContext = "";
+  const leanBody = () =>
+    systemContext.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX)
+      ? systemContext.slice(LEAN_SYSTEM_CONTEXT_PREFIX.length)
+      : "";
   pi.registerCommand(SYSTEM_CONTEXT_COMMAND, {
     description: "Set the standing instructions T3 Code adds to the system prompt",
     handler: async (args) => {
@@ -443,7 +450,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Tool exposure arrived with registerMcpServer in Pi 0.99. Keep the HTTP
   // bridge as the credential owner: mcp.json overrides native registrations.
   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
-  const directTools = new Set(["orchestrator_capabilities", "delegate_task", "task_status"]);
+  const defaultDirectTools: ReadonlySet<string> = new Set(["orchestrator_capabilities", "delegate_task", "task_status"]);
+  // A Bot coordinator names its own up front list in the standing instructions.
+  let directTools = defaultDirectTools;
   const ALIAS_PREFIX = "mcp__t3_code__";
   let deferOptionalTools = supportsExposure;
   const isDeferred = (name: string) => deferOptionalTools && !directTools.has(name);
@@ -541,6 +550,23 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const exposureChanged = deferOptionalTools !== hasToolSearch;
     deferOptionalTools = hasToolSearch;
     if (exposureChanged) registerTools();
+    const listed = RESIDENT_TOOLS_LINE.exec(leanBody());
+    const wanted: ReadonlySet<string> =
+      listed === null
+        ? defaultDirectTools
+        : new Set(listed[1].split(",").map((name) => name.trim()).filter(Boolean));
+    if (wanted.size !== directTools.size || [...wanted].some((name) => !directTools.has(name))) {
+      const dropped = [...directTools]
+        .filter((name) => !wanted.has(name))
+        .map((name) => "mcp__t3-code__" + name);
+      directTools = wanted;
+      registerTools();
+      // A tool that was up front before this list arrived stays active until it is taken off.
+      const active = pi.getActiveTools();
+      if (deferOptionalTools && dropped.some((name) => active.includes(name))) {
+        pi.setActiveTools(active.filter((name) => !dropped.includes(name)));
+      }
+    }
     // Completion gateways can silently drop calls to undeclared tools named
     // in history or guidance. Eagerly load T3 schemas, including after tree
     // restores, while retaining deferred exposure for Pi's allowlist rules.
@@ -605,7 +631,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     reconcileDiscovery(ctx);
     const lean = systemContext.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX);
     const instructions = lean
-      ? systemContext.slice(LEAN_SYSTEM_CONTEXT_PREFIX.length)
+      ? leanBody().replace(RESIDENT_TOOLS_LINE, "")
       : ORCHESTRATION_INSTRUCTIONS +
         "\\n\\n" +
         PULL_REQUEST_LINKING_INSTRUCTIONS +

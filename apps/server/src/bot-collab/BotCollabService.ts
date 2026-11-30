@@ -802,6 +802,8 @@ export class BotCollabService extends Context.Service<
       readonly callerThreadId: ThreadId;
       readonly runId?: string | undefined;
     }) => Effect.Effect<BotCollabSnapshot, BotCollabError>;
+    /** True for a Bot's own conversation, which lists a shorter set of T3 tools up front. */
+    readonly isCoordinatorThread: (threadId: ThreadId) => Effect.Effect<boolean>;
     readonly getStatusExtrasForCaller: (input: {
       readonly callerThreadId: ThreadId;
       readonly runId?: string | undefined;
@@ -9309,6 +9311,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return yield* hydrateSnapshot(raw);
   });
 
+  const isCoordinatorThread: BotCollabService["Service"]["isCoordinatorThread"] = (threadId) =>
+    store
+      .getBotByHomeThread(threadId)
+      .pipe(Effect.map((bot) => bot !== null && bot.deletedAt === null));
+
   const getStatusExtrasForCaller: BotCollabService["Service"]["getStatusExtrasForCaller"] =
     Effect.fn("BotCollabService.getStatusExtrasForCaller")(function* (input) {
       const bot = yield* store.getBotByHomeThread(input.callerThreadId);
@@ -11285,6 +11292,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   return BotCollabService.of({
     getSnapshot,
     getSnapshotForCaller,
+    isCoordinatorThread,
     getStatusExtrasForCaller,
     setRepoPostMergeEnabled,
     subscribeChanges: Stream.fromPubSub(updatesPubSub),

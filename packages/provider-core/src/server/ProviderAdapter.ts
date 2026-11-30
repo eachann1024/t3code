@@ -613,6 +613,8 @@ export interface ProviderAdapterV2TurnInput {
     readonly system?: true;
     /** With `system`: this thread needs none of T3's general orchestration guidance, only this text. */
     readonly lean?: true;
+    /** With `lean`: the T3 tools this thread lists up front; the rest are found with `tool_search`. */
+    readonly residentTools?: ReadonlyArray<string>;
   }>;
 }
 

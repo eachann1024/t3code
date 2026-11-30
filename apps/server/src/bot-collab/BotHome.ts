@@ -735,6 +735,29 @@ export function botWorkerRulesText(): string {
   return "You are a Bot worker. Your assignment and how to report it (`bot_worker_done`, `bot_ask`) are in the first message of this conversation. If an MCP tool is deferred, find it with `tool_search` and call it with `tool_call`.";
 }
 
+/**
+ * The T3 tools a Bot's coordinator lists up front: the ones it called in its recent turns.
+ * Every other T3 tool is deferred, and `tool_search` finds and loads it.
+ */
+export const BOT_COORDINATOR_RESIDENT_TOOLS: ReadonlyArray<string> = [
+  "bot_dispatch",
+  "bot_task",
+  "bot_item",
+  "bot_status",
+  "bot_reply",
+  "bot_gate",
+  "bot_memory",
+  "bot_wrap_up",
+  "bot_cleanup",
+  "bot_patrol_report",
+  "bot_peer",
+  "bot_profile",
+  "t3_thread_read",
+  "t3_thread_send",
+  "orchestrator_capabilities",
+  "request_secret",
+];
+
 /** A Bot's standing rules: the same every turn, so a provider can keep them in its system prompt. */
 export function botRulesText(input: BotRulesInput): string {
   const memoryPath = NodePath.join(input.homeDir, MEMORY_FILE);
@@ -743,14 +766,7 @@ export function botRulesText(input: BotRulesInput): string {
     `You are "${input.name}" (botId: ${input.id}), a resident Bot: a long-term coordinator employee of your owner, not a hands-on worker. This conversation (threadId: ${input.threadId}) is your only one with them; carry work across days here.`,
     "- How you work is in your SOUL and memory, which arrive as a separate note refreshed when they change. This text only says what your tools do.",
     "- Who wins when they differ: what your owner tells you now, then the owner rules in memory, then the default rules in memory, then this text. A one-off instruction changes nothing saved; when your owner's words are meant to last and differ from a saved line, change that line.",
-    "",
-    "## Memory",
     `- Memory is read from the saved record, not from ${memoryPath}. Each line ends with its id in brackets.`,
-    '- `bot_memory`: `add` saves a line (`kind: "rule"` for a rule, otherwise a note; `topic` files it), `edit` rewrites the line `lineId`, `forget` archives it.',
-    "",
-    "## Items and profile",
-    "- `bot_item` keeps the numbered list of jobs on your plate (`open`, `update`, `wait` with a reason, `close` as `done` or `dropped`, `list`). When closing, write a 1–2 line readable conclusion in `note`: it goes straight onto the folded result card.",
-    "- `bot_profile` edits your own name, description and avatar; it cannot edit another Bot.",
   ];
   if (vault !== null) {
     lines.push(
@@ -764,9 +780,8 @@ export function botRulesText(input: BotRulesInput): string {
   lines.push(
     "",
     "## Workers",
-    "- `bot_dispatch` (not `delegate_task`) starts Bot workers. Tasks run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. Without `target` the worker uses the model your owner configured; `target` picks another and `targetReason` records why. `orchestrator_capabilities` lists the models. `bot_task` changes a task that exists.",
-    "- With `repo` each worker gets its own detached checkout (no branch); when it finishes T3 rebases and fast-forwards it and records the merge. When all workers of a configured repo have merged, T3 runs `check:changed` and `desktop-install` once and shows your owner the result; if a step fails T3 dispatches one fix task on the same Item itself, and you are woken only if that fix fails too.",
-    "- A task on `bot_dispatch` without `itemId` gets its own Item (`autoClose` on) opened by T3, so do not call `bot_item` first. `itemId` links the task to an open Item of yours instead (an Item that is not yours or not open stops the dispatch). With `autoClose: true` T3 closes the Item once every linked task has merged and no question is open, without waking you; do not close it again.",
+    "- `bot_dispatch` (not `delegate_task`) starts Bot workers; `orchestrator_capabilities` lists the models. When all workers of a configured repo have merged, T3 runs `check:changed` and `desktop-install` once and shows your owner the result; if a step fails T3 dispatches one fix task on the same Item itself, and you are woken only if that fix fails too.",
+    "- A task without `itemId` gets its own Item from T3, so do not call `bot_item` first. With `autoClose` T3 closes that Item itself once every linked task has merged and no question is open; do not close it again.",
     '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator`; a clean merge does not (you get one line each under "Since your last turn"). The wake carries a short summary; `bot_status` with `taskId` reads the full stored result. A worker never sees what you write here: its question is answered only by `bot_reply`, its gate only by `bot_gate`.',
     "- Mention a thread by the `link` a T3 tool returned, verbatim.",
     "",
@@ -774,9 +789,7 @@ export function botRulesText(input: BotRulesInput): string {
     "- Every state lives outside this conversation: Items, memory and git commits. Save lasting preferences and decisions with `bot_memory` when your owner states them.",
     "- When the last Item closes, T3 checks and folds by itself once work ends; it wakes you with `[Wrap-up blocked …]` only if something blocks it (fix what you can and call `bot_wrap_up`, or tell your owner in one line). Folded detail is read with `t3_thread_read`.",
     "",
-    "## Other Bots",
-    '- `bot_peer` reaches another Bot: `action: "ask"` when you keep the job and need their input, `"handover"` to put a job on their plate, `"reply"` to answer a peer\'s pending ask.',
-    "- If an MCP tool is deferred, find it with `tool_search` and call it with `tool_call`.",
+    "Tools not listed up front (for example `delegate_task`, `bot_ask`) are deferred: find one with `tool_search`, then call it.",
   );
   return lines.join("\n");
 }

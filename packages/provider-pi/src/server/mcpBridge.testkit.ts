@@ -3,7 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
-import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
+import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SYSTEM_CONTEXT_COMMAND } from "./mcpExtensionSource.ts";
 
 interface RegisteredTool {
   readonly name: string;
@@ -66,6 +66,7 @@ export async function loadMcpBridge(
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
+  const commands = new Map<string, (args: string) => Promise<void>>();
   const tools: RegisteredTool[] = [];
   const requests: Array<{ readonly method: string; readonly params?: unknown }> = [];
   let activeTools = ["read"];
@@ -110,6 +111,7 @@ export async function loadMcpBridge(
       },
     },
     AbortSignal,
+    Buffer,
     NodeCrypto,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
@@ -141,7 +143,8 @@ export async function loadMcpBridge(
     },
     pi: {
       on: (name: string, handler: AgentStartHook) => handlers.set(name, handler),
-      registerCommand: () => {},
+      registerCommand: (name: string, command: { handler: (args: string) => Promise<void> }) =>
+        commands.set(name, command.handler),
       registerTool: (tool: RegisteredTool) => {
         if (options.allowsTool && !options.allowsTool(tool.name)) return;
         const index = tools.findIndex((current) => current.name === tool.name);
@@ -221,6 +224,9 @@ export async function loadMcpBridge(
       }
       return tool.execute("model-call", args);
     },
+    // What T3 sends before a turn: the standing instructions, base64 like the real command.
+    setSystemContext: (text: string) =>
+      commands.get(PI_T3_SYSTEM_CONTEXT_COMMAND)!(Buffer.from(text, "utf8").toString("base64")),
     setBridgeSourcePath: (path: string) => {
       bridgeSourcePath = path;
     },

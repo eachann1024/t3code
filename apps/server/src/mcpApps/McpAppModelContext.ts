@@ -57,6 +57,8 @@ export interface McpAppModelContextEntry {
   readonly system?: true;
   /** With `system`: the thread is a Bot's, and gets only this text of T3's standing guidance. */
   readonly lean?: true;
+  /** With `lean`: the T3 tools the thread lists up front; the rest are found with `tool_search`. */
+  readonly residentTools?: ReadonlyArray<string>;
 }
 
 export class McpAppModelContext extends Context.Service<
@@ -99,6 +101,7 @@ export const forProvider = Effect.fn("McpAppModelContext.forProvider")(function*
     updatedAt: entry.updatedAt,
     ...(entry.system ? { system: true as const } : {}),
     ...(entry.lean ? { lean: true as const } : {}),
+    ...(entry.residentTools ? { residentTools: entry.residentTools } : {}),
   }));
 });
 
@@ -424,6 +427,7 @@ export const layer = Layer.effect(
           updatedAt: selfBot.updated_at,
           system: true as const,
           lean: true as const,
+          residentTools: BotHome.BOT_COORDINATOR_RESIDENT_TOOLS,
         },
         {
           itemId: `bot_coordinator_${selfBot.id}`,

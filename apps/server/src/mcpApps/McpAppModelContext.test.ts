@@ -157,8 +157,6 @@ layer("McpAppModelContext", (it) => {
         assert.include(initialText, "default bot icon (color: indigo)");
         assert.include(initialText, "Handles code reviews and releases");
         assert.include(initialText, "Bot Settings in T3");
-        assert.include(initialText, "`bot_profile`");
-        assert.include(initialText, "it cannot edit another Bot");
 
         yield* sql`
         UPDATE bot_collab_bots

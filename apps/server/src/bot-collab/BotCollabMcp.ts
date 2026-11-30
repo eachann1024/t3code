@@ -109,7 +109,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start one or more new bot worker tasks. They run in parallel, also when their scopes overlap; only `dependsOn` makes a task wait for another. To change a task that exists use `bot_task`. `repo` (absolute path of the git repository) gives each worker its own detached working directory of the latest checkout (no branch is created); T3 rebases and fast-forwards it when the worker finishes (a conflict goes back to the worker, never forced). `scope` is only a label (a top-level `scope`/`repo` applies to every task in `tasks` that sets none); files changed outside it are named in the done notice. Each task without `itemId` gets its own Item, opened for you from the task title with `autoClose` on; `itemId` links an open Item you own instead, and `autoClose: true` closes it once every linked task has merged and nothing is unanswered. Without `target` the worker model configured in Bot settings is used; `target` picks another model and `targetReason` records why. Also supports `gateId`/`requiresGate`. The coordinator is woken only when workers ask, get stuck or fail, or ask for it; a clean merge is shown to the owner without waking you.",
+    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own detached checkout of the latest branch, which T3 rebases and merges when the worker finishes. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an open Item you own instead of a new one, and `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target` the worker model from Bot settings runs it; `target` picks another and `targetReason` records why. Change a task that exists with `bot_task`.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -127,7 +127,7 @@ const BotDispatchTool = Tool.make("bot_dispatch", {
 
 const BotAskTool = Tool.make("bot_ask", {
   description:
-    "Worker action: pause only this worker and ask the coordinator Bot a question. End your turn immediately after calling; you will be automatically woken when replied.",
+    "Worker only: pause this worker and ask the coordinator a question. End your turn right after; you are woken when it is answered.",
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -151,7 +151,7 @@ const BotAskTool = Tool.make("bot_ask", {
 
 const BotReplyTool = Tool.make("bot_reply", {
   description:
-    "Reply to a pending worker question (`questionId`). Unpauses the worker once all pending questions are answered and wakes it automatically.",
+    "Answer a worker's pending question (`questionId`). The worker wakes once all its questions are answered.",
   parameters: Schema.Struct({
     questionId: TrimmedNonEmptyString,
     answer: TrimmedNonEmptyString,
@@ -171,7 +171,7 @@ const BotReplyTool = Tool.make("bot_reply", {
 
 const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   description:
-    "Worker action: submit final completion report (status, summary, result, changedFiles). Call once per worker dispatch, and again after T3 hands a merge back or refuses one that was not ready. `summary` is shown to the owner as is: plain everyday words, at most 3 lines, no commit ids, file paths or jargon. With a T3-made directory, commit everything first (no branch): T3 then rebases your commits onto the branch, fast-forwards it and schedules downstream tasks. The coordinator is only woken if something is wrong, or if you set `needsCoordinator: true` (with a one-line `needsCoordinatorReason`) because it must act on this.",
+    "Worker only: submit your final report (`status`, `summary`, `result`, `changedFiles`), once per dispatch and again after T3 hands a merge back. `summary` goes to the owner as written: plain words, at most 3 lines, no commit ids, file paths or jargon. In a T3-made directory commit everything first (no branch); T3 rebases and merges it. Set `needsCoordinator: true` with a one-line `needsCoordinatorReason` only when the coordinator must act.",
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -207,7 +207,7 @@ const BotGateSchema = Schema.Struct({
 });
 
 const BotGateTool = Tool.make("bot_gate", {
-  description: "Create, approve, reject, or list decision gates owned by this coordinator run.",
+  description: "Create, approve, reject or list decision gates of this run.",
   parameters: Schema.Struct({
     action: Schema.Literals(["create", "approve", "reject", "list"]),
     runId: Schema.optional(TrimmedNonEmptyString),
@@ -231,7 +231,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect bot collaboration runs (active and the latest few finished; `runId` or `taskId` narrows to one, and `taskId` also returns that task's full stored `result`), worker statuses (with merge commit SHA & pre-commit hook exit receipts), pending questions, decision gates, repo HEAD states, wrap-up diagnostics, and `desktopInstall` (current running bundle SHA, staged bundle SHA, and main SHA). Each task's `state` says in one line whether it is running, queued (and behind which task: overlapping scope, parallel limit or dependsOn; queued tasks can be amended/cancelled/merged/reordered with `bot_task`), merging, merge conflict, or cancelled.",
+    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, repo HEADs, wrap-up diagnostics and `desktopInstall` (running, staged and main SHA). A task's `state` line says whether it runs, waits (and why: overlapping scope, parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
     /** Reads one task, including its full stored `result` that the wake message leaves out. */
@@ -305,7 +305,7 @@ const BotStatusTool = Tool.make("bot_status", {
 
 const BotCleanupTool = Tool.make("bot_cleanup", {
   description:
-    "Reclaim a finished worker task's folder. T3 already removes a successful task's folder itself and its done notice names any it kept and why; use this once that is fixed, or for failed/cancelled tasks. Never removes uncommitted, untracked, unmerged, locked or unreadable work or patch files.",
+    "Remove a finished task's worker folder. T3 already removes a successful task's folder itself; use this for failed or cancelled tasks, or once whatever kept it is fixed. Never removes uncommitted, untracked, unmerged or locked work.",
   parameters: Schema.Struct({
     taskId: TrimmedNonEmptyString,
   }),
@@ -331,7 +331,7 @@ const BotCleanupTool = Tool.make("bot_cleanup", {
 
 const BotPatrolReportTool = Tool.make("bot_patrol_report", {
   description:
-    "Report counts of places checked and findings discovered for the current scheduled patrol run.",
+    "Report how many places the current scheduled patrol checked (`lookedAt`) and found (`found`).",
   parameters: Schema.Struct({
     lookedAt: Schema.Int,
     found: Schema.Int,
@@ -365,7 +365,7 @@ const BotItemSchema = Schema.Struct({
 
 const BotItemTool = Tool.make("bot_item", {
   description:
-    "Manage numbered Items on the Bot's plate: list, open, update, put into waiting with a reason, or close (`done` / `dropped`; write a 1–2 line readable conclusion in `note` for the result card).",
+    "Numbered Items on your plate: `list`, `open`, `update`, `wait` (with `waitingReason`), or `close` as `done` or `dropped`. Close with a 1–2 line readable conclusion in `note`: it goes onto the result card.",
   parameters: Schema.Struct({
     action: Schema.Literals(["list", "open", "update", "wait", "close"]),
     itemId: Schema.optional(TrimmedNonEmptyString),
@@ -393,7 +393,7 @@ const BotItemTool = Tool.make("bot_item", {
 
 const BotMemoryTool = Tool.make("bot_memory", {
   description:
-    'Change your own memory. `add` saves one short line (`text`); `kind: "rule"` puts it under the owner\'s rules, anything else is a note; a line that repeats a saved one is merged into it. `edit` rewrites the saved line `lineId` to `text`; `forget` archives `lineId`. Each line\'s id is in brackets at its end. In a turn your owner did not start (a worker, a peer, a schedule or T3 woke you), `add` is only offered to them as a suggestion (`kind: "suggested"`) and `edit`/`forget` are refused. Rejects secrets.',
+    'Change your own memory. `add` saves one short line (`text`; `kind: "rule"` puts it under the owner\'s rules, anything else is a note; `topic` files it), `edit` rewrites the line `lineId` to `text`, `forget` archives it. A line that repeats a saved one is merged into it. Rejects secrets.',
   parameters: Schema.Struct({
     action: Schema.Literals(["add", "edit", "forget"]),
     text: Schema.optional(TrimmedNonEmptyString),
@@ -418,7 +418,7 @@ const BotMemoryTool = Tool.make("bot_memory", {
 
 const BotPeerTool = Tool.make("bot_peer", {
   description:
-    "Ask another Bot for input (`ask`), answer a peer ask (`reply`), or hand over a job to a peer Bot's plate (`handover`). Paused peers refuse immediately.",
+    "Reach another Bot: `ask` for input while you keep the job, `reply` to a peer's ask (`requestId`), or `handover` a job onto its plate.",
   parameters: Schema.Struct({
     action: Schema.Literals(["ask", "reply", "handover"]),
     targetBotId: Schema.optional(TrimmedNonEmptyString),
@@ -443,7 +443,7 @@ const BotPeerTool = Tool.make("bot_peer", {
 
 const BotProfileTool = Tool.make("bot_profile", {
   description:
-    "Update this Bot's own profile (name, description, or avatar color/image from an http(s) URL, or clear avatar image). Never edits other Bots.",
+    "Update your own name, description or avatar (`avatarColor`, `avatarUrl` or `clearAvatarImage`). Never another Bot's.",
   parameters: Schema.Struct({
     name: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_LENGTH))),
     description: Schema.optional(
@@ -471,7 +471,7 @@ const BotProfileTool = Tool.make("bot_profile", {
 
 const BotWrapUpTool = Tool.make("bot_wrap_up", {
   description:
-    "Verify finished workers automatically from recorded merge commit SHAs and pre-commit hook exit status, check that every repo you or your workers touched is clean (`repos` adds others) and that Items are in order, and report every blocker at once; a check that cannot run is a blocker. Worker folders are cleaned only when nothing blocks. The conversation folds by Item once this turn and any queued messages end: closed Items become result cards, turns not linked to an Item and the latest turns stay word for word with references to their tools and attachments. Nothing is deleted from the thread.",
+    "Wrap up: verify finished workers from their recorded merge SHAs and pre-commit exit status, check that every repo you or your workers touched is clean (`repos` adds others) and that Items are in order, and report every blocker at once; a check that cannot run is a blocker. Worker folders are cleaned only when nothing blocks. Then the conversation folds by Item once this turn and any queued messages end: closed Items become result cards, other turns and the latest ones stay word for word. Nothing is deleted from the thread.",
   parameters: Schema.Struct({
     mode: Schema.Literals(["full", "soft"]),
     accepted: Schema.optional(Schema.Boolean),
@@ -507,7 +507,7 @@ const BotWrapUpTool = Tool.make("bot_wrap_up", {
 
 const BotTaskTool = Tool.make("bot_task", {
   description:
-    'Change your own worker tasks: `amend` (replace `spec` or append `appendSpec`, update `title`, `scope`, `dependsOn`, `target`, or `itemId`; if the task is already running, forwards the update as a steer message to its worker thread instead of failing), `cancel` (cancel an unstarted queued task; if downstream tasks depend on it, pass `dependentAction: "remove"` or `"repoint"` + `replaceWithTaskId`), `merge` (fold queued `sourceTaskId` into queued `taskId`, cancel `sourceTaskId`, and redirect its dependents to `taskId`), or `reorder` (re-sequence queued tasks in the same run via `taskIds` or `taskId` + `beforeTaskId`/`afterTaskId`).',
+    "Change a task of yours: `amend` (set `spec`, `appendSpec`, `title`, `scope`, `dependsOn`, `target` or `itemId`; on a running task the change reaches its worker as a message), `cancel` (a queued task; when others depend on it pass `dependentAction` `remove`, or `repoint` with `replaceWithTaskId`), `merge` (queued `sourceTaskId` into queued `taskId`; its dependents move to `taskId`) or `reorder` (queued tasks of one run via `taskIds`, or `taskId` with `beforeTaskId` or `afterTaskId`).",
   parameters: Schema.Struct({
     action: Schema.Literals(["amend", "cancel", "merge", "reorder"]),
     taskId: Schema.optional(TrimmedNonEmptyString),

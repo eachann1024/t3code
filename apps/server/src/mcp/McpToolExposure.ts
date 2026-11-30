@@ -13,8 +13,6 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   TOOL_SEARCH,
 ]);
 
-const PROXY_DIRECT_TOOLS: ReadonlySet<string> = new Set([...DIRECT_TOOLS, TOOL_CALL]);
-
 const MAX_RESULTS = 10;
 // Antigravity caps inline MCP tool results around 10 KB; stay comfortably under it so JSON schemas never truncate.
 const MAX_PROXY_SCHEMA_BYTES = 8_000;
@@ -43,10 +41,12 @@ export class McpToolExposure extends Context.Service<
       query: string,
       options?: { readonly mode?: McpToolExposureMode | undefined },
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
+    /** `resident` replaces the default up front tools, as a Bot coordinator's own list does. */
     readonly isListed: (
       providerSessionId: string,
       tool: string,
       mode?: McpToolExposureMode,
+      resident?: ReadonlySet<string>,
     ) => boolean;
   }
 >()("t3/mcp/McpToolExposure") {}
@@ -149,9 +149,14 @@ export const make = (
       }
       return found.map(({ name, description }) => ({ name, description }));
     }),
-    isListed: (providerSessionId, tool, mode = "deferred") =>
-      mode === "deferred-proxy"
-        ? PROXY_DIRECT_TOOLS.has(tool)
-        : DIRECT_TOOLS.has(tool) || loaded.get(providerSessionId)?.has(tool) === true,
+    isListed: (providerSessionId, tool, mode = "deferred", resident) => {
+      const upFront =
+        tool === TOOL_SEARCH ||
+        (mode === "deferred-proxy" && tool === TOOL_CALL) ||
+        (resident ?? DIRECT_TOOLS).has(tool);
+      return mode === "deferred-proxy"
+        ? upFront
+        : upFront || loaded.get(providerSessionId)?.has(tool) === true;
+    },
   });
 };
