@@ -327,16 +327,6 @@ export interface BotDeleteInput {
   readonly botId: string;
   readonly deleteHomeThread?: boolean | undefined;
 }
-export interface BotDesktopInstallStatus {
-  readonly receiptPath: string;
-  readonly runningSha: string | null;
-  readonly stagedSha: string | null;
-  readonly mainSha: string | null;
-  readonly status: string;
-  readonly artifactDigest: string | null;
-  readonly updatedAt: string | null;
-}
-
 export interface BotRepoStatus {
   readonly repoPath: string;
   readonly branch: string | null;
@@ -358,7 +348,6 @@ export interface BotStatusExtras {
   /** Every demand that was not dropped, also the finished ones `demands` leaves out. */
   readonly demandCount: number;
   readonly demands: ReadonlyArray<BotDemandStatus>;
-  readonly desktopInstall: BotDesktopInstallStatus | null;
   readonly repos: ReadonlyArray<BotRepoStatus>;
   readonly wrapUpDiagnostic: {
     readonly lastSkipReason: string | null;

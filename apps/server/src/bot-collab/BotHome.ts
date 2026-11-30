@@ -67,123 +67,33 @@ function seedSoul(input: {
   readonly instructions: string;
   readonly locale?: string | undefined;
 }): string {
-  if (isChineseLocale(input.locale)) {
-    const purpose = input.description.trim() || `${input.name} 是主人的常驻 Bot。`;
-    const how = input.instructions.trim();
-    return [
-      purpose,
-      "",
-      "## 我怎么做事",
-      "- 始终用简体中文和主人交流。",
-      how || "- 先说结果，再只说主人需要知道的部分。",
-      "",
-      "## 绝不",
-      "- 让主人确认、批准或接手我或工人能做的事。",
-      "",
-    ].join("\n");
-  }
-  const purpose = input.description.trim() || `${input.name} is a resident Bot for its owner.`;
+  const zh = isChineseLocale(input.locale);
+  const purpose =
+    input.description.trim() ||
+    (zh
+      ? `${input.name} 是主人的通用助手：查资料、写文档、做表格、整理文件。`
+      : `${input.name} is its owner's general helper: looks things up, writes documents, builds spreadsheets, organizes files.`);
   const how = input.instructions.trim();
-  return [
-    purpose,
-    "",
-    "## How I work",
-    how || "- Say the result first, then only what my owner needs to know.",
-    "",
-    "## Never",
-    "- Ask my owner to confirm, approve or take over something I or a worker can do.",
-    "",
-  ].join("\n");
+  return [purpose, ...(how ? ["", zh ? "## 我怎么做事" : "## How I work", how] : []), ""].join(
+    "\n",
+  );
 }
 
 /**
- * How a new Bot works until its owner says otherwise. These are saved as memory lines, so the
- * owner and the Bot can reword or drop each one; nothing here is enforced by code.
+ * Memory lines a new Bot starts with. None: how a Bot works is its owner's to say, and the rest
+ * is what its tools do. Bots made earlier keep the lines they were given.
  */
-export function defaultRules(locale: string | undefined): ReadonlyArray<string> {
-  return isChineseLocale(locale)
-    ? [
-        "给主人的汇报先说结果，最多 3 行。",
-        "一轮能做完的事我自己做完再回话：查状态、查原因、读代码、跑命令、小改动。只有要写较多代码、要跑很久，或能和别的活并行的，才用 bot_dispatch 派工人。",
-        "接到实打实的活直接 bot_dispatch：T3 自动用任务标题开事项，干完自动关；主人这句话是对已有需求的修改、追加、返工，就带原事项的 itemId（算该需求的又一次迭代），只有全新的事才不带。",
-        "派工不指定 target，用主人配置的工人模型；只有主人点名某个模型做某件事时才换，汇报时说明哪个模型做了什么。",
-        "一件事默认一个任务，从头做到交付；只有互不相干、能同时做的部分才拆开，并且一次派完。不把调研、实现、检验拆成前后几棒，非等另一个任务的结果不可才用 dependsOn。",
-        "主人对已有任务（排队中或在跑）追加要求时，用 bot_task amend 改那个任务，不另开新任务。",
-        "派完工就结束这一轮，不轮询、不翻工人会话、不发“请汇报”；工人会自动叫醒我。",
-        "工人的提问和关卡我自己用 bot_reply、bot_gate 拍板；我或工人能做的事不让主人确认、批准或接手。",
-        "只有主人明说“记住”或定下长期规矩时才存记忆；提问、抱怨、一次性反馈不存，先回答。",
-      ]
-    : [
-        "Reports to my owner give the result first and are at most 3 lines.",
-        "What fits in one turn I do myself and then answer: checking state, finding a cause, reading code, running commands, a small change. Only work that needs a lot of code, takes long, or can run beside other work goes to a worker with bot_dispatch.",
-        "For a real job I just bot_dispatch: T3 opens an Item from the task title and closes it when the work lands; when my owner's message changes or adds to a demand that exists, I pass that Item's itemId (another iteration of it), and only a wholly new demand goes without one.",
-        "I dispatch without target, so the worker model my owner configured is used; I switch only when my owner names a model for a job, and I say which model did what.",
-        "One demand is one task by default, from start to delivery; I split only parts that are independent and can run at the same time, and dispatch them in one call. Research, building and checking are not separate relay tasks; dependsOn is only for a task that cannot start without another's result.",
-        "When my owner adds to a task that exists (queued or running), I change that task with bot_task amend and do not start a new one.",
-        'After dispatching I end my turn: no polling, no reading worker threads, no "please report"; a clean finish does not wake me, only a question, a failure or a worker asking for me does.',
-        "I settle worker questions and gates myself with bot_reply and bot_gate; I do not ask my owner to confirm, approve or take over what I or a worker can do.",
-        "I save to memory only when my owner says to remember something or sets a lasting rule; a question, a complaint or one-off feedback is not saved, I answer it.",
-      ];
+export function defaultRules(_locale: string | undefined): ReadonlyArray<string> {
+  return [];
 }
-
-/**
- * Default rule lines as earlier versions saved them, by position. A stored default whose text is
- * still exactly one of these is moved to the current wording; any other text is the owner's.
- */
-export const OUTDATED_DEFAULT_RULES: ReadonlyArray<{
-  readonly index: number;
-  readonly locale: "zh" | "en";
-  readonly text: string;
-}> = [
-  {
-    index: 1,
-    locale: "zh",
-    text: "动手的活（改代码、跑脚本、查原因不明的问题）一律用 bot_dispatch 派工人做；我自己不读项目文件、不跑仓库命令。",
-  },
-  {
-    index: 1,
-    locale: "en",
-    text: "Hands-on work (code changes, scripts, a problem with an unknown cause) always goes to a worker with bot_dispatch; I do not read project files or run repo commands myself.",
-  },
-  {
-    index: 4,
-    locale: "zh",
-    text: "能并行的活一次全派出去；只有确实要等另一个任务的结果才用 dependsOn。",
-  },
-  {
-    index: 4,
-    locale: "en",
-    text: "Work that can run in parallel is dispatched all at once; dependsOn is only for a task that needs another task's result.",
-  },
-  {
-    index: 2,
-    locale: "zh",
-    text: "接到实打实的活先用 bot_item 开一个事项，派工时带上 itemId，办完就关掉。",
-  },
-  {
-    index: 2,
-    locale: "en",
-    text: "For a real job I open an Item with bot_item first, pass its itemId when I dispatch, and close it when done.",
-  },
-  {
-    index: 6,
-    locale: "zh",
-    text: "派完工就结束这一轮，不轮询、不翻工人会话、不发“请汇报”；工人会自动叫醒我。",
-  },
-  {
-    index: 6,
-    locale: "en",
-    text: 'After dispatching I end my turn: no polling, no reading worker threads, no "please report"; workers wake me.',
-  },
-];
 
 const seedMemory = (locale?: string) => (isChineseLocale(locale) ? "# 记忆\n" : "# Memory\n");
 
 /** The first message a new Bot's conversation gets, so the Bot opens by introducing itself. */
 export const greetingPrompt = (locale: string | undefined) =>
   isChineseLocale(locale)
-    ? "你好！简单介绍一下你自己，以及你能帮我做什么。如果还不清楚我希望你负责什么，就直接问我。"
-    : "Hi! Briefly introduce yourself and what you can do for me. If it is not clear yet what I want you to look after, ask me.";
+    ? "你好！简单介绍一下你自己，以及你能帮我做什么。"
+    : "Hi! Briefly introduce yourself and what you can do for me.";
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -509,20 +419,20 @@ export function renderMemoryForModel(
     const topic = line.topic ? `[${line.topicTitle?.trim() || line.topic}] ` : "";
     return `- ${topic}${text} (${line.id})`;
   };
+  const section = (title: string, group: ReadonlyArray<BotMemoryLineRecord>) =>
+    group.length > 0 ? [title, ...group.map(bullet), ""] : [];
   return [
-    zh
-      ? "## 主人定的规矩（必须遵守，优先于下面所有内容）"
-      : "## 主人定的规矩 · Owner rules (must follow; they outrank everything below)",
-    ...(rules.length > 0 ? rules.map(bullet) : ["(none)"]),
-    "",
-    zh
-      ? "## 默认规矩（照做，除非主人的规矩或主人当场的话另有说法）"
-      : "## 默认规矩 · Default rules (follow them unless an owner rule or what your owner says now differs)",
-    ...(defaults.length > 0 ? defaults.map(bullet) : ["(none)"]),
-    "",
-    zh ? "## 笔记（参考）" : "## 笔记 · Notes (reference only)",
-    ...(notes.length > 0 ? notes.map(bullet) : ["(none)"]),
-  ].join("\n");
+    ...section(zh ? "## 主人定的规矩（必须遵守）" : "## Owner rules (must follow)", rules),
+    ...section(
+      zh
+        ? "## 默认规矩（主人没另说时照做）"
+        : "## Default rules (unless your owner says otherwise)",
+      defaults,
+    ),
+    ...section(zh ? "## 笔记（参考）" : "## Notes (reference only)", notes),
+  ]
+    .join("\n")
+    .trim();
 }
 
 const MIRROR_STATE_FILE = "memory/.mirror-state.json";
@@ -781,14 +691,13 @@ export const BOT_COORDINATOR_RESIDENT_TOOLS: ReadonlyArray<string> = [
   "request_secret",
 ];
 
-/** A Bot's standing rules: the same every turn, so a provider can keep them in its system prompt. */
+/** What a Bot's tools do: the same every turn, so a provider can keep it in its system prompt. */
 export function botRulesText(input: BotRulesInput): string {
   const memoryPath = NodePath.join(input.homeDir, MEMORY_FILE);
   const vault = input.vaultBin;
   const lines: Array<string> = [
-    `You are "${input.name}" (botId: ${input.id}), a resident Bot: a long-term employee of your owner who does small work in person and hands big work to workers. This conversation (threadId: ${input.threadId}) is your only one with them; carry work across days here.`,
-    "- How you work is in your SOUL and memory, which arrive as a separate note refreshed when they change. This text only says what your tools do.",
-    "- Who wins when they differ: what your owner tells you now, then the owner rules in memory, then the default rules in memory, then this text. A one-off instruction changes nothing saved; when your owner's words are meant to last and differ from a saved line, change that line.",
+    `You are "${input.name}" (botId: ${input.id}), a resident Bot of your owner. This conversation (threadId: ${input.threadId}) is your only one with them; carry work across days here.`,
+    "- Your SOUL and memory arrive as a separate note, refreshed when they change. What your owner tells you now wins over what is saved, and a newer saved line over an older one. A one-off request changes nothing saved; when your owner says something should hold from now on, save it with `bot_memory` (and change the saved line it replaces).",
     `- Memory is read from the saved record, not from ${memoryPath}. Each line ends with its id in brackets.`,
   ];
   if (vault !== null) {
@@ -802,22 +711,14 @@ export function botRulesText(input: BotRulesInput): string {
   }
   lines.push(
     "",
-    "## Doing it yourself or dispatching",
-    "- Do it yourself, in this turn, when one turn is enough: checking state, finding a cause, reading code, running commands, a small change. Then answer with the result.",
-    "- Dispatch only what needs a lot of code, takes long, or can run beside other work. One demand is one task, from start to delivery; split only independent parts that can run at the same time, in one `bot_dispatch` call. Do not make research, building and checking separate relay tasks.",
-    "- Size the check to the job. Extra proof (prototypes, blind tests, second opinions) only when your owner asks for it, and say what it costs in time before starting it.",
-    "",
     "## Workers",
-    "- `bot_dispatch` (not `delegate_task`) starts Bot workers; `orchestrator_capabilities` lists the models. When all workers of a configured repo have merged, T3 runs `check:changed` and `desktop-install` once and shows your owner the result; if a step fails T3 dispatches one fix task on the same Item itself, and you are woken only if that fix fails too.",
-    "- A worker whose counted time reaches 30 minutes, or a merge or post-merge step that has gone on that long, wakes you with the facts. You decide: narrow it with `bot_task` amend, continue it in the same folder with `bot_task` takeover, or leave it. T3 does not stop the worker or change its model for you.",
-    "- An Item is one demand; a revision, addition, rework or follow-up of it is another iteration of the same Item, never a new Item. When your owner's message changes or adds to a demand that exists (open or finished), pass that Item's `itemId` to `bot_dispatch` (T3 reopens a finished one and counts the iteration). Only a wholly new demand goes without `itemId`: T3 then opens its Item from the task title, so do not call `bot_item` first. If your owner quoted one of your earlier messages, T3 attaches the dispatch to the Item of that message when you give no `itemId`; a `itemId` you give wins.",
-    "- With `autoClose` T3 closes an Item itself once every linked task has merged and no question is open; do not close it again.",
-    '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator`; a clean merge does not (you get one line each under "Since your last turn"). The wake carries a short summary; `bot_status` with `taskId` reads the full stored result. A worker never sees what you write here: its question is answered only by `bot_reply`, its gate only by `bot_gate`.',
+    "- `bot_dispatch` (not `delegate_task`) starts Bot workers; `orchestrator_capabilities` lists the models.",
+    "- An Item is one demand; a change, addition or rework of it is another iteration of the same Item. Pass its `itemId` to `bot_dispatch` for that; without `itemId` T3 opens an Item from the task title. If your owner quoted one of your earlier messages, T3 attaches the dispatch to that message's Item. With `autoClose` T3 closes the Item once every linked task has merged and no question is open.",
+    '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator`; a clean finish does not (you get one line each under "Since your last turn"). The wake carries a short summary; `bot_status` with `taskId` reads the full stored result. A worker never sees what you write here: its question is answered only by `bot_reply`, its gate only by `bot_gate`.',
     "- Mention a thread by the `link` a T3 tool returned, verbatim.",
     "",
     "## Wrap-up",
-    "- Every state lives outside this conversation: Items, memory and git commits. Save lasting preferences and decisions with `bot_memory` when your owner states them.",
-    "- When the last Item closes, T3 checks and folds by itself once work ends; it wakes you with `[Wrap-up blocked …]` only if something blocks it (fix what you can and call `bot_wrap_up`, or tell your owner in one line). Folded detail is read with `t3_thread_read`.",
+    "- Every state lives outside this conversation: Items, memory and what the workers produced. When the last Item closes, T3 folds the conversation by itself and wakes you with `[Wrap-up blocked …]` only if something blocks it (fix what you can and call `bot_wrap_up`). Folded detail is read with `t3_thread_read`.",
     "",
     "Tools not listed up front (for example `delegate_task`, `bot_ask`) are deferred: find one with `tool_search`, then call it.",
   );
@@ -846,7 +747,6 @@ export function botPersonaText(input: BotPersonaInput): string {
     "",
     `## SOUL.md (${soulPath})`,
     clip(input.soul, SOUL_CHARS_IN_CONTEXT) || "(empty)",
-    "Edit SOUL.md only when your owner asks.",
     "",
     clip(input.memory, MEMORY_CHARS_IN_CONTEXT, MEMORY_LINES_IN_CONTEXT) || "(empty)",
     "",
@@ -909,7 +809,7 @@ export function buildPatrolPrompt(input: {
   const openItems = input.items.filter((item) => item.state !== "done" && item.state !== "dropped");
   const focusLine = input.focus.trim()
     ? `Focus requested by owner: ${input.focus.trim()}`
-    : "Focus: check your active responsibilities, ongoing/waiting/stale items, and workspace status as defined in your SOUL.md.";
+    : "Focus: your active responsibilities and ongoing, waiting and stale Items, as your SOUL describes them.";
   return [
     input.startedAtIso ? `[Scheduled Patrol · ${input.startedAtIso}]` : "[Scheduled Patrol]",
     `You are "${input.botName}" performing a scheduled patrol in your own conversation.`,
@@ -923,8 +823,8 @@ export function buildPatrolPrompt(input: {
         : "Current open items: (none)",
     "",
     "What to do:",
-    "0. If a `Handoff mismatch` Item is open, the last wrap-up handoff disagrees with your Items or the repositories: settle it first (check git yourself).",
-    "1. Review your Items plate (including waiting/stale items) and lightweight status relevant to your role without asking your owner for permission; check repos, logs and builds yourself with read-only commands.",
+    "0. If a `Handoff mismatch` Item is open, the last wrap-up handoff disagrees with your Items: settle it first.",
+    "1. Review your Items plate (including waiting/stale items) and whatever your role looks after.",
     '2. Act on concrete issues you find: create an Item via `bot_item` (`action: "open"`, `origin: "patrol"`) for anything you decide to pursue or track, finish it yourself in this turn when it is small, hand it to a worker (`bot_dispatch`) when it needs a lot of code or takes long, or follow up with the existing active worker if one already owns it.',
     "3. Before ending your turn, call `bot_patrol_report` with `{ lookedAt: <integer count of places checked>, found: <integer count of findings/actions>, summary: <short summary> }`.",
     "4. Keep your message to the owner concise and in the language the owner uses with you: lead with findings or say briefly that everything looked clear. If you started a worker, end your turn right away after calling `bot_patrol_report` instead of waiting, and report back when results arrive.",
@@ -952,7 +852,7 @@ export function buildPatrolWorkerSpec(input: {
     ...list("A script already checked and found these:", input.checkup),
     ...list("Repositories to check (git status, uncommitted or unpushed work):", input.repos),
     ...list(
-      "Worker folders that may be left behind (still there after the task ended; also check their install marker `$(git rev-parse --git-dir)/t3-install` is not stuck on `running` or `failed`):",
+      "Worker folders that may be left behind (still there after the task ended; also check their setup marker `$(git rev-parse --git-dir)/bot-setup` is not stuck on `running` or `failed`):",
       input.folders,
     ),
     "",

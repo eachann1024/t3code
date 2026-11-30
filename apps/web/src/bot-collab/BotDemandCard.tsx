@@ -14,7 +14,6 @@ import {
   markBotItemSeen,
   replyBotQuestion,
   resolveBotConflictWithWorker,
-  resolveBotGate,
   retryBotTask,
 } from "./botCollabClient";
 import type { BotDecision, BotDemand, BotStepState } from "./botDemands";
@@ -99,16 +98,7 @@ export function BotDecisionOptions(props: {
           act: () => replyBotQuestion(environmentId, decision.question.id, option),
         }));
       case "gate":
-        return [
-          {
-            label: gt("Approve"),
-            act: () => resolveBotGate(environmentId, decision.gate.id, "approved"),
-          },
-          {
-            label: gt("Reject"),
-            act: () => resolveBotGate(environmentId, decision.gate.id, "rejected"),
-          },
-        ];
+        return [];
       case "failed":
         return [
           { label: gt("Try it again"), act: () => retryBotTask(environmentId, decision.task.id) },

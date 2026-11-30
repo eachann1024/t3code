@@ -1,5 +1,5 @@
 const TECHNICAL_SENTENCE =
-  /\b[0-9a-f]{7,40}\b|\b(?:rebase[sd]?|cherry-pick|fast-forward|check:changed|pre-commit|typecheck|lint|worktree|detached|git|sha|hook|commits?|branch|merge[sd]?|main)\b|变基|钩子|提交|分支|\bvp\s|[\w.-]+\/[\w./-]+|\.(?:tsx?|jsx?|json|md|mjs|css|rs|py)\b/i;
+  /\b[0-9a-f]{7,40}\b|\b(?:rebase[sd]?|cherry-pick|fast-forward|pre-commit|typecheck|lint|worktree|detached|git|sha|hook|commits?|branch|merge[sd]?|main)\b|变基|钩子|提交|分支|\bvp\s|[\w.-]+\/[\w./-]+|\.(?:tsx?|jsx?|json|md|mjs|css|rs|py)\b/i;
 
 /**
  * The owner-facing words of a worker report. The worker writes its summary for the Bot, so

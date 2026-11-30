@@ -23,7 +23,6 @@ import {
   FolderIcon,
   LayersIcon,
   PlayIcon,
-  ShieldCheckIcon,
   SlidersHorizontalIcon,
   UserIcon,
 } from "lucide-react";
@@ -1154,17 +1153,6 @@ function BotSettingsForm({
                           checked={lead}
                           onCheckedChange={setLead}
                         />
-                      </SettingRow>
-                      <SettingRow
-                        label={gt("Access", { $context: "what a Bot is allowed to do" })}
-                        description={gt(
-                          "Never asks for approval and reuses passwords you gave once.",
-                        )}
-                      >
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-primary/14 px-2.5 py-1 text-xs font-medium text-primary">
-                          <ShieldCheckIcon aria-hidden="true" className="size-3.5 shrink-0" />
-                          <span>{gt("Full access, always")}</span>
-                        </span>
                       </SettingRow>
                     </div>
 

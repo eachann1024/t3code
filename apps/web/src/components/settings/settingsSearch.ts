@@ -1168,6 +1168,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     providerSettingsOnly: true,
   },
   {
+    id: "bot-projects",
+    title: msg("Bot projects"),
+    to: "/settings/providers",
+    searchTerms: [msg("bot projects folders merge setup check install commands")],
+    providerSettingsOnly: true,
+  },
+  {
     id: "provider-health-check-interval",
     title: msg("Health check interval"),
     to: "/settings/providers",

@@ -113,7 +113,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own detached checkout of the latest branch, which T3 rebases and merges when the worker finishes. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target`, a set worker model is first and the `kind` table (implement, fix, investigate, chore, review, web, design, hard; title when omitted) is only the fallback; none set keeps the table, empty uses the Bot's own model. `target` wins and `targetReason` says why. Change a task that exists with `bot_task`.",
+    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own checkout of the latest branch; when the project's auto-merge setting is on T3 rebases and merges the commits when the worker finishes, otherwise they stay on the worker's own branch. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target`, the Bot's worker model is used, or the Bot's own model when none is set; a model table the owner configured by `kind` (implement, fix, investigate, chore, review, web, design, hard) only adds fallbacks. `target` wins and `targetReason` says why. Change a task that exists with `bot_task`.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -175,7 +175,7 @@ const BotReplyTool = Tool.make("bot_reply", {
 
 const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   description:
-    "Worker only: submit your final report (`status`, `summary`, `result`, `changedFiles`), once per dispatch and again after T3 hands a merge back. `summary` goes to the owner as written: plain words, at most 3 lines, no commit ids, file paths or jargon. In a T3-made directory commit everything first (no branch); T3 rebases and merges it. Set `needsCoordinator: true` with a one-line `needsCoordinatorReason` only when the coordinator must act.",
+    "Worker only: submit your final report (`status`, `summary`, `result`, `changedFiles`), once per dispatch and again after T3 hands a merge back. `summary` goes to the owner as written: plain words, at most 3 lines, no commit ids, file paths or jargon. Commit everything in your folder first; when T3 merges for you, do not create a branch. Set `needsCoordinator: true` with a one-line `needsCoordinatorReason` only when the coordinator must act.",
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -235,7 +235,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, `demandCount` and `demands` (one per Item, with iteration count and status; finished ones only the newest 20: use these, never count tasks), repo HEADs, wrap-up diagnostics and `desktopInstall` (running, staged and main SHA). A task's `state` line says whether it runs, waits (and why: parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
+    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, `demandCount` and `demands` (one per Item, with iteration count and status; finished ones only the newest 20: use these, never count tasks), repo HEADs and wrap-up diagnostics. A task's `state` line says whether it runs, waits (and why: parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
     /** Reads one task, including its full stored `result` that the wake message leaves out. */
@@ -277,17 +277,6 @@ const BotStatusTool = Tool.make("bot_status", {
         title: Schema.String,
         iterations: Schema.Int,
         status: Schema.Literals(["in_progress", "accepted", "needs_you"]),
-      }),
-    ),
-    desktopInstall: Schema.NullOr(
-      Schema.Struct({
-        receiptPath: Schema.String,
-        runningSha: Schema.NullOr(Schema.String),
-        stagedSha: Schema.NullOr(Schema.String),
-        mainSha: Schema.NullOr(Schema.String),
-        status: Schema.String,
-        artifactDigest: Schema.NullOr(Schema.String),
-        updatedAt: Schema.NullOr(Schema.String),
       }),
     ),
     repos: Schema.Array(
@@ -1146,7 +1135,6 @@ export const handlersLayer = McpToolAccess.toLayer(
             })),
             demandCount: extras.demandCount,
             demands: [...extras.demands],
-            desktopInstall: extras.desktopInstall,
             repos: [...extras.repos],
             wrapUpDiagnostic: extras.wrapUpDiagnostic,
           };

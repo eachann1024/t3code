@@ -328,18 +328,6 @@ export async function resolveBotConflictWithWorker(
   void refreshBotSnapshot(environmentId);
 }
 
-export async function resolveBotGate(
-  environmentId: EnvironmentId | null,
-  gateId: string,
-  decision: "approved" | "rejected",
-  note?: string,
-): Promise<void> {
-  await requestJson(environmentId, "/api/bot/gate/resolve", {
-    method: "POST",
-    body: JSON.stringify({ gateId, decision, ...(note?.trim() ? { note: note.trim() } : {}) }),
-  });
-}
-
 export async function createBot(
   environmentId: EnvironmentId | null,
   input: {
@@ -499,6 +487,30 @@ export async function resetBotModelRouting(
   return await requestJson<BotModelRoutingResponse>(environmentId, "/api/bot/model-routing/reset", {
     method: "POST",
     body: "{}",
+  });
+}
+
+export interface BotRepoSettings {
+  readonly repoPath: string;
+  readonly autoMerge: boolean;
+  readonly setupCommand: string;
+  readonly checkCommand: string;
+  readonly installCommand: string;
+}
+
+export async function readBotRepoSettings(
+  environmentId: EnvironmentId | null,
+): Promise<ReadonlyArray<BotRepoSettings>> {
+  return await requestJson<ReadonlyArray<BotRepoSettings>>(environmentId, "/api/bot/repo-settings");
+}
+
+export async function writeBotRepoSettings(
+  environmentId: EnvironmentId | null,
+  settings: BotRepoSettings,
+): Promise<BotRepoSettings> {
+  return await requestJson<BotRepoSettings>(environmentId, "/api/bot/repo-settings", {
+    method: "POST",
+    body: JSON.stringify(settings),
   });
 }
 

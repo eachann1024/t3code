@@ -467,30 +467,6 @@ const layerResolveConflictRoute = HttpRouter.add(
   ),
 );
 
-const layerInstallStatusRoute = HttpRouter.add(
-  "GET",
-  "/api/bot/install-status",
-  mapRouteError(
-    Effect.gen(function* () {
-      yield* authenticate(AuthOrchestrationReadScope);
-      const service = yield* BotCollabService;
-      return HttpServerResponse.jsonUnsafe(yield* service.getInstallStatus());
-    }),
-  ),
-);
-
-const layerRestartApplyRoute = HttpRouter.add(
-  "POST",
-  "/api/bot/restart-apply",
-  mapRouteError(
-    Effect.gen(function* () {
-      yield* authenticate(AuthOrchestrationOperateScope);
-      const service = yield* BotCollabService;
-      return HttpServerResponse.jsonUnsafe(yield* service.restartToApply());
-    }),
-  ),
-);
-
 const layerCleanupTaskRoute = HttpRouter.add(
   "POST",
   "/api/bot/task/cleanup",
@@ -813,8 +789,6 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerRetryTaskRoute,
   layerDismissTaskRoute,
   layerResolveConflictRoute,
-  layerInstallStatusRoute,
-  layerRestartApplyRoute,
   layerCleanupTaskRoute,
   layerCreateBotRoute,
   layerUpdateBotRoute,

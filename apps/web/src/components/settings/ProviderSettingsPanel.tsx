@@ -102,6 +102,7 @@ import { IntervalSecondsField } from "./IntervalSecondsField";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 import { BotModelRoutingSettings } from "./BotModelRoutingSettings";
+import { BotProjectSettings } from "./BotProjectSettings";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
@@ -1173,6 +1174,12 @@ export function EnvironmentProviderSettings({
 
       <BotModelRoutingSettings
         key={`bot-model-routing:${environmentId}`}
+        environmentId={environmentId}
+        readOnly={readOnly}
+      />
+
+      <BotProjectSettings
+        key={`bot-projects:${environmentId}`}
         environmentId={environmentId}
         readOnly={readOnly}
       />

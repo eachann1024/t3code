@@ -90,7 +90,6 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as BotAvatarImage from "./BotAvatarImage.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
-import * as BotDesktopRestart from "./BotDesktopRestart.ts";
 import * as BotHome from "./BotHome.ts";
 import * as BotLegacyMigration from "./BotLegacyMigration.ts";
 import { ownerStartedTurn } from "./BotTurnOrigin.ts";
@@ -275,7 +274,7 @@ function readRunningToolWatchdogTimeoutMs(execTimeoutMs: number): number {
 }
 
 /** Counted working time, and a merge or post-merge phase, before the coordinator is woken. */
-const DEFAULT_WORK_LIMIT_MS = 30 * 60_000;
+const DEFAULT_WORK_LIMIT_MS = Number.POSITIVE_INFINITY;
 
 function readWorkLimitMs(): number {
   const raw = process.env["T3_FORK_BOT_WORK_LIMIT_MS"];
@@ -724,12 +723,6 @@ export class BotCollabService extends Context.Service<
     readonly resolveConflictWithWorker: (input: {
       readonly taskId: string;
     }) => Effect.Effect<BotTaskRecord, BotCollabError>;
-    readonly getInstallStatus: () => Effect.Effect<{
-      readonly staged: boolean;
-      readonly activeWorkers: number;
-    }>;
-    /** Quits the app so the waiting build replaces it and the app reopens; refused while workers run. */
-    readonly restartToApply: () => Effect.Effect<{ readonly restarting: true }, BotCollabError>;
     readonly taskAction: (
       input: BotTaskActionInput,
     ) => Effect.Effect<BotTaskActionResult, BotCollabError>;
@@ -1798,6 +1791,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     locale?: string,
   ) {
     const batchId = `botbatch_defaults_${bot.id}`;
+    if (BotHome.defaultRules("en").length === 0) return;
     if ((yield* store.getMemoryBatch(batchId)) !== null) return;
     const soul =
       locale !== undefined || !bot.homeDir
@@ -1834,48 +1828,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
     yield* publishMemoryLines(bot);
   });
-
-  /**
-   * Moves a default rule that still reads exactly like an earlier default to the current wording,
-   * once. Lines the owner or the Bot reworded, other rules and notes are never touched.
-   */
-  const migrateOutdatedDefaultRules = Effect.fn("BotCollabService.migrateOutdatedDefaultRules")(
-    function* () {
-      const checkpoint = "default-rules-wording-2";
-      if ((yield* store.getCheckpoint(checkpoint)) !== null) return;
-      for (const bot of yield* store.listBots()) {
-        const lines = yield* store.listMemoryLines(bot.id);
-        const changes: Array<import("./types.ts").BotMemoryChangeItem> = [];
-        for (const outdated of BotHome.OUTDATED_DEFAULT_RULES) {
-          const lineId = `botmem_default${String(outdated.index).padStart(2, "0")}_${bot.id}`;
-          const line = lines.find((candidate) => candidate.id === lineId);
-          const current = BotHome.defaultRules(outdated.locale)[outdated.index];
-          if (!line || line.kind === "archived" || current === undefined) continue;
-          if (line.text !== outdated.text || line.text === current) continue;
-          changes.push({ op: "edit", lineId, text: current, previousText: line.text });
-        }
-        if (changes.length === 0) continue;
-        const now = yield* nowIso;
-        yield* store.applyMemoryChanges({
-          batch: {
-            id: yield* newId("botbatch"),
-            botId: bot.id,
-            source: "default",
-            summary: "Default rules updated",
-            threadId: null,
-            runId: null,
-            messageId: null,
-            changes,
-            revertsBatchId: null,
-            createdAt: now,
-          },
-          now,
-        });
-        yield* publishMemoryLines(bot);
-      }
-      yield* store.saveCheckpoint(checkpoint, 1, yield* nowIso);
-    },
-  );
 
   const makeOutboxInput = Effect.fn("BotCollabService.makeOutboxInput")(function* (input: {
     readonly dedupeKey: string;
@@ -5628,38 +5580,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* publishSnapshot;
       return resumed;
     });
-
-  const getInstallStatus: BotCollabService["Service"]["getInstallStatus"] = Effect.fn(
-    "BotCollabService.getInstallStatus",
-  )(function* () {
-    const active = yield* store.listActiveTasks();
-    return {
-      staged: BotDesktopRestart.readStagedDesktopInstall() !== null,
-      activeWorkers: active.length,
-    };
-  });
-
-  const restartToApply: BotCollabService["Service"]["restartToApply"] = Effect.fn(
-    "BotCollabService.restartToApply",
-  )(function* () {
-    const staged = BotDesktopRestart.readStagedDesktopInstall();
-    if (staged === null) {
-      return yield* makeBotCollabError("invalid_state", "There is no new version waiting.");
-    }
-    const active = yield* store.listActiveTasks();
-    if (active.length > 0) {
-      return yield* makeBotCollabError(
-        "invalid_state",
-        `${active.length} worker${active.length === 1 ? " is" : "s are"} still working.`,
-      );
-    }
-    yield* Effect.try({
-      try: () => BotDesktopRestart.quitDesktopToApplyInstall(staged),
-      catch: (error) =>
-        makeBotCollabError("invalid_state", error instanceof Error ? error.message : String(error)),
-    });
-    return { restarting: true } as const;
-  });
 
   const isUnstartedQueuedTask = (task: BotTaskRecord): boolean =>
     task.status === "queued" &&
@@ -10685,7 +10605,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* syncTidyTask(bot).pipe(Effect.ignoreCause({ log: true }));
       yield* syncPatrolTask(bot).pipe(Effect.ignoreCause({ log: true }));
     }
-    yield* migrateOutdatedDefaultRules().pipe(Effect.ignoreCause({ log: true }));
     yield* ensureAllBotsPinnedAtTop;
   }).pipe(Effect.ignoreCause({ log: true }));
 
@@ -10822,7 +10741,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
           postMergeEnabled,
         });
       }
-      const desktopInstall = null;
       let wrapUpDiagnostic: BotStatusExtras["wrapUpDiagnostic"] = null;
       if (bot && bot.deletedAt === null) {
         const usage = yield* readContextUsage(bot.homeThreadId);
@@ -10849,7 +10767,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const listedDemands = demands.filter(
         (demand) => demand.status !== "accepted" || acceptedShown.has(demand.itemId),
       );
-      return { demandCount, demands: listedDemands, desktopInstall, repos, wrapUpDiagnostic };
+      return { demandCount, demands: listedDemands, repos, wrapUpDiagnostic };
     });
 
   const setRepoSettings: BotCollabService["Service"]["setRepoSettings"] = Effect.fn(
@@ -10867,8 +10785,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return settings;
   });
 
-  const listRepoSettings: BotCollabService["Service"]["listRepoSettings"] = () =>
-    store.listRepoSettings();
+  /** Every project a Bot has worked in, with its settings (off and empty until set). */
+  const listRepoSettings: BotCollabService["Service"]["listRepoSettings"] = Effect.fn(
+    "BotCollabService.listRepoSettings",
+  )(function* () {
+    const saved = yield* store.listRepoSettings();
+    const known = new Set(saved.map((row) => row.repoPath));
+    const unset = (yield* store.listTaskRepoPaths())
+      .filter((repoPath) => !known.has(repoPath))
+      .map(defaultRepoSettings);
+    return [...saved, ...unset].toSorted((a, b) => a.repoPath.localeCompare(b.repoPath));
+  });
 
   const resolveBotProjectId = Effect.fn("BotCollabService.resolveBotProjectId")(function* (
     requestedProjectId?: string,
@@ -13240,8 +13167,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     retryTask,
     dismissTask,
     resolveConflictWithWorker,
-    getInstallStatus,
-    restartToApply,
     taskAction,
     cleanupWorktree,
     wrapUp,

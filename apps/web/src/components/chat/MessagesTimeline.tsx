@@ -158,7 +158,6 @@ import {
 } from "../../bot-collab/BotTimelineRows";
 import { BotDemandCard } from "../../bot-collab/BotDemandCard";
 import type { BotDemand } from "../../bot-collab/botDemands";
-import { BotEmptyExamples } from "../../bot-collab/BotEmptyExamples";
 import { useStableBotDemandAnchors } from "../../bot-collab/useBotDemands";
 import type {
   BotMemoryBatchRecord,
@@ -384,8 +383,6 @@ interface MessagesTimelineProps {
   undoingBotMemoryBatchId?: string | null | undefined;
   onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
   onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
-  /** Fills the composer with an example request; set in a Bot's chat to show the examples when empty. */
-  onUseBotExample?: ((text: string) => void) | undefined;
 }
 
 export function MessagesTimeline(props: MessagesTimelineProps) {
@@ -493,7 +490,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
   undoingBotMemoryBatchId,
   onUndoBotMemoryBatch,
   onOpenBotPeerThread,
-  onUseBotExample,
 }: MessagesTimelineProps) {
   const gt = useGT();
   const canvas = useChatCanvas();
@@ -1589,13 +1585,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
           className="flex h-full items-center justify-center ps-(--chat-lane-inset-start) pe-(--chat-lane-inset-end)"
           style={{ paddingBottom: emptyPlaceholderInset }}
         >
-          {botId !== undefined && onUseBotExample ? (
-            <BotEmptyExamples onPick={onUseBotExample} />
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              <T>Send a message to start the conversation.</T>
-            </p>
-          )}
+          <p className="text-sm text-muted-foreground">
+            <T>Send a message to start the conversation.</T>
+          </p>
         </div>
       </>
     );
