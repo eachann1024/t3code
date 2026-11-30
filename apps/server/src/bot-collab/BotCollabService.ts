@@ -273,8 +273,9 @@ function readRunningToolWatchdogTimeoutMs(execTimeoutMs: number): number {
   return Math.max(execTimeoutMs, RUNNING_TOOL_WATCHDOG_MIN_MS);
 }
 
-/** A pending gate is the Bot's to settle; this is what wakes it, again every few minutes until it does. */
+/** A pending gate is the Bot's to settle: woken when it is made, then again after 10, 20 and 30 minutes at most. */
 const GATE_REWAKE_MS = 10 * 60_000;
+const GATE_REWAKE_MAX = 3;
 
 function gateWakeText(gate: {
   readonly id: string;
@@ -5388,12 +5389,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
         createdAt: now,
         updatedAt: now,
       });
-      yield* enqueueAndFlushWake({
-        run,
-        taskId: gate.blockedTaskIds[0] ?? null,
-        dedupeKey: `gate-wake:${gate.id}`,
-        text: gateWakeText(gate),
-      });
     }
     yield* publishSnapshot;
     return gate;
@@ -9368,7 +9363,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const createdMs = Date.parse(gate.createdAt);
       if (!Number.isFinite(createdMs)) continue;
       const bucket = Math.floor((nowMs - createdMs) / GATE_REWAKE_MS);
-      if (bucket < 1) continue;
+      if (bucket < 1 || bucket > GATE_REWAKE_MAX) continue;
       const gateRun = yield* store.getRun(gate.runId);
       if (!gateRun) continue;
       const gateBot = yield* store.getBotByHomeThread(gateRun.coordinatorThreadId);
