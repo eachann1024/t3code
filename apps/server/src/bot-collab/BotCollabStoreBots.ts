@@ -1,0 +1,292 @@
+import {
+  DEFAULT_BOT_STALE_ITEMS,
+  decodeBotStaleItemsSettings,
+  type BotStaleItemsSettings,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { type BotPatrolSettings, type BotRecord, type BotTidySettings } from "./types.ts";
+import type { BotCollabStore } from "./BotCollabStore.ts";
+import type { StoreCtx } from "./BotCollabStoreCtx.ts";
+import { type RawBotRow, encodeJson, decodeBot } from "./BotCollabStoreShared.ts";
+
+export const makeBotsOps = (ctx: StoreCtx) => {
+  const { sql, bumpSnapshot } = ctx;
+
+  const listBots: BotCollabStore["Service"]["listBots"] = () =>
+    sql<RawBotRow>`
+      SELECT * FROM bot_collab_bots
+      WHERE deleted_at IS NULL
+      ORDER BY created_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeBot)),
+      Effect.orDie,
+    );
+
+  const getBot: BotCollabStore["Service"]["getBot"] = (botId) =>
+    sql<RawBotRow>`
+      SELECT * FROM bot_collab_bots
+      WHERE id = ${botId} AND deleted_at IS NULL
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeBot(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const getBotByHomeThread: BotCollabStore["Service"]["getBotByHomeThread"] = (homeThreadId) =>
+    sql<RawBotRow>`
+      SELECT * FROM bot_collab_bots
+      WHERE home_thread_id = ${homeThreadId} AND deleted_at IS NULL
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeBot(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const insertBot: BotCollabStore["Service"]["insertBot"] = (bot) => {
+    const staleItems = bot.staleItems ?? decodeBotStaleItemsSettings(undefined, bot.staleAfterDays);
+    const stored: BotRecord = {
+      ...bot,
+      staleItems,
+      staleAfterDays: staleItems.on ? staleItems.days : null,
+    };
+    return sql`
+      INSERT INTO bot_collab_bots (
+        id, name, avatar_json, description, instructions, project_id, home_thread_id,
+        home_dir, tidy_json, patrol_json, worker_model_json, stale_after_days, stale_items_on,
+        wrap_up_json, next_item_number, paused, created_at, updated_at, deleted_at
+      ) VALUES (
+        ${stored.id}, ${stored.name}, ${encodeJson(stored.avatar)}, ${stored.description},
+        ${stored.instructions}, ${stored.projectId}, ${stored.homeThreadId},
+        ${stored.homeDir}, ${encodeJson(stored.tidy)}, ${encodeJson(stored.patrol)},
+        ${stored.workerModelSelection ? encodeJson(stored.workerModelSelection) : null},
+        ${staleItems.days}, ${staleItems.on ? 1 : 0},
+        ${stored.wrapUp ? encodeJson(stored.wrapUp) : null}, ${stored.nextItemNumber},
+        ${stored.paused ? 1 : 0}, ${stored.createdAt}, ${stored.updatedAt}, ${stored.deletedAt}
+      )
+    `.pipe(
+      Effect.tap(() => bumpSnapshot),
+      Effect.as(stored),
+      Effect.orDie,
+    );
+  };
+
+  const updateBot: BotCollabStore["Service"]["updateBot"] = Effect.fn("BotCollabStore.updateBot")(
+    function* (input) {
+      const next = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<RawBotRow>`
+              SELECT * FROM bot_collab_bots
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+              LIMIT 1
+            `;
+            const existing = rows[0] ? decodeBot(rows[0]) : null;
+            if (!existing) return null;
+            const existingStaleItems =
+              existing.staleItems ??
+              decodeBotStaleItemsSettings(undefined, existing.staleAfterDays) ??
+              DEFAULT_BOT_STALE_ITEMS;
+            const nextStaleItems: BotStaleItemsSettings =
+              input.staleItems !== undefined
+                ? input.staleItems
+                : input.staleAfterDays === undefined
+                  ? existingStaleItems
+                  : input.staleAfterDays === null
+                    ? { on: false, days: existingStaleItems.days }
+                    : { on: true, days: input.staleAfterDays };
+            const updated: BotRecord = {
+              ...existing,
+              name: input.name ?? existing.name,
+              avatar: input.avatar ?? existing.avatar,
+              description: input.description ?? existing.description,
+              instructions: input.instructions ?? existing.instructions,
+              projectId: input.projectId ?? existing.projectId,
+              homeThreadId: input.homeThreadId ?? existing.homeThreadId,
+              homeDir: input.homeDir ?? existing.homeDir,
+              tidy: input.tidy ?? existing.tidy,
+              patrol: input.patrol ?? existing.patrol,
+              workerModelSelection:
+                input.workerModelSelection === undefined
+                  ? existing.workerModelSelection
+                  : input.workerModelSelection,
+              staleAfterDays: nextStaleItems.on ? nextStaleItems.days : null,
+              staleItems: nextStaleItems,
+              wrapUp: input.wrapUp ?? existing.wrapUp,
+              paused: input.paused ?? existing.paused,
+              updatedAt: input.updatedAt,
+            };
+            yield* sql`
+              UPDATE bot_collab_bots
+              SET name = ${updated.name},
+                  avatar_json = ${encodeJson(updated.avatar)},
+                  description = ${updated.description},
+                  instructions = ${updated.instructions},
+                  project_id = ${updated.projectId},
+                  home_thread_id = ${updated.homeThreadId},
+                  home_dir = ${updated.homeDir},
+                  tidy_json = ${encodeJson(updated.tidy)},
+                  patrol_json = ${encodeJson(updated.patrol)},
+                  worker_model_json = ${updated.workerModelSelection ? encodeJson(updated.workerModelSelection) : null},
+                  stale_after_days = ${nextStaleItems.days},
+                  stale_items_on = ${nextStaleItems.on ? 1 : 0},
+                  wrap_up_json = ${updated.wrapUp ? encodeJson(updated.wrapUp) : null},
+                  paused = ${updated.paused ? 1 : 0},
+                  updated_at = ${updated.updatedAt}
+              WHERE id = ${updated.id} AND deleted_at IS NULL
+            `;
+            if (updated.projectId !== existing.projectId) {
+              yield* sql`
+                UPDATE bot_collab_runs
+                SET project_id = ${updated.projectId}
+                WHERE coordinator_thread_id = ${updated.homeThreadId} AND status = 'active'
+              `;
+            }
+            return updated;
+          }),
+        )
+        .pipe(Effect.orDie);
+      if (next !== null) yield* bumpSnapshot;
+      return next;
+    },
+  );
+
+  const recordTidyRunCompletion: BotCollabStore["Service"]["recordTidyRunCompletion"] = Effect.fn(
+    "BotCollabStore.recordTidyRunCompletion",
+  )(function* (input) {
+    const next = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawBotRow>`
+            SELECT * FROM bot_collab_bots
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+            LIMIT 1
+          `;
+          const existing = rows[0] ? decodeBot(rows[0]) : null;
+          if (!existing) return null;
+          const nextTidy: BotTidySettings = {
+            ...existing.tidy,
+            lastTidyAt: input.lastTidyAt,
+            lastTidySummary: input.lastTidySummary,
+          };
+          yield* sql`
+            UPDATE bot_collab_bots
+            SET tidy_json = ${encodeJson(nextTidy)},
+                updated_at = ${input.updatedAt}
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+          `;
+          return { ...existing, tidy: nextTidy, updatedAt: input.updatedAt };
+        }),
+      )
+      .pipe(Effect.orDie);
+    if (next !== null) yield* bumpSnapshot;
+    return next;
+  });
+
+  const recordPatrolRunCompletion: BotCollabStore["Service"]["recordPatrolRunCompletion"] =
+    Effect.fn("BotCollabStore.recordPatrolRunCompletion")(function* (input) {
+      const next = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<RawBotRow>`
+              SELECT * FROM bot_collab_bots
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+              LIMIT 1
+            `;
+            const existing = rows[0] ? decodeBot(rows[0]) : null;
+            if (!existing) return null;
+            if (
+              input.minCreatedAt !== undefined &&
+              existing.patrol.lastPatrolAt !== null &&
+              existing.patrol.lastPatrolAt >= input.minCreatedAt
+            ) {
+              return null;
+            }
+            const nextPatrol: BotPatrolSettings = {
+              ...existing.patrol,
+              lastPatrolAt: input.lastPatrolAt,
+              lastPatrolLookedAt: input.lastPatrolLookedAt,
+              lastPatrolFound: input.lastPatrolFound,
+              ...(input.lastPatrolSummary !== undefined
+                ? { lastPatrolSummary: input.lastPatrolSummary }
+                : {}),
+            };
+            yield* sql`
+              UPDATE bot_collab_bots
+              SET patrol_json = ${encodeJson(nextPatrol)},
+                  updated_at = ${input.updatedAt}
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+            `;
+            return { ...existing, patrol: nextPatrol, updatedAt: input.updatedAt };
+          }),
+        )
+        .pipe(Effect.orDie);
+      if (next !== null) yield* bumpSnapshot;
+      return next;
+    });
+
+  const setRoutineTaskId: BotCollabStore["Service"]["setRoutineTaskId"] = Effect.fn(
+    "BotCollabStore.setRoutineTaskId",
+  )(function* (input) {
+    const next = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawBotRow>`
+            SELECT * FROM bot_collab_bots
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+            LIMIT 1
+          `;
+          const existing = rows[0] ? decodeBot(rows[0]) : null;
+          if (!existing) return null;
+          if (input.kind === "tidy") {
+            if (existing.tidy.taskId === input.taskId) return existing;
+            const nextTidy: BotTidySettings = { ...existing.tidy, taskId: input.taskId };
+            yield* sql`
+              UPDATE bot_collab_bots
+              SET tidy_json = ${encodeJson(nextTidy)},
+                  updated_at = ${input.updatedAt}
+              WHERE id = ${input.botId} AND deleted_at IS NULL
+            `;
+            return { ...existing, tidy: nextTidy, updatedAt: input.updatedAt };
+          }
+          if (existing.patrol.taskId === input.taskId) return existing;
+          const nextPatrol: BotPatrolSettings = { ...existing.patrol, taskId: input.taskId };
+          yield* sql`
+            UPDATE bot_collab_bots
+            SET patrol_json = ${encodeJson(nextPatrol)},
+                updated_at = ${input.updatedAt}
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+          `;
+          return { ...existing, patrol: nextPatrol, updatedAt: input.updatedAt };
+        }),
+      )
+      .pipe(Effect.orDie);
+    if (next !== null) yield* bumpSnapshot;
+    return next;
+  });
+
+  const softDeleteBot: BotCollabStore["Service"]["softDeleteBot"] = Effect.fn(
+    "BotCollabStore.softDeleteBot",
+  )(function* (botId, now) {
+    const existing = yield* getBot(botId);
+    if (!existing) return false;
+    yield* sql`
+      UPDATE bot_collab_bots
+      SET deleted_at = ${now}, updated_at = ${now}
+      WHERE id = ${botId} AND deleted_at IS NULL
+    `.pipe(Effect.orDie);
+    yield* bumpSnapshot;
+    return true;
+  });
+
+  return {
+    listBots,
+    getBot,
+    getBotByHomeThread,
+    insertBot,
+    updateBot,
+    recordTidyRunCompletion,
+    recordPatrolRunCompletion,
+    setRoutineTaskId,
+    softDeleteBot,
+  };
+};

@@ -1,0 +1,666 @@
+import * as Effect from "effect/Effect";
+import { type BotTaskRecord } from "./types.ts";
+import type { BotCollabStore } from "./BotCollabStore.ts";
+import type { StoreCtx } from "./BotCollabStoreCtx.ts";
+import {
+  type RawTaskRow,
+  SETTLED_BEFORE_REPLY_ANSWER,
+  encodeJson,
+  decodeTask,
+} from "./BotCollabStoreShared.ts";
+
+export const makeTaskLifecycleOps = (
+  ctx: StoreCtx,
+  deps: { readonly getTask: BotCollabStore["Service"]["getTask"] },
+) => {
+  const { sql, bumpSnapshotIf, bumpVersion, insertEventRow, insertOutboxRow } = ctx;
+  const { getTask } = deps;
+
+  const attachWorkerThread: BotCollabStore["Service"]["attachWorkerThread"] = (input) =>
+    sql<RawTaskRow>`
+      UPDATE bot_collab_tasks
+      SET
+        worker_thread_id = ${input.workerThreadId},
+        provider_instance_id = ${input.providerInstanceId},
+        model = ${input.model},
+        worktree_path = COALESCE(${input.worktreePath}, worktree_path),
+        branch = COALESCE(${input.branch}, branch),
+        last_activity_at = ${input.now},
+        stuck_notified_at = NULL,
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND dispatch_id = ${input.dispatchId}
+        AND worker_thread_id IS NULL
+        AND status IN ('running', 'stuck', 'waiting_reply')
+      RETURNING *
+    `.pipe(
+      Effect.tap((rows) =>
+        rows[0]
+          ? insertEventRow({
+              runId: rows[0].run_id,
+              taskId: rows[0].id,
+              eventType: "task.dispatched",
+              payload: {
+                dispatchId: input.dispatchId,
+                workerThreadId: input.workerThreadId,
+                providerInstanceId: input.providerInstanceId,
+                model: input.model,
+              },
+              createdAt: input.now,
+            })
+          : Effect.void,
+      ),
+      Effect.map((rows) => {
+        if (rows[0]) bumpVersion();
+        return rows[0] ? decodeTask(rows[0]) : null;
+      }),
+      Effect.orDie,
+    );
+
+  const updateTaskWorkspace: BotCollabStore["Service"]["updateTaskWorkspace"] = (input) =>
+    sql<RawTaskRow>`
+      UPDATE bot_collab_tasks
+      SET
+        worktree_path = COALESCE(${input.worktreePath}, worktree_path),
+        branch = COALESCE(${input.branch}, branch),
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND worker_thread_id = ${input.workerThreadId}
+        AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
+      RETURNING *
+    `.pipe(
+      Effect.map((rows) => {
+        if (rows[0]) bumpVersion();
+        return rows[0] ? decodeTask(rows[0]) : null;
+      }),
+      Effect.orDie,
+    );
+
+  const markTaskWaitingGate: BotCollabStore["Service"]["markTaskWaitingGate"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET status = 'waiting_gate', updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND run_id = ${input.runId}
+              AND gate_id = ${input.gateId}
+              AND status = 'queued'
+            RETURNING *
+          `;
+          if (!rows[0]) return false;
+          yield* insertEventRow({
+            runId: input.runId,
+            taskId: input.taskId,
+            eventType: "task.waiting_gate",
+            payload: input.payload,
+            createdAt: input.now,
+          });
+          return true;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const failTaskFromNonTerminal: BotCollabStore["Service"]["failTaskFromNonTerminal"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'failed',
+              result_status = 'failed',
+              summary = ${input.summary},
+              error_message = ${input.errorMessage},
+              stuck_notified_at = NULL,
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND ${sql.in("status", [...input.expectedStatuses])}
+              AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* sql`
+            UPDATE bot_collab_questions
+            SET
+              status = 'answered',
+              answer = COALESCE(answer, ${SETTLED_BEFORE_REPLY_ANSWER}),
+              answered_by = COALESCE(answered_by, 'coordinator'),
+              answered_at = COALESCE(answered_at, ${input.now})
+            WHERE task_id = ${input.taskId} AND status = 'pending'
+          `;
+          yield* sql`
+            UPDATE bot_collab_outbox
+            SET status = 'dead', last_error = ${input.errorMessage}
+            WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
+          `;
+          if (input.eventType) {
+            yield* insertEventRow({
+              runId: row.run_id,
+              taskId: row.id,
+              eventType: input.eventType,
+              payload: input.payload ?? { summary: input.summary },
+              createdAt: input.now,
+            });
+          }
+          if (input.outbox) {
+            yield* insertOutboxRow(input.outbox);
+          }
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const touchTaskActivity: BotCollabStore["Service"]["touchTaskActivity"] = Effect.fn(
+    "BotCollabStore.touchTaskActivity",
+  )(function* (input) {
+    const current = yield* getTask(input.taskId);
+    if (!current || (current.status !== "running" && current.status !== "stuck")) {
+      return { updated: false, wasStuck: false };
+    }
+    if (input.dispatchId !== null && current.dispatchId !== input.dispatchId) {
+      return { updated: false, wasStuck: false };
+    }
+    const resumeStuck = input.allowResumeStuck && current.status === "stuck";
+    const rows = yield* sql<RawTaskRow>`
+      UPDATE bot_collab_tasks
+      SET
+        status = CASE WHEN ${resumeStuck ? 1 : 0} = 1 AND status = 'stuck' THEN 'running' ELSE status END,
+        last_activity_at = ${input.now},
+        stuck_notified_at = CASE WHEN ${resumeStuck ? 1 : 0} = 1 AND status = 'stuck' THEN NULL ELSE stuck_notified_at END,
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
+        AND status IN ('running', 'stuck')
+      RETURNING *
+    `;
+    if (rows[0]) {
+      bumpVersion();
+      return { updated: true, wasStuck: resumeStuck };
+    }
+    return { updated: false, wasStuck: false };
+  }, Effect.orDie);
+
+  const markTaskStuckIfIdle: BotCollabStore["Service"]["markTaskStuckIfIdle"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'stuck',
+              stuck_notified_at = ${input.now},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND dispatch_id = ${input.dispatchId}
+              AND status = 'running'
+              AND COALESCE(last_activity_at, updated_at) = ${input.expectedActivityAt}
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.stuck",
+            payload: { idleMs: input.idleMs },
+            createdAt: input.now,
+          });
+          if (input.outbox) {
+            yield* insertOutboxRow(input.outbox);
+          }
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const cancelTaskAtomically: BotCollabStore["Service"]["cancelTaskAtomically"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'failed',
+              result_status = 'failed',
+              summary = 'Cancelled.',
+              error_message = 'Cancelled.',
+              stuck_notified_at = NULL,
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND status IN ('queued', 'waiting_gate', 'running', 'waiting_reply', 'stuck')
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) {
+            const existing = yield* getTask(input.taskId);
+            return { updated: false, task: existing };
+          }
+          yield* sql`
+            UPDATE bot_collab_questions
+            SET
+              status = 'answered',
+              answer = COALESCE(answer, '[task cancelled]'),
+              answered_by = COALESCE(answered_by, 'coordinator'),
+              answered_at = COALESCE(answered_at, ${input.now})
+            WHERE task_id = ${input.taskId} AND status = 'pending'
+          `;
+          yield* sql`
+            UPDATE bot_collab_outbox
+            SET status = 'dead', last_error = 'Task cancelled.'
+            WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
+          `;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.failed",
+            payload: { reason: "cancelled" },
+            createdAt: input.now,
+          });
+          return { updated: true, task: decodeTask(row) };
+        }),
+      )
+      .pipe(
+        Effect.tap((res) => bumpSnapshotIf(res.updated)),
+        Effect.orDie,
+      );
+
+  const amendQueuedTaskAtomically: BotCollabStore["Service"]["amendQueuedTaskAtomically"] = (
+    input,
+  ) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              title = ${input.title},
+              spec = ${input.spec},
+              scope_json = ${input.scope.length > 0 ? encodeJson(input.scope) : null},
+              depends_on_json = ${encodeJson(input.dependsOn)},
+              target_json = ${input.target ? encodeJson(input.target) : null},
+              target_reason = ${input.targetReason},
+              runtime_mode = ${input.runtimeMode},
+              interaction_mode = ${input.interactionMode},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND run_id = ${input.runId}
+              AND status = 'queued'
+              AND dispatch_id IS NULL
+              AND worker_thread_id IS NULL
+              AND worktree_path IS NULL
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) {
+            const existing = yield* getTask(input.taskId);
+            return { updated: false, task: existing };
+          }
+          yield* sql`DELETE FROM bot_collab_task_deps WHERE task_id = ${input.taskId}`;
+          for (const depTaskId of input.dependsOn) {
+            yield* sql`
+              INSERT OR IGNORE INTO bot_collab_task_deps (task_id, dep_task_id, run_id)
+              VALUES (${input.taskId}, ${depTaskId}, ${input.runId})
+            `;
+          }
+          yield* insertEventRow({
+            runId: input.runId,
+            taskId: input.taskId,
+            eventType: "task.amended",
+            payload: input.eventPayload,
+            createdAt: input.now,
+          });
+          return { updated: true, task: decodeTask(row) };
+        }),
+      )
+      .pipe(
+        Effect.tap((res) => bumpSnapshotIf(res.updated)),
+        Effect.orDie,
+      );
+
+  const cancelQueuedTaskAtomically: BotCollabStore["Service"]["cancelQueuedTaskAtomically"] = (
+    input,
+  ) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'cancelled',
+              result_status = NULL,
+              summary = ${input.note},
+              error_message = ${input.note},
+              queue_json = NULL,
+              stuck_notified_at = NULL,
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND run_id = ${input.runId}
+              AND status = 'queued'
+              AND dispatch_id IS NULL
+              AND worker_thread_id IS NULL
+              AND worktree_path IS NULL
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) {
+            const existing = yield* getTask(input.taskId);
+            return { updated: false, task: existing };
+          }
+          for (const depUpdate of input.dependentUpdates) {
+            yield* sql`
+              UPDATE bot_collab_tasks
+              SET depends_on_json = ${encodeJson(depUpdate.dependsOn)}, updated_at = ${input.now}
+              WHERE id = ${depUpdate.taskId} AND run_id = ${input.runId}
+            `;
+            yield* sql`DELETE FROM bot_collab_task_deps WHERE task_id = ${depUpdate.taskId}`;
+            for (const depTaskId of depUpdate.dependsOn) {
+              yield* sql`
+                INSERT OR IGNORE INTO bot_collab_task_deps (task_id, dep_task_id, run_id)
+                VALUES (${depUpdate.taskId}, ${depTaskId}, ${input.runId})
+              `;
+            }
+          }
+          yield* insertEventRow({
+            runId: input.runId,
+            taskId: input.taskId,
+            eventType: "task.cancelled",
+            payload: input.eventPayload,
+            createdAt: input.now,
+          });
+          return { updated: true, task: decodeTask(row) };
+        }),
+      )
+      .pipe(
+        Effect.tap((res) => bumpSnapshotIf(res.updated)),
+        Effect.orDie,
+      );
+
+  const mergeQueuedTasksAtomically: BotCollabStore["Service"]["mergeQueuedTasksAtomically"] = (
+    input,
+  ) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const targetRows = yield* sql<RawTaskRow>`
+            SELECT * FROM bot_collab_tasks
+            WHERE id = ${input.targetTaskId}
+              AND run_id = ${input.runId}
+              AND status = 'queued'
+              AND dispatch_id IS NULL
+              AND worker_thread_id IS NULL
+              AND worktree_path IS NULL
+            LIMIT 1
+          `;
+          const sourceRows = yield* sql<RawTaskRow>`
+            SELECT * FROM bot_collab_tasks
+            WHERE id = ${input.sourceTaskId}
+              AND run_id = ${input.runId}
+              AND status = 'queued'
+              AND dispatch_id IS NULL
+              AND worker_thread_id IS NULL
+              AND worktree_path IS NULL
+            LIMIT 1
+          `;
+          if (!targetRows[0] || !sourceRows[0]) {
+            const targetTask = yield* getTask(input.targetTaskId);
+            const sourceTask = yield* getTask(input.sourceTaskId);
+            return { updated: false, targetTask, sourceTask };
+          }
+          const updatedTargets = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              title = ${input.title},
+              spec = ${input.spec},
+              scope_json = ${input.scope.length > 0 ? encodeJson(input.scope) : null},
+              depends_on_json = ${encodeJson(input.dependsOn)},
+              updated_at = ${input.now}
+            WHERE id = ${input.targetTaskId}
+              AND run_id = ${input.runId}
+              AND status = 'queued'
+              AND dispatch_id IS NULL
+              AND worker_thread_id IS NULL
+              AND worktree_path IS NULL
+            RETURNING *
+          `;
+          const updatedSources = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              status = 'cancelled',
+              result_status = NULL,
+              summary = ${input.sourceSummary},
+              error_message = ${input.sourceSummary},
+              queue_json = NULL,
+              stuck_notified_at = NULL,
+              updated_at = ${input.now}
+            WHERE id = ${input.sourceTaskId}
+              AND run_id = ${input.runId}
+              AND status = 'queued'
+              AND dispatch_id IS NULL
+              AND worker_thread_id IS NULL
+              AND worktree_path IS NULL
+            RETURNING *
+          `;
+          yield* sql`DELETE FROM bot_collab_task_deps WHERE task_id = ${input.targetTaskId}`;
+          for (const depTaskId of input.dependsOn) {
+            yield* sql`
+              INSERT OR IGNORE INTO bot_collab_task_deps (task_id, dep_task_id, run_id)
+              VALUES (${input.targetTaskId}, ${depTaskId}, ${input.runId})
+            `;
+          }
+          for (const depUpdate of input.dependentUpdates) {
+            yield* sql`
+              UPDATE bot_collab_tasks
+              SET depends_on_json = ${encodeJson(depUpdate.dependsOn)}, updated_at = ${input.now}
+              WHERE id = ${depUpdate.taskId} AND run_id = ${input.runId}
+            `;
+            yield* sql`DELETE FROM bot_collab_task_deps WHERE task_id = ${depUpdate.taskId}`;
+            for (const depTaskId of depUpdate.dependsOn) {
+              yield* sql`
+                INSERT OR IGNORE INTO bot_collab_task_deps (task_id, dep_task_id, run_id)
+                VALUES (${depUpdate.taskId}, ${depTaskId}, ${input.runId})
+              `;
+            }
+          }
+          yield* insertEventRow({
+            runId: input.runId,
+            taskId: input.targetTaskId,
+            eventType: "task.merged",
+            payload: input.eventPayload,
+            createdAt: input.now,
+          });
+          yield* insertEventRow({
+            runId: input.runId,
+            taskId: input.sourceTaskId,
+            eventType: "task.cancelled",
+            payload: { reason: "merged", mergedIntoTaskId: input.targetTaskId },
+            createdAt: input.now,
+          });
+          return {
+            updated: true,
+            targetTask: updatedTargets[0] ? decodeTask(updatedTargets[0]) : null,
+            sourceTask: updatedSources[0] ? decodeTask(updatedSources[0]) : null,
+          };
+        }),
+      )
+      .pipe(
+        Effect.tap((res) => bumpSnapshotIf(res.updated)),
+        Effect.orDie,
+      );
+
+  const reorderQueuedTasksAtomically: BotCollabStore["Service"]["reorderQueuedTasksAtomically"] = (
+    input,
+  ) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const eligibleRows = yield* sql<{ readonly id: string }>`
+            SELECT id FROM bot_collab_tasks
+            WHERE run_id = ${input.runId}
+              AND status = 'queued'
+              AND dispatch_id IS NULL
+              AND worker_thread_id IS NULL
+              AND worktree_path IS NULL
+          `;
+          const eligibleSet = new Set(eligibleRows.map((row) => row.id));
+          if (input.orderedTaskIds.some((taskId) => !eligibleSet.has(taskId))) {
+            return { updated: false, tasks: [] };
+          }
+          const updated: Array<BotTaskRecord> = [];
+          for (const [index, taskId] of input.orderedTaskIds.entries()) {
+            const sortOrder = (index + 1) * 10;
+            const rows = yield* sql<RawTaskRow>`
+              UPDATE bot_collab_tasks
+              SET sort_order = ${sortOrder}, updated_at = ${input.now}
+              WHERE id = ${taskId}
+                AND run_id = ${input.runId}
+                AND status = 'queued'
+                AND dispatch_id IS NULL
+                AND worker_thread_id IS NULL
+                AND worktree_path IS NULL
+              RETURNING *
+            `;
+            if (rows[0]) updated.push(decodeTask(rows[0]));
+          }
+          yield* insertEventRow({
+            runId: input.runId,
+            taskId: input.orderedTaskIds[0] ?? null,
+            eventType: "task.reordered",
+            payload: input.eventPayload,
+            createdAt: input.now,
+          });
+          return { updated: true, tasks: updated };
+        }),
+      )
+      .pipe(
+        Effect.tap((res) => bumpSnapshotIf(res.updated)),
+        Effect.orDie,
+      );
+
+  const markTaskWorktreeCleaned: BotCollabStore["Service"]["markTaskWorktreeCleaned"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+            UPDATE bot_collab_tasks
+            SET
+              worktree_cleaned_at = COALESCE(worktree_cleaned_at, ${input.now}),
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND status IN ('completed', 'failed', 'cancelled')
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* insertEventRow({
+            runId: input.runId,
+            taskId: input.taskId,
+            eventType: "task.worktree_cleaned",
+            payload: { removedPaths: input.removedPaths },
+            createdAt: input.now,
+          });
+          return decodeTask(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const submitWorkerDoneOnce: BotCollabStore["Service"]["submitWorkerDoneOnce"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<{ readonly id: string; readonly run_id: string }>`
+            UPDATE bot_collab_tasks
+            SET
+              status = ${input.holdForMerge ? "running" : input.resultStatus},
+              result_status = ${input.resultStatus},
+              summary = ${input.summary},
+              result = ${input.result},
+              changed_files_json = ${encodeJson(input.changedFiles)},
+              worker_done_submitted_at = ${input.now},
+              error_message = ${input.resultStatus === "failed" ? input.summary : null},
+              last_activity_at = ${input.now},
+              stuck_notified_at = NULL,
+              merge_state = ${input.holdForMerge ? "merging" : null},
+              merge_stage = NULL,
+              merge_expected_tip = NULL,
+              merge_verified_sha = NULL,
+              merge_blocked_since = NULL,
+              merge_retry_at = NULL,
+              merge_blocked_count = 0,
+              needs_coordinator = ${input.needsCoordinator === true ? 1 : 0},
+              needs_coordinator_reason = ${input.needsCoordinator === true ? (input.needsCoordinatorReason ?? null) : null},
+              updated_at = ${input.now}
+            WHERE id = ${input.taskId}
+              AND worker_thread_id = ${input.workerThreadId}
+              AND dispatch_id = ${input.dispatchId}
+              AND status IN ('running', 'stuck')
+              AND (worker_done_submitted_at IS NULL OR merge_state = 'conflict')
+            RETURNING id, run_id
+          `;
+          const row = rows[0];
+          if (!row) return false;
+          yield* sql`
+            UPDATE bot_collab_questions
+            SET
+              status = 'answered',
+              answer = COALESCE(answer, ${SETTLED_BEFORE_REPLY_ANSWER}),
+              answered_by = COALESCE(answered_by, 'coordinator'),
+              answered_at = COALESCE(answered_at, ${input.now})
+            WHERE task_id = ${input.taskId} AND status = 'pending'
+          `;
+          yield* sql`
+            UPDATE bot_collab_outbox
+            SET status = 'dead', last_error = 'Worker already finished.'
+            WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
+          `;
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.worker_done",
+            payload: {
+              dispatchId: input.dispatchId,
+              status: input.resultStatus,
+              summary: input.summary,
+              changedFiles: input.changedFiles,
+            },
+            createdAt: input.now,
+          });
+          return true;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const setTaskQueue: BotCollabStore["Service"]["setTaskQueue"] = (input) => {
+    const queueJson = input.queue ? encodeJson(input.queue) : null;
+    return sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks
+      SET queue_json = ${queueJson}, updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND COALESCE(queue_json, '') != COALESCE(${queueJson}, '')
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.tap(bumpSnapshotIf),
+      Effect.orDie,
+    );
+  };
+
+  return {
+    attachWorkerThread,
+    updateTaskWorkspace,
+    markTaskWaitingGate,
+    failTaskFromNonTerminal,
+    touchTaskActivity,
+    markTaskStuckIfIdle,
+    cancelTaskAtomically,
+    amendQueuedTaskAtomically,
+    cancelQueuedTaskAtomically,
+    mergeQueuedTasksAtomically,
+    reorderQueuedTasksAtomically,
+    markTaskWorktreeCleaned,
+    submitWorkerDoneOnce,
+    setTaskQueue,
+  };
+};

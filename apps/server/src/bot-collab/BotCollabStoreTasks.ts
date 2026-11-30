@@ -1,0 +1,330 @@
+import * as Effect from "effect/Effect";
+import type { BotCollabStore } from "./BotCollabStore.ts";
+import type { StoreCtx } from "./BotCollabStoreCtx.ts";
+import {
+  type RawItemRow,
+  type RawRunRow,
+  type RawTaskRow,
+  encodeJson,
+  decodeItem,
+  decodeRun,
+  decodeTask,
+} from "./BotCollabStoreShared.ts";
+
+export const makeTasksOps = (ctx: StoreCtx) => {
+  const { sql, bumpSnapshot, bumpSnapshotIf, insertEventRow } = ctx;
+
+  const listTasksByCoordinator: BotCollabStore["Service"]["listTasksByCoordinator"] = (
+    coordinatorThreadId,
+  ) =>
+    sql<RawTaskRow>`
+      SELECT t.* FROM bot_collab_tasks t
+      JOIN bot_collab_runs r ON r.id = t.run_id
+      WHERE r.coordinator_thread_id = ${coordinatorThreadId}
+      ORDER BY t.created_at DESC, t.id DESC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
+
+  const getRun: BotCollabStore["Service"]["getRun"] = (runId) =>
+    sql<RawRunRow>`SELECT * FROM bot_collab_runs WHERE id = ${runId} LIMIT 1`.pipe(
+      Effect.map((rows) => (rows[0] ? decodeRun(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const getActiveRunByCoordinator: BotCollabStore["Service"]["getActiveRunByCoordinator"] = (
+    coordinatorThreadId,
+  ) =>
+    sql<RawRunRow>`
+      SELECT * FROM bot_collab_runs
+      WHERE coordinator_thread_id = ${coordinatorThreadId} AND status = 'active'
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeRun(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const updateRunStatus: BotCollabStore["Service"]["updateRunStatus"] = (
+    runId,
+    status,
+    updatedAt,
+  ) =>
+    sql`
+      UPDATE bot_collab_runs
+      SET status = ${status}, updated_at = ${updatedAt}
+      WHERE id = ${runId}
+    `.pipe(
+      Effect.tap(() => bumpSnapshot),
+      Effect.asVoid,
+      Effect.orDie,
+    );
+
+  const getTask: BotCollabStore["Service"]["getTask"] = (taskId) =>
+    sql<RawTaskRow>`SELECT * FROM bot_collab_tasks WHERE id = ${taskId} LIMIT 1`.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTask(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const getTaskByWorkerThread: BotCollabStore["Service"]["getTaskByWorkerThread"] = (threadId) =>
+    sql<RawTaskRow>`
+      SELECT * FROM bot_collab_tasks
+      WHERE worker_thread_id = ${threadId}
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTask(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const listTasksByRun: BotCollabStore["Service"]["listTasksByRun"] = (runId) =>
+    sql<RawTaskRow>`
+      SELECT * FROM bot_collab_tasks
+      WHERE run_id = ${runId}
+      ORDER BY sort_order ASC, created_at ASC, id ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
+
+  const listActiveTasks: BotCollabStore["Service"]["listActiveTasks"] = () =>
+    sql<RawTaskRow>`
+      SELECT * FROM bot_collab_tasks
+      WHERE status IN ('queued', 'running', 'waiting_reply', 'waiting_gate', 'stuck')
+      ORDER BY created_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
+
+  const listUncleanedFinishedTasks: BotCollabStore["Service"]["listUncleanedFinishedTasks"] = () =>
+    sql<RawTaskRow>`
+        SELECT * FROM bot_collab_tasks
+        WHERE status IN ('completed', 'failed', 'cancelled')
+          AND worktree_path IS NOT NULL
+          AND worktree_cleaned_at IS NULL
+        ORDER BY updated_at ASC
+      `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
+
+  const listInterruptedLaunches: BotCollabStore["Service"]["listInterruptedLaunches"] = () =>
+    sql<RawTaskRow>`
+      SELECT * FROM bot_collab_tasks
+      WHERE status = 'running' AND worker_thread_id IS NULL AND dispatch_id IS NOT NULL
+      ORDER BY created_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeTask)),
+      Effect.orDie,
+    );
+
+  const createDispatchBatch: BotCollabStore["Service"]["createDispatchBatch"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          // An Item that is gone, someone else's or closed refuses the whole batch before any write.
+          for (const link of input.itemLinks ?? []) {
+            const itemRows = yield* sql<RawItemRow>`
+              SELECT * FROM bot_collab_items WHERE id = ${link.itemId} LIMIT 1
+            `;
+            const item = itemRows[0];
+            if (!item || item.bot_id !== link.botId) {
+              return { rejected: { itemId: link.itemId, reason: "not_found" as const } };
+            }
+            if (item.state === "done" || item.state === "dropped") {
+              return { rejected: { itemId: link.itemId, reason: "closed" as const } };
+            }
+          }
+          if (input.createRun) {
+            const run = input.createRun;
+            yield* sql`
+              INSERT INTO bot_collab_runs (
+                id, project_id, coordinator_thread_id, objective, status, created_at, updated_at
+              ) VALUES (
+                ${run.id}, ${run.projectId}, ${run.coordinatorThreadId}, ${run.objective},
+                ${run.status}, ${run.createdAt}, ${run.updatedAt}
+              )
+            `;
+            yield* insertEventRow({
+              runId: run.id,
+              eventType: "run.created",
+              payload: { objective: run.objective, coordinatorThreadId: run.coordinatorThreadId },
+              createdAt: input.now,
+            });
+          } else if (input.reactivateRunId) {
+            yield* sql`
+              UPDATE bot_collab_runs
+              SET status = 'active', updated_at = ${input.now}
+              WHERE id = ${input.reactivateRunId}
+            `;
+          }
+
+          for (const gate of input.gates) {
+            yield* sql`
+              INSERT INTO bot_collab_gates (
+                id, run_id, title, question, blocked_task_ids_json,
+                status, resolution_note, resolved_by, created_at, resolved_at
+              ) VALUES (
+                ${gate.id}, ${gate.runId}, ${gate.title}, ${gate.question},
+                ${encodeJson(gate.blockedTaskIds)}, ${gate.status},
+                ${gate.resolutionNote}, ${gate.resolvedBy}, ${gate.createdAt}, ${gate.resolvedAt}
+              )
+            `;
+            yield* insertEventRow({
+              runId: gate.runId,
+              taskId: gate.blockedTaskIds[0] ?? null,
+              eventType: "gate.created",
+              payload: { gateId: gate.id, title: gate.title },
+              createdAt: input.now,
+            });
+          }
+
+          const runIdForOrder =
+            input.createRun?.id ?? input.reactivateRunId ?? input.tasks[0]?.runId ?? null;
+          let nextSortOrder = 0;
+          if (runIdForOrder !== null) {
+            const maxRows = yield* sql<{ readonly max_sort: number | null }>`
+              SELECT MAX(sort_order) AS max_sort FROM bot_collab_tasks WHERE run_id = ${runIdForOrder}
+            `;
+            nextSortOrder = maxRows[0]?.max_sort ?? 0;
+          }
+
+          for (const task of input.tasks) {
+            nextSortOrder += 10;
+            const sortOrder = task.sortOrder ?? nextSortOrder;
+            yield* sql`
+              INSERT INTO bot_collab_tasks (
+                id, run_id, title, spec, depends_on_json, gate_id, target_json,
+                runtime_mode, interaction_mode, link_origin_json,
+                status, dispatch_id, worker_thread_id, provider_instance_id, model,
+                worktree_path, branch, worktree_cleaned_at, result_status, summary, result,
+                changed_files_json, worker_done_submitted_at, error_message, last_activity_at,
+                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, target_reason, sort_order, created_at, updated_at
+              ) VALUES (
+                ${task.id}, ${task.runId}, ${task.title}, ${task.spec},
+                ${encodeJson(task.dependsOn)}, ${task.gateId},
+                ${task.target ? encodeJson(task.target) : null},
+                ${task.runtimeMode}, ${task.interactionMode},
+                ${task.linkOrigin ? encodeJson(task.linkOrigin) : null},
+                ${task.status}, ${task.dispatchId}, ${task.workerThreadId},
+                ${task.providerInstanceId}, ${task.model}, ${task.worktreePath}, ${task.branch},
+                ${task.worktreeCleanedAt}, ${task.resultStatus}, ${task.summary}, ${task.result},
+                ${encodeJson(task.changedFiles)}, ${task.workerDoneSubmittedAt},
+                ${task.errorMessage}, ${task.lastActivityAt}, ${task.stuckNotifiedAt},
+                ${task.repoPath}, ${task.repoKey ?? null}, ${task.targetBranch},
+                ${task.scope.length > 0 ? encodeJson(task.scope) : null},
+                ${task.targetReason ?? null},
+                ${sortOrder},
+                ${task.createdAt}, ${task.updatedAt}
+              )
+            `;
+            for (const depTaskId of task.dependsOn) {
+              yield* sql`
+                INSERT OR IGNORE INTO bot_collab_task_deps (task_id, dep_task_id, run_id)
+                VALUES (${task.id}, ${depTaskId}, ${task.runId})
+              `;
+            }
+            yield* insertEventRow({
+              runId: task.runId,
+              taskId: task.id,
+              eventType: "task.queued",
+              payload: { title: task.title, dependsOn: task.dependsOn, gateId: task.gateId },
+              createdAt: input.now,
+            });
+          }
+
+          for (const link of input.itemLinks ?? []) {
+            const itemRows = yield* sql<RawItemRow>`
+              SELECT * FROM bot_collab_items WHERE id = ${link.itemId} LIMIT 1
+            `;
+            const item = itemRows[0] ? decodeItem(itemRows[0]) : null;
+            if (!item) continue;
+            const taskIds = [...new Set([...(item.workerTaskIds ?? []), ...link.taskIds])];
+            yield* sql`
+              UPDATE bot_collab_items
+              SET assignee_type = 'worker',
+                  assignee_label = ${link.assigneeLabel},
+                  worker_task_id = ${link.workerTaskId},
+                  worker_task_ids_json = ${encodeJson(taskIds)},
+                  auto_close = CASE WHEN ${link.autoClose ? 1 : 0} = 1 THEN 1 ELSE auto_close END,
+                  state = CASE WHEN state = 'stale' THEN 'in_progress' ELSE state END,
+                  last_moved_at = ${input.now},
+                  updated_at = ${input.now}
+              WHERE id = ${link.itemId}
+            `;
+          }
+          return { rejected: null };
+        }),
+      )
+      .pipe(
+        Effect.tap((res) => bumpSnapshotIf(res.rejected === null)),
+        Effect.orDie,
+      );
+
+  const claimTaskForLaunch: BotCollabStore["Service"]["claimTaskForLaunch"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const candidate = yield* getTask(input.taskId);
+          if (!candidate) return null;
+          const rows = yield* sql<RawTaskRow>`
+      UPDATE bot_collab_tasks
+      SET
+        status = 'running',
+        dispatch_id = ${input.dispatchId},
+        last_activity_at = ${input.now},
+        stuck_notified_at = NULL,
+        queue_json = NULL,
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND run_id = ${input.runId}
+        AND status = 'queued'
+        AND dispatch_id IS NULL
+        AND worker_thread_id IS NULL
+        AND (
+          gate_id IS NULL
+          OR EXISTS (
+            SELECT 1 FROM bot_collab_gates g
+            WHERE g.id = bot_collab_tasks.gate_id
+              AND g.run_id = bot_collab_tasks.run_id
+              AND g.status = 'approved'
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM bot_collab_task_deps d
+          LEFT JOIN bot_collab_tasks dep ON dep.id = d.dep_task_id
+          WHERE d.task_id = bot_collab_tasks.id
+            AND (
+              dep.id IS NULL
+              OR d.run_id != bot_collab_tasks.run_id
+              OR dep.run_id != bot_collab_tasks.run_id
+              OR dep.status != 'completed'
+            )
+        )
+      RETURNING *
+    `;
+          return rows[0] ? decodeTask(rows[0]) : null;
+        }),
+      )
+      .pipe(
+        Effect.tap(() => bumpSnapshot),
+        Effect.orDie,
+      );
+
+  return {
+    listTasksByCoordinator,
+    getRun,
+    getActiveRunByCoordinator,
+    updateRunStatus,
+    getTask,
+    getTaskByWorkerThread,
+    listTasksByRun,
+    listActiveTasks,
+    listUncleanedFinishedTasks,
+    listInterruptedLaunches,
+    createDispatchBatch,
+    claimTaskForLaunch,
+  };
+};
