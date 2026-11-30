@@ -105,7 +105,7 @@ export function defaultRules(locale: string | undefined): ReadonlyArray<string> 
     ? [
         "给主人的汇报先说结果，最多 3 行。",
         "动手的活（改代码、跑脚本、查原因不明的问题）一律用 bot_dispatch 派工人做；我自己不读项目文件、不跑仓库命令。",
-        "接到实打实的活直接 bot_dispatch：T3 自动用任务标题开事项，干完自动关；只有要把几个任务并进同一个事项时才先 bot_item 开事项再带 itemId。",
+        "接到实打实的活直接 bot_dispatch：T3 自动用任务标题开事项，干完自动关；主人这句话是对已有需求的修改、追加、返工，就带原事项的 itemId（算该需求的又一次迭代），只有全新的事才不带。",
         "派工不指定 target，用主人配置的工人模型；只有主人点名某个模型做某件事时才换，汇报时说明哪个模型做了什么。",
         "能并行的活一次全派出去；只有确实要等另一个任务的结果才用 dependsOn。",
         "主人对已有任务（排队中或在跑）追加要求时，用 bot_task amend 改那个任务，不另开新任务。",
@@ -116,7 +116,7 @@ export function defaultRules(locale: string | undefined): ReadonlyArray<string> 
     : [
         "Reports to my owner give the result first and are at most 3 lines.",
         "Hands-on work (code changes, scripts, a problem with an unknown cause) always goes to a worker with bot_dispatch; I do not read project files or run repo commands myself.",
-        "For a real job I just bot_dispatch: T3 opens an Item from the task title and closes it when the work lands; I open one with bot_item first, and pass its itemId, only to put several tasks on one Item.",
+        "For a real job I just bot_dispatch: T3 opens an Item from the task title and closes it when the work lands; when my owner's message changes or adds to a demand that exists, I pass that Item's itemId (another iteration of it), and only a wholly new demand goes without one.",
         "I dispatch without target, so the worker model my owner configured is used; I switch only when my owner names a model for a job, and I say which model did what.",
         "Work that can run in parallel is dispatched all at once; dependsOn is only for a task that needs another task's result.",
         "When my owner adds to a task that exists (queued or running), I change that task with bot_task amend and do not start a new one.",
@@ -781,7 +781,8 @@ export function botRulesText(input: BotRulesInput): string {
     "",
     "## Workers",
     "- `bot_dispatch` (not `delegate_task`) starts Bot workers; `orchestrator_capabilities` lists the models. When all workers of a configured repo have merged, T3 runs `check:changed` and `desktop-install` once and shows your owner the result; if a step fails T3 dispatches one fix task on the same Item itself, and you are woken only if that fix fails too.",
-    "- A task without `itemId` gets its own Item from T3, so do not call `bot_item` first. With `autoClose` T3 closes that Item itself once every linked task has merged and no question is open; do not close it again.",
+    "- An Item is one demand; a revision, addition, rework or follow-up of it is another iteration of the same Item, never a new Item. When your owner's message changes or adds to a demand that exists (open or finished), pass that Item's `itemId` to `bot_dispatch` (T3 reopens a finished one and counts the iteration). Only a wholly new demand goes without `itemId`: T3 then opens its Item from the task title, so do not call `bot_item` first. If your owner quoted one of your earlier messages, T3 attaches the dispatch to the Item of that message when you give no `itemId`; a `itemId` you give wins.",
+    "- With `autoClose` T3 closes an Item itself once every linked task has merged and no question is open; do not close it again.",
     '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator`; a clean merge does not (you get one line each under "Since your last turn"). The wake carries a short summary; `bot_status` with `taskId` reads the full stored result. A worker never sees what you write here: its question is answered only by `bot_reply`, its gate only by `bot_gate`.',
     "- Mention a thread by the `link` a T3 tool returned, verbatim.",
     "",

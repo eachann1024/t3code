@@ -324,27 +324,6 @@ export async function resolveBotConflictWithWorker(
   void refreshBotSnapshot(environmentId);
 }
 
-export interface BotInstallStatus {
-  /** A new build is installed and waits for the app to restart. */
-  readonly staged: boolean;
-  /** Workers still queued or running, anywhere. */
-  readonly activeWorkers: number;
-}
-
-export async function readBotInstallStatus(
-  environmentId: EnvironmentId | null,
-  snapshotVersion: number,
-): Promise<BotInstallStatus> {
-  return requestJson<BotInstallStatus>(
-    environmentId,
-    `/api/bot/install-status?v=${snapshotVersion}`,
-  );
-}
-
-export async function restartBotToApply(environmentId: EnvironmentId | null): Promise<void> {
-  await requestJson(environmentId, "/api/bot/restart-apply", { method: "POST" });
-}
-
 export async function resolveBotGate(
   environmentId: EnvironmentId | null,
   gateId: string,
@@ -484,6 +463,17 @@ export async function continueBotItem(
   );
   void refreshBotSnapshot(environmentId);
   return result.item;
+}
+
+/** Tells the server the owner has seen a finished item, so the lists can drop it later. */
+export async function markBotItemSeen(
+  environmentId: EnvironmentId | null,
+  itemId: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/items/seen", {
+    method: "POST",
+    body: JSON.stringify({ itemId }),
+  });
 }
 
 export async function dropBotItem(

@@ -151,27 +151,20 @@ import { useClientSettings } from "../../hooks/useSettings";
 import {
   BotMemoryDiffDialog,
   BotMemoryNoteRow,
-  BotPatrolDividerRow,
   BotPeerRequestRow,
   BotQuietGroupRow,
+  BotRenamedRow,
   BotUpkeepSummaryRow,
-  BotWrapUpRow,
 } from "../../bot-collab/BotTimelineRows";
-import { BotChildThreadCard } from "../../bot-collab/BotChildThreads";
+import { BotDemandCard } from "../../bot-collab/BotDemandCard";
+import type { BotDemand } from "../../bot-collab/botDemands";
 import { BotEmptyExamples } from "../../bot-collab/BotEmptyExamples";
-import { BotWorkerMessage } from "../../bot-collab/BotWorkerMessage";
-import { BotNoticeRow } from "../../bot-collab/BotNoticeRow";
-import {
-  isBotInstallNoticeText,
-  isInstalledNoticeRecord,
-  recordNotice,
-} from "../../bot-collab/botNotice";
+import { useStableBotDemandAnchors } from "../../bot-collab/useBotDemands";
 import type {
   BotMemoryBatchRecord,
   BotMemoryLineRecord,
   BotPeerRequestRecord,
   BotRecord,
-  BotRunRecord,
   BotTaskRecord,
   BotTimelineRecord,
 } from "../../bot-collab/types";
@@ -382,14 +375,15 @@ interface MessagesTimelineProps {
   botMemoryBatches?: ReadonlyArray<BotMemoryBatchRecord> | undefined;
   botPeerRequests?: ReadonlyArray<BotPeerRequestRecord> | undefined;
   botTasks?: ReadonlyArray<BotTaskRecord> | undefined;
-  botRuns?: ReadonlyArray<BotRunRecord> | undefined;
+  /** The Bot's demands that have a card in this chat. */
+  botDemands?: ReadonlyArray<BotDemand> | undefined;
+  /** The Bot's home thread, whose detail a demand card opens. */
+  botHomeThreadKey?: string | undefined;
   botMemoryLines?: ReadonlyArray<BotMemoryLineRecord> | undefined;
   bots?: ReadonlyArray<BotRecord> | undefined;
   undoingBotMemoryBatchId?: string | null | undefined;
   onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
   onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
-  onOpenBotChildThread?: ((threadId: string) => void) | undefined;
-  activeBotChildThreadId?: string | null | undefined;
   /** Fills the composer with an example request; set in a Bot's chat to show the examples when empty. */
   onUseBotExample?: ((text: string) => void) | undefined;
 }
@@ -492,14 +486,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
   botMemoryBatches,
   botPeerRequests,
   botTasks,
-  botRuns,
+  botDemands,
+  botHomeThreadKey,
   botMemoryLines,
   bots,
   undoingBotMemoryBatchId,
   onUndoBotMemoryBatch,
   onOpenBotPeerThread,
-  onOpenBotChildThread,
-  activeBotChildThreadId,
   onUseBotExample,
 }: MessagesTimelineProps) {
   const gt = useGT();
@@ -855,6 +848,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     findActive && findRevealRunId && !paintedCitedBotWrapUpRunIds.has(findRevealRunId)
       ? new Set(paintedCitedBotWrapUpRunIds).add(findRevealRunId)
       : paintedCitedBotWrapUpRunIds;
+  const botDemandAnchors = useStableBotDemandAnchors(botDemands);
   const rawRows = useIncrementalTimelineRows(`${listIdentityKey}\0${workspaceRoot ?? ""}`, {
     timelineEntries,
     pendingApprovalRequestIds,
@@ -881,8 +875,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     botMemoryBatches,
     botPeerRequests,
     bots,
-    botTasks,
-    botRuns,
+    botDemandAnchors,
   });
   const rows = useStableRows(rawRows, listIdentityKey);
   const matchedApprovalRequestIds = new Set<string>();
@@ -1234,28 +1227,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
     botTasks && botTasks.length > 0
       ? new Map(botTasks.map((task) => [task.id, task] as const))
       : EMPTY_BOT_TASKS_MAP;
-  let latestBotInstallMessageId: string | null = null;
-  if (botId !== undefined) {
-    let latestAt = "";
-    const consider = (id: string, createdAt: string) => {
-      if (createdAt >= latestAt) {
-        latestAt = createdAt;
-        latestBotInstallMessageId = id;
-      }
-    };
-    for (const entry of timelineEntries) {
-      if (
-        entry.kind === "message" &&
-        entry.message.role === "user" &&
-        isBotInstallNoticeText(entry.message.text)
-      ) {
-        consider(entry.message.id, entry.createdAt);
-      }
-    }
-    for (const record of botTimelineRecords ?? []) {
-      if (isInstalledNoticeRecord(record)) consider(record.id, record.createdAt);
-    }
-  }
   const activeBotMemoryDiffBatch =
     botMemoryDiffBatch === null
       ? null
@@ -1327,13 +1298,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
     workGroupViewState,
     botTasksById,
     isBotChat: botId !== undefined,
-    latestBotInstallMessageId,
+    botDemandsByKey: new Map((botDemands ?? []).map((demand) => [demand.key, demand] as const)),
+    botHomeThreadKey,
     undoingBotMemoryBatchId,
     onUndoBotMemoryBatch,
     onOpenBotMemoryDiff: setBotMemoryDiffBatch,
     onOpenBotPeerThread,
-    onOpenBotChildThread,
-    activeBotChildThreadId,
     botMemoryLinesById: new Map((botMemoryLines ?? []).map((line) => [line.id, line] as const)),
   };
   const compactionAwaitingRow =
@@ -1863,13 +1833,11 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
                     row.kind === "sent-message" ||
                     row.kind === "mcp-app" ||
                     row.kind === "viewed-images" ||
-                    row.kind === "bot-patrol-divider" ||
                     row.kind === "bot-quiet-group" ||
                     row.kind === "bot-peer-request" ||
+                    row.kind === "bot-renamed" ||
                     row.kind === "bot-upkeep-summary" ||
-                    row.kind === "bot-wrap-up" ||
-                    row.kind === "bot-notice" ||
-                    row.kind === "bot-child-thread"
+                    row.kind === "bot-demand"
                   ? "pb-2"
                   : "pb-4",
         (row.kind === "message" && row.message.role === "assistant") ||
@@ -1924,42 +1892,15 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
       {row.kind === "worktree-setup" ? <WorktreeSetupTimelineRow row={row} /> : null}
       {row.kind === "event" ? <V2EventTimelineRow row={row} /> : null}
-      {row.kind === "bot-patrol-divider" ? <BotPatrolDividerTimelineRow row={row} /> : null}
       {row.kind === "bot-quiet-group" ? <BotQuietGroupTimelineRow row={row} /> : null}
       {row.kind === "bot-peer-request" ? <BotPeerRequestTimelineRow row={row} /> : null}
+      {row.kind === "bot-renamed" ? <BotRenamedRow record={row.record} /> : null}
       {row.kind === "bot-upkeep-summary" ? <BotUpkeepSummaryTimelineRow row={row} /> : null}
-      {row.kind === "bot-wrap-up" ? <BotWrapUpRow record={row.record} /> : null}
-      {row.kind === "bot-notice" ? <BotRecordNoticeTimelineRow row={row} /> : null}
       {row.kind === "bot-memory-note" ? <BotMemoryNoteTimelineRow row={row} /> : null}
-      {row.kind === "bot-child-thread" ? <BotChildThreadTimelineRow row={row} /> : null}
+      {row.kind === "bot-demand" ? <BotDemandTimelineRow row={row} /> : null}
     </div>
   );
 });
-
-function BotRecordNoticeTimelineRow({
-  row,
-}: {
-  row: Extract<TimelineRow, { kind: "bot-notice" }>;
-}) {
-  const ctx = use(TimelineRowCtx);
-  return (
-    <BotNoticeRow
-      environmentId={ctx.activeThreadEnvironmentId}
-      notice={recordNotice(row.record)}
-      latestInstall={ctx.latestBotInstallMessageId === row.record.id}
-      onOpenWorker={ctx.onOpenBotChildThread}
-    />
-  );
-}
-
-function BotPatrolDividerTimelineRow({
-  row,
-}: {
-  row: Extract<TimelineRow, { kind: "bot-patrol-divider" }>;
-}) {
-  const ctx = use(TimelineRowCtx);
-  return <BotPatrolDividerRow environmentId={ctx.activeThreadEnvironmentId} record={row.record} />;
-}
 
 function BotQuietGroupTimelineRow({
   row,
@@ -2013,32 +1954,15 @@ function BotUpkeepSummaryTimelineRow({
   );
 }
 
-function BotChildThreadTimelineRow({
-  row,
-}: {
-  row: Extract<TimelineRow, { kind: "bot-child-thread" }>;
-}) {
+function BotDemandTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "bot-demand" }> }) {
   const ctx = use(TimelineRowCtx);
-  if (row.task) {
-    return (
-      <BotWorkerMessage
-        environmentId={ctx.activeThreadEnvironmentId}
-        threadId={row.threadId}
-        task={row.task}
-        active={ctx.activeBotChildThreadId === row.threadId}
-        onOpen={ctx.onOpenBotChildThread}
-      />
-    );
-  }
+  const demand = ctx.botDemandsByKey?.get(row.demandKey);
+  if (!demand || ctx.botHomeThreadKey === undefined) return null;
   return (
-    <BotChildThreadCard
+    <BotDemandCard
       environmentId={ctx.activeThreadEnvironmentId}
-      threadId={row.threadId}
-      task={row.task}
-      record={row.record}
-      batch={row.batch}
-      active={ctx.activeBotChildThreadId === row.threadId}
-      onOpen={ctx.onOpenBotChildThread}
+      homeThreadKey={ctx.botHomeThreadKey}
+      demand={demand}
     />
   );
 }

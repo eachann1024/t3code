@@ -17,6 +17,7 @@ import {
   type BotGateRecord,
   type BotGateStatus,
   type BotItemAssigneeType,
+  type BotItemIteration,
   type BotItemOrigin,
   type BotItemRecord,
   type BotItemState,
@@ -85,6 +86,9 @@ export interface RawItemRow {
   readonly state: BotItemState;
   readonly waiting_reason: string | null;
   readonly close_note: string | null;
+  readonly conclusion?: string | null;
+  readonly iterations_json?: string | null;
+  readonly seen_at?: string | null;
   readonly last_moved_at: string;
   readonly created_at: string;
   readonly updated_at: string;
@@ -168,6 +172,7 @@ export interface RawOwnedThreadRow {
   readonly thread_id: string;
   readonly bot_id: string;
   readonly kind: BotOwnedThreadKind;
+  readonly task_id: string | null;
 }
 
 export interface RawRunRow {
@@ -340,6 +345,8 @@ export interface DispatchItemLink {
   /** The task the Item shows as its worker once these are linked. */
   readonly workerTaskId: string;
   readonly assigneeLabel: string;
+  /** Title of this dispatch as one iteration of the Item. */
+  readonly iterationTitle: string;
   readonly autoClose: boolean;
 }
 
@@ -419,6 +426,11 @@ export function decodeItem(row: RawItemRow): BotItemRecord {
     state: row.state,
     waitingReason: row.waiting_reason,
     closeNote: row.close_note,
+    conclusion: row.conclusion ?? null,
+    iterations: row.iterations_json
+      ? (JSON.parse(row.iterations_json) as ReadonlyArray<BotItemIteration>)
+      : undefined,
+    seenAt: row.seen_at ?? null,
     lastMovedAt: row.last_moved_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,

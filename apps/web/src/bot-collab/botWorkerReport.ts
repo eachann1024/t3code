@@ -27,17 +27,3 @@ export function readableWorkerReport(
   }
   return null;
 }
-
-export function paragraphsOf(text: string): ReadonlyArray<string> {
-  const parts = text
-    .split(/\n\s*\n/)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-  return parts.length > 0 ? parts : [""];
-}
-
-/** The helper's own summary, written in plain words for the owner, shown as it came. */
-export function summaryParagraphs(summary: string | null): ReadonlyArray<string> | null {
-  const text = summary?.trim();
-  return text ? paragraphsOf(text) : null;
-}

@@ -5,12 +5,7 @@ import {
 } from "@t3tools/client-runtime/state/models";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import {
-  type ContextMenuSource,
-  type EnvironmentId,
-  type ScopedThreadRef,
-  ThreadId,
-} from "@t3tools/contracts";
+import { type EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
@@ -20,39 +15,25 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  useSyncExternalStore,
   type ComponentProps,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
-import { minuteTick } from "@t3tools/client-runtime/clock";
 import { readLocalApi } from "../localApi";
 import { cn } from "~/lib/utils";
 import { Button } from "../components/ui/button";
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { toastManager } from "../components/ui/toast";
 import { BotAvatar } from "./BotAvatar";
-import { openBotChildThread } from "./BotChildThreads";
-import { botQueuedReason, isQueuedBotTask } from "./BotQueuedTag";
-import { BotRunHoverCard, botRunInfoForTasks } from "./BotRunCard";
+import { openBotDemand } from "./BotDemandCard";
+import { BotDemandRow } from "./BotDemandRow";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
-import { BotWorkerStatusTag } from "./BotWorkerStatusTag";
-import {
-  finishedWorkerSettledAtMs,
-  getBotItems,
-  getCompactedTaskIds,
-  isFinishedWorkerListed,
-} from "./botSelectors";
-import {
-  botItemStatusWord,
-  botLiveStateLabel,
-  botTaskStatusWord,
-  type BotStatusWord,
-} from "./botStatusWords";
+import { botLiveStateLabel } from "./botStatusWords";
 import { deleteBot, patrolBotNow, updateBot, useBotCollabState } from "./botCollabClient";
-import type { BotRecord, BotTaskRecord } from "./types";
+import type { BotRecord } from "./types";
+import { useBotDemands } from "./useBotDemands";
 
 function isBotThreadUnread(thread: EnvironmentThreadShell | undefined): boolean {
   if (!thread) return false;
@@ -103,13 +84,6 @@ function BotRevealRow({
   );
 }
 
-const STATUS_WORD_ORDER: Record<BotStatusWord, number> = {
-  needs_you: 0,
-  problem: 0,
-  working: 1,
-  done: 2,
-};
-
 /** One dot that says what a Bot needs from the owner; the most urgent state is the loudest. */
 function BotStatusDot({
   status,
@@ -151,25 +125,120 @@ function BotStatusDot({
   );
 }
 
-/**
- * The finished workers still inside their listed window. They leave the sidebar on the minute
- * clock, so the section re-renders only when this set changes, not on every tick.
- */
-function useListedFinishedTaskIds(tasks: ReadonlyArray<BotTaskRecord>): ReadonlySet<string> {
-  const finished = tasks.filter((task) => finishedWorkerSettledAtMs(task) !== null);
-  const key = useSyncExternalStore(
-    minuteTick.subscribe,
-    () => {
-      // minuteTick is UTC ISO without the Z; unmarked it parses as local time and runs hours behind.
-      const nowMs = Date.parse(`${minuteTick.getSnapshot()}Z`);
-      return finished
-        .filter((task) => isFinishedWorkerListed(task, nowMs))
-        .map((task) => task.id)
-        .join("\n");
-    },
-    () => "",
+/** A Bot, and under it one row per demand it is working on or just finished. */
+function SidebarBotEntry({
+  environmentId,
+  bot,
+  homeThreadKey,
+  homeThread,
+  isHomeActive,
+  isFolded,
+  onToggleFold,
+  revealActiveRow,
+  onActivate,
+  onContextMenu,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly bot: BotRecord;
+  readonly homeThreadKey: string;
+  readonly homeThread: EnvironmentThreadShell | undefined;
+  readonly isHomeActive: boolean;
+  readonly isFolded: boolean;
+  readonly onToggleFold: () => void;
+  readonly revealActiveRow: (row: HTMLElement, threadKey: string) => (() => void) | undefined;
+  readonly onActivate: () => void;
+  readonly onContextMenu: (event: ReactMouseEvent) => void;
+}) {
+  const gt = useGT();
+  const { listed } = useBotDemands(environmentId, bot);
+  // The Bot's own chat running a turn is the Bot itself at work.
+  const homeRunning = threadRuntimeIsActive(homeThread?.runtime);
+  const unread = isBotThreadUnread(homeThread);
+  const needsYouCount = listed.filter((demand) => demand.status === "needs_you").length;
+  const workingCount = listed.filter((demand) => demand.status === "in_progress").length;
+  const statusWord = bot.paused
+    ? "paused"
+    : needsYouCount > 0
+      ? "needs_you"
+      : workingCount > 0 || homeRunning
+        ? "working"
+        : "idle";
+  const statusCount =
+    statusWord === "needs_you" ? needsYouCount : statusWord === "working" ? workingCount : 0;
+  const hasChildRows = listed.length > 0;
+
+  return (
+    <div className="flex flex-col">
+      <BotRevealRow
+        isActive={isHomeActive}
+        threadKey={homeThreadKey}
+        revealActiveRow={revealActiveRow}
+        className={cn(
+          "group/bot-row flex items-start gap-2 rounded-md py-1.25 pr-1 pl-1.25 transition-colors",
+          isHomeActive ? "bg-sidebar-row-active text-foreground" : "hover:bg-sidebar-row-hover",
+        )}
+        onContextMenu={onContextMenu}
+      >
+        <button
+          type="button"
+          aria-current={isHomeActive ? "page" : undefined}
+          onClick={onActivate}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <BotAvatar
+            color={bot.avatar.color}
+            image={bot.avatar.image}
+            size="md"
+            status={bot.paused ? "paused" : "idle"}
+          />
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate text-sm leading-5 text-foreground",
+              unread ? "font-bold" : "font-medium",
+              bot.paused && "opacity-70",
+            )}
+          >
+            {bot.name}
+          </span>
+          <BotStatusDot status={statusWord} count={statusCount} />
+        </button>
+
+        {hasChildRows ? (
+          <button
+            type="button"
+            aria-label={isFolded ? gt("Expand bot items") : gt("Collapse bot items")}
+            aria-expanded={!isFolded}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleFold();
+            }}
+            className="inline-flex size-4 shrink-0 cursor-pointer self-center items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
+          >
+            <ChevronDownIcon
+              aria-hidden="true"
+              className={cn("size-3.5 transition-transform duration-150", isFolded && "-rotate-90")}
+            />
+          </button>
+        ) : null}
+      </BotRevealRow>
+
+      {!isFolded && hasChildRows ? (
+        <div className="mt-0.5 flex flex-col gap-px pl-4">
+          {listed.map((demand) => (
+            <BotDemandRow
+              key={demand.key}
+              demand={demand}
+              className="rounded-md py-1 pr-1.5 pl-6 hover:bg-sidebar-row-hover [&>span:first-child]:text-xs"
+              onOpen={() => {
+                onActivate();
+                openBotDemand(environmentId, homeThreadKey, demand);
+              }}
+            />
+          ))}
+        </div>
+      ) : null}
+    </div>
   );
-  return new Set(key === "" ? [] : key.split("\n"));
 }
 
 const FoldedBotIdsSchema = Schema.Array(Schema.String);
@@ -181,9 +250,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   defaultProjectId,
   routeRowThreadKey,
   revealActiveRow,
-  onThreadClick,
   onThreadActivate,
-  onContextMenu,
   onBotDeleted,
 }: {
   readonly environmentId: EnvironmentId | null;
@@ -192,19 +259,12 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   readonly defaultProjectId?: string | null;
   readonly routeRowThreadKey: string | null;
   readonly revealActiveRow: (row: HTMLElement, threadKey: string) => (() => void) | undefined;
-  readonly onThreadClick: (event: ReactMouseEvent, threadRef: ScopedThreadRef) => void;
   readonly onThreadActivate: (threadRef: ScopedThreadRef) => void;
-  readonly onContextMenu: (
-    threadRef: ScopedThreadRef,
-    position: { x: number; y: number },
-    source: ContextMenuSource,
-  ) => void;
   readonly onBotDeleted?: (homeThreadKey: string) => void;
 }) {
   const gt = useGT();
   const botState = useBotCollabState(environmentId);
   const bots = botState.snapshot.bots ?? [];
-  const listedFinishedTaskIds = useListedFinishedTaskIds(botState.snapshot.tasks);
 
   const [sectionExpanded, setSectionExpanded] = useLocalStorage(
     "t3code:sidebar:bots-expanded",
@@ -400,259 +460,26 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                   ThreadId.make(bot.homeThreadId),
                 );
                 const homeThreadKey = scopedThreadKey(homeThreadRef);
-                const homeThread = threadsByKey.get(homeThreadKey);
-                const isHomeActive = routeRowThreadKey === homeThreadKey;
-                const isFolded = foldedBotIds.has(bot.id);
-
-                const botRuns = botState.snapshot.runs.filter(
-                  (run) => run.coordinatorThreadId === bot.homeThreadId,
-                );
-                const botRunIds = new Set(botRuns.map((run) => run.id));
-                const botTasks = botState.snapshot.tasks.filter((task) =>
-                  botRunIds.has(task.runId),
-                );
-                // The Bot's own chat running a turn is the Bot itself at work.
-                const homeRunning = threadRuntimeIsActive(homeThread?.runtime);
-                const unread = isBotThreadUnread(homeThread);
-
-                const items = getBotItems(botState.snapshot, bot.id);
-
-                const compactedTaskIds = getCompactedTaskIds(botState.snapshot, bot.id);
-                const listedTasks = botTasks.filter(
-                  (task) =>
-                    (task.workerThreadId !== null ||
-                      (task.status === "queued" && task.queue != null)) &&
-                    !(
-                      compactedTaskIds.has(task.id) &&
-                      (task.status === "completed" || task.status === "cancelled")
-                    ),
-                );
-                const openWorkerTasks = listedTasks
-                  .filter((task) => task.status !== "completed" && task.status !== "cancelled")
-                  .toSorted(
-                    (left, right) =>
-                      STATUS_WORD_ORDER[botTaskStatusWord(left)] -
-                      STATUS_WORD_ORDER[botTaskStatusWord(right)],
-                  );
-                const archivedWorkerTasks = listedTasks
-                  .filter(
-                    (task) =>
-                      (task.status === "completed" || task.status === "cancelled") &&
-                      listedFinishedTaskIds.has(task.id),
-                  )
-                  .toSorted((left, right) => {
-                    const leftMs = finishedWorkerSettledAtMs(left) ?? 0;
-                    const rightMs = finishedWorkerSettledAtMs(right) ?? 0;
-                    return rightMs - leftMs;
-                  });
-                // A task behind an item already waiting on the owner is one thing, not two.
-                const needsYouItems = items.filter(
-                  (item) => botItemStatusWord(item) === "needs_you",
-                );
-                const countedTaskIds = new Set(
-                  needsYouItems.flatMap(
-                    (item) => item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : []),
-                  ),
-                );
-                const needsYouCount =
-                  needsYouItems.length +
-                  openWorkerTasks.filter((task) => {
-                    const word = botTaskStatusWord(task);
-                    return (
-                      (word === "needs_you" || word === "problem") && !countedTaskIds.has(task.id)
-                    );
-                  }).length;
-                const workingCount =
-                  (homeRunning ? 1 : 0) +
-                  botTasks.filter((task) => botTaskStatusWord(task) === "working").length;
-                const statusWord = bot.paused
-                  ? "paused"
-                  : needsYouCount > 0
-                    ? "needs_you"
-                    : workingCount > 0
-                      ? "working"
-                      : "idle";
-                const statusCount =
-                  statusWord === "needs_you"
-                    ? needsYouCount
-                    : statusWord === "working"
-                      ? workingCount
-                      : 0;
-                const hasChildRows =
-                  homeRunning || openWorkerTasks.length > 0 || archivedWorkerTasks.length > 0;
-                const openChild = (workerThreadId: string) => {
-                  onThreadActivate(homeThreadRef);
-                  openBotChildThread(homeThreadRef, workerThreadId);
-                };
-
                 return (
-                  <div key={bot.id} className="flex flex-col">
-                    <BotRevealRow
-                      isActive={isHomeActive}
-                      threadKey={homeThreadKey}
-                      revealActiveRow={revealActiveRow}
-                      className={cn(
-                        "group/bot-row flex items-start gap-2 rounded-md py-1.25 pr-1 pl-1.25 transition-colors",
-                        isHomeActive
-                          ? "bg-sidebar-row-active text-foreground"
-                          : "hover:bg-sidebar-row-hover",
-                      )}
-                      onContextMenu={(event) => handleBotRowContextMenu(bot, event)}
-                    >
-                      <button
-                        type="button"
-                        aria-current={isHomeActive ? "page" : undefined}
-                        onClick={() => onThreadActivate(homeThreadRef)}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                      >
-                        <BotAvatar
-                          color={bot.avatar.color}
-                          image={bot.avatar.image}
-                          size="md"
-                          status={bot.paused ? "paused" : "idle"}
-                        />
-                        <span
-                          className={cn(
-                            "min-w-0 flex-1 truncate text-sm leading-5 text-foreground",
-                            unread ? "font-bold" : "font-medium",
-                            bot.paused && "opacity-70",
-                          )}
-                        >
-                          {bot.name}
-                        </span>
-                        <BotStatusDot status={statusWord} count={statusCount} />
-                      </button>
-
-                      {hasChildRows ? (
-                        <button
-                          type="button"
-                          aria-label={
-                            isFolded ? gt("Expand bot threads") : gt("Collapse bot threads")
-                          }
-                          aria-expanded={!isFolded}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setFoldedBotIdList((prev) =>
-                              prev.includes(bot.id)
-                                ? prev.filter((id) => id !== bot.id)
-                                : [...prev, bot.id],
-                            );
-                          }}
-                          className="inline-flex size-4 shrink-0 cursor-pointer self-center items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
-                        >
-                          <ChevronDownIcon
-                            aria-hidden="true"
-                            className={cn(
-                              "size-3.5 transition-transform duration-150",
-                              isFolded && "-rotate-90",
-                            )}
-                          />
-                        </button>
-                      ) : null}
-                    </BotRevealRow>
-
-                    {!isFolded && hasChildRows ? (
-                      <div className="mt-0.5 flex flex-col gap-px pl-4">
-                        {homeRunning ? (
-                          <button
-                            type="button"
-                            onClick={() => onThreadActivate(homeThreadRef)}
-                            className="flex h-6 cursor-pointer items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-left text-2xs text-sidebar-muted-foreground outline-none transition-colors hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                          >
-                            <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                              <span
-                                aria-hidden="true"
-                                className="size-1.5 shrink-0 rounded-full bg-info"
-                              />
-                              <span className="truncate">
-                                {gt("{name} is on it in this chat", { name: bot.name })}
-                              </span>
-                            </span>
-                          </button>
-                        ) : null}
-                        {[...openWorkerTasks, ...archivedWorkerTasks].map((task) => {
-                          const runInfo = botRunInfoForTasks([task.id], botState.snapshot, {
-                            startedAt: task.createdAt,
-                            endedAt: null,
-                          });
-                          const waitingReason = botQueuedReason(gt, task);
-                          const statusTag = <BotWorkerStatusTag task={task} />;
-                          if (!task.workerThreadId) {
-                            if (!isQueuedBotTask(task)) return null;
-                            return (
-                              <BotRunHoverCard
-                                key={task.id}
-                                side="right"
-                                info={runInfo}
-                                waitingReason={waitingReason}
-                                render={
-                                  <div className="flex h-6 items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs text-sidebar-muted-foreground">
-                                    <span className="truncate">{task.title}</span>
-                                    {statusTag}
-                                  </div>
-                                }
-                              />
-                            );
-                          }
-                          const workerThreadId = ThreadId.make(task.workerThreadId);
-                          const workerRef = scopeThreadRef(environmentId, workerThreadId);
-                          const workerKey = scopedThreadKey(workerRef);
-                          const isWorkerActive = routeRowThreadKey === workerKey;
-
-                          const workerRow = (
-                            <BotRevealRow
-                              isActive={isWorkerActive}
-                              threadKey={workerKey}
-                              revealActiveRow={revealActiveRow}
-                              role="button"
-                              tabIndex={0}
-                              onClick={(event) => {
-                                // A modified click still opens the worker on its own.
-                                if (event.metaKey || event.ctrlKey || event.shiftKey) {
-                                  onThreadClick(event, workerRef);
-                                  return;
-                                }
-                                openChild(workerThreadId);
-                              }}
-                              onContextMenu={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                onContextMenu(
-                                  workerRef,
-                                  { x: event.clientX, y: event.clientY },
-                                  contextMenuSourceOf(event),
-                                );
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter" || event.key === " ") {
-                                  event.preventDefault();
-                                  openChild(workerThreadId);
-                                }
-                              }}
-                              className={cn(
-                                "flex h-6 cursor-pointer items-center justify-between gap-1.5 rounded-md pr-1.5 pl-6 text-2xs transition-colors",
-                                isWorkerActive
-                                  ? "bg-sidebar-row-active font-medium text-foreground"
-                                  : "text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground",
-                              )}
-                            >
-                              <span className="truncate">{task.title}</span>
-                              {statusTag}
-                            </BotRevealRow>
-                          );
-                          return (
-                            <BotRunHoverCard
-                              key={task.id}
-                              side="right"
-                              info={runInfo}
-                              waitingReason={waitingReason}
-                              render={workerRow}
-                            />
-                          );
-                        })}
-                      </div>
-                    ) : null}
-                  </div>
+                  <SidebarBotEntry
+                    key={bot.id}
+                    environmentId={environmentId}
+                    bot={bot}
+                    homeThreadKey={homeThreadKey}
+                    homeThread={threadsByKey.get(homeThreadKey)}
+                    isHomeActive={routeRowThreadKey === homeThreadKey}
+                    isFolded={foldedBotIds.has(bot.id)}
+                    onToggleFold={() =>
+                      setFoldedBotIdList((prev) =>
+                        prev.includes(bot.id)
+                          ? prev.filter((id) => id !== bot.id)
+                          : [...prev, bot.id],
+                      )
+                    }
+                    revealActiveRow={revealActiveRow}
+                    onActivate={() => onThreadActivate(homeThreadRef)}
+                    onContextMenu={(event) => handleBotRowContextMenu(bot, event)}
+                  />
                 );
               })}
             </div>

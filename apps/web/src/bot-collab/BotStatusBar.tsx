@@ -4,54 +4,27 @@ import { useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { Popover, PopoverPopup, PopoverTrigger } from "../components/ui/popover";
-import type { BotAttention } from "./botAttention";
-import { botStatusWordLabel } from "./botStatusWords";
-import type { BotTaskRecord } from "./types";
-
-interface StatusEntry {
-  readonly key: string;
-  readonly title: string;
-  readonly label: string;
-  readonly tone: "waiting" | "working" | "problem";
-  readonly threadId: string | null;
-}
+import type { BotDemand } from "./botDemands";
+import { BotStatusText } from "./BotStatusBadge";
+import { botPublicStatusLabel } from "./botStatusWords";
 
 /**
- * One line over the chat: how many helpers are on it and how many things wait for the owner.
- * It is empty when nothing is going on; opened, it lists each job and opens the one clicked.
+ * One line over the chat: how many demands are in progress and how many need the owner. It is
+ * empty when nothing is open; opened, it lists each demand and opens the one clicked.
  */
 export function BotStatusBar(props: {
-  readonly attention: BotAttention;
-  readonly onOpenWorker?: ((threadId: string) => void) | undefined;
+  readonly demands: ReadonlyArray<BotDemand>;
+  readonly onOpenDemand: (demand: BotDemand) => void;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
-  const { waiting, working } = props.attention;
-  if (waiting.length === 0 && working.length === 0) return null;
-
-  const entries: ReadonlyArray<StatusEntry> = [
-    ...waiting.map((item): StatusEntry => {
-      const task: BotTaskRecord | null = item.task;
-      const problem = item.kind === "failed" || item.kind === "conflict";
-      return {
-        key: item.id,
-        title: task?.title ?? (item.kind === "gate" ? item.gate.title : ""),
-        label: botStatusWordLabel(gt, problem ? "problem" : "needs_you"),
-        tone: problem ? "problem" : "waiting",
-        threadId: task?.workerThreadId ?? null,
-      };
-    }),
-    ...working.map((task): StatusEntry => ({
-      key: task.id,
-      title: task.title,
-      label: botStatusWordLabel(gt, "working"),
-      tone: "working",
-      threadId: task.workerThreadId,
-    })),
-  ];
+  const openDemands = props.demands.filter((demand) => demand.status !== "accepted");
+  if (openDemands.length === 0) return null;
+  const needsYou = openDemands.filter((demand) => demand.status === "needs_you").length;
+  const inProgress = openDemands.length - needsYou;
   const parts = [
-    working.length > 0 ? `${botStatusWordLabel(gt, "working")} ${working.length}` : null,
-    waiting.length > 0 ? `${botStatusWordLabel(gt, "needs_you")} ${waiting.length}` : null,
+    inProgress > 0 ? `${botPublicStatusLabel(gt, "in_progress")} ${inProgress}` : null,
+    needsYou > 0 ? `${botPublicStatusLabel(gt, "needs_you")} ${needsYou}` : null,
   ].filter((part) => part !== null);
 
   return (
@@ -69,7 +42,7 @@ export function BotStatusBar(props: {
             aria-hidden="true"
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              waiting.length > 0 ? "bg-warning" : "bg-info",
+              needsYou > 0 ? "bg-destructive" : "bg-info",
             )}
           />
           <span className="truncate">{parts.join(" · ")}</span>
@@ -77,29 +50,18 @@ export function BotStatusBar(props: {
         </PopoverTrigger>
         <PopoverPopup align="center" padding="none" width="md">
           <ul className="m-0 flex list-none flex-col p-1">
-            {entries.map((entry) => (
-              <li key={entry.key}>
+            {openDemands.map((demand) => (
+              <li key={demand.key}>
                 <button
                   type="button"
-                  disabled={entry.threadId === null || props.onOpenWorker === undefined}
                   onClick={() => {
-                    if (entry.threadId === null) return;
                     setOpen(false);
-                    props.onOpenWorker?.(entry.threadId);
+                    props.onOpenDemand(demand);
                   }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-start text-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:hover:bg-transparent"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-start text-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
-                  <span className="min-w-0 flex-1 truncate text-foreground">{entry.title}</span>
-                  <span
-                    className={cn(
-                      "shrink-0",
-                      entry.tone === "problem" && "text-destructive-foreground",
-                      entry.tone === "waiting" && "text-warning-foreground",
-                      entry.tone === "working" && "text-muted-foreground",
-                    )}
-                  >
-                    {entry.label}
-                  </span>
+                  <span className="min-w-0 flex-1 truncate text-foreground">{demand.title}</span>
+                  <BotStatusText status={demand.status} />
                 </button>
               </li>
             ))}

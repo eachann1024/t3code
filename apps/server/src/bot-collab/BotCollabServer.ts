@@ -594,6 +594,20 @@ const layerDropItemRoute = HttpRouter.add(
   ),
 );
 
+const layerSeenItemRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/items/seen",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeItemActionBody);
+      const service = yield* BotCollabService;
+      yield* service.markItemSeen({ itemId: body.itemId });
+      return HttpServerResponse.jsonUnsafe({ ok: true });
+    }),
+  ),
+);
+
 const layerMemoryAddRoute = HttpRouter.add(
   "POST",
   "/api/bot/memory/add",
@@ -696,6 +710,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerPatrolBotRoute,
   layerContinueItemRoute,
   layerDropItemRoute,
+  layerSeenItemRoute,
   layerMemoryAddRoute,
   layerMemoryEditRoute,
   layerMemoryForgetRoute,

@@ -303,7 +303,19 @@ export interface BotRepoStatus {
   readonly postMergeEnabled: boolean;
 }
 
+/** One demand (Item) as the owner counts it: iterations are versions of it, not more demands. */
+export interface BotDemandStatus {
+  readonly itemId: string;
+  readonly number: number;
+  readonly title: string;
+  readonly iterations: number;
+  readonly status: "in_progress" | "accepted" | "needs_you";
+}
+
 export interface BotStatusExtras {
+  /** Every demand that was not dropped, also the finished ones `demands` leaves out. */
+  readonly demandCount: number;
+  readonly demands: ReadonlyArray<BotDemandStatus>;
   readonly desktopInstall: BotDesktopInstallStatus | null;
   readonly repos: ReadonlyArray<BotRepoStatus>;
   readonly wrapUpDiagnostic: {

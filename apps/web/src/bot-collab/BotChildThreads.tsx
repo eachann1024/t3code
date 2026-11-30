@@ -1,6 +1,6 @@
 import { ThreadId, type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react";
-import { BrainIcon, ChevronDownIcon, ChevronRightIcon, HammerIcon } from "lucide-react";
+import { ChevronDownIcon } from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";
@@ -8,17 +8,15 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { useRightPanelStore } from "../rightPanelStore";
 import { formatDayAwareTimestamp } from "../timestampFormat";
-import { formatUpkeepChangesBreakdown } from "./BotTimelineRows";
-import { botStatusWordParts, botTaskStatusWord, type BotStatusTone } from "./botStatusWords";
 import type {
   BotCollabSnapshot,
   BotMemoryBatchRecord,
   BotRecord,
-  BotTaskRecord,
   BotTimelineRecord,
 } from "./types";
 
 type Gt = ReturnType<typeof useGT>;
+type UpkeepTone = "running" | "waiting" | "done" | "failed";
 
 /** Opens one of a Bot's own threads as a tab beside the Bot's chat, which stays on screen. */
 export function openBotChildThread(homeRef: ScopedThreadRef, childThreadId: string): void {
@@ -28,16 +26,16 @@ export function openBotChildThread(homeRef: ScopedThreadRef, childThreadId: stri
 function upkeepRunStatus(
   gt: Gt,
   status: string,
-): { readonly label: string; readonly tone: BotStatusTone } {
+): { readonly label: string; readonly tone: UpkeepTone } {
   switch (status) {
     case "running":
-      return botStatusWordParts(gt, "working");
+      return { label: gt("Working", { $context: "Bot status: busy right now" }), tone: "running" };
     case "completed":
-      return botStatusWordParts(gt, "done");
+      return { label: gt("Done", { $context: "Bot status: finished" }), tone: "done" };
     case "cancelled":
       return { label: gt("Stopped"), tone: "waiting" };
     default:
-      return botStatusWordParts(gt, "problem");
+      return { label: gt("Problem", { $context: "Bot status: failed or stuck" }), tone: "failed" };
   }
 }
 
@@ -61,41 +59,23 @@ function upkeepDetailText(gt: Gt, detail: string | null): string | null {
   }
 }
 
-/** One readable line for an upkeep run: what changed, and the first change itself. */
-function describeUpkeepRun(
-  gt: Gt,
-  record: BotTimelineRecord | null,
-  batch: BotMemoryBatchRecord | null,
-): string | null {
-  if (batch && batch.changes.length > 0) {
-    const breakdown = formatUpkeepChangesBreakdown(batch, gt, null);
-    const first = batch.changes[0]!.text.trim();
-    const extra = batch.changes.length - 1;
-    return extra > 0
-      ? gt("{breakdown}: “{first}” and {extra} more", { breakdown, first, extra })
-      : gt("{breakdown}: “{first}”", { breakdown, first });
-  }
-  if (record?.status === "running") return gt("Reading recent conversation and memory…");
-  return upkeepDetailText(gt, record?.detail ?? null);
-}
-
-const STATUS_DOT: Record<BotStatusTone, string> = {
+const STATUS_DOT: Record<UpkeepTone, string> = {
   running: "bg-info animate-pulse",
   waiting: "bg-warning",
   done: "bg-success",
   failed: "bg-destructive",
 };
 
-const STATUS_TEXT: Record<BotStatusTone, string> = {
+const STATUS_TEXT: Record<UpkeepTone, string> = {
   running: "text-info-foreground",
   waiting: "text-warning-foreground",
   done: "text-success-foreground",
   failed: "text-destructive-foreground",
 };
 
-export function BotChildStatus(props: {
+function BotChildStatus(props: {
   readonly label: string;
-  readonly tone: BotStatusTone;
+  readonly tone: UpkeepTone;
   readonly className?: string;
 }) {
   return (
@@ -112,97 +92,13 @@ export function BotChildStatus(props: {
   );
 }
 
-/** Who is doing a piece of work: a dispatched worker, or the Bot itself in its own chat. */
-export function BotMiniTag(props: { readonly kind: "worker" | "self" | "upkeep" }) {
+/** Marks a thread as one of the Bot's memory tidying runs. */
+export function BotUpkeepTag() {
   const gt = useGT();
-  const label =
-    props.kind === "worker"
-      ? gt("Worker")
-      : props.kind === "self"
-        ? gt("Hands-on")
-        : gt("Upkeep", { $context: "tag: a Bot's memory tidying run" });
   return (
-    <span
-      className={cn(
-        "inline-flex h-4 shrink-0 items-center rounded-full border px-1.5 text-3xs leading-none font-medium",
-        props.kind === "worker"
-          ? "border-info/30 bg-info/10 text-info-foreground"
-          : props.kind === "self"
-            ? "border-warning/30 bg-warning/10 text-warning-foreground"
-            : "border-border bg-muted text-muted-foreground",
-      )}
-    >
-      {label}
+    <span className="inline-flex h-4 shrink-0 items-center rounded-full border border-border bg-muted px-1.5 text-3xs leading-none font-medium text-muted-foreground">
+      {gt("Upkeep", { $context: "tag: a Bot's memory tidying run" })}
     </span>
-  );
-}
-
-/**
- * A worker or upkeep thread as a short card in the Bot's chat: a title, one line of status or
- * result, and a click that opens the thread beside the chat.
- */
-export function BotChildThreadCard(props: {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: string;
-  readonly task: BotTaskRecord | null;
-  readonly record: BotTimelineRecord | null;
-  readonly batch: BotMemoryBatchRecord | null;
-  readonly active: boolean;
-  readonly onOpen?: ((threadId: string) => void) | undefined;
-}) {
-  const gt = useGT();
-  const messages = useMessages();
-  const nowIso = useNowMinute();
-  const { timestampFormat } = useEnvironmentSettings(props.environmentId);
-  const { task, record } = props;
-  const createdAt = task?.createdAt ?? record?.createdAt ?? nowIso;
-  const time = formatDayAwareTimestamp(
-    createdAt,
-    timestampFormat,
-    Date.parse(`${nowIso}Z`),
-    undefined,
-    messages,
-  );
-
-  const title = task ? task.title : gt("Memory upkeep");
-  const status = task
-    ? botStatusWordParts(gt, botTaskStatusWord(task))
-    : upkeepRunStatus(gt, record?.status ?? "running");
-  const detail = task
-    ? task.status === "failed"
-      ? (task.errorMessage ?? task.summary)
-      : task.summary
-    : describeUpkeepRun(gt, record, props.batch);
-  const Icon = task ? HammerIcon : BrainIcon;
-
-  return (
-    <button
-      type="button"
-      disabled={!props.onOpen}
-      onClick={() => props.onOpen?.(props.threadId)}
-      aria-pressed={props.active}
-      className={cn(
-        "group/child my-1 flex w-full cursor-pointer items-start gap-2.5 rounded-xl border bg-card px-3 py-2.5 text-left text-xs outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default",
-        props.active ? "border-ring/50 bg-accent/40" : "border-border",
-      )}
-    >
-      <Icon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate font-medium text-foreground">{title}</span>
-          <BotMiniTag kind={task ? "worker" : "upkeep"} />
-        </span>
-        {detail ? <span className="line-clamp-2 text-muted-foreground">{detail}</span> : null}
-      </span>
-      <span className="flex shrink-0 flex-col items-end gap-0.5">
-        <BotChildStatus label={status.label} tone={status.tone} />
-        <span className="text-2xs text-muted-foreground tabular-nums">{time}</span>
-      </span>
-      <ChevronRightIcon
-        aria-hidden="true"
-        className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform group-hover/child:translate-x-0.5"
-      />
-    </button>
   );
 }
 
@@ -262,9 +158,7 @@ export function BotUpkeepRunsSummary(props: {
   return (
     <ul className="m-0 flex list-none flex-col gap-2 p-3">
       {entries.map((entry) => {
-        const status = entry.record
-          ? upkeepRunStatus(gt, entry.record.status)
-          : botStatusWordParts(gt, "done");
+        const status = upkeepRunStatus(gt, entry.record?.status ?? "completed");
         const time = formatDayAwareTimestamp(
           entry.createdAt,
           timestampFormat,

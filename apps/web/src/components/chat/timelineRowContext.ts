@@ -3,6 +3,7 @@ import type {
   BotMemoryLineRecord,
   BotTaskRecord,
 } from "../../bot-collab/types";
+import type { BotDemand } from "../../bot-collab/botDemands";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
@@ -115,15 +116,13 @@ export interface TimelineRowSharedState {
   botTasksById?: ReadonlyMap<string, BotTaskRecord> | undefined;
   /** True in a Bot's own chat, where replies read as short bubbles and system records as one line. */
   isBotChat?: boolean | undefined;
-  /** The newest "new version installed" record: the only one that offers a restart. */
-  latestBotInstallMessageId?: string | null | undefined;
+  /** The Bot's demands by key, for the demand cards in its chat. */
+  botDemandsByKey?: ReadonlyMap<string, BotDemand> | undefined;
+  botHomeThreadKey?: string | undefined;
   undoingBotMemoryBatchId?: string | null | undefined;
   onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
   onOpenBotMemoryDiff?: ((batch: BotMemoryBatchRecord) => void) | undefined;
   onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
-  /** Opens one of the Bot's own threads (a worker or memory upkeep run) beside the Bot's chat. */
-  onOpenBotChildThread?: ((threadId: string) => void) | undefined;
-  activeBotChildThreadId?: string | null | undefined;
   botMemoryLinesById?: ReadonlyMap<string, BotMemoryLineRecord> | undefined;
 }
 

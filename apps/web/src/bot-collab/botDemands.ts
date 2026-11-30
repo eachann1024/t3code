@@ -1,0 +1,319 @@
+import {
+  BOT_SEEN_LISTED_MS,
+  botItemPublicStatus,
+  botItemTaskIds,
+  botTasksNeedOwner,
+  botTaskTrouble,
+  isBotDemandListed,
+  type BotPublicStatus,
+} from "@t3tools/shared/botItemStatus";
+
+import { getWrappedUpItemIds, isCancelledTask } from "./botSelectors";
+import { readableWorkerReport } from "./botWorkerReport";
+import type {
+  BotCollabSnapshot,
+  BotGateRecord,
+  BotItemRecord,
+  BotQuestionRecord,
+  BotRecord,
+  BotTaskRecord,
+} from "./types";
+
+/** How one worker task reads inside a demand: done, working, or waiting on the owner. */
+export type BotStepState = "done" | "run" | "wait" | "retried";
+
+export interface BotDemandStep {
+  readonly task: BotTaskRecord;
+  readonly state: BotStepState;
+  /** One plain line about the step; null when the worker said nothing readable. */
+  readonly line: string | null;
+}
+
+export interface BotDemandIteration {
+  readonly number: number;
+  readonly title: string;
+  readonly steps: ReadonlyArray<BotDemandStep>;
+  /** What this version ended with, from its newest finished step. */
+  readonly conclusion: string | null;
+}
+
+export type BotDecision =
+  | { readonly kind: "question"; readonly question: BotQuestionRecord }
+  | { readonly kind: "gate"; readonly gate: BotGateRecord }
+  /** The Bot ran out of ways to handle this one itself. */
+  | { readonly kind: "failed" | "conflict"; readonly task: BotTaskRecord }
+  /** Nothing moved for a long while: let it continue or drop it. */
+  | { readonly kind: "stale"; readonly item: BotItemRecord };
+
+/** One thing the owner asked for. An Item, or a worker task that no Item holds. */
+export interface BotDemand {
+  readonly key: string;
+  readonly item: BotItemRecord | null;
+  readonly title: string;
+  readonly status: BotPublicStatus;
+  /** Every worker task of the demand, oldest first. */
+  readonly tasks: ReadonlyArray<BotTaskRecord>;
+  /** Tasks that belong to the Bot's current conversation; a demand without any has no chat card. */
+  readonly inChat: boolean;
+  readonly iterations: ReadonlyArray<BotDemandIteration>;
+  readonly steps: ReadonlyArray<BotDemandStep>;
+  readonly decision: BotDecision | null;
+  /** The newest outcome in plain words, or null while there is nothing to say yet. */
+  readonly conclusion: string | null;
+  /** The coordinator's own acceptance note; never the server's automatic one. */
+  readonly review: string | null;
+  /** Accepted by the server once every step landed, with no note of the coordinator's own. */
+  readonly autoAccepted: boolean;
+  readonly listedSeenAt: string | null;
+  /** When the card sits in the chat. */
+  readonly anchorAt: string;
+  readonly sortAt: string;
+}
+
+const AUTO_CLOSE_NOTE = /^Closed automatically:/;
+
+function firstSentences(text: string | null | undefined): string | null {
+  return (
+    readableWorkerReport(text ?? null)
+      ?.slice(0, 2)
+      .join(" ") ?? null
+  );
+}
+
+function stepLine(task: BotTaskRecord): string | null {
+  if (task.status === "completed")
+    return firstSentences(task.summary) ?? firstSentences(task.result);
+  if (task.status === "failed")
+    return firstSentences(task.errorMessage) ?? firstSentences(task.summary);
+  return null;
+}
+
+export interface BotDemands {
+  /** Every demand, most urgent first, whether or not the lists still show it. */
+  readonly all: ReadonlyArray<BotDemand>;
+  /** The demands the sidebar and the Items list show. */
+  readonly listed: ReadonlyArray<BotDemand>;
+  /** When something changes without a new snapshot: a grace period or the seen window ends. */
+  readonly nextDueAtMs: number | null;
+}
+
+const STATUS_ORDER: Record<BotPublicStatus, number> = { needs_you: 0, in_progress: 1, accepted: 2 };
+
+export function selectBotDemands(
+  snapshot: BotCollabSnapshot,
+  bot: BotRecord,
+  nowMs: number,
+): BotDemands {
+  const runIds = new Set(
+    snapshot.runs.filter((run) => run.coordinatorThreadId === bot.homeThreadId).map((r) => r.id),
+  );
+  const botTasks = snapshot.tasks.filter((task) => runIds.has(task.runId));
+  const inChatTaskIds = new Set(
+    botTasks.filter((task) => task.workerThreadId !== null).map((t) => t.id),
+  );
+  const tasksById = new Map(snapshot.tasks.map((task) => [task.id, task] as const));
+  const questions = snapshot.questions;
+  const gates = snapshot.gates;
+  const folded = getWrappedUpItemIds(snapshot, bot.id);
+  let nextDueAtMs: number | null = null;
+  const due = (ms: number | null) => {
+    if (ms !== null && ms > nowMs)
+      nextDueAtMs = nextDueAtMs === null ? ms : Math.min(nextDueAtMs, ms);
+  };
+
+  const decisionFor = (tasks: ReadonlyArray<BotTaskRecord>): BotDecision | null => {
+    const ids = new Set(tasks.map((task) => task.id));
+    const question = questions
+      .filter((q) => q.status === "pending" && ids.has(q.taskId))
+      .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+    if (question) return { kind: "question", question };
+    const gate = gates
+      .filter((g) => g.status === "pending" && g.blockedTaskIds.some((id) => ids.has(id)))
+      .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+    if (gate) return { kind: "gate", gate };
+    for (const task of tasks) {
+      const trouble = botTaskTrouble(task, tasks);
+      if (trouble !== null) return { kind: trouble, task };
+    }
+    return null;
+  };
+
+  const stepsFor = (
+    tasks: ReadonlyArray<BotTaskRecord>,
+    allTasks: ReadonlyArray<BotTaskRecord>,
+    decision: BotDecision | null,
+  ): ReadonlyArray<BotDemandStep> =>
+    tasks.map((task) => {
+      const waits = (() => {
+        switch (decision?.kind) {
+          case "question":
+            return decision.question.taskId === task.id;
+          case "gate":
+            return decision.gate.blockedTaskIds.includes(task.id);
+          case "failed":
+          case "conflict":
+            return decision.task.id === task.id;
+          case "stale":
+          case undefined:
+            return false;
+        }
+      })();
+      const retried =
+        (task.status === "failed" || task.status === "cancelled") &&
+        (isCancelledTask(task) ||
+          allTasks.some(
+            (other) =>
+              other.id !== task.id &&
+              other.title === task.title &&
+              other.createdAt > task.createdAt &&
+              !isCancelledTask(other),
+          ));
+      const state: BotStepState = waits
+        ? "wait"
+        : task.status === "completed"
+          ? "done"
+          : retried
+            ? "retried"
+            : "run";
+      // A failure the Bot is still handling, or already replaced, is not the owner's to read.
+      const hidden = task.status === "failed" && state !== "wait";
+      return { task, state, line: hidden ? null : stepLine(task) };
+    });
+
+  const demands: Array<BotDemand> = [];
+  const itemTaskIds = new Set<string>();
+
+  for (const item of snapshot.items ?? []) {
+    if (item.botId !== bot.id) continue;
+    for (const id of botItemTaskIds(item)) itemTaskIds.add(id);
+    const { status, nextDueAtMs: itemDue } = botItemPublicStatus({
+      item,
+      tasksById,
+      questions,
+      gates,
+      nowMs,
+    });
+    due(itemDue);
+    if (status === null) continue;
+    const tasks = botItemTaskIds(item)
+      .flatMap((id) => {
+        const task = tasksById.get(id);
+        return task ? [task] : [];
+      })
+      .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const inChat = tasks.some((task) => inChatTaskIds.has(task.id));
+    const staleDecision: BotDecision | null =
+      item.state === "stale" ? { kind: "stale", item } : null;
+    const decision = status === "needs_you" ? (decisionFor(tasks) ?? staleDecision) : null;
+    const steps = stepsFor(tasks, tasks, decision);
+    const stepByTask = new Map(steps.map((step) => [step.task.id, step] as const));
+    const iterations: ReadonlyArray<BotDemandIteration> =
+      item.iterations && item.iterations.length > 0
+        ? item.iterations.map((iteration) => {
+            const iterationSteps = iteration.taskIds.flatMap((id) => {
+              const step = stepByTask.get(id);
+              return step ? [step] : [];
+            });
+            return {
+              number: iteration.number,
+              title: iteration.title,
+              steps: iterationSteps,
+              conclusion:
+                iterationSteps.findLast((step) => step.state === "done" && step.line !== null)
+                  ?.line ?? null,
+            };
+          })
+        : [];
+    const liveSteps = steps.filter((step) => step.state !== "retried");
+    const newestDone = liveSteps
+      .filter((step) => step.state === "done")
+      .toSorted((a, b) => b.task.createdAt.localeCompare(a.task.createdAt))[0];
+    const conclusion =
+      status === "accepted"
+        ? (firstSentences(item.conclusion) ?? newestDone?.line ?? null)
+        : status === "needs_you"
+          ? decision?.kind === "question"
+            ? decision.question.question
+            : decision?.kind === "gate"
+              ? decision.gate.question
+              : (item.waitingReason ??
+                steps.find((step) => step.state === "wait" && step.line !== null)?.line ??
+                null)
+          : (newestDone?.line ?? null);
+    const closedMs = Date.parse(item.closedAt ?? "");
+    const listedSeenAt =
+      status === "accepted"
+        ? (item.seenAt ??
+          (inChat && !folded.has(item.id) ? null : (item.closedAt ?? item.updatedAt)))
+        : null;
+    if (status === "accepted" && listedSeenAt !== null) {
+      const seenMs = Date.parse(listedSeenAt);
+      if (Number.isFinite(seenMs)) due(seenMs + BOT_SEEN_LISTED_MS);
+    }
+    demands.push({
+      key: item.id,
+      item,
+      title: item.title,
+      status,
+      tasks,
+      inChat,
+      iterations,
+      steps,
+      decision,
+      conclusion,
+      review:
+        item.closeNote && !AUTO_CLOSE_NOTE.test(item.closeNote) ? item.closeNote.trim() : null,
+      autoAccepted: status === "accepted" && AUTO_CLOSE_NOTE.test(item.closeNote ?? ""),
+      listedSeenAt,
+      anchorAt: tasks.at(-1)?.createdAt ?? item.createdAt,
+      sortAt: Number.isFinite(closedMs) ? (item.closedAt ?? item.lastMovedAt) : item.lastMovedAt,
+    });
+  }
+
+  // A worker task no Item holds still has to be seen while it works or waits for the owner.
+  for (const task of botTasks) {
+    if (itemTaskIds.has(task.id) || task.workerThreadId === null) continue;
+    const settled = task.status === "completed" || task.status === "cancelled";
+    if (settled || isCancelledTask(task)) continue;
+    const { needsOwner, nextDueAtMs: taskDue } = botTasksNeedOwner({
+      tasks: [task],
+      questions,
+      gates,
+      nowMs,
+    });
+    due(taskDue);
+    if (task.status === "failed" && !needsOwner) continue;
+    const decision = needsOwner ? decisionFor([task]) : null;
+    const steps = stepsFor([task], [task], decision);
+    demands.push({
+      key: `task:${task.id}`,
+      item: null,
+      title: task.title,
+      status: needsOwner ? "needs_you" : "in_progress",
+      tasks: [task],
+      inChat: true,
+      iterations: [],
+      steps,
+      decision,
+      conclusion:
+        decision?.kind === "question"
+          ? decision.question.question
+          : decision?.kind === "gate"
+            ? decision.gate.question
+            : (steps[0]?.line ?? null),
+      review: null,
+      autoAccepted: false,
+      listedSeenAt: null,
+      anchorAt: task.createdAt,
+      sortAt: task.updatedAt,
+    });
+  }
+
+  const all = demands.toSorted(
+    (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.sortAt.localeCompare(a.sortAt),
+  );
+  const listed = all.filter((demand) =>
+    isBotDemandListed({ status: demand.status, seenAt: demand.listedSeenAt, nowMs }),
+  );
+  return { all, listed, nextDueAtMs };
+}

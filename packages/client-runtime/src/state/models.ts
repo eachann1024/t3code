@@ -1,3 +1,4 @@
+import { isBotWorkerThread } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestsOf } from "../threadPullRequests.ts";
 import type {
@@ -182,6 +183,8 @@ function threadRunStatusIsActive(status: ThreadRuntimeSummary["status"]): boolea
 }
 
 export interface EnvironmentThreadShell {
+  /** Launched by a Bot; lists of the owner's own threads leave it out. */
+  readonly isBotWorker?: boolean | undefined;
   readonly environmentId: EnvironmentId;
   readonly connectionPhase?: EnvironmentConnectionPhase | undefined;
   readonly id: ThreadId;
@@ -331,6 +334,7 @@ export function presentThreadShell(
         } satisfies ThreadRunSummary);
   const runtime = shellRuntime(thread);
   return {
+    isBotWorker: isBotWorkerThread(thread) || undefined,
     environmentId,
     id: thread.id,
     projectId: thread.projectId,

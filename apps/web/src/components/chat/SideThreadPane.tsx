@@ -43,11 +43,8 @@ import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useBotCollabState } from "../../bot-collab/botCollabClient";
 import { getBotChildThreadOwner } from "../../bot-collab/botSelectors";
-import { botStatusWordParts, botTaskStatusWord } from "../../bot-collab/botStatusWords";
-import { BotWorkerSummary } from "../../bot-collab/BotWorkerSummary";
 import {
-  BotChildStatus,
-  BotMiniTag,
+  BotUpkeepTag,
   BotRawThreadToggle,
   BotUpkeepRunsSummary,
   useRawThreadToggle,
@@ -160,12 +157,8 @@ export default function SideThreadPane(props: {
     botChild?.kind === "worker"
       ? (botCollab.snapshot.tasks.find((task) => task.workerThreadId === threadId) ?? null)
       : null;
-  const botTaskStatus = botTask ? botStatusWordParts(gt, botTaskStatusWord(botTask)) : null;
   const [rawOpen, toggleRaw] = useRawThreadToggle();
-  // A finished helper's conversation is the detail; its summary is what the owner reads first.
-  const botWorkerSettled =
-    botTask !== null && (botTask.status === "completed" || botTask.status === "failed");
-  const foldRaw = botChild?.kind === "upkeep" || botWorkerSettled;
+  const foldRaw = botChild?.kind === "upkeep";
 
   const title =
     botChild !== null
@@ -189,11 +182,8 @@ export default function SideThreadPane(props: {
       {botChild !== null ? (
         <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border pr-1 pl-3">
           <h2 className="min-w-0 truncate text-xs font-medium">{title}</h2>
-          {botChild.kind === "upkeep" ? <BotMiniTag kind="upkeep" /> : null}
+          {botChild.kind === "upkeep" ? <BotUpkeepTag /> : null}
           <span className="flex-1" />
-          {botTaskStatus ? (
-            <BotChildStatus label={botTaskStatus.label} tone={botTaskStatus.tone} />
-          ) : null}
           <Button
             variant="ghost"
             size="icon-xs"
@@ -218,13 +208,6 @@ export default function SideThreadPane(props: {
             snapshot={botCollab.snapshot}
           />
         </div>
-      ) : null}
-      {botTask ? (
-        <BotWorkerSummary
-          environmentId={parentRef.environmentId}
-          task={botTask}
-          snapshot={botCollab.snapshot}
-        />
       ) : null}
       {foldRaw ? <BotRawThreadToggle open={rawOpen} onToggle={toggleRaw} /> : null}
       {foldRaw && !rawOpen ? null : isSideChat ? (

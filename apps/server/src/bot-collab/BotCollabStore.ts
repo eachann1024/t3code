@@ -165,9 +165,15 @@ export class BotCollabStore extends Context.Service<
       readonly state?: BotItemState | undefined;
       readonly waitingReason?: string | null | undefined;
       readonly closeNote?: string | null | undefined;
+      readonly conclusion?: string | null | undefined;
       readonly bumpMovedAt?: boolean | undefined;
       readonly now: string;
     }) => Effect.Effect<BotItemRecord | null>;
+    /** Records when the owner first saw a finished Item; false when it is open or already seen. */
+    readonly markItemSeen: (input: {
+      readonly itemId: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
     readonly getItem: (itemId: string) => Effect.Effect<BotItemRecord | null>;
     readonly getItemByWorkerTask: (workerTaskId: string) => Effect.Effect<BotItemRecord | null>;
     readonly listItemsByBot: (botId: string) => Effect.Effect<ReadonlyArray<BotItemRecord>>;
@@ -893,13 +899,24 @@ const make = Effect.gen(function* () {
       // Every thread a live Bot runs for itself, unbounded, so clients can keep them all out of
       // the owner's thread list however old they are.
       ownedThreads: sql<RawOwnedThreadRow>`
-        SELECT DISTINCT t.worker_thread_id AS thread_id, b.id AS bot_id, 'worker' AS kind
+        SELECT DISTINCT t.worker_thread_id AS thread_id, b.id AS bot_id, 'worker' AS kind,
+          t.id AS task_id
         FROM bot_collab_tasks t
         JOIN bot_collab_runs r ON r.id = t.run_id
         JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
         WHERE t.worker_thread_id IS NOT NULL AND b.deleted_at IS NULL
         UNION
-        SELECT DISTINCT tl.related_thread_id AS thread_id, b.id AS bot_id, 'upkeep' AS kind
+        -- A relaunch on another model clears worker_thread_id; the event keeps the older thread.
+        SELECT DISTINCT json_extract(e.payload_json, '$.workerThreadId') AS thread_id,
+          b.id AS bot_id, 'worker' AS kind, e.task_id AS task_id
+        FROM bot_collab_events e
+        JOIN bot_collab_runs r ON r.id = e.run_id
+        JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
+        WHERE e.event_type = 'task.dispatched' AND b.deleted_at IS NULL
+          AND json_extract(e.payload_json, '$.workerThreadId') IS NOT NULL
+        UNION
+        SELECT DISTINCT tl.related_thread_id AS thread_id, b.id AS bot_id, 'upkeep' AS kind,
+          NULL AS task_id
         FROM bot_collab_timeline tl
         JOIN bot_collab_bots b ON b.id = tl.bot_id
         WHERE tl.kind = 'upkeep_run' AND tl.related_thread_id IS NOT NULL AND b.deleted_at IS NULL
@@ -922,6 +939,7 @@ const make = Effect.gen(function* () {
         threadId: row.thread_id,
         botId: row.bot_id,
         kind: row.kind,
+        ...(row.task_id === null ? {} : { taskId: row.task_id }),
       })),
       patrolNextRunByBotId: {},
       tidyNextRunByBotId: {},

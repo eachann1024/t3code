@@ -94,6 +94,14 @@ export type BotItemOrigin = "owner" | "patrol" | "handover";
 export type BotItemState = "in_progress" | "waiting" | "stale" | "done" | "dropped";
 export type BotItemAssigneeType = "bot" | "worker";
 
+/** One round of work on an Item: the first request, then every revision or follow-up dispatched to it. */
+export interface BotItemIteration {
+  readonly number: number;
+  readonly title: string;
+  readonly taskIds: ReadonlyArray<string>;
+  readonly createdAt: string;
+}
+
 export interface BotItemRecord {
   readonly id: string;
   readonly botId: string;
@@ -111,6 +119,12 @@ export interface BotItemRecord {
   readonly state: BotItemState;
   readonly waitingReason: string | null;
   readonly closeNote: string | null;
+  /** What the Item ended up with, in the worker's words; set when it closes. */
+  readonly conclusion?: string | null | undefined;
+  /** Dispatches to this Item in order, counted by code; empty on Items older than the count. */
+  readonly iterations?: ReadonlyArray<BotItemIteration> | undefined;
+  /** When the owner first saw this Item finished; the lists drop it a while after. */
+  readonly seenAt?: string | null | undefined;
   readonly lastMovedAt: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -425,6 +439,8 @@ export interface BotOwnedThreadRecord {
   readonly threadId: string;
   readonly botId: string;
   readonly kind: BotOwnedThreadKind;
+  /** The task a worker thread ran, also when a later thread took the task over. */
+  readonly taskId?: string | undefined;
 }
 
 export interface BotCollabSnapshot {
