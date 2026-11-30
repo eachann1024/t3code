@@ -872,6 +872,7 @@ function ScheduledTaskBotGroups({
                   size="xs"
                   color={group.bot?.avatar.color}
                   image={group.bot?.avatar.image}
+                  lead={group.bot?.role === "lead"}
                   status={group.bot?.paused ? "paused" : "idle"}
                 />
               }

@@ -812,7 +812,7 @@ function BotSettingsForm({
     <>
       <DialogHeader>
         <div className="flex items-center gap-3">
-          <BotAvatar color={color} image={image} size="header" />
+          <BotAvatar color={color} image={image} size="header" lead={lead} />
           <div className="min-w-0">
             <DialogTitle>{gt("Bot settings")}</DialogTitle>
             <DialogDescription>

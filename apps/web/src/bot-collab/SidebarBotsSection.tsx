@@ -362,6 +362,7 @@ function SidebarBotEntry({
             color={bot.avatar.color}
             image={bot.avatar.image}
             size="md"
+            lead={bot.role === "lead"}
             status={bot.paused ? "paused" : "idle"}
           />
           <span
@@ -372,6 +373,7 @@ function SidebarBotEntry({
             )}
           >
             {bot.name}
+            {bot.role === "lead" ? <span className="sr-only"> {gt("Lead Bot")}</span> : null}
           </span>
           <BotStatusDot status={statusWord} count={statusCount} />
         </button>

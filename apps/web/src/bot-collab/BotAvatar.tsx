@@ -1,3 +1,5 @@
+import { CrownIcon } from "lucide-react";
+
 import { cn } from "~/lib/utils";
 import type { BotAvatarColor } from "./types";
 
@@ -68,12 +70,15 @@ export function BotAvatar({
   image,
   size = "md",
   status = "idle",
+  lead = false,
   className,
 }: {
   readonly color?: BotAvatarColor | undefined;
   readonly image?: string | undefined;
   readonly size?: "xs" | "sm" | "header" | "md" | "lg";
   readonly status?: "idle" | "working" | "paused";
+  /** Marks the lead Bot. Decorative: name the role in text wherever the name is shown. */
+  readonly lead?: boolean;
   readonly className?: string;
 }) {
   const palette = AVATAR_COLOR_STYLES[color ?? "indigo"] ?? AVATAR_COLOR_STYLES.indigo;
@@ -105,7 +110,6 @@ export function BotAvatar({
         "relative inline-flex shrink-0 items-center justify-center border",
         sizeClass,
         palette.box,
-        image && "overflow-hidden",
         status === "paused" && "opacity-65",
         className,
       )}
@@ -133,6 +137,18 @@ export function BotAvatar({
           <path d="M12 3v3" />
         </svg>
       )}
+      {lead ? (
+        <span
+          className={cn(
+            "absolute inline-flex items-center justify-center rounded-full bg-foreground text-background",
+            size === "xs" || size === "sm"
+              ? "-top-1 -right-1 size-3"
+              : "-top-1.5 -right-1.5 size-4",
+          )}
+        >
+          <CrownIcon className={size === "xs" || size === "sm" ? "size-2" : "size-2.5"} />
+        </span>
+      ) : null}
       {status === "working" ? (
         <span className="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full border-2 border-sidebar bg-info" />
       ) : null}

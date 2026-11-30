@@ -234,7 +234,12 @@ export function BotPeerRequestRow({
   const subject = record.detail ?? peerRequest?.title ?? record.title;
 
   const avatar = (
-    <BotAvatar color={peerBot?.avatar.color ?? "slate"} image={peerBot?.avatar.image} size="xs" />
+    <BotAvatar
+      color={peerBot?.avatar.color ?? "slate"}
+      image={peerBot?.avatar.image}
+      size="xs"
+      lead={peerBot?.role === "lead"}
+    />
   );
 
   return (
