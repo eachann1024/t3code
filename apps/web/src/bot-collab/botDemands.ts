@@ -110,6 +110,26 @@ function stepLine(task: BotTaskRecord, resolve: MessageResolver): string | null 
     if (known !== undefined) return resolve(known);
     return firstSentences(task.errorMessage) ?? firstSentences(task.summary);
   }
+  if (task.status === "queued") {
+    const waitingOn = task.queue?.waitingOn[0]?.title.trim();
+    return waitingOn
+      ? resolve(
+          msg("Queued until “{title}” is done.", { $context: "Bot step status", title: waitingOn }),
+        )
+      : resolve(msg("Queued; it has not started yet.", { $context: "Bot step status" }));
+  }
+  if (task.status === "running" && (task.modelFallbackCount ?? 0) > 0) {
+    const from = task.modelFallbackFrom?.split("/").at(-1)?.trim();
+    const to = task.model?.split("/").at(-1)?.trim();
+    if (from && to && from !== to)
+      return resolve(
+        msg("Working on it; {from} could not run, so {to} took over.", {
+          $context: "Bot step status",
+          from,
+          to,
+        }),
+      );
+  }
   return null;
 }
 
@@ -253,6 +273,14 @@ export function selectBotDemands(
     const newestDone = liveSteps
       .filter((step) => step.state === "done")
       .toSorted((a, b) => b.task.createdAt.localeCompare(a.task.createdAt))[0];
+    // A queue says where the demand stands only while nothing of it runs.
+    const running = liveSteps.filter(
+      (step) => step.state === "run" && step.task.status !== "queued",
+    );
+    const liveLine =
+      running.length > 0
+        ? (running.find((step) => step.line !== null)?.line ?? null)
+        : (liveSteps.find((step) => step.task.status === "queued")?.line ?? null);
     const conclusion =
       status === "accepted"
         ? (firstSentences(item.conclusion) ?? newestDone?.line ?? null)
@@ -264,7 +292,7 @@ export function selectBotDemands(
               : (item.waitingReason ??
                 steps.find((step) => step.state === "wait" && step.line !== null)?.line ??
                 null)
-          : (newestDone?.line ?? null);
+          : (liveLine ?? newestDone?.line ?? null);
     const closedMs = Date.parse(item.closedAt ?? "");
     const listedSeenAt = status === "accepted" ? (item.seenAt ?? null) : null;
     if (status === "accepted") {

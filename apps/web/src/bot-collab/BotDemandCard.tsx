@@ -247,7 +247,7 @@ export function BotDemandCard(props: {
 
   return (
     <div ref={seenRef} className="my-1 flex w-full max-w-xl flex-col items-start gap-0.5">
-      <div className="relative ms-3.5 max-w-full">
+      <div className="relative ms-3.5 max-w-[calc(100%-0.875rem)]">
         <span
           aria-hidden="true"
           className="absolute -start-3 top-3 h-6 w-3 rounded-tl-lg border-t border-s border-border"
@@ -289,7 +289,7 @@ export function BotDemandCard(props: {
                     onClick={open}
                     className="flex w-full cursor-pointer items-start gap-2 border-t border-border/70 py-1.75 text-left outline-none first:border-t-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   >
-                    <BotStepIcon state={step.state} />
+                    <BotStepIcon state={step.state} queued={step.task.status === "queued"} />
                     <span className="min-w-0 flex-1">
                       <span className="block text-sm leading-snug font-medium">
                         {step.task.title}

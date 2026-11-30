@@ -273,7 +273,8 @@ export const makeTasksOps = (ctx: StoreCtx) => {
                   worker_task_ids_json = ${encodeJson(taskIds)},
                   iterations_json = ${encodeJson(iterations)},
                   auto_close = CASE WHEN ${link.autoClose ? 1 : 0} = 1 THEN 1 ELSE auto_close END,
-                  state = CASE WHEN state = 'stale' THEN 'in_progress' ELSE state END,
+                  waiting_reason = CASE WHEN state = 'waiting' THEN NULL ELSE waiting_reason END,
+                  state = CASE WHEN state IN ('stale', 'waiting') THEN 'in_progress' ELSE state END,
                   last_moved_at = ${input.now},
                   updated_at = ${input.now}
               WHERE id = ${link.itemId}

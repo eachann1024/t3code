@@ -69,8 +69,9 @@ function useTimeFormatting(environmentId: EnvironmentId) {
 }
 
 const STATE_DOT_CLASS = {
+  needs_you: "bg-destructive",
   working: "bg-sky-500",
-  idle: "bg-emerald-500",
+  idle: "bg-muted-foreground/40",
   paused: "bg-muted-foreground/40",
 } as const;
 
@@ -78,12 +79,14 @@ const STATE_DOT_CLASS = {
 export function BotStatusSection({
   environmentId,
   bot,
+  demands,
   patrolNextRunAt,
   isWorking,
   onOpenSettings,
 }: {
   readonly environmentId: EnvironmentId;
   readonly bot: BotRecord;
+  readonly demands: ReadonlyArray<BotDemand>;
   readonly patrolNextRunAt: string | null;
   readonly isWorking: boolean;
   readonly onOpenSettings: () => void;
@@ -91,7 +94,13 @@ export function BotStatusSection({
   const gt = useGT();
   const time = useTimeFormatting(environmentId);
   const [patrolling, setPatrolling] = useState(false);
-  const state = bot.paused ? "paused" : isWorking ? "working" : "idle";
+  const state = bot.paused
+    ? "paused"
+    : demands.some((demand) => demand.status === "needs_you")
+      ? "needs_you"
+      : isWorking || demands.some((demand) => demand.status === "in_progress")
+        ? "working"
+        : "idle";
   const stateLabel = botLiveStateLabel(gt, state);
 
   const lastPatrol = bot.patrol.lastPatrolAt ? time.past(bot.patrol.lastPatrolAt) : null;

@@ -923,9 +923,9 @@ export function buildPatrolPrompt(input: {
         : "Current open items: (none)",
     "",
     "What to do:",
-    "0. If a `Handoff mismatch` Item is open, the last wrap-up handoff disagrees with your Items or the repositories: settle it first (dispatch a worker to check git if needed).",
-    "1. Review your Items plate (including waiting/stale items) and lightweight status relevant to your role without asking your owner for permission; if checking repos, logs, builds, or anything requiring file inspection or shell commands is needed, dispatch a worker (`bot_dispatch`) rather than reading files or running commands yourself.",
-    '2. Act on concrete issues you find: create an Item via `bot_item` (`action: "open"`, `origin: "patrol"`) for anything you decide to pursue or track, and hand any hands-on investigation, code edit, or command work to a worker (`bot_dispatch`), or follow up with the existing active worker if one already owns it.',
+    "0. If a `Handoff mismatch` Item is open, the last wrap-up handoff disagrees with your Items or the repositories: settle it first (check git yourself).",
+    "1. Review your Items plate (including waiting/stale items) and lightweight status relevant to your role without asking your owner for permission; check repos, logs and builds yourself with read-only commands.",
+    '2. Act on concrete issues you find: create an Item via `bot_item` (`action: "open"`, `origin: "patrol"`) for anything you decide to pursue or track, finish it yourself in this turn when it is small, hand it to a worker (`bot_dispatch`) when it needs a lot of code or takes long, or follow up with the existing active worker if one already owns it.',
     "3. Before ending your turn, call `bot_patrol_report` with `{ lookedAt: <integer count of places checked>, found: <integer count of findings/actions>, summary: <short summary> }`.",
     "4. Keep your message to the owner concise and in the language the owner uses with you: lead with findings or say briefly that everything looked clear. If you started a worker, end your turn right away after calling `bot_patrol_report` instead of waiting, and report back when results arrive.",
   ].join("\n");

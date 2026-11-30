@@ -4656,6 +4656,35 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return true;
   });
 
+  /** A failed check or install nobody is fixing shows on its Item, the only place the owner looks. */
+  const markPostMergeFailed = Effect.fn("BotCollabService.markPostMergeFailed")(
+    function* (input: {
+      readonly coordinatorThreadId: string;
+      readonly taskIds: ReadonlyArray<string>;
+      readonly step: string;
+      readonly zh: boolean;
+    }) {
+      const bot = yield* store.getBotByHomeThread(input.coordinatorThreadId);
+      if (!bot || bot.deletedAt !== null) return;
+      const merged = new Set(input.taskIds);
+      const item = (yield* store.listItemsByBot(bot.id))
+        .filter((entry) => itemWorkerTaskIds(entry).some((id) => merged.has(id)))
+        .toSorted((a, b) => b.number - a.number)[0];
+      if (!item || item.state === "dropped") return;
+      yield* store.updateItem({
+        itemId: item.id,
+        state: "waiting",
+        waitingReason: input.zh
+          ? `代码已合入，但新版没装上：${input.step} 没过，自动修复也没成。`
+          : `The code is merged, but the new version is not installed: ${input.step} failed and the automatic fix did not help.`,
+        bumpMovedAt: true,
+        now: yield* nowIso,
+      });
+      yield* publishSnapshot;
+    },
+    Effect.ignoreCause({ log: true }),
+  );
+
   const runPostMergeForRepo = Effect.fn("BotCollabService.runPostMergeForRepo")(
     function* (repoPath: string) {
       const batch = pendingPostMergeByRepo.get(repoPath);
@@ -4875,6 +4904,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
           yield* store.finishPostMerge(attemptId);
           return;
         }
+        yield* markPostMergeFailed({
+          coordinatorThreadId: batch.run.coordinatorThreadId,
+          taskIds,
+          step: failedStep.step,
+          zh: hasCjk(batch.run.objective),
+        });
       }
 
       yield* store.finishPostMerge(attemptId);

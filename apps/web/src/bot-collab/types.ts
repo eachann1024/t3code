@@ -280,6 +280,9 @@ export interface BotTaskRecord {
   readonly targetReason?: string | null;
   /** Why a ready task still waits; older servers send none. */
   readonly queue?: BotTaskQueue | null;
+  /** How often T3 moved this task to another model, and the one it left. */
+  readonly modelFallbackCount?: number | undefined;
+  readonly modelFallbackFrom?: string | null | undefined;
   readonly mergeState?: "merging" | "conflict" | "merged" | null;
   /** Commit that landed on the main line; the first screen never shows it. */
   readonly mergedCommitSha?: string | null | undefined;

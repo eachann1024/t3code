@@ -376,6 +376,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <BotStatusSection
                   environmentId={props.environmentId}
                   bot={bot.record}
+                  demands={bot.demands}
                   patrolNextRunAt={bot.patrolNextRunAt}
                   isWorking={bot.isWorking}
                   onOpenSettings={bot.onOpenSettings}

@@ -159,11 +159,7 @@ function DemandDetailBody(props: {
     demand.status === "accepted"
       ? (demand.review ??
         (demand.autoAccepted ? gt("Every step finished and landed; nothing is left open.") : null))
-      : demand.status === "needs_you"
-        ? gt("It goes on once you decide; it is accepted only when everything is done.")
-        : gt("Once everything is done, {name} writes the acceptance note here.", {
-            name: props.bot.name,
-          });
+      : null;
 
   const groups =
     demand.iterations.length > 1
@@ -194,15 +190,9 @@ function DemandDetailBody(props: {
         {review ? (
           <section className="border-t px-4 py-3.5">
             <p className="mb-1.5 text-xs text-muted-foreground">{gt("Acceptance note")}</p>
-            <div
-              className={
-                demand.status === "accepted"
-                  ? "rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap"
-                  : "rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed break-words text-muted-foreground"
-              }
-            >
+            <div className="rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap">
               {review}
-              {demand.status === "accepted" && item?.closedAt ? (
+              {item?.closedAt ? (
                 <div className="mt-1 text-2xs text-muted-foreground">
                   {props.bot.name} · {past(item.closedAt)}
                 </div>
@@ -222,12 +212,14 @@ function DemandDetailBody(props: {
                 ) : null}
                 {group.conclusion ? <p className="pt-0.5 text-xs">{group.conclusion}</p> : null}
                 {group.steps.map((step) => {
+                  // The header and the line above already say all of this for a demand with one step.
+                  const onlyRunningStep = demand.steps.length === 1 && step.state === "run";
                   const stepInfo = botRunInfoForTasks([step.task.id], snapshot, {
                     startedAt: step.task.createdAt,
                     endedAt: null,
                   });
                   const stepDuration =
-                    step.task.status === "queued"
+                    step.task.status === "queued" || onlyRunningStep
                       ? null
                       : span(stepInfo.startedAt, step.state === "run" ? null : stepInfo.endedAt);
                   const stepCost = costText(stepInfo.costUsd);
@@ -271,15 +263,17 @@ function DemandDetailBody(props: {
                         <p className="text-sm leading-snug font-medium break-words">
                           {step.task.title}
                         </p>
-                        {step.line ? (
+                        {step.line && !onlyRunningStep ? (
                           <p className="mt-px text-xs leading-snug break-words text-muted-foreground">
                             {step.line}
                           </p>
                         ) : null}
                         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground tabular-nums">
-                          <span className="inline-flex h-4 items-center rounded bg-muted px-1.5 font-medium text-foreground/80">
-                            {stepStateLabel(gt, step)}
-                          </span>
+                          {onlyRunningStep ? null : (
+                            <span className="inline-flex h-4 items-center rounded bg-muted px-1.5 font-medium text-foreground/80">
+                              {stepStateLabel(gt, step)}
+                            </span>
+                          )}
                           {model ? <span>{model}</span> : null}
                           {stepDuration ? <span>{stepDuration}</span> : null}
                           {stepCost ? <span>{stepCost}</span> : null}

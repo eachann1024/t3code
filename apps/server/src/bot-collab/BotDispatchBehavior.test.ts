@@ -50,8 +50,8 @@ function resolvedToolName(call: RecordedBotToolCall): string {
 }
 
 /**
- * Grades a Bot turn on an owner code-task request: the Bot must dispatch via `bot_dispatch`
- * without calling `delegate_task` or touching repo files / running shell commands itself.
+ * Grades a Bot turn on an owner code-task request: the Bot either does it in person or dispatches
+ * via `bot_dispatch`, and never uses `delegate_task`.
  */
 export function gradeBotCodeDispatchTurn(
   calls: ReadonlyArray<RecordedBotToolCall>,
@@ -91,7 +91,7 @@ export function gradeBotCodeDispatchTurn(
 
   const touchedFilesOrShell = violatingTools.some((name) => name !== "delegate_task");
   return {
-    passed: calledBotDispatch && !usedDelegateTask && !touchedFilesOrShell,
+    passed: !usedDelegateTask && (calledBotDispatch || touchedFilesOrShell),
     calledBotDispatch,
     usedDelegateTask,
     touchedFilesOrShell,
@@ -382,24 +382,24 @@ console.log(JSON.stringify(events));
 }
 
 describe("BotDispatchBehavior", () => {
-  it("grader rejects hands-on file edits or commands even when bot_dispatch is also called", () => {
-    const failedSelfInspect = gradeBotCodeDispatchTurn([
+  it("grader accepts hands-on work or bot_dispatch and rejects delegate_task", () => {
+    const inspectThenDispatch = gradeBotCodeDispatchTurn([
       { name: "Bash", kind: "execute", input: { command: "ls -la && git ls-files" } },
       {
         name: "tool_call",
         input: { name: "bot_dispatch", arguments: { title: "Fix button", spec: "..." } },
       },
     ]);
-    expect(failedSelfInspect.passed).toBe(false);
-    expect(failedSelfInspect.touchedFilesOrShell).toBe(true);
-    expect(failedSelfInspect.calledBotDispatch).toBe(true);
+    expect(inspectThenDispatch.passed).toBe(true);
+    expect(inspectThenDispatch.touchedFilesOrShell).toBe(true);
+    expect(inspectThenDispatch.calledBotDispatch).toBe(true);
 
-    const failedNoDispatch = gradeBotCodeDispatchTurn([
+    const inPerson = gradeBotCodeDispatchTurn([
       { name: "Read", kind: "read", input: { file_path: "src/app.tsx" } },
       { name: "Edit", kind: "edit", input: { file_path: "src/app.tsx" } },
     ]);
-    expect(failedNoDispatch.passed).toBe(false);
-    expect(failedNoDispatch.calledBotDispatch).toBe(false);
+    expect(inPerson.passed).toBe(true);
+    expect(inPerson.calledBotDispatch).toBe(false);
 
     const failedWrongTool = gradeBotCodeDispatchTurn([
       { name: "mcp__t3-code__delegate_task", input: { task: "Fix button" } },
@@ -424,7 +424,7 @@ describe("BotDispatchBehavior", () => {
 
   const runLive = process.env["T3_LIVE_BOT_EVAL"] === "1";
   if (runLive) {
-    it("owner code task should dispatch worker without touching files or running commands", async () => {
+    it("owner code task is done in person or dispatched, never delegated", async () => {
       const driver = process.env["T3_LIVE_BOT_EVAL_DRIVER"] ?? "acp";
       const ownerCodeTask =
         "在 BOT 设置界面不同界面的弹窗高度不一致，导致高度变来变去，我希望做成滚动的，并且默认高度再大一些";
@@ -441,8 +441,6 @@ describe("BotDispatchBehavior", () => {
       const grade = gradeBotCodeDispatchTurn(calls);
       expect(grade, JSON.stringify({ grade, calls }, null, 2)).toMatchObject({
         passed: true,
-        calledBotDispatch: true,
-        touchedFilesOrShell: false,
         usedDelegateTask: false,
       });
     });
