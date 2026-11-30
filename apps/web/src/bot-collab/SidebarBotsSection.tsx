@@ -16,9 +16,11 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 
+import { isTrailingDoubleClick } from "../components/Sidebar.logic";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { readLocalApi } from "../localApi";
@@ -53,6 +55,27 @@ function isBotThreadUnread(thread: EnvironmentThreadShell | undefined): boolean 
     return true;
   }
   return false;
+}
+
+// A double-click's second hit on the same control must not undo the first.
+// macOS keeps counting quick clicks across controls, so only this control's own repeat is ignored.
+const BOT_ROW_REPEAT_CLICK_MS = 1000;
+
+function isBotRowModifierClick(event: {
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly shiftKey: boolean;
+  readonly altKey: boolean;
+}): boolean {
+  return event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+}
+
+function isRepeatOnSameControl(detail: number, lastClickAt: number, now: number): boolean {
+  return isTrailingDoubleClick(detail) && now - lastClickAt < BOT_ROW_REPEAT_CLICK_MS;
+}
+
+function isActivationKey(event: ReactKeyboardEvent) {
+  return event.key === "Enter" || event.key === " ";
 }
 
 function BotRevealRow({
@@ -132,6 +155,7 @@ function SidebarBotEntry({
   homeThreadKey,
   homeThread,
   isHomeActive,
+  conversationCovered,
   isFolded,
   onToggleFold,
   revealActiveRow,
@@ -143,6 +167,7 @@ function SidebarBotEntry({
   readonly homeThreadKey: string;
   readonly homeThread: EnvironmentThreadShell | undefined;
   readonly isHomeActive: boolean;
+  readonly conversationCovered: boolean;
   readonly isFolded: boolean;
   readonly onToggleFold: () => void;
   readonly revealActiveRow: (row: HTMLElement, threadKey: string) => (() => void) | undefined;
@@ -166,6 +191,65 @@ function SidebarBotEntry({
   const statusCount =
     statusWord === "needs_you" ? needsYouCount : statusWord === "working" ? workingCount : 0;
   const hasChildRows = listed.length > 0;
+  const lastRowClickAt = useRef(0);
+  const lastChevronClickAt = useRef(0);
+  const runRowAction = (input: {
+    readonly detail: number;
+    readonly primary: boolean;
+    readonly modified: boolean;
+  }) => {
+    // Non-primary clicks, including middle-click, stay out of select and fold.
+    if (!input.primary) return;
+    // Cmd/Ctrl/Shift/Alt keep today's navigation and never fold the list.
+    if (input.modified) {
+      onActivate();
+      return;
+    }
+    const now = performance.now();
+    const repeated = isRepeatOnSameControl(input.detail, lastRowClickAt.current, now);
+    lastRowClickAt.current = now;
+    if (repeated) return;
+    // Settings and Usage stay over the thread, so the row is still highlighted.
+    // That click returns to the conversation and leaves the list as it is.
+    if (!isHomeActive || conversationCovered) {
+      onActivate();
+      return;
+    }
+    if (hasChildRows) onToggleFold();
+  };
+  const activateFromRow = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    runRowAction({
+      detail: event.detail,
+      primary: event.button === 0,
+      modified: isBotRowModifierClick(event),
+    });
+  };
+  const activateFromKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.target !== event.currentTarget || !isActivationKey(event)) return;
+    // The browser would also click the button; one key press is one action.
+    event.preventDefault();
+    if (event.repeat) return;
+    runRowAction({
+      detail: 0,
+      primary: true,
+      modified: isBotRowModifierClick(event),
+    });
+  };
+  const toggleFromChevron = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (event.button !== 0) return;
+    const now = performance.now();
+    const repeated = isRepeatOnSameControl(event.detail, lastChevronClickAt.current, now);
+    lastChevronClickAt.current = now;
+    if (repeated) return;
+    onToggleFold();
+  };
+  const toggleChevronFromKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.target !== event.currentTarget || !isActivationKey(event)) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    onToggleFold();
+  };
 
   return (
     <div className="flex flex-col">
@@ -174,7 +258,7 @@ function SidebarBotEntry({
         threadKey={homeThreadKey}
         revealActiveRow={revealActiveRow}
         className={cn(
-          "group/bot-row flex items-start gap-2 rounded-md py-1.25 pr-1 pl-1.25 transition-colors",
+          "group/bot-row flex items-start gap-2 rounded-md py-1.25 pr-1 pl-1.25 transition-colors select-none",
           isHomeActive ? "bg-sidebar-row-active text-foreground" : "hover:bg-sidebar-row-hover",
         )}
         onContextMenu={onContextMenu}
@@ -182,7 +266,9 @@ function SidebarBotEntry({
         <button
           type="button"
           aria-current={isHomeActive ? "page" : undefined}
-          onClick={onActivate}
+          aria-expanded={hasChildRows ? !isFolded : undefined}
+          onClick={activateFromRow}
+          onKeyDown={activateFromKey}
           className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <BotAvatar
@@ -208,10 +294,8 @@ function SidebarBotEntry({
             type="button"
             aria-label={isFolded ? gt("Expand bot items") : gt("Collapse bot items")}
             aria-expanded={!isFolded}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggleFold();
-            }}
+            onClick={toggleFromChevron}
+            onKeyDown={toggleChevronFromKey}
             className="inline-flex size-4 shrink-0 cursor-pointer self-center items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
           >
             <ChevronDownIcon
@@ -249,6 +333,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   projects,
   defaultProjectId,
   routeRowThreadKey,
+  conversationCovered = false,
   revealActiveRow,
   onThreadActivate,
   onBotDeleted,
@@ -258,6 +343,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly defaultProjectId?: string | null;
   readonly routeRowThreadKey: string | null;
+  readonly conversationCovered?: boolean;
   readonly revealActiveRow: (row: HTMLElement, threadKey: string) => (() => void) | undefined;
   readonly onThreadActivate: (threadRef: ScopedThreadRef) => void;
   readonly onBotDeleted?: (homeThreadKey: string) => void;
@@ -468,6 +554,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                     homeThreadKey={homeThreadKey}
                     homeThread={threadsByKey.get(homeThreadKey)}
                     isHomeActive={routeRowThreadKey === homeThreadKey}
+                    conversationCovered={conversationCovered}
                     isFolded={foldedBotIds.has(bot.id)}
                     onToggleFold={() =>
                       setFoldedBotIdList((prev) =>
