@@ -497,6 +497,8 @@ export class BotCollabStore extends Context.Service<
       readonly from: string;
       readonly reason: string;
       readonly resetForRelaunch?: boolean | undefined;
+      /** Fallbacks the caller saw; a different count means another caller already moved the task. */
+      readonly expectedCount: number;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
     /** Puts a failed task back in the queue to run again from scratch; null when it did not fail. */

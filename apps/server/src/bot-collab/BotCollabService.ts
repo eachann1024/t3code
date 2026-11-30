@@ -95,6 +95,7 @@ import * as BotHome from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
+import { classifyBotTask, loadBotModelRouting, routedModelsFor } from "./BotModelRouting.ts";
 import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH } from "./types.ts";
 import type {
   BotAvatarSpec,
@@ -315,7 +316,7 @@ function queueBlockers(
 }
 
 interface RetryableModelError {
-  readonly category: "quota" | "auth" | "model_not_found";
+  readonly category: "quota" | "auth" | "model_not_found" | "server";
   readonly detail: string;
 }
 
@@ -342,6 +343,13 @@ function classifyRetryableModelError(rawError: string): RetryableModelError | nu
     )
   ) {
     return { category: "model_not_found", detail };
+  }
+  if (
+    /\b(?:500|502|503|504|529)\b|internal[\s_-]?server[\s_-]?error|server[\s_-]?error|bad gateway|service[\s_-]?unavailable|gateway[\s_-]?time-?out/i.test(
+      detail,
+    )
+  ) {
+    return { category: "server", detail };
   }
   return null;
 }
@@ -2149,12 +2157,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
         activeLimit?.interactionMode,
       );
 
+      const fallbackCount = activeTask.modelFallbackCount ?? 0;
+      const modelQueue =
+        isBotOwner && coordinatorBot !== null
+          ? yield* workerModelQueue(
+              activeTask,
+              coordinatorBot.workerModelSelection,
+              coordinatorShell.modelSelection,
+            )
+          : null;
+      const nextModel = modelQueue?.next ?? null;
       const workerDefault = yield* pickWorkerDefault({
         projectId: ProjectId.make(run.projectId),
-        saved: isBotOwner ? coordinatorBot.workerModelSelection : null,
+        saved: modelQueue?.current ?? null,
         session: coordinatorShell.modelSelection,
       });
-      const alreadyFellBack = (activeTask.modelFallbackCount ?? 0) > 0;
+      const alreadyFellBack = fallbackCount > 0;
       const effectiveTaskTarget =
         alreadyFellBack && isBotOwner
           ? activeTask.target
@@ -2185,7 +2203,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       let fallbackNotice: { readonly from: string; readonly reason: string } | null = null;
       const initialResolved = yield* resolveForTarget(
-        alreadyFellBack ? coordinatorShell.modelSelection : workerDefault.selection,
+        workerDefault.selection,
         effectiveTaskTarget,
       ).pipe(Effect.result);
 
@@ -2197,11 +2215,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
               ? `${effectiveTaskTarget.providerInstanceId ?? effectiveTaskTarget.driverKind ?? workerDefault.selection.instanceId} / ${effectiveTaskTarget.model}`
               : `${workerDefault.selection.instanceId} / ${workerDefault.selection.model}`;
             const canFallback =
-              isBotOwner &&
-              !alreadyFellBack &&
+              nextModel !== null &&
               classified !== null &&
-              requestedFrom !==
-                `${coordinatorShell.modelSelection.instanceId} / ${coordinatorShell.modelSelection.model}`;
+              requestedFrom !== `${nextModel.instanceId} / ${nextModel.model}`;
             if (!canFallback) {
               return yield* initialResolved.failure;
             }
@@ -2210,13 +2226,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
               taskId: activeTask.id,
               from: requestedFrom,
               reason,
+              expectedCount: fallbackCount,
               now: yield* nowIso,
             });
             if (!recorded) {
               return yield* initialResolved.failure;
             }
             fallbackNotice = { from: requestedFrom, reason };
-            return yield* resolveForTarget(coordinatorShell.modelSelection, null);
+            return yield* resolveForTarget(nextModel, null);
           });
 
       const taskRuntimeMode = isBotOwner
@@ -2349,21 +2366,26 @@ const make = Effect.fn("BotCollabService.make")(function* (
         launchResult = firstLaunch.success;
       } else {
         const classified = classifyRetryableModelError(firstLaunch.failure.detail);
-        const sameAsBot = modelSelectionsEqual(activeSelection, coordinatorShell.modelSelection);
-        if (isBotOwner && !alreadyFellBack && fallbackNotice === null && classified && !sameAsBot) {
+        if (
+          nextModel !== null &&
+          fallbackNotice === null &&
+          classified &&
+          !modelSelectionsEqual(activeSelection, nextModel)
+        ) {
           const from = `${activeSelection.instanceId} / ${activeSelection.model}`;
           const reason = `${classified.category}: ${classified.detail}`;
           const recorded = yield* store.recordTaskModelFallback({
             taskId: activeTask.id,
             from,
             reason,
+            expectedCount: fallbackCount,
             now: yield* nowIso,
           });
           if (!recorded) {
             return yield* firstLaunch.failure;
           }
           fallbackNotice = { from, reason };
-          activeSelection = coordinatorShell.modelSelection;
+          activeSelection = nextModel;
           launchResult = yield* runLaunch(activeSelection, ":fallback");
         } else {
           return yield* firstLaunch.failure;
@@ -2398,7 +2420,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* recordQuiet({
           threadId: run.coordinatorThreadId,
           dedupeKey: `worker-model-fallback:${activeTask.id}:${effectiveFallback.from}`,
-          line: `Task ${activeTask.id} (${activeTask.title}) could not use ${effectiveFallback.from} (${effectiveFallback.reason}); T3 fell back once to your own model (${to}) and started it.`,
+          line: `Task ${activeTask.id} (${activeTask.title}) could not use ${effectiveFallback.from} (${effectiveFallback.reason}); T3 moved it to ${to} and started it.`,
         });
       }
       return attached;
@@ -2624,6 +2646,34 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (saved !== null && sameModel(saved, target)) return null;
     return reason?.trim() || null;
   };
+
+  /**
+   * The models a task may run on, in order: the table's row for its kind (else the Bot's worker
+   * model), then the Bot's own. Each fallback moves one on; an explicit target comes before them all.
+   */
+  const workerModelQueue = Effect.fn("BotCollabService.workerModelQueue")(function* (
+    task: BotTaskRecord,
+    saved: ModelSelection | null,
+    session: ModelSelection,
+  ) {
+    const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
+    const routed = routedModelsFor(table, task.kind ?? classifyBotTask(table, task));
+    const list = [...(routed.length > 0 ? routed : saved ? [saved] : []), session];
+    const hasTarget = Boolean(
+      task.target?.model ?? task.target?.providerInstanceId ?? task.target?.driverKind,
+    );
+    const models = list.filter(
+      (model, index) =>
+        list.findIndex((other) =>
+          sameModel(other, { model: model.model, providerInstanceId: model.instanceId }),
+        ) === index && !(hasTarget && sameModel(model, task.target)),
+    );
+    const index = (task.modelFallbackCount ?? 0) - (hasTarget ? 1 : 0);
+    return {
+      current: models[Math.max(index, 0)] ?? session,
+      next: models[index + 1] ?? null,
+    };
+  });
 
   const dispatch: BotCollabService["Service"]["dispatch"] = Effect.fn("BotCollabService.dispatch")(
     function* (input) {
@@ -2920,6 +2970,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           dependsOn: deps,
           gateId,
           target: taskInput.target ?? null,
+          kind: taskInput.kind ?? null,
           targetReason: coordinatorIsBot
             ? keptNamedReason(
                 coordinatorBot.workerModelSelection,
@@ -6075,7 +6126,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
 
         const run = yield* store.getRun(task.runId);
-        if (input.runStatus === "failed" && run && (task.modelFallbackCount ?? 0) === 0) {
+        if (input.runStatus === "failed" && run) {
           const classified = classifyRetryableModelError(runtimeFailureText);
           if (classified !== null) {
             const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
@@ -6086,23 +6137,30 @@ const make = Effect.fn("BotCollabService.make")(function* (
                     .pipe(Effect.orElseSucceed(() => null))
                 : null;
             const currentModelKey = `${task.providerInstanceId ?? ""} / ${task.model ?? ""}`;
-            const botModelKey = coordinatorShell
-              ? `${coordinatorShell.modelSelection.instanceId} / ${coordinatorShell.modelSelection.model}`
-              : null;
-            if (coordinatorShell && botModelKey !== null && currentModelKey !== botModelKey) {
+            const nextModel =
+              coordinatorBot && coordinatorShell
+                ? (yield* workerModelQueue(
+                    task,
+                    coordinatorBot.workerModelSelection,
+                    coordinatorShell.modelSelection,
+                  )).next
+                : null;
+            const nextModelKey = nextModel ? `${nextModel.instanceId} / ${nextModel.model}` : null;
+            if (nextModelKey !== null && currentModelKey !== nextModelKey) {
               const fallbackReason = `${classified.category}: ${classified.detail}`;
               const reset = yield* store.recordTaskModelFallback({
                 taskId: task.id,
                 from: currentModelKey,
                 reason: fallbackReason,
                 resetForRelaunch: true,
+                expectedCount: task.modelFallbackCount ?? 0,
                 now,
               });
               if (reset) {
                 yield* recordQuiet({
                   threadId: run.coordinatorThreadId,
                   dedupeKey: `worker-model-fallback-runtime:${task.id}:${currentModelKey}`,
-                  line: `Task ${task.id} (${task.title}) failed at runtime on ${currentModelKey} (${fallbackReason}); T3 fell back once to your own model (${botModelKey}) and re-launched it.`,
+                  line: `Task ${task.id} (${task.title}) failed at runtime on ${currentModelKey} (${fallbackReason}); T3 moved it to ${nextModelKey} and re-launched it.`,
                 });
                 yield* scheduleReadyTasks(task.runId);
                 yield* publishSnapshot;

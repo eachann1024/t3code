@@ -45,6 +45,7 @@ import {
   type BotTimelineRecord,
   type BotTimelineRecordKind,
 } from "./types.ts";
+import type { BotTaskKind } from "./BotModelRouting.ts";
 
 export interface RawBotRow {
   readonly id: string;
@@ -225,6 +226,7 @@ export interface RawTaskRow {
   readonly model_fallback_from?: string | null;
   readonly model_fallback_reason?: string | null;
   readonly target_reason?: string | null;
+  readonly kind?: BotTaskKind | null;
   readonly queue_json: string | null;
   readonly sort_order?: number | null;
   readonly needs_coordinator?: number | null;
@@ -564,6 +566,7 @@ export function decodeTask(row: RawTaskRow): BotTaskRecord {
     modelFallbackFrom: row.model_fallback_from ?? null,
     modelFallbackReason: row.model_fallback_reason ?? null,
     targetReason: row.target_reason ?? null,
+    kind: row.kind ?? null,
     queue: parseJson<BotTaskQueue | null>(row.queue_json, null),
     sortOrder: row.sort_order ?? 0,
     needsCoordinator: row.needs_coordinator === 1,

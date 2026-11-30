@@ -18,6 +18,7 @@ import * as LinkOrigin from "../mcp/linkOrigin.ts";
 import * as ThreadAccess from "../mcp/threadAccess.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { BotCollabService } from "./BotCollabService.ts";
+import { BOT_TASK_KINDS } from "./BotModelRouting.ts";
 import type { BotCollabError, BotDispatchTaskInput } from "./BotCollabServiceTypes.ts";
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
@@ -33,6 +34,8 @@ const dependencies = [
   ThreadManagementService.ThreadManagementService,
 ];
 
+const BotTaskKindInput = Schema.Literals(BOT_TASK_KINDS);
+
 const BotTaskSpecInput = Schema.Struct({
   alias: Schema.optional(TrimmedNonEmptyString),
   title: TrimmedNonEmptyString,
@@ -44,6 +47,7 @@ const BotTaskSpecInput = Schema.Struct({
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
   targetReason: Schema.optional(TrimmedNonEmptyString),
+  kind: Schema.optional(BotTaskKindInput),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
@@ -66,6 +70,7 @@ const BotDispatchInputSchema = Schema.Struct({
   gateQuestion: Schema.optional(TrimmedNonEmptyString),
   target: Schema.optional(OrchestratorMcpTarget),
   targetReason: Schema.optional(TrimmedNonEmptyString),
+  kind: Schema.optional(BotTaskKindInput),
   runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   itemId: Schema.optional(TrimmedNonEmptyString),
@@ -106,7 +111,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own detached checkout of the latest branch, which T3 rebases and merges when the worker finishes. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an open Item you own instead of a new one, and `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target` the worker model from Bot settings runs it; `target` picks another and `targetReason` records why. Change a task that exists with `bot_task`.",
+    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own detached checkout of the latest branch, which T3 rebases and merges when the worker finishes. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an open Item you own instead of a new one, and `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target` the model table picks the worker model by `kind` (implement, fix, investigate, chore, review, web, design, hard; read from the title when omitted), and a kind it leaves empty uses the Bot's worker model; `target` picks another and `targetReason` records why. Change a task that exists with `bot_task`.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -753,6 +758,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                   item.interactionMode ?? input.interactionMode,
                 ),
                 targetReason: item.targetReason ?? input.targetReason,
+                kind: item.kind ?? input.kind,
               });
             }
           } else if (input.title && input.spec) {
@@ -770,6 +776,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               scope: input.scope,
               target: normalizeTarget(input.target, input.runtimeMode, input.interactionMode),
               targetReason: input.targetReason,
+              kind: input.kind,
             });
           } else {
             return yield* new OrchestratorMcpFailure({

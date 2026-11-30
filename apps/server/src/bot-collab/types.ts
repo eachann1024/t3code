@@ -22,6 +22,8 @@ export {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
+import type { BotTaskKind } from "./BotModelRouting.ts";
+
 export const BotTaskStatus = Schema.Literals([
   "queued",
   "running",
@@ -282,6 +284,8 @@ export interface BotTaskRecord {
   readonly dependsOn: ReadonlyArray<string>;
   readonly gateId: string | null;
   readonly target: BotTaskTarget | null;
+  /** What kind of work this is; picks the worker model from the routing table. */
+  readonly kind?: BotTaskKind | null | undefined;
   readonly runtimeMode: RuntimeMode | null;
   readonly interactionMode: ProviderInteractionMode | null;
   readonly linkOrigin: OrchestrationV2LinkOrigin | null;

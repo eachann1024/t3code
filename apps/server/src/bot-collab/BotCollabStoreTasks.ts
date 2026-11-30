@@ -201,7 +201,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
                 status, dispatch_id, worker_thread_id, provider_instance_id, model,
                 worktree_path, branch, worktree_cleaned_at, result_status, summary, result,
                 changed_files_json, worker_done_submitted_at, error_message, last_activity_at,
-                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, target_reason, sort_order, created_at, updated_at
+                stuck_notified_at, repo_path, repo_key, target_branch, scope_json, target_reason, kind, sort_order, created_at, updated_at
               ) VALUES (
                 ${task.id}, ${task.runId}, ${task.title}, ${task.spec},
                 ${encodeJson(task.dependsOn)}, ${task.gateId},
@@ -216,6 +216,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
                 ${task.repoPath}, ${task.repoKey ?? null}, ${task.targetBranch},
                 ${task.scope.length > 0 ? encodeJson(task.scope) : null},
                 ${task.targetReason ?? null},
+                ${task.kind ?? null},
                 ${sortOrder},
                 ${task.createdAt}, ${task.updatedAt}
               )

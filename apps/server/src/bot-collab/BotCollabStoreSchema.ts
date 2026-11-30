@@ -78,6 +78,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_tasks", "model_fallback_reason", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "queue_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "target_reason", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "kind", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "needs_coordinator", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "needs_coordinator_reason", "TEXT");
