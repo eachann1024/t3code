@@ -1,4 +1,5 @@
 import { EnvironmentId, ProviderDriverKind, type AcpRegistrySearchAgent } from "@t3tools/contracts";
+import { isForkAcpRegistryVisible } from "@t3tools/shared/forkFeatures";
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -321,20 +322,23 @@ describe("AddProviderInstanceDialog environment routing", () => {
     expect(button("Add instance")).toBeDefined();
   });
 
-  it("submits the ACP registry identity step on Enter", async () => {
-    setup();
-    const mutation = deferred<{ readonly _tag: "Success"; readonly value: unknown }>();
-    settingsHooks.mutate.mockReturnValueOnce(mutation.promise);
-    await using _screen = await render(dialog());
-    await click("Show more");
-    await click("Use Kilo Code");
+  it.skipIf(!isForkAcpRegistryVisible())(
+    "submits the ACP registry identity step on Enter",
+    async () => {
+      setup();
+      const mutation = deferred<{ readonly _tag: "Success"; readonly value: unknown }>();
+      settingsHooks.mutate.mockReturnValueOnce(mutation.promise);
+      await using _screen = await render(dialog());
+      await click("Show more");
+      await click("Use Kilo Code");
 
-    await act(async () => input("#add-provider-label").focus());
-    await userEvent.keyboard("{Enter}");
-    expect(settingsHooks.mutate).toHaveBeenCalledTimes(1);
-    expect(settingsHooks.mutate).toHaveBeenCalledWith(
-      expect.objectContaining({ operation: "create", instanceId: "acpRegistry_kilo_code" }),
-    );
-    await act(async () => mutation.resolve({ _tag: "Success", value: {} }));
-  });
+      await act(async () => input("#add-provider-label").focus());
+      await userEvent.keyboard("{Enter}");
+      expect(settingsHooks.mutate).toHaveBeenCalledTimes(1);
+      expect(settingsHooks.mutate).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: "create", instanceId: "acpRegistry_kilo_code" }),
+      );
+      await act(async () => mutation.resolve({ _tag: "Success", value: {} }));
+    },
+  );
 });
