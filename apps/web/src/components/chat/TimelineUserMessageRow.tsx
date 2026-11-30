@@ -47,7 +47,9 @@ import { FreshSessionRow, ModelSwitchRow } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { BotNoticeRow } from "../../bot-collab/BotNoticeRow";
-import { parseBotNotice } from "../../bot-collab/botNotice";
+import { parseBotNotice, parseBotWorkerAssignment } from "../../bot-collab/botNotice";
+import type { BotWorkerAssignment } from "../../bot-collab/botNotice";
+import { useBotCollabState } from "../../bot-collab/botCollabClient";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
 import {
   buildAttachmentVideoAsset,
@@ -284,6 +286,7 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
 function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const botNotice = ctx.isBotChat === true ? parseBotNotice(row.message.text) : null;
+  const workerAssignment = parseBotWorkerAssignment(row.message.text);
   return ctx.workflowOpening?.messageId === row.message.id ? (
     <WorkflowOpeningBlock
       opening={ctx.workflowOpening}
@@ -299,10 +302,71 @@ function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "messag
       latestInstall={ctx.latestBotInstallMessageId === row.message.id}
       onOpenWorker={ctx.onOpenBotChildThread}
     />
+  ) : workerAssignment !== null ? (
+    <WorkerAssignmentRow row={row} assignment={workerAssignment} />
   ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
     <AutomationMessageRow row={row} />
   ) : (
     <UserTimelineRow row={row} />
+  );
+}
+
+/** The dispatch text is for the worker; the owner sees one folded line and can open the original. */
+function WorkerAssignmentRow({
+  row,
+  assignment,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  assignment: BotWorkerAssignment;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const gt = useGT();
+  const [expanded, setExpanded] = useState(false);
+  const revealRef = findRevealRef(() => setExpanded(true));
+  const { snapshot } = useBotCollabState(ctx.activeThreadEnvironmentId);
+  const botName = (() => {
+    const run = snapshot.runs.find((candidate) =>
+      snapshot.tasks.some((task) => task.id === assignment.taskId && task.runId === candidate.id),
+    );
+    const coordinatorThreadId = run?.coordinatorThreadId ?? assignment.coordinatorThreadId;
+    return snapshot.bots?.find((bot) => bot.homeThreadId === coordinatorThreadId)?.name ?? null;
+  })();
+  const bodyMounted = expanded || ctx.findActive;
+  return (
+    <div className="group flex flex-col items-end gap-1" data-user-message-attribution="automation">
+      <div
+        className={cn(
+          "min-w-0 max-w-[80%] rounded-2xl bg-message text-message-foreground",
+          expanded && "w-full",
+        )}
+        data-user-message-bubble=""
+      >
+        <FoldedMessageHeader
+          icon={MessagesSquareIcon}
+          label={
+            botName === null ? gt("Assigned task:") : gt("Task from {name}:", { name: botName })
+          }
+          fitLabel
+          summary={assignment.title}
+          expanded={expanded}
+          onToggle={() => setExpanded((value) => !value)}
+        />
+        {bodyMounted ? (
+          <div
+            ref={revealRef}
+            hidden={!expanded}
+            className={cn("px-3 pb-3", !ctx.findActive && "max-h-96 overflow-auto")}
+            data-thread-find-text="true"
+          >
+            <UserMessageBody
+              text={row.message.text}
+              skills={ctx.skills}
+              markdownCwd={ctx.markdownCwd}
+            />
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 }
 

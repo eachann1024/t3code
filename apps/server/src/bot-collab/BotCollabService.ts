@@ -284,7 +284,7 @@ function buildWorkerPreamble(input: {
         `- If the repository's AGENTS.md defines an install or build step after changes (for example a desktop install), run it after your last commit and put its outcome in \`bot_worker_done\`.`,
       ];
   return [
-    `[Orca Bot Worker Assignment]`,
+    `[Bot Worker Assignment]`,
     `Run ID: ${input.runId}`,
     `Task ID: ${input.taskId}`,
     `Dispatch ID: ${input.dispatchId}`,

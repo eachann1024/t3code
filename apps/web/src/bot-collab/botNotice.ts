@@ -76,3 +76,26 @@ export function recordNotice(record: BotTimelineRecord): BotNotice {
     taskId: record.relatedTaskId,
   };
 }
+
+export interface BotWorkerAssignment {
+  readonly taskId: string | null;
+  readonly title: string;
+  readonly coordinatorThreadId: string | null;
+}
+
+/** The first message a worker gets; the earliest builds headed it "[Orca Bot Worker Assignment]". */
+export function parseBotWorkerAssignment(text: string): BotWorkerAssignment | null {
+  const trimmed = text.trimStart();
+  if (
+    !trimmed.startsWith("[Bot Worker Assignment]") &&
+    !trimmed.startsWith("[Orca Bot Worker Assignment]")
+  ) {
+    return null;
+  }
+  const field = (name: string) => new RegExp(`^${name}: (.*)$`, "m").exec(trimmed)?.[1]?.trim();
+  return {
+    taskId: field("Task ID") ?? null,
+    title: field("Task Title") ?? "",
+    coordinatorThreadId: field("Coordinator Thread ID") ?? null,
+  };
+}
