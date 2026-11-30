@@ -8,6 +8,7 @@
 - 翻译：英文写在源码里，只手改 `zh.json`；改文案后在受影响的 `apps/web`、`apps/mobile`、`apps/desktop` 各跑 `vp run i18n:generate`，生成器会给其他语言的新 key 填英文。
 - 改了代码的任务结束前，在仓库根目录跑一次 `node fork/fast-build.mjs --target desktop-install`：不会退出正在运行的 App，运行中会先暂存、等 App 退出后替换。只汇报结果（已安装 / 已是最新 / 已暂存 / 失败）。
 - 同步上游：在干净的 `main` 上跑 `./fork/sync-upstream.sh`（默认 rebase，要合并加 `--merge`），用户明确要求推送才加 `--push`。
+- 每次做完就提交，并推送到 `origin` 的 `main`（不强推、不推 `upstream`）。Bot 工人只在自己的目录提交，合入后由协调者推送；同步上游的推送仍按上一条。
 - 只在用户明确要求时开 PR。
 
 # T3 Code
