@@ -57,6 +57,17 @@ export function readStagedDesktopInstall(): StagedDesktopInstall | null {
   };
 }
 
+function isWatcherAlive(pidPath: string): boolean {
+  try {
+    const pid = Number.parseInt(NodeFS.readFileSync(pidPath, "utf8").trim(), 10);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Asks the swap watcher to reopen the app, then quits the app a moment later so this reply
  * still goes out. The quit runs from its own process: it outlives the server that started it.
@@ -64,6 +75,9 @@ export function readStagedDesktopInstall(): StagedDesktopInstall | null {
 export function quitDesktopToApplyInstall(install: StagedDesktopInstall): void {
   if (!NodeFS.existsSync("/usr/bin/osascript"))
     throw new Error("Restarting to apply is only available on macOS.");
+  // Without the watcher nothing swaps the build in or reopens the app, so quitting would only close it.
+  if (!isWatcherAlive(NodePath.join(NodePath.dirname(install.pendingJsonPath), "watcher.pid")))
+    throw new Error("The update helper is not running. Quit and reopen the app yourself.");
   const pending = readJson(install.pendingJsonPath);
   const bundleId = pending?.["bundleId"];
   if (!pending || typeof bundleId !== "string")

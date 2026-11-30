@@ -857,25 +857,29 @@ const make = Effect.gen(function* () {
           `,
       timelineRecords: coordinatorThreadId
         ? sql<RawTimelineRow>`
-            SELECT t.* FROM bot_collab_timeline t
-            WHERE t.thread_id = ${coordinatorThreadId}
-              AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
-                SELECT 1 FROM bot_collab_pending_wrap_ups w
-                WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
-              ))
-            ORDER BY t.created_at ASC
-            LIMIT 400
+            SELECT * FROM (
+              SELECT t.* FROM bot_collab_timeline t
+              WHERE t.thread_id = ${coordinatorThreadId}
+                AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
+                  SELECT 1 FROM bot_collab_pending_wrap_ups w
+                  WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
+                ))
+              ORDER BY t.created_at DESC
+              LIMIT 400
+            ) ORDER BY created_at ASC
           `
         : sql<RawTimelineRow>`
-            SELECT t.* FROM bot_collab_timeline t
-            JOIN bot_collab_bots b ON b.id = t.bot_id
-            WHERE b.deleted_at IS NULL
-              AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
-                SELECT 1 FROM bot_collab_pending_wrap_ups w
-                WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
-              ))
-            ORDER BY t.created_at ASC
-            LIMIT 1000
+            SELECT * FROM (
+              SELECT t.* FROM bot_collab_timeline t
+              JOIN bot_collab_bots b ON b.id = t.bot_id
+              WHERE b.deleted_at IS NULL
+                AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
+                  SELECT 1 FROM bot_collab_pending_wrap_ups w
+                  WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
+                ))
+              ORDER BY t.created_at DESC
+              LIMIT 1000
+            ) ORDER BY created_at ASC
           `,
       // Every thread a live Bot runs for itself, unbounded, so clients can keep them all out of
       // the owner's thread list however old they are.

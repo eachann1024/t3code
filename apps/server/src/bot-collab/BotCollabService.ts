@@ -262,7 +262,7 @@ function buildWorkerPreamble(input: {
     ? [
         `- Your working directory is ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. It is not a branch. Other workers run in parallel in their own directories. Edit, build and commit ONLY here; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
         ws.installing
-          ? `- The directory starts without build output, and T3 is already installing its dependencies here in the background (\`pnpm install --frozen-lockfile --prefer-offline\`); do not start a second install. Before you need \`node_modules\`, wait for it: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. If it does not say \`done\`, install them yourself.`
+          ? `- The directory starts without build output, and T3 is already installing its dependencies here in the background (\`pnpm install --frozen-lockfile --prefer-offline\`); do not start a second install. Before you need \`node_modules\`, wait for it: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. If it still says \`running\`, keep waiting; install them yourself only when it says \`failed\`.`
           : `- The directory starts without installed dependencies or build output; install them here first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
         `- Commit here (hooks must pass) and leave the directory clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself, and do not create a branch: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this directory (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
         `- Do NOT run \`desktop-install\` or other post-merge repo-wide install steps yourself when working in a \`repo\` worktree; T3 runs post-merge verification (\`check:changed\`) and \`desktop-install\` automatically on \`${ws.targetBranch}\` once the repo's batch finishes merging.`,
@@ -4717,13 +4717,26 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return (yield* store.getTask(input.taskId)) ?? cancelled.task;
   });
 
+  /** The owner's panel acts on tasks of a live Bot only. */
+  const requireLiveBotTask = Effect.fn("BotCollabService.requireLiveBotTask")(function* (
+    taskId: string,
+  ) {
+    const task = yield* store.getTask(taskId);
+    if (!task) {
+      return yield* makeBotCollabError("task_not_found", `Task ${taskId} not found.`);
+    }
+    const run = yield* store.getRun(task.runId);
+    const bot = run ? yield* store.getBotByHomeThread(run.coordinatorThreadId) : null;
+    if (!run || !bot || bot.deletedAt !== null) {
+      return yield* makeBotCollabError("bot_not_found", `Task ${taskId} belongs to no live Bot.`);
+    }
+    return { task, run };
+  });
+
   const retryTask: BotCollabService["Service"]["retryTask"] = Effect.fn(
     "BotCollabService.retryTask",
   )(function* (input) {
-    const task = yield* store.getTask(input.taskId);
-    if (!task) {
-      return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
-    }
+    const { task } = yield* requireLiveBotTask(input.taskId);
     const now = yield* nowIso;
     const reset = yield* store.retryFailedTask({ taskId: input.taskId, now });
     if (!reset) {
@@ -4749,10 +4762,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const dismissTask: BotCollabService["Service"]["dismissTask"] = Effect.fn(
     "BotCollabService.dismissTask",
   )(function* (input) {
-    const task = yield* store.getTask(input.taskId);
-    if (!task) {
-      return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
-    }
+    yield* requireLiveBotTask(input.taskId);
     const dismissed = yield* store.dismissFailedTask({
       taskId: input.taskId,
       now: yield* nowIso,
@@ -4769,12 +4779,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const resolveConflictWithWorker: BotCollabService["Service"]["resolveConflictWithWorker"] =
     Effect.fn("BotCollabService.resolveConflictWithWorker")(function* (input) {
-      const task = yield* store.getTask(input.taskId);
-      if (!task) {
-        return yield* makeBotCollabError("task_not_found", `Task ${input.taskId} not found.`);
-      }
-      const run = yield* store.getRun(task.runId);
-      if (!run || task.workerThreadId === null || task.worktreePath === null) {
+      const { task, run } = yield* requireLiveBotTask(input.taskId);
+      if (task.workerThreadId === null || task.worktreePath === null) {
         return yield* makeBotCollabError(
           "invalid_state",
           `Task ${input.taskId} has no worker to hand the conflict to.`,
