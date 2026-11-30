@@ -108,6 +108,9 @@ const CreateBotBody = Schema.Struct({
   workerModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   locale: Schema.optional(Schema.String),
 });
+const ReorderBotsBody = Schema.Struct({
+  botIds: Schema.Array(TrimmedNonEmptyString),
+});
 const UpdateBotBody = Schema.Struct({
   botId: TrimmedNonEmptyString,
   name: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_LENGTH))),
@@ -173,6 +176,7 @@ const decodeTakeoverBody = Schema.decodeUnknownEffect(TakeoverBody);
 const decodeDispatchBody = Schema.decodeUnknownEffect(DispatchBody);
 const decodeCreateBotBody = Schema.decodeUnknownEffect(CreateBotBody);
 const decodeUpdateBotBody = Schema.decodeUnknownEffect(UpdateBotBody);
+const decodeReorderBotsBody = Schema.decodeUnknownEffect(ReorderBotsBody);
 const decodeBotIdBody = Schema.decodeUnknownEffect(BotIdBody);
 const decodeWriteBotFilesBody = Schema.decodeUnknownEffect(WriteBotFilesBody);
 const decodeItemActionBody = Schema.decodeUnknownEffect(ItemActionBody);
@@ -523,6 +527,19 @@ const layerUpdateBotRoute = HttpRouter.add(
   ),
 );
 
+const layerReorderBotsRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/reorder",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeReorderBotsBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.reorderBots(body));
+    }),
+  ),
+);
+
 const layerDeleteBotRoute = HttpRouter.add(
   "POST",
   "/api/bot/bots/delete",
@@ -769,6 +786,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerCleanupTaskRoute,
   layerCreateBotRoute,
   layerUpdateBotRoute,
+  layerReorderBotsRoute,
   layerDeleteBotRoute,
   layerReadBotFilesRoute,
   layerWriteBotFilesRoute,

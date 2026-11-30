@@ -120,6 +120,7 @@ export class BotCollabStore extends Context.Service<
     readonly getBot: (botId: string) => Effect.Effect<BotRecord | null>;
     readonly getBotByHomeThread: (homeThreadId: string) => Effect.Effect<BotRecord | null>;
     readonly insertBot: (bot: BotRecord) => Effect.Effect<BotRecord>;
+    readonly reorderBots: (botIds: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<string>>;
     readonly updateBot: (input: {
       readonly botId: string;
       readonly name?: string | undefined;
@@ -814,7 +815,7 @@ const make = Effect.gen(function* () {
       bots: sql<RawBotRow>`
         SELECT * FROM bot_collab_bots
         WHERE deleted_at IS NULL
-        ORDER BY created_at ASC
+        ORDER BY sidebar_order ASC, created_at ASC, id ASC
       `,
       runs: coordinatorThreadId
         ? runId

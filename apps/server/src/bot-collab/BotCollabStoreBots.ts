@@ -44,31 +44,94 @@ export const makeBotsOps = (ctx: StoreCtx) => {
 
   const insertBot: BotCollabStore["Service"]["insertBot"] = (bot) => {
     const staleItems = bot.staleItems ?? decodeBotStaleItemsSettings(undefined, bot.staleAfterDays);
-    const stored: BotRecord = {
-      ...bot,
-      staleItems,
-      staleAfterDays: staleItems.on ? staleItems.days : null,
-    };
-    return sql`
-      INSERT INTO bot_collab_bots (
-        id, name, avatar_json, description, instructions, project_id, home_thread_id,
-        home_dir, tidy_json, patrol_json, worker_model_json, stale_after_days, stale_items_on,
-        wrap_up_json, next_item_number, paused, created_at, updated_at, deleted_at
-      ) VALUES (
-        ${stored.id}, ${stored.name}, ${encodeJson(stored.avatar)}, ${stored.description},
-        ${stored.instructions}, ${stored.projectId}, ${stored.homeThreadId},
-        ${stored.homeDir}, ${encodeJson(stored.tidy)}, ${encodeJson(stored.patrol)},
-        ${stored.workerModelSelection ? encodeJson(stored.workerModelSelection) : null},
-        ${staleItems.days}, ${staleItems.on ? 1 : 0},
-        ${stored.wrapUp ? encodeJson(stored.wrapUp) : null}, ${stored.nextItemNumber},
-        ${stored.paused ? 1 : 0}, ${stored.createdAt}, ${stored.updatedAt}, ${stored.deletedAt}
+    return sql
+      .withTransaction(
+        Effect.gen(function* () {
+          // New bots sit after every living row, including ones that were never reordered (order 0).
+          const rows = yield* sql<{ next_order: number | null }>`
+            SELECT COALESCE(MAX(sidebar_order), 0) + 10 AS next_order
+            FROM bot_collab_bots
+            WHERE deleted_at IS NULL
+          `;
+          const stored: BotRecord = {
+            ...bot,
+            staleItems,
+            staleAfterDays: staleItems.on ? staleItems.days : null,
+            sidebarOrder: rows[0]?.next_order ?? 10,
+          };
+          yield* sql`
+            INSERT INTO bot_collab_bots (
+              id, name, avatar_json, description, instructions, project_id, home_thread_id,
+              home_dir, tidy_json, patrol_json, worker_model_json, stale_after_days, stale_items_on,
+              wrap_up_json, next_item_number, paused, sidebar_order, created_at, updated_at, deleted_at
+            ) VALUES (
+              ${stored.id}, ${stored.name}, ${encodeJson(stored.avatar)}, ${stored.description},
+              ${stored.instructions}, ${stored.projectId}, ${stored.homeThreadId},
+              ${stored.homeDir}, ${encodeJson(stored.tidy)}, ${encodeJson(stored.patrol)},
+              ${stored.workerModelSelection ? encodeJson(stored.workerModelSelection) : null},
+              ${staleItems.days}, ${staleItems.on ? 1 : 0},
+              ${stored.wrapUp ? encodeJson(stored.wrapUp) : null}, ${stored.nextItemNumber},
+              ${stored.paused ? 1 : 0}, ${stored.sidebarOrder ?? 0}, ${stored.createdAt},
+              ${stored.updatedAt}, ${stored.deletedAt}
+            )
+          `;
+          return stored;
+        }),
       )
-    `.pipe(
-      Effect.tap(() => bumpSnapshot),
-      Effect.as(stored),
-      Effect.orDie,
-    );
+      .pipe(
+        Effect.tap(() => bumpSnapshot),
+        Effect.orDie,
+      );
   };
+
+  const reorderBots: BotCollabStore["Service"]["reorderBots"] = (botIds) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<{
+            id: string;
+            sidebar_order: number | null;
+            created_at: string;
+          }>`
+            SELECT id, sidebar_order, created_at FROM bot_collab_bots
+            WHERE deleted_at IS NULL
+          `;
+          const live = [...rows].sort((a, b) => {
+            const order = (a.sidebar_order ?? 0) - (b.sidebar_order ?? 0);
+            if (order !== 0) return order;
+            return a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
+          });
+          const liveIds = new Set(live.map((row) => row.id));
+          const seen = new Set<string>();
+          const requested: string[] = [];
+          for (const id of botIds) {
+            if (!liveIds.has(id) || seen.has(id)) continue;
+            seen.add(id);
+            requested.push(id);
+          }
+          const ordered = [
+            ...requested,
+            ...live.map((row) => row.id).filter((id) => !seen.has(id)),
+          ];
+          const unchanged =
+            ordered.length === live.length && ordered.every((id, index) => id === live[index]?.id);
+          if (!unchanged) {
+            for (let index = 0; index < ordered.length; index += 1) {
+              yield* sql`
+                UPDATE bot_collab_bots
+                SET sidebar_order = ${(index + 1) * 10}
+                WHERE id = ${ordered[index]} AND deleted_at IS NULL
+              `;
+            }
+          }
+          return { ordered, changed: !unchanged };
+        }),
+      )
+      .pipe(
+        Effect.tap(({ changed }) => (changed ? bumpSnapshot : Effect.void)),
+        Effect.map(({ ordered }) => ordered),
+        Effect.orDie,
+      );
 
   const updateBot: BotCollabStore["Service"]["updateBot"] = Effect.fn("BotCollabStore.updateBot")(
     function* (input) {
@@ -283,6 +346,7 @@ export const makeBotsOps = (ctx: StoreCtx) => {
     getBot,
     getBotByHomeThread,
     insertBot,
+    reorderBots,
     updateBot,
     recordTidyRunCompletion,
     recordPatrolRunCompletion,

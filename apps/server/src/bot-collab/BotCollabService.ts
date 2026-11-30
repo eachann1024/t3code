@@ -716,6 +716,9 @@ export class BotCollabService extends Context.Service<
     ) => Effect.Effect<BotCleanupWorktreeResult, BotCollabError>;
     readonly createBot: (input: BotCreateInput) => Effect.Effect<BotRecord, BotCollabError>;
     readonly updateBot: (input: BotUpdateInput) => Effect.Effect<BotRecord, BotCollabError>;
+    readonly reorderBots: (input: {
+      readonly botIds: ReadonlyArray<string>;
+    }) => Effect.Effect<{ readonly botIds: ReadonlyArray<string> }, BotCollabError>;
     readonly updateSelfProfile: (
       input: BotSelfProfileUpdateInput,
     ) => Effect.Effect<BotSelfProfileResult, BotCollabError>;
@@ -11359,6 +11362,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return updated;
   });
 
+  const reorderBots: BotCollabService["Service"]["reorderBots"] = Effect.fn(
+    "BotCollabService.reorderBots",
+  )(function* (input) {
+    if (input.botIds.length > 500) {
+      return yield* makeBotCollabError("invalid_request", "Too many bots to reorder.");
+    }
+    const botIds = yield* store.reorderBots(input.botIds);
+    yield* publishSnapshot;
+    return { botIds };
+  });
+
   const updateSelfProfile: BotCollabService["Service"]["updateSelfProfile"] = Effect.fn(
     "BotCollabService.updateSelfProfile",
   )(function* (input) {
@@ -12817,6 +12831,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     wrapUp,
     createBot,
     updateBot,
+    reorderBots,
     updateSelfProfile,
     deleteBot,
     readBotFiles,

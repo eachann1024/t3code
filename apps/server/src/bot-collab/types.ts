@@ -85,6 +85,8 @@ export interface BotRecord {
   readonly wrapUp?: import("@t3tools/contracts").BotWrapUpSettings | undefined;
   readonly nextItemNumber: number;
   readonly paused: boolean;
+  /** Sidebar position. 0 means "not reordered yet", so created_at still decides. */
+  readonly sidebarOrder?: number | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly deletedAt: string | null;

@@ -1,3 +1,19 @@
+import {
+  DndContext,
+  type CollisionDetection,
+  type DragEndEvent,
+  closestCenter,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import { restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import {
+  SortableContext,
+  arrayMove,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   threadRuntimeIsActive,
@@ -18,9 +34,11 @@ import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 
-import { isTrailingDoubleClick } from "../components/Sidebar.logic";
+import { animateSidebarLayoutChanges, isTrailingDoubleClick } from "../components/Sidebar.logic";
+import { SidebarPointerSensor } from "../components/Sidebar.pointer";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { readLocalApi } from "../localApi";
@@ -33,7 +51,14 @@ import { openBotDemand } from "./BotDemandCard";
 import { BotDemandRow } from "./BotDemandRow";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
 import { botLiveStateLabel } from "./botStatusWords";
-import { deleteBot, patrolBotNow, updateBot, useBotCollabState } from "./botCollabClient";
+import {
+  deleteBot,
+  patrolBotNow,
+  reorderBots,
+  updateBot,
+  useBotCollabState,
+} from "./botCollabClient";
+import { orderBots } from "./botSidebarOrder";
 import type { BotRecord } from "./types";
 import { useBotDemands } from "./useBotDemands";
 
@@ -77,6 +102,55 @@ function isRepeatOnSameControl(detail: number, lastClickAt: number, now: number)
 function isActivationKey(event: ReactKeyboardEvent) {
   return event.key === "Enter" || event.key === " ";
 }
+
+// Same press distance as thread rows. Touch stays a scroll, not a reorder.
+const BOT_ROW_DRAG_DISTANCE = 6;
+const BOT_ROW_DRAG_OUT_MARGIN_PX = 16;
+
+class BotRowPointerSensor extends SidebarPointerSensor {
+  static override activators = [
+    {
+      eventName: "onPointerDown" as const,
+      handler: ({ nativeEvent }: ReactPointerEvent) => {
+        if (!nativeEvent.isPrimary || nativeEvent.button !== 0) return false;
+        if (nativeEvent.pointerType === "touch") return false;
+        const target = nativeEvent.target;
+        return !(target instanceof Element && target.closest("[data-bot-drag-ignore]"));
+      },
+    },
+  ];
+}
+
+function pointerLeftBotList(list: HTMLElement | null, point: { x: number; y: number }): boolean {
+  if (list === null) return true;
+  const rect = list.getBoundingClientRect();
+  return (
+    point.y < rect.top - BOT_ROW_DRAG_OUT_MARGIN_PX ||
+    point.y > rect.bottom + BOT_ROW_DRAG_OUT_MARGIN_PX
+  );
+}
+
+const botRowCollision: CollisionDetection = (args) => {
+  const pointerY = args.pointerCoordinates?.y;
+  if (pointerY == null) return closestCenter(args);
+  const rows = [];
+  for (const container of args.droppableContainers) {
+    const rect = args.droppableRects.get(container.id);
+    if (!rect) continue;
+    rows.push({ id: container.id, top: rect.top, mid: rect.top + rect.height / 2 });
+  }
+  rows.sort((a, b) => a.top - b.top || String(a.id).localeCompare(String(b.id)));
+  if (!rows.some((row) => row.id === args.active.id)) return closestCenter(args);
+  // Count how many other rows the pointer has passed. That index, read back from the
+  // full list, is the row to swap with — the active row itself until a midpoint is crossed.
+  let index = 0;
+  for (const row of rows) {
+    if (row.id === args.active.id) continue;
+    if (pointerY > row.mid) index += 1;
+  }
+  const target = rows[index];
+  return target ? [{ id: target.id }] : [];
+};
 
 function BotRevealRow({
   isActive,
@@ -176,6 +250,11 @@ function SidebarBotEntry({
 }) {
   const gt = useGT();
   const { listed } = useBotDemands(environmentId, bot);
+  const { listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
+    useSortable({
+      id: bot.id,
+      animateLayoutChanges: animateSidebarLayoutChanges,
+    });
   // The Bot's own chat running a turn is the Bot itself at work.
   const homeRunning = threadRuntimeIsActive(homeThread?.runtime);
   const unread = isBotThreadUnread(homeThread);
@@ -252,14 +331,22 @@ function SidebarBotEntry({
   };
 
   return (
-    <div className="flex flex-col">
+    <div
+      ref={setNodeRef}
+      data-bot-entry={bot.id}
+      style={{ transform: CSS.Translate.toString(transform), transition }}
+      className={cn("flex flex-col", isDragging && "relative z-10")}
+    >
       <BotRevealRow
         isActive={isHomeActive}
         threadKey={homeThreadKey}
         revealActiveRow={revealActiveRow}
+        ref={setActivatorNodeRef}
+        {...listeners}
         className={cn(
           "group/bot-row flex items-start gap-2 rounded-md py-1.25 pr-1 pl-1.25 transition-colors select-none",
           isHomeActive ? "bg-sidebar-row-active text-foreground" : "hover:bg-sidebar-row-hover",
+          isDragging && "bg-sidebar shadow-lg",
         )}
         onContextMenu={onContextMenu}
       >
@@ -294,6 +381,10 @@ function SidebarBotEntry({
             type="button"
             aria-label={isFolded ? gt("Expand bot items") : gt("Collapse bot items")}
             aria-expanded={!isFolded}
+            data-bot-drag-ignore=""
+            onPointerDown={(event) => {
+              event.stopPropagation();
+            }}
             onClick={toggleFromChevron}
             onKeyDown={toggleChevronFromKey}
             className="inline-flex size-4 shrink-0 cursor-pointer self-center items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
@@ -307,7 +398,13 @@ function SidebarBotEntry({
       </BotRevealRow>
 
       {!isFolded && hasChildRows ? (
-        <div className="mt-0.5 flex flex-col gap-px pl-4">
+        <div
+          className="mt-0.5 flex flex-col gap-px pl-4"
+          data-bot-drag-ignore=""
+          onPointerDown={(event) => {
+            event.stopPropagation();
+          }}
+        >
           {listed.map((demand) => (
             <BotDemandRow
               key={demand.key}
@@ -365,12 +462,73 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const foldedBotIds = new Set(foldedBotIdList);
   const [newBotOpen, setNewBotOpen] = useState(false);
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
+  const [pendingOrder, setPendingOrder] = useState<ReadonlyArray<string> | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const sensorRef = useRef<SidebarPointerSensor | null>(null);
+  const dragCancelledRef = useRef(false);
+  const saveGen = useRef(0);
+  const saveChain = useRef(Promise.resolve());
+  const sensorOptions = {
+    distance: BOT_ROW_DRAG_DISTANCE,
+    onAttach: (sensor: SidebarPointerSensor) => {
+      sensorRef.current = sensor;
+    },
+    onFinish: () => {
+      sensorRef.current = null;
+    },
+    onMove: (point: { x: number; y: number }) => {
+      if (!pointerLeftBotList(listRef.current, point)) return false;
+      sensorRef.current?.cancel();
+      return true;
+    },
+    onDrop: (point: { x: number; y: number }) => pointerLeftBotList(listRef.current, point),
+  };
+  const sensors = useSensors(useSensor(BotRowPointerSensor, sensorOptions));
+  const visibleBots = orderBots(bots, pendingOrder);
+  const serverKey = orderBots(bots, null)
+    .map((bot) => bot.id)
+    .join("\0");
+  if (pendingOrder !== null && visibleBots.map((bot) => bot.id).join("\0") === serverKey) {
+    setPendingOrder(null);
+  }
 
   if (environmentId === null) return null;
 
   const editingBot = editingBotId ? (bots.find((bot) => bot.id === editingBotId) ?? null) : null;
 
-  const visibleBots = [...bots].toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const handleDragStart = () => {
+    dragCancelledRef.current = false;
+  };
+  const handleDragCancel = () => {
+    dragCancelledRef.current = true;
+  };
+  const handleDragEnd = (event: DragEndEvent) => {
+    if (dragCancelledRef.current) return;
+    const overId = event.over === null ? null : String(event.over.id);
+    const activeId = String(event.active.id);
+    if (overId === null || overId === activeId) return;
+    const ids = visibleBots.map((bot) => bot.id);
+    const from = ids.indexOf(activeId);
+    const to = ids.indexOf(overId);
+    if (from < 0 || to < 0 || from === to) return;
+    const next = arrayMove(ids, from, to);
+    const gen = ++saveGen.current;
+    setPendingOrder(next);
+    saveChain.current = saveChain.current.then(async () => {
+      if (saveGen.current !== gen) return;
+      try {
+        await reorderBots(environmentId, next);
+      } catch (error) {
+        if (saveGen.current !== gen) return;
+        setPendingOrder(null);
+        toastManager.add({
+          type: "error",
+          title: gt("Couldn't save bot order"),
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+  };
 
   const handleBotRowContextMenu = (bot: BotRecord, event: ReactMouseEvent) => {
     event.preventDefault();
@@ -539,37 +697,56 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               <span className="truncate">{gt("Create a bot")}</span>
             </button>
           ) : (
-            <div className="flex flex-col gap-0.5">
-              {visibleBots.map((bot) => {
-                const homeThreadRef = scopeThreadRef(
-                  environmentId,
-                  ThreadId.make(bot.homeThreadId),
-                );
-                const homeThreadKey = scopedThreadKey(homeThreadRef);
-                return (
-                  <SidebarBotEntry
-                    key={bot.id}
-                    environmentId={environmentId}
-                    bot={bot}
-                    homeThreadKey={homeThreadKey}
-                    homeThread={threadsByKey.get(homeThreadKey)}
-                    isHomeActive={routeRowThreadKey === homeThreadKey}
-                    conversationCovered={conversationCovered}
-                    isFolded={foldedBotIds.has(bot.id)}
-                    onToggleFold={() =>
-                      setFoldedBotIdList((prev) =>
-                        prev.includes(bot.id)
-                          ? prev.filter((id) => id !== bot.id)
-                          : [...prev, bot.id],
-                      )
-                    }
-                    revealActiveRow={revealActiveRow}
-                    onActivate={() => onThreadActivate(homeThreadRef)}
-                    onContextMenu={(event) => handleBotRowContextMenu(bot, event)}
-                  />
-                );
-              })}
-            </div>
+            <DndContext
+              sensors={sensors}
+              collisionDetection={botRowCollision}
+              modifiers={[restrictToVerticalAxis]}
+              autoScroll={{ threshold: { x: 0, y: 0.15 }, acceleration: 3 }}
+              onDragStart={handleDragStart}
+              onDragCancel={handleDragCancel}
+              onDragEnd={handleDragEnd}
+            >
+              <SortableContext
+                items={visibleBots.map((bot) => bot.id)}
+                strategy={verticalListSortingStrategy}
+              >
+                <div
+                  ref={listRef}
+                  className="flex flex-col gap-0.5"
+                  style={{ touchAction: "pan-y" }}
+                >
+                  {visibleBots.map((bot) => {
+                    const homeThreadRef = scopeThreadRef(
+                      environmentId,
+                      ThreadId.make(bot.homeThreadId),
+                    );
+                    const homeThreadKey = scopedThreadKey(homeThreadRef);
+                    return (
+                      <SidebarBotEntry
+                        key={bot.id}
+                        environmentId={environmentId}
+                        bot={bot}
+                        homeThreadKey={homeThreadKey}
+                        homeThread={threadsByKey.get(homeThreadKey)}
+                        isHomeActive={routeRowThreadKey === homeThreadKey}
+                        conversationCovered={conversationCovered}
+                        isFolded={foldedBotIds.has(bot.id)}
+                        onToggleFold={() =>
+                          setFoldedBotIdList((prev) =>
+                            prev.includes(bot.id)
+                              ? prev.filter((id) => id !== bot.id)
+                              : [...prev, bot.id],
+                          )
+                        }
+                        revealActiveRow={revealActiveRow}
+                        onActivate={() => onThreadActivate(homeThreadRef)}
+                        onContextMenu={(event) => handleBotRowContextMenu(bot, event)}
+                      />
+                    );
+                  })}
+                </div>
+              </SortableContext>
+            </DndContext>
           )
         ) : null}
       </section>

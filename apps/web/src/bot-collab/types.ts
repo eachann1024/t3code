@@ -61,6 +61,8 @@ export interface BotRecord {
   readonly wrapUp?: BotWrapUpSettings | undefined;
   readonly nextItemNumber: number;
   readonly paused: boolean;
+  /** Sidebar position. Missing or 0 keeps the historical created-at order. */
+  readonly sidebarOrder?: number | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly deletedAt: string | null;

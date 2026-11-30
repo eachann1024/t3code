@@ -65,6 +65,7 @@ export interface RawBotRow {
   readonly wrap_up_json?: string | null | undefined;
   readonly next_item_number: number;
   readonly paused: number;
+  readonly sidebar_order?: number | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly deleted_at: string | null;
@@ -404,6 +405,7 @@ export function decodeBot(row: RawBotRow): BotRecord {
     wrapUp: decodeBotWrapUpSettings(parseJson<unknown>(row.wrap_up_json, {})),
     nextItemNumber: row.next_item_number ?? 1,
     paused: row.paused === 1,
+    sidebarOrder: row.sidebar_order ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     deletedAt: row.deleted_at,

@@ -76,8 +76,11 @@ function keyFor(environmentId: EnvironmentId | null): string {
 
 function normalizeBotRecord(raw: BotRecord): BotRecord {
   const staleItems = decodeBotStaleItemsSettings(raw.staleItems, raw.staleAfterDays);
+  const sidebarOrder = raw.sidebarOrder;
   return {
     ...raw,
+    sidebarOrder:
+      typeof sidebarOrder === "number" && Number.isFinite(sidebarOrder) ? sidebarOrder : 0,
     tidy: decodeBotTidySettings(raw.tidy),
     patrol: decodeBotPatrolSettings(raw.patrol),
     staleItems,
@@ -389,6 +392,22 @@ export async function updateBot(
   );
   void refreshBotSnapshot(environmentId);
   return normalizeBotResponse(environmentId, result.bot);
+}
+
+export async function reorderBots(
+  environmentId: EnvironmentId | null,
+  botIds: ReadonlyArray<string>,
+): Promise<ReadonlyArray<string>> {
+  const result = await requestJson<{ readonly botIds: ReadonlyArray<string> }>(
+    environmentId,
+    "/api/bot/bots/reorder",
+    {
+      method: "POST",
+      body: JSON.stringify({ botIds }),
+    },
+  );
+  await refreshBotSnapshot(environmentId);
+  return result.botIds;
 }
 
 export async function readBotFiles(

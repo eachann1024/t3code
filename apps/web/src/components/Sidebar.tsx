@@ -169,6 +169,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { SidebarBotsSection } from "../bot-collab/SidebarBotsSection";
+import { compareBotSidebarOrder } from "../bot-collab/botSidebarOrder";
 import { getBotManagedThreadKeys } from "../bot-collab/botSelectors";
 import { useBotCollabState } from "../bot-collab/botCollabClient";
 import {
@@ -1576,7 +1577,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             const pinnedA = threadByKey.get(keyA)?.pinnedAt ? 1 : 0;
             const pinnedB = threadByKey.get(keyB)?.pinnedAt ? 1 : 0;
             if (pinnedA !== pinnedB) return pinnedB - pinnedA;
-            return a.createdAt.localeCompare(b.createdAt);
+            return compareBotSidebarOrder(a, b);
           })
           .map((bot) =>
             scopedThreadKey(scopeThreadRef(primaryEnvironmentId, ThreadId.make(bot.homeThreadId))),
