@@ -8,9 +8,11 @@ import { MenuCheckboxItem, MenuGroup, MenuGroupLabel, MenuItem, MenuSeparator } 
 import {
   BOT_DETAILS_ITEMS,
   isDefaultBotDetailsVisibility,
+  isDefaultThreadDetailsOrder,
   isDefaultThreadDetailsVisibility,
   resetBotDetailsItems,
   resolveBotDetailsVisibility,
+  resolveThreadDetailsOrder,
   resolveThreadDetailsVisibility,
   RESET_THREAD_DETAILS_ITEMS,
   setBotDetailsItem,
@@ -25,6 +27,7 @@ export function ThreadDetailsItemsMenuItems({ bot = false }: { bot?: boolean }) 
 
 function RegularThreadDetailsItemsMenuItems() {
   const visibility = useClientSettings(resolveThreadDetailsVisibility);
+  const order = useClientSettings(resolveThreadDetailsOrder);
   const m = useMessages();
   return (
     <>
@@ -48,7 +51,9 @@ function RegularThreadDetailsItemsMenuItems() {
       </MenuGroup>
       <MenuSeparator />
       <MenuItem
-        disabled={isDefaultThreadDetailsVisibility(visibility)}
+        disabled={
+          isDefaultThreadDetailsVisibility(visibility) && isDefaultThreadDetailsOrder(order)
+        }
         onClick={() => updateClientSettings(RESET_THREAD_DETAILS_ITEMS)}
       >
         <T>Reset to default</T>
