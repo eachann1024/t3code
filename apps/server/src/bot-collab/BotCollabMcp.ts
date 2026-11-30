@@ -105,6 +105,7 @@ const BotTaskSummarySchema = Schema.Struct({
   preCommitExitCode: Schema.NullOr(Schema.Int),
   modelFallbackCount: Schema.Int,
   modelFallbackFrom: Schema.NullOr(Schema.String),
+  modelFallbackTo: Schema.NullOr(Schema.String),
   modelFallbackReason: Schema.NullOr(Schema.String),
   modelSource: Schema.NullOr(Schema.Literals(["owner_configured", "owner_named"])),
 });
@@ -617,6 +618,7 @@ function toTaskSummary(task: {
   readonly preCommitExitCode?: number | null | undefined;
   readonly modelFallbackCount?: number | undefined;
   readonly modelFallbackFrom?: string | null | undefined;
+  readonly modelFallbackTo?: string | null | undefined;
   readonly modelFallbackReason?: string | null | undefined;
   readonly targetReason?: string | null | undefined;
   readonly queue: BotTaskQueue | null;
@@ -644,6 +646,7 @@ function toTaskSummary(task: {
     preCommitExitCode: task.preCommitExitCode ?? null,
     modelFallbackCount: task.modelFallbackCount ?? 0,
     modelFallbackFrom: task.modelFallbackFrom ?? null,
+    modelFallbackTo: task.modelFallbackTo ?? null,
     modelFallbackReason: task.modelFallbackReason ?? null,
     modelSource: (task.targetReason ? "owner_named" : "owner_configured") as BotTaskModelSource,
   };

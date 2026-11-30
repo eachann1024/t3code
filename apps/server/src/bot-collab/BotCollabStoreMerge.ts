@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
-import { type RawTaskRow, decodeTask } from "./BotCollabStoreShared.ts";
+import { type RawTaskRow, decodeTask, encodeJson, parseJson } from "./BotCollabStoreShared.ts";
 
 export const makeMergeOps = (ctx: StoreCtx) => {
   const { sql, bumpSnapshotIf, insertEventRow, insertOutboxRow } = ctx;
@@ -146,34 +146,60 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const existingRows = yield* sql<{
+            readonly model_tried_json: string | null;
+            readonly model_fallback_from: string | null;
+          }>`
+            SELECT model_tried_json, model_fallback_from FROM bot_collab_tasks WHERE id = ${input.taskId} LIMIT 1
+          `;
+          const existing = existingRows[0];
+          if (!existing) return null;
+          const prevTried = parseJson<string[]>(existing.model_tried_json, []);
+          const nextTried =
+            input.triedKey && !prevTried.includes(input.triedKey)
+              ? [...prevTried, input.triedKey]
+              : prevTried;
+          const nextFrom =
+            existing.model_fallback_from && existing.model_fallback_from !== input.from
+              ? `${existing.model_fallback_from} -> ${input.from}`.slice(0, 400)
+              : input.from;
+          const nextTo = input.to ?? null;
           const rows = input.resetForRelaunch
             ? yield* sql<RawTaskRow>`
                 UPDATE bot_collab_tasks
                 SET
                   model_fallback_count = COALESCE(model_fallback_count, 0) + 1,
-                  model_fallback_from = ${input.from},
+                  model_fallback_from = ${nextFrom},
+                  model_fallback_to = ${nextTo},
                   model_fallback_reason = ${input.reason},
+                  model_tried_json = ${nextTried.length > 0 ? encodeJson(nextTried) : null},
                   status = 'queued',
                   dispatch_id = NULL,
                   worker_thread_id = NULL,
                   worker_done_submitted_at = NULL,
                   error_message = NULL,
                   stuck_notified_at = NULL,
+                  queue_json = NULL,
                   last_activity_at = ${input.now},
                   updated_at = ${input.now}
                 WHERE id = ${input.taskId}
                   AND COALESCE(model_fallback_count, 0) = ${input.expectedCount}
+                  AND status IN ('running', 'stuck')
+                  AND (${input.expectedDispatchId ?? null} IS NULL OR dispatch_id = ${input.expectedDispatchId ?? null})
                 RETURNING *
               `
             : yield* sql<RawTaskRow>`
                 UPDATE bot_collab_tasks
                 SET
                   model_fallback_count = COALESCE(model_fallback_count, 0) + 1,
-                  model_fallback_from = ${input.from},
+                  model_fallback_from = ${nextFrom},
+                  model_fallback_to = ${nextTo},
                   model_fallback_reason = ${input.reason},
+                  model_tried_json = ${nextTried.length > 0 ? encodeJson(nextTried) : null},
                   updated_at = ${input.now}
                 WHERE id = ${input.taskId}
                   AND COALESCE(model_fallback_count, 0) = ${input.expectedCount}
+                  AND (${input.expectedDispatchId ?? null} IS NULL OR dispatch_id = ${input.expectedDispatchId ?? null})
                 RETURNING *
               `;
           const row = rows[0];
@@ -182,13 +208,77 @@ export const makeMergeOps = (ctx: StoreCtx) => {
             runId: row.run_id,
             taskId: row.id,
             eventType: "task.model_fallback",
-            payload: { from: input.from, reason: input.reason },
+            payload: { from: input.from, to: nextTo, reason: input.reason },
             createdAt: input.now,
           });
           return decodeTask(row);
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const requeueTaskForCooldown: BotCollabStore["Service"]["requeueTaskForCooldown"] = (input) =>
+    sql<RawTaskRow>`
+      UPDATE bot_collab_tasks
+      SET
+        status = 'queued',
+        dispatch_id = NULL,
+        worker_thread_id = NULL,
+        queue_json = NULL,
+        stuck_notified_at = NULL,
+        updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+        AND status = 'running'
+        AND dispatch_id = ${input.expectedDispatchId}
+        AND worker_thread_id IS NULL
+      RETURNING *
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTask(rows[0]) : null)),
+      Effect.tap(bumpSnapshotIf),
+      Effect.orDie,
+    );
+
+  const recordModelCooldown: BotCollabStore["Service"]["recordModelCooldown"] = (input) =>
+    sql`
+      INSERT INTO bot_collab_model_cooldowns (
+        provider_instance_id, model, cooldown_until_ms, reason, updated_at
+      ) VALUES (
+        ${input.providerInstanceId}, ${input.model}, ${input.cooldownUntilMs}, ${input.reason}, ${input.now}
+      )
+      ON CONFLICT(provider_instance_id, model) DO UPDATE SET
+        cooldown_until_ms = MAX(bot_collab_model_cooldowns.cooldown_until_ms, excluded.cooldown_until_ms),
+        reason = CASE
+          WHEN excluded.cooldown_until_ms >= bot_collab_model_cooldowns.cooldown_until_ms
+          THEN excluded.reason
+          ELSE bot_collab_model_cooldowns.reason
+        END,
+        updated_at = CASE
+          WHEN excluded.cooldown_until_ms >= bot_collab_model_cooldowns.cooldown_until_ms
+          THEN excluded.updated_at
+          ELSE bot_collab_model_cooldowns.updated_at
+        END
+    `.pipe(Effect.asVoid, Effect.orDie);
+
+  const listActiveModelCooldowns: BotCollabStore["Service"]["listActiveModelCooldowns"] = (nowMs) =>
+    sql<{
+      readonly provider_instance_id: string;
+      readonly model: string;
+      readonly cooldown_until_ms: number;
+      readonly reason: string;
+    }>`
+      SELECT provider_instance_id, model, cooldown_until_ms, reason
+      FROM bot_collab_model_cooldowns
+      WHERE cooldown_until_ms > ${nowMs}
+    `.pipe(
+      Effect.map((rows) =>
+        rows.map((row) => ({
+          providerInstanceId: row.provider_instance_id,
+          model: row.model,
+          cooldownUntilMs: row.cooldown_until_ms,
+          reason: row.reason,
+        })),
+      ),
+      Effect.orDie,
+    );
 
   const retryFailedTask: BotCollabStore["Service"]["retryFailedTask"] = (input) =>
     sql
@@ -214,6 +304,11 @@ export const makeMergeOps = (ctx: StoreCtx) => {
               merge_expected_tip = NULL,
               merge_verified_sha = NULL,
               merge_attempts = 0,
+              model_fallback_count = 0,
+              model_fallback_from = NULL,
+              model_fallback_to = NULL,
+              model_fallback_reason = NULL,
+              model_tried_json = NULL,
               last_activity_at = ${input.now},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
@@ -329,6 +424,9 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     recordMergeStage,
     recordMergeBlocked,
     recordTaskModelFallback,
+    requeueTaskForCooldown,
+    recordModelCooldown,
+    listActiveModelCooldowns,
     retryFailedTask,
     dismissFailedTask,
     resumeConflictedTask,

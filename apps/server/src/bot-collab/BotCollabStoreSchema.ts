@@ -75,13 +75,25 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_tasks", "merge_blocked_count", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_count", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_from", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "model_fallback_to", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "model_fallback_reason", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "model_tried_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "queue_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "target_reason", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "kind", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "needs_coordinator", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "needs_coordinator_reason", "TEXT");
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_model_cooldowns (
+        provider_instance_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        cooldown_until_ms INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (provider_instance_id, model)
+      )
+    `;
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_repo_settings (
         repo_path TEXT PRIMARY KEY,

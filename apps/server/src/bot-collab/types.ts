@@ -345,10 +345,12 @@ export interface BotTaskRecord {
   /** When T3 tries a blocked merge again on its own. */
   readonly mergeRetryAt?: string | null | undefined;
   readonly mergeBlockedCount?: number | undefined;
-  /** Number of automatic model fallbacks already performed for this task (max 1). */
+  /** Number of automatic model fallbacks already performed for this task. */
   readonly modelFallbackCount?: number | undefined;
   readonly modelFallbackFrom?: string | null | undefined;
+  readonly modelFallbackTo?: string | null | undefined;
   readonly modelFallbackReason?: string | null | undefined;
+  readonly modelTried?: ReadonlyArray<string> | undefined;
   /** Set when the dispatch named a model the owner did not configure, with their words. */
   readonly targetReason?: string | null | undefined;
   /** Why a ready task still waits; null once it starts. */
@@ -441,6 +443,13 @@ export interface BotOwnedThreadRecord {
   readonly kind: BotOwnedThreadKind;
   /** The task a worker thread ran, also when a later thread took the task over. */
   readonly taskId?: string | undefined;
+}
+
+export interface BotModelCooldownRecord {
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly cooldownUntilMs: number;
+  readonly reason: string;
 }
 
 export interface BotCollabSnapshot {

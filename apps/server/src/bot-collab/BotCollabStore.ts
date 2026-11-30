@@ -18,6 +18,7 @@ import {
   type BotItemState,
   type BotMemoryBatchRecord,
   type BotMemoryLineRecord,
+  type BotModelCooldownRecord,
   type BotOutboxRecord,
   type BotPatrolSettings,
   type BotPeerRequestRecord,
@@ -501,12 +502,30 @@ export class BotCollabStore extends Context.Service<
     readonly recordTaskModelFallback: (input: {
       readonly taskId: string;
       readonly from: string;
+      readonly to?: string | null | undefined;
       readonly reason: string;
       readonly resetForRelaunch?: boolean | undefined;
       /** Fallbacks the caller saw; a different count means another caller already moved the task. */
       readonly expectedCount: number;
+      readonly expectedDispatchId?: string | undefined;
+      readonly triedKey?: string | undefined;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
+    readonly requeueTaskForCooldown: (input: {
+      readonly taskId: string;
+      readonly expectedDispatchId: string;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    readonly recordModelCooldown: (input: {
+      readonly providerInstanceId: string;
+      readonly model: string;
+      readonly cooldownUntilMs: number;
+      readonly reason: string;
+      readonly now: string;
+    }) => Effect.Effect<void>;
+    readonly listActiveModelCooldowns: (
+      nowMs: number,
+    ) => Effect.Effect<ReadonlyArray<BotModelCooldownRecord>>;
     /** Puts a failed task back in the queue to run again from scratch; null when it did not fail. */
     readonly retryFailedTask: (input: {
       readonly taskId: string;

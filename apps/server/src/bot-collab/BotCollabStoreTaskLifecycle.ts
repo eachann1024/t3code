@@ -24,6 +24,11 @@ export const makeTaskLifecycleOps = (
         worker_thread_id = ${input.workerThreadId},
         provider_instance_id = ${input.providerInstanceId},
         model = ${input.model},
+        model_fallback_to = CASE
+          WHEN COALESCE(model_fallback_count, 0) > 0
+          THEN ${`${input.providerInstanceId} / ${input.model}`}
+          ELSE model_fallback_to
+        END,
         worktree_path = COALESCE(${input.worktreePath}, worktree_path),
         branch = COALESCE(${input.branch}, branch),
         last_activity_at = ${input.now},

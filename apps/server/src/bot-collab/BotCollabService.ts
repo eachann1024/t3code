@@ -107,6 +107,7 @@ import type {
   BotMemoryBatchRecord,
   BotMemoryKind,
   BotMemoryLineRecord,
+  BotModelCooldownRecord,
   BotOutboxRecord,
   BotOwnedThreadRecord,
   BotPatrolSettings,
@@ -317,37 +318,63 @@ function queueBlockers(
   return null;
 }
 
+const WORKER_MODEL_COOLDOWN_MS = 60_000;
+
+function workerModelKey(selection: {
+  readonly instanceId: string;
+  readonly model: string;
+}): string {
+  return `${selection.instanceId}::${selection.model}`;
+}
+
+function formatWorkerModelLabel(selection: {
+  readonly instanceId: string;
+  readonly model: string;
+}): string {
+  return `${selection.instanceId} / ${selection.model}`;
+}
+
 interface RetryableModelError {
-  readonly category: "quota" | "auth" | "model_not_found" | "server";
+  readonly category: "quota" | "auth" | "model_not_found" | "server" | "timeout";
   readonly detail: string;
 }
 
 function classifyRetryableModelError(rawError: string): RetryableModelError | null {
   const detail = rawError.replace(/\s+/g, " ").trim().slice(0, 300);
   if (!detail) return null;
+  if (/\b(?:cancelled by user|task cancelled|interrupted by user)\b|^Cancelled\.?$/i.test(detail)) {
+    return null;
+  }
   if (
-    /quota|rate[\s_-]?limit|\b429\b|usage[\s_-]?limit|billing|credit|capacity|exhausted|too many requests|limit reached|overloaded/i.test(
+    /quota|insufficient[\s_-]?quota|resource[\s_-]?exhausted|rate[\s_-]?limit|\b429\b|usage[\s_-]?limit|billing|credit|capacity|exhausted|too many requests|limit reached|limit exceeded|overloaded|throttl/i.test(
       detail,
     )
   ) {
     return { category: "quota", detail };
   }
   if (
-    /unauthenticated|not[\s_-]?signed[\s_-]?in|sign[\s_-]?in|login|expired[\s_-]?token|invalid[\s_-]?api[\s_-]?key|unauthorized|\b401\b|\b403\b|auth[\s_-]?failed|credential/i.test(
+    /unauthenticated|not[\s_-]?signed[\s_-]?in|sign[\s_-]?in|login|expired[\s_-]?token|invalid[\s_-]?api[\s_-]?key|api[\s_-]?key.*invalid|unauthorized|\b401\b|\b403\b|auth[\s_-]?failed|authentication|credential|verification[\s_-]?required|re-?auth/i.test(
       detail,
     )
   ) {
     return { category: "auth", detail };
   }
   if (
-    /model_unavailable|model[\s_-]?not[\s_-]?found|not[\s_-]?advertised|no longer offers|unknown[\s_-]?model|unsupported[\s_-]?model|invalid[\s_-]?model|model.*does not exist|provider_unavailable/i.test(
+    /model_unavailable|model[\s_-]?not[\s_-]?found|not[\s_-]?advertised|no longer offers|unknown[\s_-]?model|unsupported[\s_-]?model|invalid[\s_-]?model|model.*does not exist|model.*unavailable|provider_unavailable|provider.*(?:unavailable|not enabled|not found|turned off|not installed|signed out)|no available provider/i.test(
       detail,
     )
   ) {
     return { category: "model_not_found", detail };
   }
   if (
-    /\b(?:500|502|503|504|529)\b|internal[\s_-]?server[\s_-]?error|server[\s_-]?error|bad gateway|service[\s_-]?unavailable|gateway[\s_-]?time-?out/i.test(
+    /time[\s_-]?out|timed[\s_-]?out|etimedout|esockettimedout|deadline[\s_-]?exceeded|inactivity[\s_-]?timeout|request[\s_-]?timeout|\b408\b|\b524\b|TimeoutError|TimeoutException/i.test(
+      detail,
+    )
+  ) {
+    return { category: "timeout", detail };
+  }
+  if (
+    /\b(?:500|502|503|504|529)\b|internal[\s_-]?server[\s_-]?error|server[\s_-]?error|bad gateway|service[\s_-]?unavailable|gateway[\s_-]?time-?out|transport_error|econnreset|econnrefused|enotfound|eai_again|econnaborted|socket hang up|network[\s_-]?error|connection[\s_-]?(?:reset|refused|closed|aborted|lost|failed)|fetch failed|stream (?:closed|disconnected)|unexpected eof/i.test(
       detail,
     )
   ) {
@@ -793,6 +820,38 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const pendingNativeQuestionsByRequestId = new Map<string, PendingNativeQuestion>();
   const handledRuntimeRequestIds = new Set<string>();
   const deletedBotIds = new Set<string>();
+  const cooldownRetryTimers = new Map<
+    string,
+    { readonly wakeAtMs: number; readonly fiber: Fiber.Fiber<void, never> }
+  >();
+
+  const recordWorkerModelCooldown = Effect.fn("BotCollabService.recordWorkerModelCooldown")(
+    function* (input: {
+      readonly instanceId: string;
+      readonly model: string;
+      readonly reason: string;
+    }) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      yield* store.recordModelCooldown({
+        providerInstanceId: input.instanceId,
+        model: input.model,
+        cooldownUntilMs: nowMs + WORKER_MODEL_COOLDOWN_MS,
+        reason: input.reason,
+        now: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+      });
+    },
+  );
+
+  const activeCooldownMap = Effect.gen(function* () {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const rows = yield* store.listActiveModelCooldowns(nowMs);
+    return new Map(
+      rows.map((row) => [
+        workerModelKey({ instanceId: row.providerInstanceId, model: row.model }),
+        row,
+      ]),
+    );
+  });
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -2210,12 +2269,168 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return installed;
   });
 
+  type WorkerCandidate =
+    | {
+        readonly kind: "target";
+        readonly key: string;
+        readonly selection: ModelSelection | null;
+        readonly target: BotTaskTarget;
+      }
+    | {
+        readonly kind: "queue";
+        readonly key: string;
+        readonly selection: ModelSelection;
+      };
+
+  function orderUntriedCandidates(
+    candidates: ReadonlyArray<WorkerCandidate>,
+    triedKeys: ReadonlyArray<string>,
+  ): ReadonlyArray<WorkerCandidate> {
+    const triedSet = new Set(triedKeys);
+    const lastTriedKey = triedKeys.at(-1);
+    const lastIdx =
+      lastTriedKey === undefined ? -1 : candidates.findIndex((c) => c.key === lastTriedKey);
+    const ordered =
+      lastIdx >= 0
+        ? [...candidates.slice(lastIdx + 1), ...candidates.slice(0, lastIdx + 1)]
+        : candidates;
+    return ordered.filter((c) => !triedSet.has(c.key));
+  }
+
+  function selectCandidateFromCooldowns(
+    orderedUntried: ReadonlyArray<WorkerCandidate>,
+    cooldowns: ReadonlyMap<string, BotModelCooldownRecord>,
+  ):
+    | {
+        readonly kind: "ready";
+        readonly candidate: WorkerCandidate;
+        readonly skipped: ReadonlyArray<{
+          readonly candidate: WorkerCandidate;
+          readonly cooldown: BotModelCooldownRecord;
+        }>;
+      }
+    | {
+        readonly kind: "wait_cooldown";
+        readonly candidate: WorkerCandidate;
+        readonly wakeAtMs: number;
+      }
+    | { readonly kind: "exhausted" } {
+    if (orderedUntried.length === 0) return { kind: "exhausted" };
+    const skipped: Array<{
+      readonly candidate: WorkerCandidate;
+      readonly cooldown: BotModelCooldownRecord;
+    }> = [];
+    let earliestCandidate = orderedUntried[0]!;
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const candidate of orderedUntried) {
+      const cooldown = cooldowns.get(candidate.key);
+      if (!cooldown) {
+        return { kind: "ready", candidate, skipped };
+      }
+      skipped.push({ candidate, cooldown });
+      if (cooldown.cooldownUntilMs < earliestMs) {
+        earliestMs = cooldown.cooldownUntilMs;
+        earliestCandidate = candidate;
+      }
+    }
+    return {
+      kind: "wait_cooldown",
+      candidate: earliestCandidate,
+      wakeAtMs: earliestMs,
+    };
+  }
+
+  const buildWorkerCandidates = Effect.fn("BotCollabService.buildWorkerCandidates")(
+    function* (input: {
+      readonly projectId: ProjectId;
+      readonly task: BotTaskRecord;
+      readonly saved: ModelSelection | null;
+      readonly session: ModelSelection;
+      readonly isBotOwner: boolean;
+      readonly parentRuntimeMode: RuntimeMode;
+      readonly parentInteractionMode: ProviderInteractionMode;
+    }) {
+      const { task } = input;
+      const table = input.isBotOwner
+        ? yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir)
+        : null;
+      const routed =
+        table !== null ? routedModelsFor(table, task.kind ?? classifyBotTask(table, task)) : [];
+      const rawQueue: ReadonlyArray<ModelSelection> = input.isBotOwner
+        ? [...(routed.length > 0 ? routed : input.saved ? [input.saved] : []), input.session]
+        : [input.session];
+      const queue: Array<ModelSelection> = [];
+      const seen = new Set<string>();
+      for (const entry of rawQueue) {
+        const key = workerModelKey(entry);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        queue.push(entry);
+      }
+
+      const target =
+        input.isBotOwner && task.target ? { ...task.target, runtimeMode: undefined } : task.target;
+      const hasTarget = Boolean(target?.model ?? target?.providerInstanceId ?? target?.driverKind);
+      const candidates: Array<WorkerCandidate> = [];
+      let targetConcreteKey: string | null = null;
+      if (hasTarget && target) {
+        if (target.providerInstanceId && target.model) {
+          const selection: ModelSelection = {
+            instanceId: ProviderInstanceId.make(target.providerInstanceId),
+            model: target.model,
+            ...(target.options !== undefined && target.options.length > 0
+              ? { options: target.options }
+              : {}),
+          };
+          targetConcreteKey = workerModelKey(selection);
+          candidates.push({ kind: "target", key: targetConcreteKey, selection, target });
+        } else {
+          const base = queue[0] ?? input.session;
+          const resolved = yield* resolveTargetConfiguration({
+            projectId: input.projectId,
+            coordinatorSelection: base,
+            parentRuntimeMode: input.parentRuntimeMode,
+            parentInteractionMode: input.parentInteractionMode,
+            target,
+          }).pipe(Effect.result);
+          if (Result.isSuccess(resolved)) {
+            targetConcreteKey = workerModelKey(resolved.success.modelSelection);
+            candidates.push({
+              kind: "target",
+              key: targetConcreteKey,
+              selection: resolved.success.modelSelection,
+              target,
+            });
+          } else {
+            candidates.push({
+              kind: "target",
+              key: "__target__",
+              selection: null,
+              target,
+            });
+          }
+        }
+      }
+      for (const entry of queue) {
+        const key = workerModelKey(entry);
+        if (targetConcreteKey !== null && key === targetConcreteKey) continue;
+        candidates.push({ kind: "queue", key, selection: entry });
+      }
+      return candidates;
+    },
+  );
+
   const launchWorkerTask = Effect.fn("BotCollabService.launchWorkerTask")(function* (
     run: BotRunRecord,
     task: BotTaskRecord,
     resumeDispatchId?: string,
   ): Effect.fn.Return<
-    { readonly kind: "launched" | "failed" | "skipped"; readonly task: BotTaskRecord | null },
+    | { readonly kind: "launched" | "failed" | "skipped"; readonly task: BotTaskRecord | null }
+    | {
+        readonly kind: "cooldown_wait";
+        readonly wakeAtMs: number;
+        readonly task: BotTaskRecord | null;
+      },
     never
   > {
     const now = yield* nowIso;
@@ -2262,97 +2477,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
         activeLimit?.interactionMode,
       );
 
-      const fallbackCount = activeTask.modelFallbackCount ?? 0;
-      const modelQueue =
-        isBotOwner && coordinatorBot !== null
-          ? yield* workerModelQueue(
-              activeTask,
-              coordinatorBot.workerModelSelection,
-              coordinatorShell.modelSelection,
-            )
-          : null;
-      const nextModel = modelQueue?.next ?? null;
-      const workerDefault = yield* pickWorkerDefault({
-        projectId: ProjectId.make(run.projectId),
-        saved: modelQueue?.current ?? null,
-        session: coordinatorShell.modelSelection,
-      });
-      const alreadyFellBack = fallbackCount > 0;
-      const effectiveTaskTarget =
-        alreadyFellBack && isBotOwner
-          ? activeTask.target
-            ? {
-                ...activeTask.target,
-                providerInstanceId: undefined,
-                driverKind: undefined,
-                model: undefined,
-                options: undefined,
-                runtimeMode: undefined,
-              }
-            : null
-          : isBotOwner && activeTask.target
-            ? { ...activeTask.target, runtimeMode: undefined }
-            : activeTask.target;
-
-      const resolveForTarget = (
-        coordinatorSelection: ModelSelection,
-        target: BotTaskTarget | null,
-      ) =>
-        resolveTargetConfiguration({
-          projectId: ProjectId.make(run.projectId),
-          coordinatorSelection,
-          parentRuntimeMode: effectiveParentRuntime,
-          parentInteractionMode: effectiveParentInteraction,
-          target,
-        });
-
-      let fallbackNotice: { readonly from: string; readonly reason: string } | null = null;
-      const initialResolved = yield* resolveForTarget(
-        workerDefault.selection,
-        effectiveTaskTarget,
-      ).pipe(Effect.result);
-
-      const resolved = Result.isSuccess(initialResolved)
-        ? initialResolved.success
-        : yield* Effect.gen(function* () {
-            const classified = classifyRetryableModelError(initialResolved.failure.detail);
-            const requestedFrom = effectiveTaskTarget?.model
-              ? `${effectiveTaskTarget.providerInstanceId ?? effectiveTaskTarget.driverKind ?? workerDefault.selection.instanceId} / ${effectiveTaskTarget.model}`
-              : `${workerDefault.selection.instanceId} / ${workerDefault.selection.model}`;
-            const canFallback =
-              nextModel !== null &&
-              classified !== null &&
-              requestedFrom !== `${nextModel.instanceId} / ${nextModel.model}`;
-            if (!canFallback) {
-              return yield* initialResolved.failure;
-            }
-            const reason = `${classified.category}: ${classified.detail}`;
-            const recorded = yield* store.recordTaskModelFallback({
-              taskId: activeTask.id,
-              from: requestedFrom,
-              reason,
-              expectedCount: fallbackCount,
-              now: yield* nowIso,
-            });
-            if (!recorded) {
-              return yield* initialResolved.failure;
-            }
-            fallbackNotice = { from: requestedFrom, reason };
-            return yield* resolveForTarget(nextModel, null);
-          });
-
-      const taskRuntimeMode = isBotOwner
-        ? BOT_RUNTIME_MODE
-        : yield* resolveRuntimeMode(effectiveParentRuntime, activeTask.runtimeMode ?? undefined, {
-            modelSelection: resolved.modelSelection,
-            supportedRuntimeModes: resolved.supportedRuntimeModes,
-          }).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
-
-      const taskInteractionMode = yield* resolveInteractionMode(
-        effectiveParentInteraction,
-        activeTask.interactionMode ?? undefined,
-      ).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
-
       if (
         coordinatorShell.linkOrigin !== undefined &&
         activeTask.linkOrigin !== null &&
@@ -2366,66 +2490,125 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const effectiveLinkOrigin = activeTask.linkOrigin ?? coordinatorShell.linkOrigin ?? undefined;
 
       const projectId = ProjectId.make(run.projectId);
-      let workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy;
-      let taskWorkspace:
+      const candidates = yield* buildWorkerCandidates({
+        projectId,
+        task: activeTask,
+        saved: isBotOwner ? coordinatorBot.workerModelSelection : null,
+        session: coordinatorShell.modelSelection,
+        isBotOwner,
+        parentRuntimeMode: effectiveParentRuntime,
+        parentInteractionMode: effectiveParentInteraction,
+      });
+
+      const resolveForTarget = (
+        coordinatorSelection: ModelSelection,
+        target: BotTaskTarget | null,
+      ) =>
+        resolveTargetConfiguration({
+          projectId,
+          coordinatorSelection,
+          parentRuntimeMode: effectiveParentRuntime,
+          parentInteractionMode: effectiveParentInteraction,
+          target,
+        });
+
+      let preparedWorkspace:
         | {
-            readonly repoPath: string;
-            readonly targetBranch: string;
-            readonly worktreePath: string;
-            readonly installing: boolean;
+            readonly workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy;
+            readonly taskWorkspace:
+              | {
+                  readonly repoPath: string;
+                  readonly targetBranch: string;
+                  readonly worktreePath: string;
+                  readonly installing: boolean;
+                }
+              | undefined;
           }
         | undefined;
-      if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
-        const worktreePath =
-          activeTask.worktreePath ??
-          pathService.join(serverConfig.worktreesDir, "bot", activeTask.id);
-        yield* fs
-          .makeDirectory(pathService.dirname(worktreePath), { recursive: true })
-          .pipe(Effect.ignore);
-        const worktreeExisted = yield* fs
-          .exists(worktreePath)
-          .pipe(Effect.orElseSucceed(() => false));
-        const ensured = yield* BotWorktreeMerge.ensureTaskWorktree(gitDriver, {
-          repoPath: activeTask.repoPath,
-          targetBranch: activeTask.targetBranch,
-          worktreePath,
-          exists: worktreeExisted,
-        });
-        if (!ensured.ok) {
-          return yield* makeBotCollabError("launch_failed", ensured.reason);
-        }
-        const installing = worktreeExisted ? false : yield* startDependencyInstall(worktreePath);
-        taskWorkspace = {
-          repoPath: activeTask.repoPath,
-          targetBranch: activeTask.targetBranch,
-          worktreePath,
-          installing,
-        };
-        // No branch: the checkout is detached, so the launch must not name one either.
-        workspaceStrategy = { type: "existing_worktree", worktreePath };
-      } else if (yield* threadLaunch.isNonGitProject(projectId)) {
-        workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
-      } else {
-        const projectOption = yield* projects
-          .getById(projectId)
-          .pipe(Effect.orElseSucceed(() => Option.none()));
-        const projectRoot = Option.isSome(projectOption) ? projectOption.value.workspaceRoot : null;
-        const baseCwd = coordinatorShell.worktreePath ?? projectRoot;
-        const baseRef =
-          baseCwd === null
-            ? "HEAD"
-            : yield* gitDriver.resolveCommit({ cwd: baseCwd, revision: "HEAD" }).pipe(
-                Effect.map((r) => r.commitSha),
-                Effect.orElseSucceed(() => "HEAD"),
-              );
-        workspaceStrategy = {
-          type: "worktree",
-          baseRef,
-          startFromOrigin: false,
-        };
-      }
 
-      const runLaunch = (selection: ModelSelection, cmdSuffix: string) =>
+      const ensureWorkspacePrepared = Effect.gen(function* () {
+        if (preparedWorkspace !== undefined) return preparedWorkspace;
+        let workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy;
+        let taskWorkspace:
+          | {
+              readonly repoPath: string;
+              readonly targetBranch: string;
+              readonly worktreePath: string;
+              readonly installing: boolean;
+            }
+          | undefined;
+        if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
+          const worktreePath =
+            activeTask.worktreePath ??
+            pathService.join(serverConfig.worktreesDir, "bot", activeTask.id);
+          yield* fs
+            .makeDirectory(pathService.dirname(worktreePath), { recursive: true })
+            .pipe(Effect.ignore);
+          const worktreeExisted = yield* fs
+            .exists(worktreePath)
+            .pipe(Effect.orElseSucceed(() => false));
+          const ensured = yield* BotWorktreeMerge.ensureTaskWorktree(gitDriver, {
+            repoPath: activeTask.repoPath,
+            targetBranch: activeTask.targetBranch,
+            worktreePath,
+            exists: worktreeExisted,
+          });
+          if (!ensured.ok) {
+            return yield* makeBotCollabError("launch_failed", ensured.reason);
+          }
+          const installing = worktreeExisted ? false : yield* startDependencyInstall(worktreePath);
+          taskWorkspace = {
+            repoPath: activeTask.repoPath,
+            targetBranch: activeTask.targetBranch,
+            worktreePath,
+            installing,
+          };
+          // No branch: the checkout is detached, so the launch must not name one either.
+          workspaceStrategy = { type: "existing_worktree", worktreePath };
+        } else if (yield* threadLaunch.isNonGitProject(projectId)) {
+          workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
+        } else {
+          const projectOption = yield* projects
+            .getById(projectId)
+            .pipe(Effect.orElseSucceed(() => Option.none()));
+          const projectRoot = Option.isSome(projectOption)
+            ? projectOption.value.workspaceRoot
+            : null;
+          const baseCwd = coordinatorShell.worktreePath ?? projectRoot;
+          const baseRef =
+            baseCwd === null
+              ? "HEAD"
+              : yield* gitDriver.resolveCommit({ cwd: baseCwd, revision: "HEAD" }).pipe(
+                  Effect.map((r) => r.commitSha),
+                  Effect.orElseSucceed(() => "HEAD"),
+                );
+          workspaceStrategy = {
+            type: "worktree",
+            baseRef,
+            startFromOrigin: false,
+          };
+        }
+        preparedWorkspace = { workspaceStrategy, taskWorkspace };
+        return preparedWorkspace;
+      });
+
+      const runLaunch = (
+        selection: ModelSelection,
+        cmdSuffix: string,
+        taskRuntimeMode: RuntimeMode,
+        taskInteractionMode: ProviderInteractionMode,
+        workspace: {
+          readonly workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy;
+          readonly taskWorkspace:
+            | {
+                readonly repoPath: string;
+                readonly targetBranch: string;
+                readonly worktreePath: string;
+                readonly installing: boolean;
+              }
+            | undefined;
+        },
+      ) =>
         threadLaunch
           .launch({
             commandId: CommandId.make(
@@ -2438,7 +2621,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             runtimeMode: taskRuntimeMode,
             interactionMode: taskInteractionMode,
             ...(effectiveLinkOrigin !== undefined ? { linkOrigin: effectiveLinkOrigin } : {}),
-            workspaceStrategy,
+            workspaceStrategy: workspace.workspaceStrategy,
             createdBy: "agent",
             creationSource: "mcp",
             initialMessage: {
@@ -2446,7 +2629,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               text: buildWorkerPreamble({
                 title: activeTask.title,
                 spec: activeTask.spec,
-                workspace: taskWorkspace,
+                workspace: workspace.taskWorkspace,
               }),
               attachments: [],
             },
@@ -2464,36 +2647,200 @@ const make = Effect.fn("BotCollabService.make")(function* (
             ),
           );
 
-      let activeSelection = resolved.modelSelection;
-      const firstLaunch = yield* runLaunch(activeSelection, "").pipe(Effect.result);
-      let launchResult: ThreadLaunchService.ThreadLaunchResult;
-      if (Result.isSuccess(firstLaunch)) {
-        launchResult = firstLaunch.success;
-      } else {
-        const classified = classifyRetryableModelError(firstLaunch.failure.detail);
-        if (
-          nextModel !== null &&
-          fallbackNotice === null &&
-          classified &&
-          !modelSelectionsEqual(activeSelection, nextModel)
-        ) {
-          const from = `${activeSelection.instanceId} / ${activeSelection.model}`;
+      let fallbackCount = activeTask.modelFallbackCount ?? 0;
+      let currentFallbackFrom = activeTask.modelFallbackFrom ?? null;
+      let currentFallbackReason = activeTask.modelFallbackReason ?? null;
+      const triedKeys = [...(activeTask.modelTried ?? [])];
+      let lastFailure: BotCollabError | null = null;
+      let attemptIndex = 0;
+      let launchResult: ThreadLaunchService.ThreadLaunchResult | null = null;
+      let activeSelection: ModelSelection | null = null;
+      let activeTaskWorkspace:
+        | {
+            readonly repoPath: string;
+            readonly targetBranch: string;
+            readonly worktreePath: string;
+            readonly installing: boolean;
+          }
+        | undefined;
+      let cooldownWaitAtMs: number | null = null;
+      let cooldownSkippedNotice: { readonly from: string; readonly reason: string } | null = null;
+
+      while (true) {
+        const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
+        const cooldowns = yield* activeCooldownMap;
+        const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
+        if (picked.kind === "exhausted") {
+          return yield* (
+            lastFailure ??
+            makeBotCollabError(
+              "launch_failed",
+              `All candidate worker models failed for ${activeTask.id}.`,
+            )
+          );
+        }
+        if (picked.kind === "wait_cooldown") {
+          cooldownWaitAtMs = picked.wakeAtMs;
+          break;
+        }
+        if (picked.skipped.length > 0 && cooldownSkippedNotice === null && fallbackCount === 0) {
+          const firstSkipped = picked.skipped[0]!;
+          const skippedFrom = firstSkipped.candidate.selection
+            ? formatWorkerModelLabel(firstSkipped.candidate.selection)
+            : firstSkipped.candidate.key;
+          cooldownSkippedNotice = {
+            from: skippedFrom,
+            reason: `cooldown: ${firstSkipped.cooldown.reason}`,
+          };
+        }
+
+        const resolvedResult = yield* (
+          picked.candidate.kind === "target"
+            ? resolveForTarget(
+                candidates.find((c) => c.kind === "queue")?.selection ??
+                  coordinatorShell.modelSelection,
+                picked.candidate.target,
+              )
+            : resolveForTarget(picked.candidate.selection, null)
+        ).pipe(Effect.result);
+
+        if (Result.isFailure(resolvedResult)) {
+          const err = resolvedResult.failure;
+          const classified = classifyRetryableModelError(`${err.code}: ${err.detail}`);
+          if (classified === null) {
+            return yield* err;
+          }
           const reason = `${classified.category}: ${classified.detail}`;
+          const failedSelection = picked.candidate.selection;
+          const fromLabel = failedSelection
+            ? formatWorkerModelLabel(failedSelection)
+            : picked.candidate.key;
+          if (failedSelection) {
+            yield* recordWorkerModelCooldown({
+              instanceId: failedSelection.instanceId,
+              model: failedSelection.model,
+              reason,
+            });
+          }
           const recorded = yield* store.recordTaskModelFallback({
             taskId: activeTask.id,
-            from,
+            from: fromLabel,
             reason,
             expectedCount: fallbackCount,
+            expectedDispatchId: activeDispatchId,
+            triedKey: picked.candidate.key,
             now: yield* nowIso,
           });
           if (!recorded) {
-            return yield* firstLaunch.failure;
+            return yield* err;
           }
-          fallbackNotice = { from, reason };
-          activeSelection = nextModel;
-          launchResult = yield* runLaunch(activeSelection, ":fallback");
-        } else {
-          return yield* firstLaunch.failure;
+          triedKeys.push(picked.candidate.key);
+          fallbackCount = recorded.modelFallbackCount ?? fallbackCount + 1;
+          currentFallbackFrom = recorded.modelFallbackFrom ?? fromLabel;
+          currentFallbackReason = recorded.modelFallbackReason ?? reason;
+          cooldownSkippedNotice = null;
+          lastFailure = err;
+          continue;
+        }
+
+        const resolved = resolvedResult.success;
+        const taskRuntimeMode = isBotOwner
+          ? BOT_RUNTIME_MODE
+          : yield* resolveRuntimeMode(effectiveParentRuntime, activeTask.runtimeMode ?? undefined, {
+              modelSelection: resolved.modelSelection,
+              supportedRuntimeModes: resolved.supportedRuntimeModes,
+            }).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+
+        const taskInteractionMode = yield* resolveInteractionMode(
+          effectiveParentInteraction,
+          activeTask.interactionMode ?? undefined,
+        ).pipe(Effect.mapError((err) => makeBotCollabError(err.code, err.message)));
+
+        const workspace = yield* ensureWorkspacePrepared;
+        const launchRes = yield* runLaunch(
+          resolved.modelSelection,
+          attemptIndex === 0 ? "" : `:attempt:${attemptIndex}`,
+          taskRuntimeMode,
+          taskInteractionMode,
+          workspace,
+        ).pipe(Effect.result);
+        attemptIndex += 1;
+
+        if (Result.isSuccess(launchRes)) {
+          launchResult = launchRes.success;
+          activeSelection = resolved.modelSelection;
+          activeTaskWorkspace = workspace.taskWorkspace;
+          break;
+        }
+
+        const err = launchRes.failure;
+        const classified = classifyRetryableModelError(`${err.code}: ${err.detail}`);
+        if (classified === null) {
+          return yield* err;
+        }
+        const reason = `${classified.category}: ${classified.detail}`;
+        const failedSelection = resolved.modelSelection;
+        const failedKey =
+          picked.candidate.kind === "target" && picked.candidate.key === "__target__"
+            ? "__target__"
+            : workerModelKey(failedSelection);
+        const fromLabel = formatWorkerModelLabel(failedSelection);
+        yield* recordWorkerModelCooldown({
+          instanceId: failedSelection.instanceId,
+          model: failedSelection.model,
+          reason,
+        });
+        const recorded = yield* store.recordTaskModelFallback({
+          taskId: activeTask.id,
+          from: fromLabel,
+          reason,
+          expectedCount: fallbackCount,
+          expectedDispatchId: activeDispatchId,
+          triedKey: failedKey,
+          now: yield* nowIso,
+        });
+        if (!recorded) {
+          return yield* err;
+        }
+        triedKeys.push(failedKey);
+        fallbackCount = recorded.modelFallbackCount ?? fallbackCount + 1;
+        currentFallbackFrom = recorded.modelFallbackFrom ?? fromLabel;
+        currentFallbackReason = recorded.modelFallbackReason ?? reason;
+        cooldownSkippedNotice = null;
+        lastFailure = err;
+      }
+
+      if (cooldownWaitAtMs !== null) {
+        const requeued = yield* store.requeueTaskForCooldown({
+          taskId: activeTask.id,
+          expectedDispatchId: activeDispatchId,
+          now: yield* nowIso,
+        });
+        return { kind: "cooldown_wait" as const, wakeAtMs: cooldownWaitAtMs, task: requeued };
+      }
+
+      if (launchResult === null || activeSelection === null) {
+        return yield* (
+          lastFailure ??
+          makeBotCollabError("launch_failed", `Failed to launch worker for ${activeTask.id}.`)
+        );
+      }
+
+      const toLabel = formatWorkerModelLabel(activeSelection);
+      if (cooldownSkippedNotice !== null) {
+        const recorded = yield* store.recordTaskModelFallback({
+          taskId: activeTask.id,
+          from: cooldownSkippedNotice.from,
+          to: toLabel,
+          reason: cooldownSkippedNotice.reason,
+          expectedCount: fallbackCount,
+          expectedDispatchId: activeDispatchId,
+          now: yield* nowIso,
+        });
+        if (recorded) {
+          fallbackCount = recorded.modelFallbackCount ?? fallbackCount + 1;
+          currentFallbackFrom = recorded.modelFallbackFrom ?? cooldownSkippedNotice.from;
+          currentFallbackReason = recorded.modelFallbackReason ?? cooldownSkippedNotice.reason;
         }
       }
 
@@ -2505,35 +2852,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
         providerInstanceId: activeSelection.instanceId,
         model: activeSelection.model,
         worktreePath:
-          launchResult.projection.thread.worktreePath ?? taskWorkspace?.worktreePath ?? null,
+          launchResult.projection.thread.worktreePath ?? activeTaskWorkspace?.worktreePath ?? null,
         branch: launchResult.projection.thread.branch ?? null,
         now: attachNow,
       });
-      const defaultFallback = workerDefault.fallback;
-      const effectiveFallback =
-        fallbackNotice ??
-        (defaultFallback !== null &&
-        !activeTask.target?.model &&
-        !activeTask.target?.providerInstanceId
-          ? {
-              from: `${defaultFallback.from.instanceId} / ${defaultFallback.from.model}`,
-              reason: defaultFallback.reason,
-            }
-          : null);
-      if (effectiveFallback !== null) {
-        const to = `${activeSelection.instanceId} / ${activeSelection.model}`;
+      if (fallbackCount > 0 && currentFallbackFrom !== null) {
         yield* recordQuiet({
           threadId: run.coordinatorThreadId,
-          dedupeKey: `worker-model-fallback:${activeTask.id}:${effectiveFallback.from}`,
-          line: `Task ${activeTask.id} (${activeTask.title}) is in progress on ${to}: T3 started it there because ${effectiveFallback.from} was unavailable (${effectiveFallback.reason}). Do not dispatch it again.`,
+          dedupeKey: `worker-model-fallback:${activeTask.id}:${activeDispatchId}:${toLabel}`,
+          line: `Task ${activeTask.id} (${activeTask.title}) is in progress on ${toLabel}: T3 started it there because ${currentFallbackFrom} was unavailable (${currentFallbackReason ?? "unavailable"}). Do not dispatch it again.`,
         });
       }
-      return attached;
+      return { kind: "launched" as const, task: attached };
     });
 
     const exit = yield* executeLaunch.pipe(Effect.exit);
     if (exit._tag === "Success") {
-      return { kind: "launched" as const, task: exit.value };
+      return exit.value;
     }
     const failNow = yield* nowIso;
     const reason = String(exit.cause);
@@ -2587,13 +2922,58 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* scheduleRun(runId);
   });
 
+  const scheduleCooldownRetry = Effect.fn("BotCollabService.scheduleCooldownRetry")(function* (
+    runId: string,
+    wakeAtMs: number,
+  ): Effect.fn.Return<void> {
+    const existing = cooldownRetryTimers.get(runId);
+    if (existing && existing.wakeAtMs <= wakeAtMs) return;
+    if (existing) {
+      cooldownRetryTimers.delete(runId);
+      yield* Fiber.interrupt(existing.fiber).pipe(Effect.ignore);
+    }
+    const nowMs = yield* Clock.currentTimeMillis;
+    const delayMs = Math.max(1, wakeAtMs - nowMs);
+    let ownFiber: Fiber.Fiber<void, never> | undefined;
+    ownFiber = yield* Effect.sleep(Duration.millis(delayMs)).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          const current = cooldownRetryTimers.get(runId);
+          if (current && current.fiber === ownFiber) {
+            cooldownRetryTimers.delete(runId);
+          }
+        }),
+      ),
+      Effect.andThen(scheduleReadyTasks(runId)),
+      Effect.ignoreCause({ log: true }),
+      Effect.forkIn(serviceScope),
+    );
+    cooldownRetryTimers.set(runId, { wakeAtMs, fiber: ownFiber });
+  });
+
   const scheduleRun = Effect.fn("BotCollabService.scheduleRun")(function* (runId: string) {
+    let earliestCooldownWakeMs: number | null = null;
     yield* withRunLock(
       runId,
       Effect.gen(function* () {
         const run = yield* store.getRun(runId);
         if (!run) return;
         if (yield* isBotPausedForThread(run.coordinatorThreadId)) return;
+        const coordinatorShell = yield* threadManagement
+          .getThreadShell(ThreadId.make(run.coordinatorThreadId))
+          .pipe(Effect.orElseSucceed(() => null));
+        const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+        const isBotOwner = coordinatorBot !== null && coordinatorBot.deletedAt === null;
+        const activeLimit = yield* DispatchModeLimit;
+        const effectiveParentRuntime =
+          isBotOwner || coordinatorShell === null
+            ? BOT_RUNTIME_MODE
+            : minRuntimeMode(coordinatorShell.runtimeMode, activeLimit?.runtimeMode);
+        const effectiveParentInteraction =
+          coordinatorShell === null
+            ? "default"
+            : minInteractionMode(coordinatorShell.interactionMode, activeLimit?.interactionMode);
+
         let progressed = true;
         while (progressed) {
           progressed = false;
@@ -2605,6 +2985,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           const maxParallel = readMaxParallelTasks();
           const occupying = (yield* store.listActiveTasks()).filter(isOccupyingTask);
           const launching: Array<BotTaskRecord> = [];
+          const cooldowns = yield* activeCooldownMap;
 
           for (const task of tasks) {
             if (task.status !== "queued" && task.status !== "waiting_gate") continue;
@@ -2711,6 +3092,48 @@ const make = Effect.fn("BotCollabService.make")(function* (
               continue;
             }
 
+            if (coordinatorShell && coordinatorShell.deletedAt === null) {
+              const candidates = yield* buildWorkerCandidates({
+                projectId: ProjectId.make(run.projectId),
+                task,
+                saved: isBotOwner && coordinatorBot ? coordinatorBot.workerModelSelection : null,
+                session: coordinatorShell.modelSelection,
+                isBotOwner,
+                parentRuntimeMode: effectiveParentRuntime,
+                parentInteractionMode: effectiveParentInteraction,
+              });
+              const orderedUntried = orderUntriedCandidates(candidates, task.modelTried ?? []);
+              const selection = selectCandidateFromCooldowns(orderedUntried, cooldowns);
+              if (selection.kind === "wait_cooldown") {
+                if (task.queue !== null) {
+                  yield* store.setTaskQueue({ taskId: task.id, queue: null, now });
+                }
+                earliestCooldownWakeMs =
+                  earliestCooldownWakeMs === null
+                    ? selection.wakeAtMs
+                    : Math.min(earliestCooldownWakeMs, selection.wakeAtMs);
+                continue;
+              }
+              if (selection.kind === "exhausted") {
+                const failed = yield* store.failTaskFromNonTerminal({
+                  taskId: task.id,
+                  expectedStatuses: ["queued", "waiting_gate"],
+                  summary: "All candidate worker models failed.",
+                  errorMessage: task.modelFallbackReason ?? "All candidate worker models failed.",
+                  now,
+                  eventType: "task.failed",
+                  payload: { reason: "launch_failed" },
+                });
+                if (failed) {
+                  yield* maybeTriggerPostMergeForRepo(task.repoPath);
+                  yield* releaseItemsFromEndedTask(task, now);
+                  yield* maybeAutoCloseItemsForTask(task.id);
+                  progressed = true;
+                }
+                continue;
+              }
+            }
+
             // It holds its parallel slot from here, so the next task counts it; the launches
             // themselves run together below instead of one worktree after another.
             occupying.push(task);
@@ -2719,6 +3142,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
           const outcomes = yield* Effect.forEach(launching, (task) => launchWorkerTask(run, task), {
             concurrency: "unbounded",
           });
+          for (const outcome of outcomes) {
+            if (outcome.kind === "cooldown_wait") {
+              earliestCooldownWakeMs =
+                earliestCooldownWakeMs === null
+                  ? outcome.wakeAtMs
+                  : Math.min(earliestCooldownWakeMs, outcome.wakeAtMs);
+            }
+          }
           if (outcomes.some((o) => o.kind === "launched" || o.kind === "failed")) {
             progressed = true;
           }
@@ -2727,6 +3158,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* publishSnapshot;
       }),
     );
+    if (earliestCooldownWakeMs !== null) {
+      yield* scheduleCooldownRetry(runId, earliestCooldownWakeMs);
+    }
   });
 
   const sameModel = (
@@ -2751,34 +3185,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (saved !== null && sameModel(saved, target)) return null;
     return reason?.trim() || null;
   };
-
-  /**
-   * The models a task may run on, in order: the table's row for its kind (else the Bot's worker
-   * model), then the Bot's own. Each fallback moves one on; an explicit target comes before them all.
-   */
-  const workerModelQueue = Effect.fn("BotCollabService.workerModelQueue")(function* (
-    task: BotTaskRecord,
-    saved: ModelSelection | null,
-    session: ModelSelection,
-  ) {
-    const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
-    const routed = routedModelsFor(table, task.kind ?? classifyBotTask(table, task));
-    const list = [...(routed.length > 0 ? routed : saved ? [saved] : []), session];
-    const hasTarget = Boolean(
-      task.target?.model ?? task.target?.providerInstanceId ?? task.target?.driverKind,
-    );
-    const models = list.filter(
-      (model, index) =>
-        list.findIndex((other) =>
-          sameModel(other, { model: model.model, providerInstanceId: model.instanceId }),
-        ) === index && !(hasTarget && sameModel(model, task.target)),
-    );
-    const index = (task.modelFallbackCount ?? 0) - (hasTarget ? 1 : 0);
-    return {
-      current: models[Math.max(index, 0)] ?? session,
-      next: models[index + 1] ?? null,
-    };
-  });
 
   const dispatch: BotCollabService["Service"]["dispatch"] = Effect.fn("BotCollabService.dispatch")(
     function* (input) {
@@ -2949,7 +3355,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           saved: coordinatorIsBot ? coordinatorBot.workerModelSelection : null,
           session: shell.modelSelection,
         });
-        const resolvedConfig = yield* resolveTargetConfiguration({
+        const targetResult = yield* resolveTargetConfiguration({
           projectId: shell.projectId,
           coordinatorSelection: workerDefault.selection,
           parentRuntimeMode: effectiveParentRuntime,
@@ -2958,11 +3364,28 @@ const make = Effect.fn("BotCollabService.make")(function* (
             taskInput.target && coordinatorIsBot
               ? { ...taskInput.target, runtimeMode: undefined }
               : (taskInput.target ?? null),
-        });
-        resolvedConfigs.push({
-          runtimeMode: coordinatorIsBot ? BOT_RUNTIME_MODE : resolvedConfig.runtimeMode,
-          interactionMode: resolvedConfig.interactionMode,
-        });
+        }).pipe(Effect.result);
+        if (Result.isFailure(targetResult)) {
+          const err = targetResult.failure;
+          const retryable =
+            coordinatorIsBot && classifyRetryableModelError(`${err.code}: ${err.detail}`) !== null;
+          if (!retryable) {
+            return yield* err;
+          }
+          const fallbackInteractionMode = yield* resolveInteractionMode(
+            effectiveParentInteraction,
+            taskInput.target?.interactionMode,
+          ).pipe(Effect.mapError((e) => makeBotCollabError(e.code, e.message)));
+          resolvedConfigs.push({
+            runtimeMode: BOT_RUNTIME_MODE,
+            interactionMode: fallbackInteractionMode,
+          });
+        } else {
+          resolvedConfigs.push({
+            runtimeMode: coordinatorIsBot ? BOT_RUNTIME_MODE : targetResult.success.runtimeMode,
+            interactionMode: targetResult.success.interactionMode,
+          });
+        }
 
         const repoInput = taskInput.repo?.trim();
         if (repoInput) {
@@ -6264,42 +6687,75 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (input.runStatus === "failed" && run) {
           const classified = classifyRetryableModelError(runtimeFailureText);
           if (classified !== null) {
-            const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
-            const coordinatorShell =
-              coordinatorBot && coordinatorBot.deletedAt === null
-                ? yield* threadManagement
-                    .getThreadShell(ThreadId.make(run.coordinatorThreadId))
-                    .pipe(Effect.orElseSucceed(() => null))
+            const fallbackReason = `${classified.category}: ${classified.detail}`;
+            const failedSelection =
+              task.providerInstanceId && task.model
+                ? { instanceId: task.providerInstanceId, model: task.model }
                 : null;
-            const currentModelKey = `${task.providerInstanceId ?? ""} / ${task.model ?? ""}`;
-            const nextModel =
-              coordinatorBot && coordinatorShell
-                ? (yield* workerModelQueue(
-                    task,
-                    coordinatorBot.workerModelSelection,
-                    coordinatorShell.modelSelection,
-                  )).next
-                : null;
-            const nextModelKey = nextModel ? `${nextModel.instanceId} / ${nextModel.model}` : null;
-            if (nextModelKey !== null && currentModelKey !== nextModelKey) {
-              const fallbackReason = `${classified.category}: ${classified.detail}`;
-              const reset = yield* store.recordTaskModelFallback({
-                taskId: task.id,
-                from: currentModelKey,
+            if (failedSelection !== null) {
+              yield* recordWorkerModelCooldown({
+                instanceId: failedSelection.instanceId,
+                model: failedSelection.model,
                 reason: fallbackReason,
-                resetForRelaunch: true,
-                expectedCount: task.modelFallbackCount ?? 0,
-                now,
               });
-              if (reset) {
-                yield* recordQuiet({
-                  threadId: run.coordinatorThreadId,
-                  dedupeKey: `worker-model-fallback-runtime:${task.id}:${currentModelKey}`,
-                  line: `Task ${task.id} (${task.title}) is still in progress: T3 moved the same task to ${nextModelKey} and it continues there with a new worker. Do not dispatch it again. Its previous worker stopped on ${currentModelKey} (${fallbackReason}); that does not count as a failure.`,
+            }
+            const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+            const isBotOwner = coordinatorBot !== null && coordinatorBot.deletedAt === null;
+            const coordinatorShell = yield* threadManagement
+              .getThreadShell(ThreadId.make(run.coordinatorThreadId))
+              .pipe(Effect.orElseSucceed(() => null));
+            if (coordinatorShell && coordinatorShell.deletedAt === null && isBotOwner) {
+              const activeLimit = yield* DispatchModeLimit;
+              const candidates = yield* buildWorkerCandidates({
+                projectId: ProjectId.make(run.projectId),
+                task,
+                saved: coordinatorBot.workerModelSelection,
+                session: coordinatorShell.modelSelection,
+                isBotOwner: true,
+                parentRuntimeMode: BOT_RUNTIME_MODE,
+                parentInteractionMode: minInteractionMode(
+                  coordinatorShell.interactionMode,
+                  activeLimit?.interactionMode,
+                ),
+              });
+              const failedKey = failedSelection ? workerModelKey(failedSelection) : "__unknown__";
+              const nextTried = [
+                ...(task.modelTried ?? []),
+                ...(failedSelection ? [failedKey] : []),
+              ];
+              const orderedUntried = orderUntriedCandidates(candidates, nextTried);
+              const cooldowns = yield* activeCooldownMap;
+              const nextPick = selectCandidateFromCooldowns(orderedUntried, cooldowns);
+              if (nextPick.kind !== "exhausted") {
+                const currentModelKey = `${task.providerInstanceId ?? ""} / ${task.model ?? ""}`;
+                const nextModelLabel = nextPick.candidate.selection
+                  ? formatWorkerModelLabel(nextPick.candidate.selection)
+                  : "next available model";
+                const reset = yield* store.recordTaskModelFallback({
+                  taskId: task.id,
+                  from: currentModelKey,
+                  to: nextModelLabel,
+                  reason: fallbackReason,
+                  resetForRelaunch: true,
+                  expectedCount: task.modelFallbackCount ?? 0,
+                  ...(task.dispatchId ? { expectedDispatchId: task.dispatchId } : {}),
+                  ...(failedSelection ? { triedKey: failedKey } : {}),
+                  now,
                 });
-                yield* scheduleReadyTasks(task.runId);
-                yield* publishSnapshot;
-                return;
+                if (reset) {
+                  const line =
+                    nextPick.kind === "ready"
+                      ? `Task ${task.id} (${task.title}) is still in progress: T3 moved the same task to ${nextModelLabel} and it continues there with a new worker. Do not dispatch it again. Its previous worker stopped on ${currentModelKey} (${fallbackReason}); that does not count as a failure.`
+                      : `Task ${task.id} (${task.title}) is still in progress: its previous worker stopped on ${currentModelKey} (${fallbackReason}); all fallback models are cooling down so T3 queued it to continue on ${nextModelLabel} once cooldown ends. Do not dispatch it again; that does not count as a failure.`;
+                  yield* recordQuiet({
+                    threadId: run.coordinatorThreadId,
+                    dedupeKey: `worker-model-fallback-runtime:${task.id}:${task.dispatchId ?? ""}:${currentModelKey}`,
+                    line,
+                  });
+                  yield* scheduleReadyTasks(task.runId);
+                  yield* publishSnapshot;
+                  return;
+                }
               }
             }
           }
@@ -6999,22 +7455,109 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (Option.isNone(textGenerationOption)) return null;
       const shell = yield* threadManagement.getThreadShell(ThreadId.make(bot.homeThreadId));
       if (shell === null) return null;
-      const worker = yield* pickWorkerDefault({
-        projectId: ProjectId.make(bot.projectId),
-        saved: bot.workerModelSelection,
-        session: shell.modelSelection,
-      });
+      const rawCandidates: ReadonlyArray<ModelSelection> = [
+        ...(bot.workerModelSelection ? [bot.workerModelSelection] : []),
+        shell.modelSelection,
+      ];
+      const candidates: Array<WorkerCandidate> = [];
+      const seen = new Set<string>();
+      for (const entry of rawCandidates) {
+        const key = workerModelKey(entry);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        candidates.push({ kind: "queue", key, selection: entry });
+      }
       // Providers run in a working directory; the note needs no checkout.
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wrap-up-summary-" });
-      const generated = yield* textGenerationOption.value
-        .generateTranscriptionPostProcessing({
-          cwd,
-          prompt: `${prompt}\n\nReturn only a JSON object with a single "transcription" string containing the note. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.`,
-          modelSelection: worker.selection,
-        })
-        .pipe(Effect.timeout(Duration.seconds(WRAP_UP_SUMMARY_TIMEOUT_SECONDS)));
-      const text = BotWrapUp.clipSummary(generated.transcription);
-      return text.length > 0 ? text : (null as string | null);
+      const fullPrompt = `${prompt}\n\nReturn only a JSON object with a single "transcription" string containing the note. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.`;
+      let activeCandidate: ModelSelection | null = null;
+      const triedKeys: Array<string> = [];
+
+      const runCandidates = Effect.gen(function* () {
+        while (true) {
+          const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
+          const cooldowns = yield* activeCooldownMap;
+          const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
+          if (picked.kind === "exhausted") {
+            return null;
+          }
+          if (picked.kind === "wait_cooldown") {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const delayMs = Math.max(1, picked.wakeAtMs - nowMs);
+            yield* Effect.sleep(Duration.millis(delayMs));
+            continue;
+          }
+          const candidateSelection = picked.candidate.selection!;
+          // Skip unavailable configured worker models before invoking TextGeneration when a fallback exists.
+          if (picked.candidate.key !== workerModelKey(shell.modelSelection)) {
+            const availability = yield* pickWorkerDefault({
+              projectId: ProjectId.make(bot.projectId),
+              saved: candidateSelection,
+              session: shell.modelSelection,
+            });
+            if (
+              availability.fallback !== null &&
+              candidates.some((c) => c.key === workerModelKey(shell.modelSelection))
+            ) {
+              yield* recordWorkerModelCooldown({
+                instanceId: candidateSelection.instanceId,
+                model: candidateSelection.model,
+                reason: `model_not_found: ${availability.fallback.reason}`,
+              });
+              triedKeys.push(picked.candidate.key);
+              continue;
+            }
+          }
+          activeCandidate = candidateSelection;
+          const attempt = yield* textGenerationOption.value
+            .generateTranscriptionPostProcessing({
+              cwd,
+              prompt: fullPrompt,
+              modelSelection: candidateSelection,
+            })
+            .pipe(Effect.result);
+          activeCandidate = null;
+          if (Result.isSuccess(attempt)) {
+            const text = BotWrapUp.clipSummary(attempt.success.transcription);
+            return text.length > 0 ? text : (null as string | null);
+          }
+          const errText =
+            attempt.failure instanceof Error ? attempt.failure.message : String(attempt.failure);
+          const classified = classifyRetryableModelError(errText);
+          triedKeys.push(picked.candidate.key);
+          if (classified === null) {
+            return null;
+          }
+          yield* recordWorkerModelCooldown({
+            instanceId: candidateSelection.instanceId,
+            model: candidateSelection.model,
+            reason: `${classified.category}: ${classified.detail}`,
+          });
+        }
+      });
+
+      return yield* runCandidates.pipe(
+        Effect.timeout(Duration.seconds(WRAP_UP_SUMMARY_TIMEOUT_SECONDS)),
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            if (
+              activeCandidate !== null &&
+              (Cause.isTimeoutError(cause) || /timeout/i.test(String(cause)))
+            ) {
+              yield* recordWorkerModelCooldown({
+                instanceId: activeCandidate.instanceId,
+                model: activeCandidate.model,
+                reason: "timeout: wrap-up summary timed out",
+              });
+            }
+            yield* Effect.logWarning("bot wrap-up summary failed; using the code-built lines", {
+              botId: bot.id,
+              cause,
+            });
+            return null;
+          }),
+        ),
+      );
     },
     (effect, bot) =>
       effect.pipe(
@@ -8254,6 +8797,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* reclaimSettledWorkerFolder(task);
     }
 
+    const queuedRunIds = new Set(
+      activeTasks
+        .filter((t) => t.status === "queued" && t.queue === null && t.dispatchId === null)
+        .map((t) => t.runId),
+    );
+    for (const queuedRunId of queuedRunIds) {
+      if (!cooldownRetryTimers.has(queuedRunId)) {
+        yield* scheduleReadyTasks(queuedRunId);
+      }
+    }
+
     for (const task of activeTasks) {
       if (task.status !== "running" || task.dispatchId === null) continue;
       // T3 itself is merging; the worker has nothing left to do until it hears back.
@@ -8485,7 +9039,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
         continue;
       }
       if (task.dispatchId !== null) {
-        yield* launchWorkerTask(run, task, task.dispatchId);
+        const outcome = yield* launchWorkerTask(run, task, task.dispatchId);
+        if (outcome.kind === "cooldown_wait") {
+          yield* scheduleCooldownRetry(run.id, outcome.wakeAtMs);
+        }
       }
     }
 

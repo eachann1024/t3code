@@ -229,7 +229,9 @@ export interface RawTaskRow {
   readonly merge_blocked_count?: number | null;
   readonly model_fallback_count?: number | null;
   readonly model_fallback_from?: string | null;
+  readonly model_fallback_to?: string | null;
   readonly model_fallback_reason?: string | null;
+  readonly model_tried_json?: string | null;
   readonly target_reason?: string | null;
   readonly kind?: BotTaskKind | null;
   readonly queue_json: string | null;
@@ -576,7 +578,9 @@ export function decodeTask(row: RawTaskRow): BotTaskRecord {
     mergeBlockedCount: row.merge_blocked_count ?? 0,
     modelFallbackCount: row.model_fallback_count ?? 0,
     modelFallbackFrom: row.model_fallback_from ?? null,
+    modelFallbackTo: row.model_fallback_to ?? null,
     modelFallbackReason: row.model_fallback_reason ?? null,
+    modelTried: parseJson<string[]>(row.model_tried_json, []),
     targetReason: row.target_reason ?? null,
     kind: row.kind ?? null,
     queue: parseJson<BotTaskQueue | null>(row.queue_json, null),
