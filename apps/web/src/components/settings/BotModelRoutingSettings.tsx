@@ -425,7 +425,7 @@ export function BotModelRoutingSettings({
         <div className="flex flex-col gap-3 p-3 sm:p-4">
           <p className="text-xs text-muted-foreground">
             {gt(
-              "Applies to all Bots. Moves to the next model in order when the primary runs out of quota or fails.",
+              "Applies to all Bots. A Bot with a worker model tries that first; this list is only the fallback for that kind of task, in order, when it runs out of quota or fails. A Bot with no worker model still starts at the first model in the list.",
             )}
           </p>
 
@@ -462,7 +462,7 @@ export function BotModelRoutingSettings({
 
           <div className="hidden grid-cols-[7.5rem_minmax(0,15.5rem)_minmax(0,1fr)] gap-3 border-b border-border/60 pb-2 text-xs font-medium text-muted-foreground md:grid">
             <div>{gt("Task type")}</div>
-            <div>{gt("Primary model")}</div>
+            <div>{gt("First in this list")}</div>
             <div>{gt("Fallback order (when out of quota)")}</div>
           </div>
 
@@ -501,7 +501,7 @@ export function BotModelRoutingSettings({
               ) => {
                 const candidate = { instanceId, model } as ModelSelection;
                 if (primary && sameSelectionId(primary, candidate)) {
-                  return gt("Already selected as primary");
+                  return gt("Already first in this list");
                 }
                 const duplicateFallback = fallbacks.some(
                   (fb, idx) => idx !== skipFallbackIndex && sameSelectionId(fb, candidate),
@@ -524,8 +524,8 @@ export function BotModelRoutingSettings({
                       settings={settings}
                       providers={providers}
                       value={primary}
-                      placeholderLabel={gt("Follow Bot's own model")}
-                      ariaLabel={gt("{task} primary model", { task: label })}
+                      placeholderLabel={gt("Bot's worker model, else its own")}
+                      ariaLabel={gt("{task} first model", { task: label })}
                       disabled={disabled}
                       changed={primaryChanged}
                       onChange={(next) => {
@@ -537,8 +537,8 @@ export function BotModelRoutingSettings({
                     />
                     {primary !== null ? (
                       <SettingResetButton
-                        ariaLabel={gt("Follow Bot's own model")}
-                        tooltip={gt("Follow Bot's own model")}
+                        ariaLabel={gt("Bot's worker model, else its own")}
+                        tooltip={gt("Bot's worker model, else its own")}
                         disabled={disabled}
                         onClick={() => updateRuleModels(rule.kind, () => [])}
                       />
@@ -554,7 +554,7 @@ export function BotModelRoutingSettings({
                         settings={settings}
                         providers={providers}
                         value={null}
-                        placeholderLabel={gt("Not set (fall back to Bot model)")}
+                        placeholderLabel={gt("Bot's worker model, else its own")}
                         ariaLabel={gt("{task} fallback model", { task: label })}
                         disabled
                         onChange={() => undefined}

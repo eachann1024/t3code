@@ -298,7 +298,7 @@ export interface BotTaskRecord {
   readonly dependsOn: ReadonlyArray<string>;
   readonly gateId: string | null;
   readonly target: BotTaskTarget | null;
-  /** What kind of work this is; picks the worker model from the routing table. */
+  /** What kind of work this is. Without an explicit target, its table follows the Bot's worker model. */
   readonly kind?: BotTaskKind | null | undefined;
   readonly runtimeMode: RuntimeMode | null;
   readonly interactionMode: ProviderInteractionMode | null;

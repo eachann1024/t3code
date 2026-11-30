@@ -23,7 +23,10 @@ const RoutingRule = Schema.Struct({
   kind: Schema.Literals(BOT_TASK_KINDS),
   label: Schema.String,
   keywords: Schema.optional(Schema.Array(Schema.String)),
-  /** Tried in order: a quota or server error moves the task to the next one. Empty keeps the Bot's worker model. */
+  /**
+   * Fallback after a configured worker model, in order. A quota or server error moves to the next.
+   * Empty leaves that worker model, or the Bot's own model when none is set.
+   */
   models: Schema.Array(ModelSelection),
 });
 
@@ -65,7 +68,11 @@ function normalizeReadTable(parsed: BotModelRoutingTable): BotModelRoutingTable 
   const byKind = new Map<BotTaskKind, (typeof parsed.rules)[number]>();
   for (const rule of parsed.rules) {
     if (!byKind.has(rule.kind)) {
-      byKind.set(rule.kind, rule);
+      const keywords = currentRoutingKeywords(rule.kind, rule.keywords);
+      byKind.set(
+        rule.kind,
+        keywords === rule.keywords || keywords === undefined ? rule : { ...rule, keywords },
+      );
     }
   }
   const rules: Array<(typeof parsed.rules)[number]> = [];
@@ -135,6 +142,100 @@ export function routedModelsFor(
 ): ReadonlyArray<ModelSelection> {
   if (!kind) return [];
   return table.rules.find((rule) => rule.kind === kind)?.models ?? [];
+}
+
+// "不再" matched titles that were not bug fixes. Only an unedited copy of that default list is
+// replaced; a list the owner changed is kept, models included.
+const RETIRED_DEFAULT_KEYWORDS: Partial<Record<BotTaskKind, ReadonlyArray<string>>> = {
+  fix: ["修", "失败", "报错", "不消失", "仍显示", "卡住", "误报", "不再", "fix", "bug"],
+};
+
+function sameKeywordList(
+  left: ReadonlyArray<string> | undefined,
+  right: ReadonlyArray<string>,
+): boolean {
+  return (
+    left !== undefined &&
+    left.length === right.length &&
+    left.every((word, index) => word === right[index])
+  );
+}
+
+function currentRoutingKeywords(
+  kind: BotTaskKind,
+  keywords: ReadonlyArray<string> | undefined,
+): ReadonlyArray<string> | undefined {
+  const retired = RETIRED_DEFAULT_KEYWORDS[kind];
+  if (!retired || !sameKeywordList(keywords, retired)) return keywords;
+  return DEFAULT_BOT_MODEL_ROUTING_TABLE.rules.find((rule) => rule.kind === kind)?.keywords;
+}
+
+export function workerModelIdentity(selection: {
+  readonly instanceId: string;
+  readonly model: string;
+}): string {
+  return `${selection.instanceId}::${selection.model}`;
+}
+
+/**
+ * Configured worker model, then that kind's table, then the Bot's own model.
+ * The same model is kept once, at its earliest place.
+ */
+export function fallbackModelQueue<
+  T extends { readonly instanceId: string; readonly model: string },
+>(saved: T | null, routed: ReadonlyArray<T>, session: T): ReadonlyArray<T> {
+  const raw: Array<T> = [];
+  if (saved) raw.push(saved);
+  raw.push(...routed, session);
+  const queue: Array<T> = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const key = workerModelIdentity(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    queue.push(entry);
+  }
+  return queue;
+}
+
+/** An explicit target stays ahead of `fallbackModelQueue`. One entry per model. */
+export function dispatchModelSelections<
+  T extends { readonly instanceId: string; readonly model: string },
+>(input: {
+  readonly saved: T | null;
+  readonly routed: ReadonlyArray<T>;
+  readonly session: T;
+  readonly explicit: T | null;
+}): ReadonlyArray<T> {
+  const queue = fallbackModelQueue(input.saved, input.routed, input.session);
+  if (!input.explicit) return queue;
+  return fallbackModelQueue(input.explicit, queue, input.session);
+}
+
+/**
+ * First model that is not cooling. When every one is, wait for whichever cooldown ends soonest.
+ */
+export function pickReadyFromCooldowns<T extends { readonly key: string }>(
+  ordered: ReadonlyArray<T>,
+  cooldownUntilMs: (key: string) => number | undefined,
+):
+  | { readonly kind: "ready"; readonly item: T; readonly skipped: ReadonlyArray<T> }
+  | { readonly kind: "wait_cooldown"; readonly item: T; readonly wakeAtMs: number }
+  | { readonly kind: "exhausted" } {
+  if (ordered.length === 0) return { kind: "exhausted" };
+  const skipped: Array<T> = [];
+  let earliest = ordered[0]!;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  for (const item of ordered) {
+    const until = cooldownUntilMs(item.key);
+    if (until === undefined) return { kind: "ready", item, skipped };
+    skipped.push(item);
+    if (until < earliestMs) {
+      earliestMs = until;
+      earliest = item;
+    }
+  }
+  return { kind: "wait_cooldown", item: earliest, wakeAtMs: earliestMs };
 }
 
 /**
@@ -237,7 +338,10 @@ export const saveBotModelRouting = Effect.fn("BotModelRouting.save")(function* (
     const incoming = byKind.get(bundled.kind)!;
     const prev = existingByKind.get(bundled.kind);
     const label = incoming.label.trim() || prev?.label || bundled.label;
-    const keywords = incoming.keywords ?? prev?.keywords ?? bundled.keywords;
+    const keywords = currentRoutingKeywords(
+      bundled.kind,
+      incoming.keywords ?? prev?.keywords ?? bundled.keywords,
+    );
     return {
       kind: bundled.kind,
       label,

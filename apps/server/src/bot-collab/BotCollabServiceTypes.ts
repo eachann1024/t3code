@@ -43,7 +43,7 @@ export interface BotDispatchTaskInput {
   readonly target?: BotTaskTarget | undefined;
   /** The owner's words naming this model. Required when `target` is not the configured worker model. */
   readonly targetReason?: string | undefined;
-  /** The kind of work; without `target` it picks the worker model from the routing table. */
+  /** The kind of work. Without `target`, its table is the fallback after the Bot's worker model. */
   readonly kind?: BotTaskKind | undefined;
   readonly itemId?: string | undefined;
   /** Close the linked Item once every linked task has merged and nothing is unanswered. */

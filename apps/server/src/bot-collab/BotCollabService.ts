@@ -98,11 +98,15 @@ import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
 import {
   classifyBotTask,
+  dispatchModelSelections,
+  fallbackModelQueue,
   loadBotModelRouting,
+  pickReadyFromCooldowns,
   readBotModelRouting,
   resetBotModelRouting,
   routedModelsFor,
   saveBotModelRouting,
+  workerModelIdentity,
   type BotModelRoutingReadResult,
 } from "./BotModelRouting.ts";
 import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH } from "./types.ts";
@@ -359,7 +363,7 @@ function workerModelKey(selection: {
   readonly instanceId: string;
   readonly model: string;
 }): string {
-  return `${selection.instanceId}::${selection.model}`;
+  return workerModelIdentity(selection);
 }
 
 function formatWorkerModelLabel(selection: {
@@ -2366,28 +2370,21 @@ const make = Effect.fn("BotCollabService.make")(function* (
         readonly wakeAtMs: number;
       }
     | { readonly kind: "exhausted" } {
-    if (orderedUntried.length === 0) return { kind: "exhausted" };
-    const skipped: Array<{
-      readonly candidate: WorkerCandidate;
-      readonly cooldown: BotModelCooldownRecord;
-    }> = [];
-    let earliestCandidate = orderedUntried[0]!;
-    let earliestMs = Number.POSITIVE_INFINITY;
-    for (const candidate of orderedUntried) {
-      const cooldown = cooldowns.get(candidate.key);
-      if (!cooldown) {
-        return { kind: "ready", candidate, skipped };
-      }
-      skipped.push({ candidate, cooldown });
-      if (cooldown.cooldownUntilMs < earliestMs) {
-        earliestMs = cooldown.cooldownUntilMs;
-        earliestCandidate = candidate;
-      }
+    const picked = pickReadyFromCooldowns(
+      orderedUntried,
+      (key) => cooldowns.get(key)?.cooldownUntilMs,
+    );
+    if (picked.kind === "exhausted") return { kind: "exhausted" };
+    if (picked.kind === "wait_cooldown") {
+      return { kind: "wait_cooldown", candidate: picked.item, wakeAtMs: picked.wakeAtMs };
     }
     return {
-      kind: "wait_cooldown",
-      candidate: earliestCandidate,
-      wakeAtMs: earliestMs,
+      kind: "ready",
+      candidate: picked.item,
+      skipped: picked.skipped.flatMap((candidate) => {
+        const cooldown = cooldowns.get(candidate.key);
+        return cooldown ? [{ candidate, cooldown }] : [];
+      }),
     };
   }
 
@@ -2407,36 +2404,32 @@ const make = Effect.fn("BotCollabService.make")(function* (
         : null;
       const routed =
         table !== null ? routedModelsFor(table, task.kind ?? classifyBotTask(table, task)) : [];
-      const rawQueue: ReadonlyArray<ModelSelection> = input.isBotOwner
-        ? [...(routed.length > 0 ? routed : input.saved ? [input.saved] : []), input.session]
-        : [input.session];
-      const queue: Array<ModelSelection> = [];
-      const seen = new Set<string>();
-      for (const entry of rawQueue) {
-        const key = workerModelKey(entry);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        queue.push(entry);
-      }
+      // A configured worker model leads. The kind's table, then the Bot's own model, follow it.
+      // No worker model leaves the table in front, as before. An explicit target is ahead of both.
+      const ownerQueue = {
+        saved: input.isBotOwner ? input.saved : null,
+        routed: input.isBotOwner ? routed : [],
+        session: input.session,
+      };
 
       const target =
         input.isBotOwner && task.target ? { ...task.target, runtimeMode: undefined } : task.target;
       const hasTarget = Boolean(target?.model ?? target?.providerInstanceId ?? target?.driverKind);
       const candidates: Array<WorkerCandidate> = [];
-      let targetConcreteKey: string | null = null;
+      let explicit: ModelSelection | null = null;
       if (hasTarget && target) {
         if (target.providerInstanceId && target.model) {
-          const selection: ModelSelection = {
+          explicit = {
             instanceId: ProviderInstanceId.make(target.providerInstanceId),
             model: target.model,
             ...(target.options !== undefined && target.options.length > 0
               ? { options: target.options }
               : {}),
           };
-          targetConcreteKey = workerModelKey(selection);
-          candidates.push({ kind: "target", key: targetConcreteKey, selection, target });
         } else {
-          const base = queue[0] ?? input.session;
+          const base =
+            fallbackModelQueue(ownerQueue.saved, ownerQueue.routed, ownerQueue.session)[0] ??
+            input.session;
           const resolved = yield* resolveTargetConfiguration({
             projectId: input.projectId,
             coordinatorSelection: base,
@@ -2445,13 +2438,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             target,
           }).pipe(Effect.result);
           if (Result.isSuccess(resolved)) {
-            targetConcreteKey = workerModelKey(resolved.success.modelSelection);
-            candidates.push({
-              kind: "target",
-              key: targetConcreteKey,
-              selection: resolved.success.modelSelection,
-              target,
-            });
+            explicit = resolved.success.modelSelection;
           } else {
             candidates.push({
               kind: "target",
@@ -2462,10 +2449,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
           }
         }
       }
-      for (const entry of queue) {
-        const key = workerModelKey(entry);
-        if (targetConcreteKey !== null && key === targetConcreteKey) continue;
-        candidates.push({ kind: "queue", key, selection: entry });
+      const explicitKey = explicit ? workerModelKey(explicit) : null;
+      let taggedExplicit = false;
+      for (const selection of dispatchModelSelections({ ...ownerQueue, explicit })) {
+        const key = workerModelKey(selection);
+        if (!taggedExplicit && explicit && target && key === explicitKey) {
+          taggedExplicit = true;
+          candidates.push({ kind: "target", key, selection: explicit, target });
+          continue;
+        }
+        candidates.push({ kind: "queue", key, selection });
       }
       return candidates;
     },
@@ -7710,18 +7703,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (Option.isNone(textGenerationOption)) return null;
       const shell = yield* threadManagement.getThreadShell(ThreadId.make(bot.homeThreadId));
       if (shell === null) return null;
-      const rawCandidates: ReadonlyArray<ModelSelection> = [
-        ...(bot.workerModelSelection ? [bot.workerModelSelection] : []),
+      // Wrap-up notes are chores: the worker model first, then that row of the table.
+      // A Bot with no worker model stays on its own model, which is what this note used before.
+      const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
+      const routed = bot.workerModelSelection ? routedModelsFor(table, "chore") : [];
+      const candidates: Array<WorkerCandidate> = fallbackModelQueue(
+        bot.workerModelSelection,
+        routed,
         shell.modelSelection,
-      ];
-      const candidates: Array<WorkerCandidate> = [];
-      const seen = new Set<string>();
-      for (const entry of rawCandidates) {
-        const key = workerModelKey(entry);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        candidates.push({ kind: "queue", key, selection: entry });
-      }
+      ).map((selection) => ({ kind: "queue", key: workerModelKey(selection), selection }));
       // Providers run in a working directory; the note needs no checkout.
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wrap-up-summary-" });
       const fullPrompt = `${prompt}\n\nReturn only a JSON object with a single "transcription" string containing the note. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.`;

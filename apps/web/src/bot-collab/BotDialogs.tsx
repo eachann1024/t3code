@@ -880,6 +880,11 @@ function BotSettingsForm({
               <span className="text-xs font-medium text-foreground">
                 {gt("Model for the tasks it hands out")}
               </span>
+              <span className="text-xs text-muted-foreground">
+                {gt(
+                  "Tried first, including fixes after a merge, patrols and wrap-up notes. Bot model routing is the fallback when it runs out of quota or fails.",
+                )}
+              </span>
               <BotModelSelectionControl
                 environmentId={environmentId}
                 projectId={bot.projectId}
