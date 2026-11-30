@@ -48,6 +48,7 @@ const MAX_HANDOFF_ACTIVITY_ITEMS = 12;
 const MAX_RECENT_COMMIT_LINES = 6;
 const MAX_ACTIVITY_REFS = 6;
 const MAX_CARD_LINE_CHARS = 400;
+const MAX_SUMMARY_CHARS = 800;
 
 export type WrapUpMode = "full" | "soft";
 export type WrapUpReason =
@@ -408,6 +409,52 @@ function renderCard(card: WrapUpResultCard): string {
   return lines.filter((line): line is string => line !== null).join("\n");
 }
 
+/** What the worker model reads to write the summary: only what code already knows about the folded Items. */
+function buildFoldSummaryPrompt(input: {
+  readonly cards: ReadonlyArray<WrapUpResultCard>;
+  readonly commits: ReadonlyArray<string>;
+  readonly next: string | null;
+}): string {
+  const items = input.cards.map((card) =>
+    [
+      `#${card.number} ${clipLine(card.title, 120)} (${card.state})`,
+      `Conclusion: ${clipLine(card.conclusion, 600)}`,
+      card.commits.length > 0 ? `Commits: ${card.commits.join(", ")}` : null,
+      card.leftovers ? `Leftovers: ${card.leftovers}` : null,
+      ...card.keyResults.map((line) => `Key result: ${line}`),
+    ]
+      .filter((line): line is string => line !== null)
+      .join("\n"),
+  );
+  return [
+    "You write the wrap-up note of an assistant that just finished a batch of work items. The note replaces the detailed conversation, so a reader who sees nothing else must know what happened.",
+    "Write 2 to 5 short sentences of plain prose: what was done, how it ended, and what is left over (say so if nothing is). Name item numbers and commit hashes only where they help. No headings, lists or markdown. Write in the language the conclusions are written in.",
+    "",
+    "<finished_items>",
+    items.join("\n\n"),
+    "</finished_items>",
+    ...(input.commits.length > 0
+      ? [
+          "<recent_commits>",
+          input.commits
+            .slice(0, MAX_RECENT_COMMIT_LINES)
+            .map((line) => clipLine(line, 120))
+            .join("\n"),
+          "</recent_commits>",
+        ]
+      : []),
+    ...(input.next ? [`<next>${clipLine(input.next, 300)}</next>`] : []),
+  ].join("\n");
+}
+
+export const clipSummary = (text: string) => {
+  const flat = text
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return flat.length <= MAX_SUMMARY_CHARS ? flat : `${flat.slice(0, MAX_SUMMARY_CHARS - 1)}…`;
+};
+
 export function wrapUpUserText(
   message: Pick<OrchestrationV2ConversationMessage, "text" | "context" | "attachments">,
 ): string {
@@ -499,6 +546,7 @@ export function renderFoldedItemContext(
   }
   const capped = capHandoffHistory(history);
   const cards = [
+    ...(payload.summary ? ["Summary of the folded work", payload.summary] : []),
     "Finished Items (original turns are still available with `t3_thread_read`)",
     payload.cardLines !== undefined
       ? [
@@ -537,12 +585,15 @@ export function buildRebuildPrompt(input: {
   readonly activeTasks: ReadonlyArray<BotTaskRecord>;
   readonly recentCommits: ReadonlyArray<string>;
   readonly next: string | null;
+  /** The worker model's short note on the folded work, when it wrote one. */
+  readonly summary?: string | null | undefined;
 }): string {
   const { plan } = input;
   const cards = flatCardLines(input);
   const sections: Array<string> = [
     `[Context rebuilt · ${input.nowIso}]`,
     `You are "${input.botName}". T3 folded the finished Items of this conversation. Nothing was deleted: every earlier turn, tool call and attachment is still in this thread (threadId: ${input.threadId}); read it with \`t3_thread_read\` when a line below is not enough.`,
+    ...(input.summary ? ["", "## Summary of the folded work", input.summary] : []),
     "",
     "## Finished Items",
     cards.lines.length === 0 ? "(none)" : cards.lines.join("\n"),
@@ -703,6 +754,8 @@ export interface WrapUpPayload {
   /** The ref each head was read from, so the patrol checks that ref and not today's HEAD. */
   readonly headRefs?: Readonly<Record<string, string>> | undefined;
   readonly throughOrdinal?: number | undefined;
+  /** A few sentences from the worker model on what the folded Items did; absent when it could not write one. */
+  readonly summary?: string | undefined;
   /** The flat one-line cards of the newest finished Items, as the handoff carries them. */
   readonly cardLines?: ReadonlyArray<string> | undefined;
   readonly olderCards?: number | undefined;
@@ -783,7 +836,10 @@ export interface WrapUpDeps {
     readonly estimated: boolean;
   } | null>;
   readonly requestedReasonForBot: (botId: string) => WrapUpReason | null;
-  readonly thresholdPercentForBot: (bot: BotRecord) => number;
+  /** Asks the worker model for a short summary of what is about to fold; null when it cannot. */
+  readonly summarizeFold?:
+    | ((bot: BotRecord, prompt: string) => Effect.Effect<string | null>)
+    | undefined;
   readonly recentCommitsFor: (
     roots: ReadonlyArray<string>,
     targetRefByRoot: Readonly<Record<string, string>>,
@@ -811,18 +867,15 @@ const itemWorkerTaskIds = (item: BotItemRecord): ReadonlyArray<string> =>
       ? [item.workerTaskId]
       : [];
 
-/** Whether a fold is worth a cold prompt cache now; see the fold rules above. */
+/** Whether a fold is worth a cold prompt cache now: a closing wrap-up always folds, the rest wait for enough tokens. */
 export function foldWorthIt(input: {
   readonly reason: WrapUpReason;
   readonly foldableTokens: number;
   readonly cards: number;
   readonly percent: number | null;
-  readonly thresholdPercent: number;
 }): boolean {
   if ((input.percent ?? 0) >= BOT_WRAP_UP_BUSY_PERCENT) return true;
-  if (input.reason === "manual") return input.cards > 0;
-  if (input.reason === "context_threshold" && (input.percent ?? 0) < input.thresholdPercent)
-    return false;
+  if (input.reason === "manual" || input.reason === "last_item_closed") return input.cards > 0;
   return input.cards > 0 && input.foldableTokens >= WRAP_UP_FOLD_MIN_TOKENS;
 }
 
@@ -1161,7 +1214,6 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
       foldableTokens: plan.foldableTokens,
       cards: plan.cards.length,
       percent: usage?.percent ?? null,
-      thresholdPercent: deps.thresholdPercentForBot(bot),
     })
   ) {
     return { fold: null, blockers: [], foldableTokens: plan.foldableTokens };
@@ -1197,6 +1249,12 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
   const openItems = fold.items.filter(isOpen);
   const next = input.next === undefined ? (lastDone?.next ?? null) : input.next;
   const flat = flatCardLines({ items: fold.items, tasks: fold.tasks, cardInputs });
+  const summary = deps.summarizeFold
+    ? yield* deps.summarizeFold(
+        bot,
+        buildFoldSummaryPrompt({ cards: plan.cards, commits: commits.lines, next }),
+      )
+    : null;
   const payload: WrapUpPayload = {
     mode: input.mode,
     reason,
@@ -1211,6 +1269,7 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
     heads: commits.heads,
     headRefs: commits.headRefs,
     ...(throughOrdinal === undefined ? {} : { throughOrdinal }),
+    ...(summary ? { summary } : {}),
     cardLines: flat.lines,
     olderCards: flat.older,
     request: { cards: cardInputs, next, repos: input.repos, attempts: 0 },

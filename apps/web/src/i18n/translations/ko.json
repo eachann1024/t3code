@@ -1763,7 +1763,6 @@
   "8196e78fca94af7f": "Start time",
   "e2fe217a18acf660": "End time",
   "b1893da5e1ce9c9f": "Days without movement before marking stale",
-  "af05fe31fea123a4": "마무리를 시작할 컨텍스트 사용률(%)",
   "cc07edc601f5b05e": "Patrol",
   "cf208a1bfdbffa54": "Enable patrol",
   "493c68e43789efc2": "Today's schedule",
@@ -1789,6 +1788,7 @@
   "ecd897134985781a": "Stale items",
   "aec89f3a60bd6303": "Enable stale items",
   "e18f4d34b2e8e41f": "유휴 시 마무리하고 컨텍스트 접기",
+  "48dcc95944722d61": "실행 중인 작업이 없으면 바로 완료된 항목을 짧은 요약과 함께 접기",
   "fde6fb51b0483745": "유휴 시 마무리 사용",
   "3bca9f32943f620e": [
     "Every ",
@@ -1819,15 +1819,6 @@
       "v": "v"
     },
     " days without movement"
-  ],
-  "e9fe30595b64ab3b": [
-    "컨텍스트가 ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "%를 넘고 실행 중인 작업이 없을 때 완료 항목 접기"
   ],
   "f5fa7511ba0db4a5": "{model} · 소유자 지정",
   "8369b923c131ce13": "{model} · 소유자 설정",

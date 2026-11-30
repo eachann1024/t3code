@@ -1763,7 +1763,6 @@
   "8196e78fca94af7f": "Start time",
   "e2fe217a18acf660": "End time",
   "b1893da5e1ce9c9f": "Days without movement before marking stale",
-  "af05fe31fea123a4": "Context use that starts a wrap-up, in percent",
   "cc07edc601f5b05e": "Patrol",
   "cf208a1bfdbffa54": "Enable patrol",
   "493c68e43789efc2": "Today's schedule",
@@ -1789,6 +1788,7 @@
   "ecd897134985781a": "Stale items",
   "aec89f3a60bd6303": "Enable stale items",
   "e18f4d34b2e8e41f": "Wrap up and fold context when idle",
+  "48dcc95944722d61": "Fold finished items with a short summary as soon as nothing is running",
   "fde6fb51b0483745": "Enable wrap-up when idle",
   "3bca9f32943f620e": [
     "Every ",
@@ -1819,15 +1819,6 @@
       "v": "v"
     },
     " days without movement"
-  ],
-  "e9fe30595b64ab3b": [
-    "Fold finished items once context passes ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "% and nothing is running"
   ],
   "f5fa7511ba0db4a5": "{model} · named by owner",
   "8369b923c131ce13": "{model} · configured by owner",

@@ -1763,7 +1763,6 @@
   "8196e78fca94af7f": "Start time",
   "e2fe217a18acf660": "End time",
   "b1893da5e1ce9c9f": "Days without movement before marking stale",
-  "af05fe31fea123a4": "Uso de contexto que inicia el cierre, en porcentaje",
   "cc07edc601f5b05e": "Patrol",
   "cf208a1bfdbffa54": "Enable patrol",
   "493c68e43789efc2": "Today's schedule",
@@ -1789,6 +1788,7 @@
   "ecd897134985781a": "Stale items",
   "aec89f3a60bd6303": "Enable stale items",
   "e18f4d34b2e8e41f": "Cerrar y plegar el contexto en reposo",
+  "48dcc95944722d61": "Plegar los elementos terminados con un breve resumen en cuanto no haya nada en ejecución",
   "fde6fb51b0483745": "Activar cierre en reposo",
   "3bca9f32943f620e": [
     "Every ",
@@ -1819,15 +1819,6 @@
       "v": "v"
     },
     " days without movement"
-  ],
-  "e9fe30595b64ab3b": [
-    "Plegar los elementos terminados cuando el contexto supere el ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "% y no haya nada en marcha"
   ],
   "f5fa7511ba0db4a5": "{model} · indicado por el dueño",
   "8369b923c131ce13": "{model} · configurado por el dueño",

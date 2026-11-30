@@ -1763,7 +1763,6 @@
   "8196e78fca94af7f": "Start time",
   "e2fe217a18acf660": "End time",
   "b1893da5e1ce9c9f": "Days without movement before marking stale",
-  "af05fe31fea123a4": "Kontextanvändning som startar en avslutning, i procent",
   "cc07edc601f5b05e": "Patrol",
   "cf208a1bfdbffa54": "Enable patrol",
   "493c68e43789efc2": "Today's schedule",
@@ -1789,6 +1788,7 @@
   "ecd897134985781a": "Stale items",
   "aec89f3a60bd6303": "Enable stale items",
   "e18f4d34b2e8e41f": "Avsluta och vik ihop kontext vid vila",
+  "48dcc95944722d61": "Vik ihop klara punkter med en kort sammanfattning så fort inget körs",
   "fde6fb51b0483745": "Aktivera avslutning vid vila",
   "3bca9f32943f620e": [
     "Every ",
@@ -1819,15 +1819,6 @@
       "v": "v"
     },
     " days without movement"
-  ],
-  "e9fe30595b64ab3b": [
-    "Vik ihop klara ärenden när kontexten passerar ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "% och inget körs"
   ],
   "f5fa7511ba0db4a5": "{model} · angiven av ägaren",
   "8369b923c131ce13": "{model} · konfigurerad av ägaren",

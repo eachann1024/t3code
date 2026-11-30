@@ -5,9 +5,6 @@ import {
   BOT_PATROL_MAX_FIXED_TIMES,
   BOT_STALE_AFTER_DAYS_MAX,
   BOT_STALE_AFTER_DAYS_MIN,
-  BOT_WRAP_UP_THRESHOLD_MAX,
-  BOT_WRAP_UP_THRESHOLD_MIN,
-  DEFAULT_BOT_WRAP_UP,
   BOT_WEEKDAY_ORDER_MON_FIRST,
   DEFAULT_BOT_STALE_AFTER_DAYS,
   type BotPatrolMode,
@@ -245,8 +242,6 @@ export function BotRoutineTab({
   onStaleDaysInputChange,
   wrapUpOn,
   onWrapUpOnChange,
-  wrapUpThresholdInput,
-  onWrapUpThresholdInputChange,
 }: {
   readonly part: "patrol" | "tidy" | "behavior";
   readonly environmentId: EnvironmentId;
@@ -288,8 +283,6 @@ export function BotRoutineTab({
   readonly onStaleDaysInputChange: (value: string) => void;
   readonly wrapUpOn: boolean;
   readonly onWrapUpOnChange: (on: boolean) => void;
-  readonly wrapUpThresholdInput: string;
-  readonly onWrapUpThresholdInputChange: (value: string) => void;
 }) {
   const gt = useGT();
   const locale = useLocale();
@@ -560,41 +553,6 @@ export function BotRoutineTab({
           Math.max(BOT_STALE_AFTER_DAYS_MIN, Math.round(parsed)),
         );
         onStaleDaysInputChange(String(clamped));
-      }}
-    />
-  );
-
-  const wrapUpThresholdEl = (
-    <Input
-      id="bot-wrap-up-threshold"
-      type="number"
-      nativeInput
-      size="sm"
-      font="mono"
-      min={BOT_WRAP_UP_THRESHOLD_MIN}
-      max={BOT_WRAP_UP_THRESHOLD_MAX}
-      step={5}
-      disabled={!wrapUpOn}
-      aria-label={gt("Context use that starts a wrap-up, in percent")}
-      className="w-14 text-center"
-      value={wrapUpThresholdInput}
-      onChange={(event) => onWrapUpThresholdInputChange(event.target.value)}
-      onBlur={() => {
-        const parsed = Number(wrapUpThresholdInput);
-        if (!Number.isFinite(parsed) || wrapUpThresholdInput.trim() === "") {
-          onWrapUpThresholdInputChange(
-            String(bot.wrapUp?.thresholdPercent ?? DEFAULT_BOT_WRAP_UP.thresholdPercent),
-          );
-          return;
-        }
-        onWrapUpThresholdInputChange(
-          String(
-            Math.min(
-              BOT_WRAP_UP_THRESHOLD_MAX,
-              Math.max(BOT_WRAP_UP_THRESHOLD_MIN, Math.round(parsed)),
-            ),
-          ),
-        );
       }}
     />
   );
@@ -943,12 +901,9 @@ export function BotRoutineTab({
           <h2 className="text-sm font-medium text-foreground">
             {gt("Wrap up and fold context when idle")}
           </h2>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            <T>
-              Fold finished items once context passes <Var>{wrapUpThresholdEl}</Var>% and nothing is
-              running
-            </T>
-          </div>
+          <p className="text-xs text-muted-foreground">
+            {gt("Fold finished items with a short summary as soon as nothing is running")}
+          </p>
         </div>
         <Switch
           aria-label={gt("Enable wrap-up when idle")}

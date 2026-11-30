@@ -768,7 +768,9 @@ export function BotWrapUpRow({ record }: { readonly record: BotTimelineRecord })
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const [openCardId, setOpenCardId] = useState<string | null>(null);
-  const { cards, commits, beforeTokens, afterTokens } = parseBotWrapUpDetail(record.detail);
+  const { summary, cards, commits, beforeTokens, afterTokens } = parseBotWrapUpDetail(
+    record.detail,
+  );
   if (cards.length === 0) return null;
   const folded = cards.reduce((sum, card) => sum + (card.foldedTokens ?? 0), 0);
   const contextText =
@@ -808,72 +810,82 @@ export function BotWrapUpRow({ record }: { readonly record: BotTimelineRecord })
         />
       </button>
       {open ? (
-        <ul className="flex flex-col gap-1 border-t border-border px-3 py-2">
-          {cards.map((card) => {
-            const cardOpen = openCardId === card.itemId;
-            return (
-              <li key={card.itemId} className="rounded-lg bg-background/60">
-                <button
-                  type="button"
-                  className="flex w-full items-start gap-2 px-2 py-1.5 text-left"
-                  aria-expanded={cardOpen}
-                  onClick={() => setOpenCardId(cardOpen ? null : card.itemId)}
-                >
-                  <span className="shrink-0 font-mono text-muted-foreground">#{card.number}</span>
-                  <span className="min-w-0 flex-1">
-                    <span
-                      className={cn(
-                        "font-medium text-foreground",
-                        card.state === "dropped" && "text-muted-foreground line-through",
-                      )}
-                    >
-                      {card.title}
+        <div className="flex flex-col gap-1 border-t border-border px-3 py-2">
+          {summary ? (
+            <p className="px-2 py-1 leading-relaxed whitespace-pre-line text-foreground">
+              {summary}
+            </p>
+          ) : null}
+          <ul className="flex flex-col gap-1">
+            {cards.map((card) => {
+              const cardOpen = openCardId === card.itemId;
+              return (
+                <li key={card.itemId} className="rounded-lg bg-background/60">
+                  <button
+                    type="button"
+                    className="flex w-full items-start gap-2 px-2 py-1.5 text-left"
+                    aria-expanded={cardOpen}
+                    onClick={() => setOpenCardId(cardOpen ? null : card.itemId)}
+                  >
+                    <span className="shrink-0 font-mono text-muted-foreground">#{card.number}</span>
+                    <span className="min-w-0 flex-1">
+                      <span
+                        className={cn(
+                          "font-medium text-foreground",
+                          card.state === "dropped" && "text-muted-foreground line-through",
+                        )}
+                      >
+                        {card.title}
+                      </span>
+                      {card.conclusion ? (
+                        <span className="block text-muted-foreground">{card.conclusion}</span>
+                      ) : null}
                     </span>
-                    {card.conclusion ? (
-                      <span className="block text-muted-foreground">{card.conclusion}</span>
-                    ) : null}
-                  </span>
-                </button>
-                {cardOpen ? (
-                  <div className="flex flex-col gap-1 px-2 pb-2 pl-8 text-muted-foreground">
-                    {card.commits.length > 0 ? (
-                      <div>
-                        <span className="text-foreground">{gt("Commits")}</span>{" "}
-                        <span className="font-mono">{card.commits.join(" · ")}</span>
-                      </div>
-                    ) : null}
-                    {card.changedFiles.length > 0 ? (
-                      <div>
-                        <span className="text-foreground">{gt("Files")}</span>{" "}
-                        <span className="font-mono break-all">{card.changedFiles.join(", ")}</span>
-                      </div>
-                    ) : null}
-                    {card.keyResults.length > 0 ? (
-                      <ul className="list-disc pl-4">
-                        {card.keyResults.map((line) => (
-                          <li key={line}>{line}</li>
-                        ))}
-                      </ul>
-                    ) : null}
-                    {card.leftovers ? (
-                      <div>
-                        <span className="text-foreground">{gt("Leftovers")}</span> {card.leftovers}
-                      </div>
-                    ) : null}
-                    {card.fromOrdinal !== null ? (
-                      <div>
-                        {gt("Original turns {from}–{to} stay above in this thread", {
-                          from: card.fromOrdinal,
-                          to: card.toOrdinal ?? card.fromOrdinal,
-                        })}
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
+                  </button>
+                  {cardOpen ? (
+                    <div className="flex flex-col gap-1 px-2 pb-2 pl-8 text-muted-foreground">
+                      {card.commits.length > 0 ? (
+                        <div>
+                          <span className="text-foreground">{gt("Commits")}</span>{" "}
+                          <span className="font-mono">{card.commits.join(" · ")}</span>
+                        </div>
+                      ) : null}
+                      {card.changedFiles.length > 0 ? (
+                        <div>
+                          <span className="text-foreground">{gt("Files")}</span>{" "}
+                          <span className="font-mono break-all">
+                            {card.changedFiles.join(", ")}
+                          </span>
+                        </div>
+                      ) : null}
+                      {card.keyResults.length > 0 ? (
+                        <ul className="list-disc pl-4">
+                          {card.keyResults.map((line) => (
+                            <li key={line}>{line}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      {card.leftovers ? (
+                        <div>
+                          <span className="text-foreground">{gt("Leftovers")}</span>{" "}
+                          {card.leftovers}
+                        </div>
+                      ) : null}
+                      {card.fromOrdinal !== null ? (
+                        <div>
+                          {gt("Original turns {from}–{to} stay above in this thread", {
+                            from: card.fromOrdinal,
+                            to: card.toOrdinal ?? card.fromOrdinal,
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       ) : null}
     </div>
   );

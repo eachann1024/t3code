@@ -78,6 +78,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -175,6 +176,8 @@ const decodeScheduledTaskInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertI
 function tidyTaskId(botId: string): ScheduledTaskId {
   return ScheduledTaskId.make(`bot-tidy:${botId}`);
 }
+
+const WRAP_UP_SUMMARY_TIMEOUT_SECONDS = 60;
 
 function isWrapUpMessageId(messageId: string): boolean {
   return (
@@ -773,6 +776,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   );
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const usageServiceOption = yield* Effect.serviceOption(UsageService.UsageService);
+  const textGenerationOption = yield* Effect.serviceOption(TextGeneration.TextGeneration);
   const botPaths = BotHome.botPaths({
     stateDir: serverConfig.stateDir,
     secretsDir: serverConfig.secretsDir,
@@ -6729,6 +6733,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       activeTasks: yield* activeTasksForBot(bot),
       recentCommits: commits.lines,
       next: request.next,
+      summary: payload.summary ?? null,
     });
     const attempts = request.attempts + 1;
     const messageId = `${BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX}${record.id}:${attempts}`;
@@ -6804,6 +6809,45 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
   });
 
+  /**
+   * The worker model (the one the Bot's workers use) writes the note that stands in for the folded
+   * turns. The coordinator is never woken; any failure or delay returns null and the fold goes on
+   * with the code-built lines.
+   */
+  const summarizeFold = Effect.fn("BotCollabService.summarizeFold")(
+    function* (bot: BotRecord, prompt: string) {
+      if (Option.isNone(textGenerationOption)) return null;
+      const shell = yield* threadManagement.getThreadShell(ThreadId.make(bot.homeThreadId));
+      if (shell === null) return null;
+      const worker = yield* pickWorkerDefault({
+        projectId: ProjectId.make(bot.projectId),
+        saved: bot.workerModelSelection,
+        session: shell.modelSelection,
+      });
+      // Providers run in a working directory; the note needs no checkout.
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wrap-up-summary-" });
+      const generated = yield* textGenerationOption.value
+        .generateTranscriptionPostProcessing({
+          cwd,
+          prompt: `${prompt}\n\nReturn only a JSON object with a single "transcription" string containing the note. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.`,
+          modelSelection: worker.selection,
+        })
+        .pipe(Effect.timeout(Duration.seconds(WRAP_UP_SUMMARY_TIMEOUT_SECONDS)));
+      const text = BotWrapUp.clipSummary(generated.transcription);
+      return text.length > 0 ? text : (null as string | null);
+    },
+    (effect, bot) =>
+      effect.pipe(
+        Effect.scoped,
+        Effect.catchCause((cause) =>
+          Effect.logWarning("bot wrap-up summary failed; using the code-built lines", {
+            botId: bot.id,
+            cause,
+          }).pipe(Effect.as(null)),
+        ),
+      ),
+  );
+
   const wrapUpDeps: BotWrapUp.WrapUpDeps = {
     nowMs: () => DateTime.now.pipe(Effect.map(DateTime.toEpochMillis)),
     nowIso: () => nowIso,
@@ -6865,7 +6909,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     readFoldInputs,
     readContextUsage,
     requestedReasonForBot: (botId) => wrapUpRequestedAtByBotId.get(botId)?.reason ?? null,
-    thresholdPercentForBot: (bot) => (bot.wrapUp ?? DEFAULT_BOT_WRAP_UP).thresholdPercent,
+    summarizeFold,
     recentCommitsFor,
   };
 
@@ -7135,16 +7179,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
         mode = "soft";
       } else {
-        if (
-          reason === "context_threshold" &&
-          (percent === null || percent < settings.thresholdPercent)
-        ) {
-          yield* recordSkip(
-            percent === null ? "no_context_capacity" : "below_threshold",
-            percent === null
-              ? "Context usage/capacity unavailable."
-              : `Context ${percent.toFixed(1)}%${estTag} < ${settings.thresholdPercent}%.`,
-          );
+        if (reason === "context_threshold") {
+          // An idle Bot folds by itself when its last Item closes; context size no longer starts it.
+          yield* recordSkip("handled_on_wrap_up", "Idle folding runs when the last Item closes.");
           return;
         }
         const inputs = yield* readFoldInputs(bot);
@@ -7159,7 +7196,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
             foldableTokens: plan.foldableTokens,
             cards: plan.cards.length,
             percent,
-            thresholdPercent: settings.thresholdPercent,
           })
         ) {
           yield* recordSkip(

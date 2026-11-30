@@ -2,8 +2,6 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   BOT_STALE_AFTER_DAYS_MAX,
   BOT_STALE_AFTER_DAYS_MIN,
-  BOT_WRAP_UP_THRESHOLD_MAX,
-  BOT_WRAP_UP_THRESHOLD_MIN,
   decodeBotWrapUpSettings,
   type EnvironmentId,
   type ModelSelection,
@@ -563,9 +561,6 @@ function BotSettingsForm({
   const [staleDaysInput, setStaleDaysInput] = useState(String(initialStaleItems.days));
   const initialWrapUp = decodeBotWrapUpSettings(bot.wrapUp);
   const [wrapUpOn, setWrapUpOn] = useState(initialWrapUp.on);
-  const [wrapUpThresholdInput, setWrapUpThresholdInput] = useState(
-    String(initialWrapUp.thresholdPercent),
-  );
   const [files, setFiles] = useState<BotFiles | null>(null);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -648,14 +643,6 @@ function BotSettingsForm({
               Math.max(BOT_STALE_AFTER_DAYS_MIN, Math.round(parsedStaleRaw)),
             )
           : initialStaleItems.days;
-      const parsedWrapUpRaw = Number(wrapUpThresholdInput);
-      const parsedWrapUpThreshold =
-        Number.isFinite(parsedWrapUpRaw) && wrapUpThresholdInput.trim() !== ""
-          ? Math.min(
-              BOT_WRAP_UP_THRESHOLD_MAX,
-              Math.max(BOT_WRAP_UP_THRESHOLD_MIN, Math.round(parsedWrapUpRaw)),
-            )
-          : initialWrapUp.thresholdPercent;
       const normalizedPatrolTimes = normalizeBotTimesList(patrolTimes);
       await updateBot(environmentId, {
         botId: bot.id,
@@ -697,9 +684,7 @@ function BotSettingsForm({
             }),
         workerModelSelection: workerModel,
         ...(supportsCustomRoutine ? { staleItems: { on: staleOn, days: parsedStaleDays } } : {}),
-        ...(supportsCustomRoutine
-          ? { wrapUp: { on: wrapUpOn, thresholdPercent: parsedWrapUpThreshold } }
-          : {}),
+        ...(supportsCustomRoutine ? { wrapUp: { on: wrapUpOn } } : {}),
       });
       setSubmitting(false);
       onClose();
@@ -818,8 +803,6 @@ function BotSettingsForm({
     onStaleDaysInputChange: setStaleDaysInput,
     wrapUpOn,
     onWrapUpOnChange: setWrapUpOn,
-    wrapUpThresholdInput,
-    onWrapUpThresholdInputChange: setWrapUpThresholdInput,
   } as const;
 
   return (

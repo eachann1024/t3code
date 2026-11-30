@@ -495,58 +495,29 @@ export function applyBotTidyPatch(
   };
 }
 
-export const BOT_WRAP_UP_THRESHOLD_MIN = 20;
-export const BOT_WRAP_UP_THRESHOLD_MAX = 90;
 /** Above this a busy Bot still saves memory and soft-compacts, keeping its open work in full. */
 export const BOT_WRAP_UP_BUSY_PERCENT = 80;
 
 export interface BotWrapUpSettings {
-  /** Wrap up and compact on its own when idle; off leaves only an explicit `bot_wrap_up`. */
+  /** Wrap up and fold finished Items whenever the Bot is idle; off leaves only an explicit `bot_wrap_up`. */
   readonly on: boolean;
-  /** Context use, as a percent of the window, that starts an idle wrap-up. */
-  readonly thresholdPercent: number;
 }
 
-export const DEFAULT_BOT_WRAP_UP: BotWrapUpSettings = { on: true, thresholdPercent: 50 };
-
-export const BotWrapUpThresholdPercent = Schema.Int.check(
-  Schema.isBetween({ minimum: BOT_WRAP_UP_THRESHOLD_MIN, maximum: BOT_WRAP_UP_THRESHOLD_MAX }),
-);
+export const DEFAULT_BOT_WRAP_UP: BotWrapUpSettings = { on: true };
 
 export const BotWrapUpUpdatePatch = Schema.Struct({
   on: Schema.optional(Schema.Boolean),
-  thresholdPercent: Schema.optional(BotWrapUpThresholdPercent),
 });
 export type BotWrapUpUpdatePatch = typeof BotWrapUpUpdatePatch.Type;
 
-function clampWrapUpThreshold(value: unknown, fallback: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.min(
-    BOT_WRAP_UP_THRESHOLD_MAX,
-    Math.max(BOT_WRAP_UP_THRESHOLD_MIN, Math.round(value)),
-  );
-}
-
 export function decodeBotWrapUpSettings(raw: unknown): BotWrapUpSettings {
   if (!isRecord(raw)) return DEFAULT_BOT_WRAP_UP;
-  return {
-    on: typeof raw.on === "boolean" ? raw.on : DEFAULT_BOT_WRAP_UP.on,
-    thresholdPercent: clampWrapUpThreshold(
-      raw.thresholdPercent,
-      DEFAULT_BOT_WRAP_UP.thresholdPercent,
-    ),
-  };
+  return { on: typeof raw.on === "boolean" ? raw.on : DEFAULT_BOT_WRAP_UP.on };
 }
 
 export function applyBotWrapUpPatch(
   existing: BotWrapUpSettings,
   patch: BotWrapUpUpdatePatch,
 ): BotWrapUpSettings {
-  return {
-    on: patch.on ?? existing.on,
-    thresholdPercent:
-      patch.thresholdPercent === undefined
-        ? existing.thresholdPercent
-        : clampWrapUpThreshold(patch.thresholdPercent, existing.thresholdPercent),
-  };
+  return { on: patch.on ?? existing.on };
 }

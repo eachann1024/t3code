@@ -18,6 +18,7 @@ export interface BotWrapUpCardView extends BotWrapUpCardSummary {
 }
 
 export interface BotWrapUpDetail {
+  readonly summary: string | null;
   readonly cards: ReadonlyArray<BotWrapUpCardView>;
   readonly throughOrdinal: number | null;
   readonly commits: number;
@@ -56,6 +57,7 @@ function parseCard(raw: unknown): BotWrapUpCardView | null {
 
 export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
   const empty: BotWrapUpDetail = {
+    summary: null,
     cards: [],
     throughOrdinal: null,
     commits: 0,
@@ -65,6 +67,7 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
   if (!detail) return empty;
   try {
     const parsed = JSON.parse(detail) as {
+      readonly summary?: unknown;
       readonly cards?: unknown;
       readonly throughOrdinal?: unknown;
       readonly commits?: unknown;
@@ -75,6 +78,8 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
       ? parsed.cards.map(parseCard).filter((card): card is BotWrapUpCardView => card !== null)
       : [];
     return {
+      summary:
+        typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : null,
       cards,
       throughOrdinal: typeof parsed.throughOrdinal === "number" ? parsed.throughOrdinal : null,
       commits: Array.isArray(parsed.commits) ? parsed.commits.length : 0,
