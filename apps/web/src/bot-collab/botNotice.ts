@@ -83,7 +83,10 @@ export interface BotWorkerAssignment {
   readonly coordinatorThreadId: string | null;
 }
 
-/** The first message a worker gets; the earliest builds headed it "[Orca Bot Worker Assignment]". */
+/**
+ * The first message a worker gets: a header line carrying the title, then the instructions and spec.
+ * Older builds headed it "[Orca Bot Worker Assignment]" and listed Task ID / Title / Coordinator ids.
+ */
 export function parseBotWorkerAssignment(text: string): BotWorkerAssignment | null {
   const trimmed = text.trimStart();
   if (
@@ -93,9 +96,10 @@ export function parseBotWorkerAssignment(text: string): BotWorkerAssignment | nu
     return null;
   }
   const field = (name: string) => new RegExp(`^${name}: (.*)$`, "m").exec(trimmed)?.[1]?.trim();
+  const headerTitle = /^\[(?:Orca )?Bot Worker Assignment\][ \t]*(.*)$/m.exec(trimmed)?.[1]?.trim();
   return {
     taskId: field("Task ID") ?? null,
-    title: field("Task Title") ?? "",
+    title: field("Task Title") ?? headerTitle ?? "",
     coordinatorThreadId: field("Coordinator Thread ID") ?? null,
   };
 }

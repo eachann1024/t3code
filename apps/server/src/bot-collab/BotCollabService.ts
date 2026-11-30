@@ -252,11 +252,8 @@ function clipText(text: string, max: number): string {
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
 }
 
+/** Ids are left out on purpose: `bot_ask` and `bot_worker_done` find the task from the worker's thread. */
 function buildWorkerPreamble(input: {
-  readonly runId: string;
-  readonly taskId: string;
-  readonly dispatchId: string;
-  readonly coordinatorThreadId: string;
   readonly title: string;
   readonly spec: string;
   readonly workspace?:
@@ -272,33 +269,25 @@ function buildWorkerPreamble(input: {
   const ws = input.workspace;
   const folderLines = ws
     ? [
-        `- Your working directory is ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. It is not a branch. Other workers run in parallel in their own directories. Edit, build and commit ONLY here; never edit, commit, stash, reset or check out anything in ${ws.repoPath} or another checkout, even if the spec says to work there.`,
+        `- Work ONLY in ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath} (not a branch; other workers have their own). Never edit, commit, stash, reset or check out in ${ws.repoPath} or another checkout, even if the spec says so.`,
         ws.installing
-          ? `- The directory starts without build output, and T3 is already installing its dependencies here in the background (\`pnpm install --frozen-lockfile --prefer-offline\`); do not start a second install. Before you need \`node_modules\`, wait for it: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. If it still says \`running\`, keep waiting; install them yourself only when it says \`failed\`.`
-          : `- The directory starts without installed dependencies or build output; install them here first if the repository needs them (for example \`pnpm install --frozen-lockfile --prefer-offline\`).`,
-        `- Commit here (hooks must pass) and leave the directory clean. Do not merge, rebase onto or push \`${ws.targetBranch}\` yourself, and do not create a branch: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, runs the pre-commit hook and fast-forwards \`${ws.targetBranch}\`. If that hits a conflict or a failing hook, you get a message here: fix it in this directory (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
-        `- Do NOT run \`desktop-install\` or other post-merge repo-wide install steps yourself when working in a \`repo\` worktree; T3 runs post-merge verification (\`check:changed\`) and \`desktop-install\` automatically on \`${ws.targetBranch}\` once the repo's batch finishes merging.`,
+          ? `- T3 is installing dependencies here in the background; do not start another install. Before you need \`node_modules\`, wait: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. Keep waiting while it says \`running\`; install yourself only when it says \`failed\`.`
+          : `- Dependencies and build output are not installed; install them here first if needed (e.g. \`pnpm install --frozen-lockfile --prefer-offline\`).`,
+        `- Commit here and leave the directory clean. Never bypass hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`); if a hook fails, fix the cause, or \`bot_ask\` if you cannot. Do not create a branch, or merge, rebase onto or push \`${ws.targetBranch}\`: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto \`${ws.targetBranch}\`, runs the hook and fast-forwards it. On a conflict or failing hook you get a message here: fix it (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
+        `- Do not run \`desktop-install\` or other post-merge install steps; T3 runs them after merging.`,
       ]
     : [
-        `- Your working folder is yours alone: a git worktree for a git project, or a scratch folder for a Bot without one. When the spec names a repository and branch, work there directly, commit there, and leave its working tree clean; never leave changes only in your own folder or as a patch file.`,
-        `- If the repository's AGENTS.md defines an install or build step after changes (for example a desktop install), run it after your last commit and put its outcome in \`bot_worker_done\`.`,
+        `- Your working folder is yours alone. When the spec names a repository and branch, work and commit there directly and leave its working tree clean; never leave changes only in your own folder or as a patch. Never bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`).`,
+        `- If the repository's AGENTS.md defines an install or build step after changes, run it after your last commit and put its outcome in \`bot_worker_done\`.`,
       ];
   return [
-    `[Bot Worker Assignment]`,
-    `Run ID: ${input.runId}`,
-    `Task ID: ${input.taskId}`,
-    `Dispatch ID: ${input.dispatchId}`,
-    `Coordinator Thread ID: ${input.coordinatorThreadId}`,
-    `Task Title: ${input.title}`,
+    `[Bot Worker Assignment] ${input.title.replace(/\s+/g, " ").trim()}`,
     ``,
-    `Instructions:`,
     ...folderLines,
-    `- Never bypass git hooks (no \`--no-verify\`, no \`-n\`, no \`HUSKY=0\` or similar). If a pre-commit or other hook fails, fix the cause and commit again; if you cannot, call \`bot_ask\`.`,
     `- Do not start subagents unless explicitly asked.`,
-    `- If you need a decision or clarification before continuing, call \`bot_ask\` (if MCP tools are deferred, run \`tool_search("bot")\` then \`tool_call\`) with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, and \`question\`, then END YOUR TURN IMMEDIATELY. You will be automatically woken up when answered.`,
-    `- When finished (whether succeeded or failed), you MUST call \`bot_worker_done\` ONCE with \`taskId: "${input.taskId}"\`, \`dispatchId: "${input.dispatchId}"\`, \`status: "completed" | "failed"\`, \`summary\`, \`result\`, and \`changedFiles\`. The \`summary\` is shown to the owner exactly as written: plain everyday words, at most 3 lines, no commit ids, file paths or jargon. The coordinator is not woken by a clean finish; set \`needsCoordinator: true\` with a one-line \`needsCoordinatorReason\` only when it must act on your report.`,
+    `- To ask the coordinator, call \`bot_ask\` (if MCP tools are deferred, \`tool_search("bot")\` first), then end your turn.`,
+    `- When finished, success or failure, call \`bot_worker_done\` once.`,
     ``,
-    `Task Spec:`,
     input.spec,
   ].join("\n");
 }
@@ -2331,10 +2320,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
             initialMessage: {
               senderThreadId: coordinatorThreadId,
               text: buildWorkerPreamble({
-                runId: run.id,
-                taskId: activeTask.id,
-                dispatchId: activeDispatchId,
-                coordinatorThreadId: run.coordinatorThreadId,
                 title: activeTask.title,
                 spec: activeTask.spec,
                 workspace: taskWorkspace,

@@ -325,10 +325,17 @@ function WorkerAssignmentRow({
   const revealRef = findRevealRef(() => setExpanded(true));
   const { snapshot } = useBotCollabState(ctx.activeThreadEnvironmentId);
   const botName = (() => {
+    const workerThreadId = ctx.threadRef?.threadId;
     const run = snapshot.runs.find((candidate) =>
-      snapshot.tasks.some((task) => task.id === assignment.taskId && task.runId === candidate.id),
+      snapshot.tasks.some(
+        (task) =>
+          task.runId === candidate.id &&
+          (task.id === assignment.taskId ||
+            (workerThreadId !== undefined && task.workerThreadId === workerThreadId)),
+      ),
     );
-    const coordinatorThreadId = run?.coordinatorThreadId ?? assignment.coordinatorThreadId;
+    const coordinatorThreadId =
+      run?.coordinatorThreadId ?? assignment.coordinatorThreadId ?? row.message.senderThreadId;
     return snapshot.bots?.find((bot) => bot.homeThreadId === coordinatorThreadId)?.name ?? null;
   })();
   const bodyMounted = expanded || ctx.findActive;
