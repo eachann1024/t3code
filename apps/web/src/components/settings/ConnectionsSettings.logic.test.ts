@@ -55,7 +55,14 @@ describe("formatAccessTimestamp", () => {
 
   it("follows the Time format setting", () => {
     expect(formatAccessTimestamp(afternoon, "24-hour")).toContain("13:05");
-    expect(formatAccessTimestamp(afternoon, "12-hour")).toMatch(/1:05\s?PM/);
+    const twelveHour = new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+      hour12: true,
+    });
+    expect(formatAccessTimestamp(afternoon, "12-hour")).toBe(
+      twelveHour.format(new Date(afternoon)),
+    );
   });
 
   it("keeps a value it cannot parse", () => {
