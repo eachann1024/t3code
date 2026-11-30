@@ -1,6 +1,71 @@
-// @effect-diagnostics nodeBuiltinImport:off - Called from request_secret, which has no FileSystem or process layer for the fork.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - Called from request_secret, which has no FileSystem or process layer. The spawn timer has to fire even if the Effect fiber is gone.
 // The sudo password an owner gave once is kept in the vault, so no agent asks for it twice.
 import * as NodeChildProcess from "node:child_process";
+
+export interface StartedRepoCommand {
+  readonly pid: number | null;
+  readonly result: Promise<{
+    readonly ok: boolean;
+    readonly exitCode: number;
+    readonly output: string;
+  }>;
+}
+
+/** Spawns a repo command and returns its pid before it exits, so a restart can see whether it is still there. */
+export function startRepoCommand(
+  cwd: string,
+  command: string,
+  args: ReadonlyArray<string>,
+  timeoutMs: number,
+): StartedRepoCommand {
+  const child = NodeChildProcess.spawn(command, [...args], {
+    cwd,
+    env: process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const cap = 10 * 1024 * 1024;
+  let stdout = "";
+  let stderr = "";
+  const append = (current: string, chunk: Buffer) => {
+    const next = current + chunk.toString("utf8");
+    if (next.length > cap) child.kill("SIGKILL");
+    return next.length > cap ? next.slice(-cap) : next;
+  };
+  child.stdout?.on("data", (chunk: Buffer) => {
+    stdout = append(stdout, chunk);
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr = append(stderr, chunk);
+  });
+  const result = new Promise<{
+    readonly ok: boolean;
+    readonly exitCode: number;
+    readonly output: string;
+  }>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean, exitCode: number, extra?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const combined = `${stdout}${stderr ? `\n${stderr}` : ""}`.trim();
+      const withExtra =
+        extra && !combined.includes(extra) ? `${combined}\n${extra}`.trim() : combined;
+      const trimmed = withExtra.length > 64_000 ? withExtra.slice(-64_000) : withExtra;
+      resolve({ ok, exitCode, output: trimmed || extra || "" });
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(false, -1, `command timed out after ${timeoutMs}ms`);
+    }, timeoutMs);
+    child.on("error", (error) => {
+      finish(false, -1, error.message);
+    });
+    child.on("close", (code) => {
+      finish(code === 0, typeof code === "number" ? code : -1);
+    });
+  });
+  return { pid: child.pid ?? null, result };
+}
 
 export function runRepoCommand(
   cwd: string,
@@ -8,33 +73,75 @@ export function runRepoCommand(
   args: ReadonlyArray<string>,
   timeoutMs: number,
 ): Promise<{ readonly ok: boolean; readonly exitCode: number; readonly output: string }> {
-  return new Promise((resolve) => {
-    NodeChildProcess.execFile(
-      command,
-      args,
+  return startRepoCommand(cwd, command, args, timeoutMs).result;
+}
+
+function parseEtimeSeconds(raw: string): number | null {
+  const text = raw.trim();
+  const daySplit = text.split("-");
+  const days = daySplit.length === 2 ? Number(daySplit[0]) : 0;
+  const clock = daySplit.length === 2 ? (daySplit[1] ?? "") : text;
+  if (!Number.isInteger(days) || days < 0) return null;
+  const parts = clock.split(":").map((part) => Number(part));
+  if (parts.some((part) => !Number.isInteger(part) || part < 0)) return null;
+  if (parts.length === 2) return days * 86_400 + parts[0]! * 60 + parts[1]!;
+  if (parts.length === 3) return days * 86_400 + parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+  return null;
+}
+
+function commandMarker(command: string): string {
+  const parts = command.split(" ").filter((part) => part.length > 0 && !part.startsWith("-"));
+  const last = parts[parts.length - 1];
+  if (!last) return "";
+  const base = last.split("/").pop() ?? last;
+  return base.length >= 3 ? base : "";
+}
+
+/**
+ * True when this pid is still the command we spawned. A recycled pid is younger than
+ * `startedAtMs`, and a different command line does not count.
+ */
+export function repoCommandStillRuns(input: {
+  readonly pid: number;
+  readonly command: string;
+  readonly startedAtMs: number;
+  readonly nowMs: number;
+}): boolean {
+  if (!Number.isInteger(input.pid) || input.pid <= 1) return false;
+  try {
+    process.kill(input.pid, 0);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM") return false;
+  }
+  let etime: string | null = null;
+  let args: string | null = null;
+  try {
+    const out = NodeChildProcess.execFileSync(
+      "ps",
+      ["-p", String(input.pid), "-o", "etime=,args="],
       {
-        cwd,
-        env: process.env,
-        timeout: timeoutMs,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        const combined = `${stdout ?? ""}${stderr ? `\n${stderr}` : ""}`.trim();
-        const trimmed = combined.length > 64_000 ? combined.slice(-64_000) : combined;
-        if (!error) {
-          resolve({ ok: true, exitCode: 0, output: trimmed });
-          return;
-        }
-        const rawCode = (error as NodeJS.ErrnoException & { readonly code?: unknown }).code;
-        const exitCode = typeof rawCode === "number" ? rawCode : -1;
-        resolve({
-          ok: false,
-          exitCode,
-          output: trimmed || error.message,
-        });
+        encoding: "utf8",
+        timeout: 2_000,
+        env: { ...process.env, LC_ALL: "C" },
       },
     );
-  });
+    const line = out.trim();
+    const match = /^(\S+)\s+([\s\S]+)$/.exec(line);
+    if (match) {
+      etime = match[1] ?? null;
+      args = match[2] ?? null;
+    }
+  } catch {
+    return true;
+  }
+  const marker = commandMarker(input.command);
+  if (marker && args && !args.includes(marker)) return false;
+  const elapsed = etime ? parseEtimeSeconds(etime) : null;
+  if (elapsed === null) return true;
+  const expected = Math.max(0, (input.nowMs - input.startedAtMs) / 1000);
+  if (expected > 20 && elapsed + 15 < expected * 0.5) return false;
+  return true;
 }
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";

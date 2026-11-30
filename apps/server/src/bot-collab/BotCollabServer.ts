@@ -60,6 +60,11 @@ const GateResolveBody = Schema.Struct({
 const TaskIdBody = Schema.Struct({
   taskId: TrimmedNonEmptyString,
 });
+const TakeoverBody = Schema.Struct({
+  taskId: TrimmedNonEmptyString,
+  coordinatorThreadId: TrimmedNonEmptyString,
+  note: Schema.optional(Schema.String),
+});
 const DispatchBody = Schema.Struct({
   coordinatorThreadId: TrimmedNonEmptyString,
   runId: Schema.optional(TrimmedNonEmptyString),
@@ -76,6 +81,7 @@ const DispatchBody = Schema.Struct({
   options: Schema.optional(OrchestratorMcpTargetOptions),
   runtimeMode: Schema.optional(RuntimeMode),
   interactionMode: Schema.optional(ProviderInteractionMode),
+  repo: Schema.optional(TrimmedNonEmptyString),
 });
 
 const BotAvatarBody = Schema.Struct({
@@ -163,6 +169,7 @@ const RepoPostMergeBody = Schema.Struct({
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);
 const decodeGateResolveBody = Schema.decodeUnknownEffect(GateResolveBody);
 const decodeTaskIdBody = Schema.decodeUnknownEffect(TaskIdBody);
+const decodeTakeoverBody = Schema.decodeUnknownEffect(TakeoverBody);
 const decodeDispatchBody = Schema.decodeUnknownEffect(DispatchBody);
 const decodeCreateBotBody = Schema.decodeUnknownEffect(CreateBotBody);
 const decodeUpdateBotBody = Schema.decodeUnknownEffect(UpdateBotBody);
@@ -365,9 +372,29 @@ const layerDispatchRoute = HttpRouter.add(
             requiresGate: body.requiresGate,
             gateTitle: body.gateTitle,
             gateQuestion: body.gateQuestion,
+            ...(body.repo ? { repo: body.repo } : {}),
             target,
           },
         ],
+      });
+      return HttpServerResponse.jsonUnsafe(result);
+    }),
+  ),
+);
+
+const layerTakeoverRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/task/takeover",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeTakeoverBody);
+      const service = yield* BotCollabService;
+      const result = yield* service.taskAction({
+        callerThreadId: ThreadId.make(body.coordinatorThreadId),
+        action: "takeover",
+        taskId: body.taskId,
+        ...(body.note === undefined ? {} : { note: body.note }),
       });
       return HttpServerResponse.jsonUnsafe(result);
     }),
@@ -732,6 +759,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerReplyRoute,
   layerGateResolveRoute,
   layerDispatchRoute,
+  layerTakeoverRoute,
   layerCancelTaskRoute,
   layerRetryTaskRoute,
   layerDismissTaskRoute,

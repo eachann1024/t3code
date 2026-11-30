@@ -107,6 +107,25 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
         updated_at TEXT NOT NULL
       )
     `;
+    // One row per repo. The phase and its start time stay here so a restart keeps the clock.
+    // `running` means the step was still in progress; `interrupted` means a restart found it gone.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_post_merge (
+        repo_path TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        coordinator_thread_id TEXT NOT NULL,
+        target_branch TEXT NOT NULL,
+        task_ids_json TEXT NOT NULL,
+        step TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        alerts_sent INTEGER NOT NULL DEFAULT 0,
+        commands_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `;
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_tasks_run
       ON bot_collab_tasks (run_id, created_at ASC)

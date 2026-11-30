@@ -290,6 +290,45 @@ function formatWorkSpan(ms: number): string {
   return min > 0 ? `${min} min (${sec}s)` : `${sec}s`;
 }
 
+function postMergeLimitText(input: {
+  readonly repoPath: string;
+  readonly targetBranch: string;
+  readonly step: string;
+  readonly elapsedMs: number;
+  readonly bucket: number;
+  readonly taskIds: ReadonlyArray<string>;
+  readonly attached: boolean;
+}): string {
+  return [
+    `[Bot Post-Merge Still Running]`,
+    `Repo: ${input.repoPath} (${input.targetBranch})`,
+    `Step: ${input.step}`,
+    `Elapsed: ${formatWorkSpan(input.elapsedMs)} (notice ${input.bucket})`,
+    `Merged tasks: ${input.taskIds.join(", ") || "(none)"}`,
+    input.attached
+      ? `check:changed is stopped after 15 min and desktop-install after 20 min when they exceed that. This notice is because the phase itself has lasted this long. T3 has not killed the current command.`
+      : `The command for this step is still running after a restart, so the clock continues from the original start. T3 is not attached to its output and has not killed it.`,
+    `Optional: wait for that timeout, or decide what to do if this step is the one that is stuck.`,
+  ].join("\n");
+}
+
+function postMergeInterruptedText(input: {
+  readonly repoPath: string;
+  readonly targetBranch: string;
+  readonly step: string;
+  readonly elapsedMs: number;
+  readonly taskIds: ReadonlyArray<string>;
+}): string {
+  return [
+    `[Bot Post-Merge Interrupted]`,
+    `Repo: ${input.repoPath} (${input.targetBranch})`,
+    `Step: ${input.step}`,
+    `This step is not running. A restart found the command gone, so the phase was interrupted. It did not finish, and T3 did not start it again.`,
+    `Elapsed before it disappeared: ${formatWorkSpan(input.elapsedMs)}`,
+    `Merged tasks: ${input.taskIds.join(", ") || "(none)"}`,
+  ].join("\n");
+}
+
 function clipText(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
@@ -4356,12 +4395,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
   >();
   const postMergeRunningThreadByRepo = new Map<string, string>();
   interface PostMergeProgress {
+    readonly attemptId: string;
     readonly run: BotRunRecord;
     readonly targetBranch: string;
     readonly taskIds: ReadonlyArray<string>;
-    readonly startedAtMs: number;
     step: string;
-    alertsSent: number;
   }
   const postMergeProgressByRepo = new Map<string, PostMergeProgress>();
   // The commit each repository's post-merge checks last passed on: the next run checks only what
@@ -4548,15 +4586,76 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (!batch) return;
       pendingPostMergeByRepo.delete(repoPath);
       const taskIds = [...batch.mergedTaskIds];
+      const attemptId = yield* newId("botpm");
+      const startedAt = yield* nowIso;
       const progress: PostMergeProgress = {
+        attemptId,
         run: batch.run,
         targetBranch: batch.targetBranch,
         taskIds,
-        startedAtMs: yield* Clock.currentTimeMillis,
         step: "starting",
-        alertsSent: 0,
       };
       postMergeProgressByRepo.set(repoPath, progress);
+      yield* store.savePostMergePhase({
+        attemptId,
+        repoPath,
+        runId: batch.run.id,
+        projectId: batch.run.projectId,
+        coordinatorThreadId: batch.run.coordinatorThreadId,
+        targetBranch: batch.targetBranch,
+        taskIds,
+        step: "starting",
+        startedAt,
+        now: startedAt,
+      });
+      const commands: Array<{
+        readonly pid: number;
+        readonly command: string;
+        readonly startedAtMs: number;
+      }> = [];
+      const commandLock = Semaphore.makeUnsafe(1);
+      const writeLive = Effect.fn("BotCollabService.writePostMergeLive")(function* () {
+        yield* store.updatePostMergeLive({
+          attemptId,
+          step: progress.step,
+          commands: [...commands],
+          now: yield* nowIso,
+        });
+      });
+      const setStep = Effect.fn("BotCollabService.setPostMergeStep")(function* (step: string) {
+        progress.step = step;
+        yield* commandLock.withPermits(1)(writeLive());
+      });
+      const runTracked = Effect.fn("BotCollabService.runTrackedPostMergeCommand")(function* (
+        cwd: string,
+        command: string,
+        args: ReadonlyArray<string>,
+        timeoutMs: number,
+      ) {
+        const startedAtMs = yield* Clock.currentTimeMillis;
+        const handle = BotVault.startRepoCommand(cwd, command, args, timeoutMs);
+        if (handle.pid !== null) {
+          const pid = handle.pid;
+          yield* commandLock.withPermits(1)(
+            Effect.gen(function* () {
+              commands.push({ pid, command: [command, ...args].join(" "), startedAtMs });
+              yield* writeLive();
+            }),
+          );
+        }
+        const result = yield* Effect.promise(() => handle.result);
+        if (handle.pid !== null) {
+          const pid = handle.pid;
+          yield* commandLock.withPermits(1)(
+            Effect.gen(function* () {
+              const index = commands.findIndex((entry) => entry.pid === pid);
+              if (index >= 0) commands.splice(index, 1);
+              yield* writeLive();
+            }),
+          );
+        }
+        return result;
+      });
       const pkgText = yield* fs
         .readFileString(pathService.join(repoPath, "package.json"))
         .pipe(Effect.orElseSucceed(() => null));
@@ -4570,22 +4669,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const hasLocalVp = yield* fs.exists(localVp).pipe(Effect.orElseSucceed(() => false));
       const runScript = (scriptName: string) =>
         hasLocalVp
-          ? runShellCommand(repoPath, localVp, ["run", scriptName], 15 * 60_000)
-          : runShellCommand(repoPath, "corepack", ["pnpm", "run", scriptName], 15 * 60_000);
+          ? runTracked(repoPath, localVp, ["run", scriptName], 15 * 60_000)
+          : runTracked(repoPath, "corepack", ["pnpm", "run", scriptName], 15 * 60_000);
 
       const fastBuildPath = pathService.join(repoPath, "fork", "fast-build.mjs");
       const hasFastBuild = yield* fs.exists(fastBuildPath).pipe(Effect.orElseSucceed(() => false));
-      progress.step =
+      yield* setStep(
         hasFastBuild && typeof scripts["check:changed"] === "string"
           ? "check:changed and desktop-app build"
           : typeof scripts["check:changed"] === "string"
             ? "check:changed"
-            : "post-merge checks";
+            : "post-merge checks",
+      );
       // The build does not depend on the checks, so it runs beside them; the install below then
       // finds everything cached. A failed check still skips the install.
       const prebuild =
         hasFastBuild && typeof scripts["check:changed"] === "string"
-          ? yield* runShellCommand(
+          ? yield* runTracked(
               repoPath,
               process.execPath,
               [fastBuildPath, "--target", "desktop-app"],
@@ -4605,7 +4705,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             ? [lastChecked]
             : [];
         const res = yield* hasLocalVp
-          ? runShellCommand(repoPath, localVp, ["run", "check:changed", ...checkSince], 15 * 60_000)
+          ? runTracked(repoPath, localVp, ["run", "check:changed", ...checkSince], 15 * 60_000)
           : runScript("check:changed");
         if (res.ok && headBeforeCheck !== null) lastCheckedShaByRepo.set(repoPath, headBeforeCheck);
         checkOk = res.ok;
@@ -4632,15 +4732,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
 
       if (prebuild !== null) {
-        progress.step = "desktop-app build";
+        yield* setStep("desktop-app build");
         yield* Fiber.await(prebuild);
       }
       let installSummary = "skipped";
       if (!checkOk) {
         installSummary = "skipped (checks failed)";
       } else if (hasFastBuild) {
-        progress.step = "desktop-install";
-        const res = yield* runShellCommand(
+        yield* setStep("desktop-install");
+        const res = yield* runTracked(
           repoPath,
           process.execPath,
           [fastBuildPath, "--target", "desktop-install"],
@@ -4684,6 +4784,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               taskId: taskIds[0] ?? null,
             },
           });
+          yield* store.finishPostMerge(attemptId);
           return;
         }
         const fixing = yield* autoFixPostMerge({
@@ -4694,9 +4795,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
           step: failedStep.step,
           log: failedStep.log,
         }).pipe(Effect.orElseSucceed(() => false));
-        if (fixing) return;
+        if (fixing) {
+          yield* store.finishPostMerge(attemptId);
+          return;
+        }
       }
 
+      yield* store.finishPostMerge(attemptId);
       yield* enqueueAndFlushWake({
         run: batch.run,
         taskId: taskIds[0] ?? null,
@@ -9150,6 +9255,86 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return lines;
   });
 
+  const sweepPostMergeClocks = Effect.fn("BotCollabService.sweepPostMergeClocks")(function* () {
+    const rows = yield* store.listRunningPostMerge();
+    if (rows.length === 0) return false;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const now = yield* nowIso;
+    const workLimitMs = readWorkLimitMs();
+    let flushed = false;
+    for (const row of rows) {
+      const local = postMergeProgressByRepo.get(row.repoPath);
+      const attached = local?.attemptId === row.attemptId;
+      if (!attached) {
+        const alive = row.commands.some((command) =>
+          BotVault.repoCommandStillRuns({ ...command, nowMs }),
+        );
+        if (!alive) {
+          const startedMs = Date.parse(row.startedAt);
+          const elapsed = Number.isFinite(startedMs) ? Math.max(0, nowMs - startedMs) : 0;
+          const outbox = yield* makeOutboxInput({
+            dedupeKey: `post-merge-interrupted:${row.attemptId}`,
+            kind: "coordinator_wake",
+            runId: row.runId,
+            taskId: row.taskIds[0] ?? null,
+            projectId: row.projectId,
+            targetThreadId: row.coordinatorThreadId,
+            text: postMergeInterruptedText({
+              repoPath: row.repoPath,
+              targetBranch: row.targetBranch,
+              step: row.step,
+              elapsedMs: elapsed,
+              taskIds: row.taskIds,
+            }),
+            mode: "queue",
+            createdAt: now,
+          });
+          const marked = yield* store.interruptPostMerge({
+            attemptId: row.attemptId,
+            now,
+            outbox,
+          });
+          if (marked) flushed = true;
+          continue;
+        }
+      }
+      const startedMs = Date.parse(row.startedAt);
+      if (!Number.isFinite(startedMs)) continue;
+      const elapsed = nowMs - startedMs;
+      if (elapsed < workLimitMs) continue;
+      const bucket = Math.floor(elapsed / workLimitMs);
+      if (bucket <= row.alertsSent) continue;
+      const step = attached && local ? local.step : row.step;
+      const outbox = yield* makeOutboxInput({
+        dedupeKey: `post-merge-limit:${row.attemptId}:${bucket}`,
+        kind: "coordinator_wake",
+        runId: row.runId,
+        taskId: row.taskIds[0] ?? null,
+        projectId: row.projectId,
+        targetThreadId: row.coordinatorThreadId,
+        text: postMergeLimitText({
+          repoPath: row.repoPath,
+          targetBranch: row.targetBranch,
+          step,
+          elapsedMs: elapsed,
+          bucket,
+          taskIds: row.taskIds,
+          attached,
+        }),
+        mode: "queue",
+        createdAt: now,
+      });
+      const claimed = yield* store.claimPostMergeAlert({
+        attemptId: row.attemptId,
+        bucket,
+        now,
+        outbox,
+      });
+      if (claimed) flushed = true;
+    }
+    return flushed;
+  });
+
   const runWatchdogPass = Effect.gen(function* () {
     yield* drainVaultLogPass;
     let totalMarkedStale = 0;
@@ -9499,30 +9684,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       });
       if (claimed) flushedLimit = true;
     }
-    for (const [repoPath, progress] of postMergeProgressByRepo) {
-      const elapsed = nowMs - progress.startedAtMs;
-      if (elapsed < workLimitMs) continue;
-      const bucket = Math.floor(elapsed / workLimitMs);
-      if (bucket <= progress.alertsSent) continue;
-      const sent = yield* enqueueAndFlushWake({
-        run: progress.run,
-        taskId: progress.taskIds[0] ?? null,
-        dedupeKey: `post-merge-limit:${repoPath}:${progress.taskIds.join(",")}:${bucket}`,
-        text: [
-          `[Bot Post-Merge Still Running]`,
-          `Repo: ${repoPath} (${progress.targetBranch})`,
-          `Step: ${progress.step}`,
-          `Elapsed: ${formatWorkSpan(elapsed)} (notice ${bucket})`,
-          `Merged tasks: ${progress.taskIds.join(", ") || "(none)"}`,
-          `check:changed is stopped after 15 min and desktop-install after 20 min when they exceed that. This notice is because the phase itself has lasted this long. T3 has not killed the current command.`,
-          `Optional: wait for that timeout, or decide what to do if this step is the one that is stuck.`,
-        ].join("\n"),
-      }).pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
-      );
-      if (sent) progress.alertsSent = bucket;
-    }
+    if (yield* sweepPostMergeClocks()) flushedLimit = true;
     if (flushedLimit) yield* flushOutbox;
 
     for (const botId of yield* store.listPendingWrapUpBotIds) {
@@ -9639,6 +9801,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* runTaskMerge(task.id).pipe(Effect.forkIn(serviceScope));
       }
     }
+    yield* sweepPostMergeClocks();
     yield* flushOutbox;
     for (const botId of yield* store.listPendingWrapUpBotIds) {
       yield* maybeRunPendingWrapUp(botId);

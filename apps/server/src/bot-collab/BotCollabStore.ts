@@ -83,8 +83,30 @@ import { makeTimelineOps } from "./BotCollabStoreTimeline.ts";
 import { makeTasksOps } from "./BotCollabStoreTasks.ts";
 import { makeTaskLifecycleOps } from "./BotCollabStoreTaskLifecycle.ts";
 import { makeMergeOps } from "./BotCollabStoreMerge.ts";
+import { makePostMergeOps } from "./BotCollabStorePostMerge.ts";
 import { makeQuestionsGatesOps } from "./BotCollabStoreQuestionsGates.ts";
 import { makeOutboxOps } from "./BotCollabStoreOutbox.ts";
+
+export interface PostMergeCommand {
+  readonly pid: number;
+  readonly command: string;
+  readonly startedAtMs: number;
+}
+
+/** A post-merge check or install that is still marked running. */
+export interface PostMergePhase {
+  readonly attemptId: string;
+  readonly repoPath: string;
+  readonly runId: string;
+  readonly projectId: string;
+  readonly coordinatorThreadId: string;
+  readonly targetBranch: string;
+  readonly taskIds: ReadonlyArray<string>;
+  readonly step: string;
+  readonly startedAt: string;
+  readonly alertsSent: number;
+  readonly commands: ReadonlyArray<PostMergeCommand>;
+}
 
 export class BotCollabStore extends Context.Service<
   BotCollabStore,
@@ -589,6 +611,42 @@ export class BotCollabStore extends Context.Service<
       readonly enabled: boolean;
       readonly now: string;
     }) => Effect.Effect<void>;
+    /** Records a post-merge phase from its original start, replacing any row for that repo. */
+    readonly savePostMergePhase: (input: {
+      readonly attemptId: string;
+      readonly repoPath: string;
+      readonly runId: string;
+      readonly projectId: string;
+      readonly coordinatorThreadId: string;
+      readonly targetBranch: string;
+      readonly taskIds: ReadonlyArray<string>;
+      readonly step: string;
+      readonly startedAt: string;
+      readonly now: string;
+    }) => Effect.Effect<void>;
+    /** Updates the current step and the commands still running. No-op once the phase has ended. */
+    readonly updatePostMergeLive: (input: {
+      readonly attemptId: string;
+      readonly step: string;
+      readonly commands: ReadonlyArray<PostMergeCommand>;
+      readonly now: string;
+    }) => Effect.Effect<void>;
+    readonly listRunningPostMerge: () => Effect.Effect<ReadonlyArray<PostMergePhase>>;
+    /** One notice for this bucket. False when that bucket was already sent or the phase ended. */
+    readonly claimPostMergeAlert: (input: {
+      readonly attemptId: string;
+      readonly bucket: number;
+      readonly now: string;
+      readonly outbox: NewOutboxInput;
+    }) => Effect.Effect<boolean>;
+    /** Marks the phase interrupted and queues one notice. False when it was already settled. */
+    readonly interruptPostMerge: (input: {
+      readonly attemptId: string;
+      readonly now: string;
+      readonly outbox: NewOutboxInput;
+    }) => Effect.Effect<boolean>;
+    /** Drops a phase that finished in this process. Leaves an interrupted row in place. */
+    readonly finishPostMerge: (attemptId: string) => Effect.Effect<void>;
     readonly listMergingTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly getQuestion: (questionId: string) => Effect.Effect<BotQuestionRecord | null>;
     /** Questions this dispatch asked, newest first. */
@@ -730,6 +788,7 @@ const make = Effect.gen(function* () {
   const tasks = makeTasksOps(ctx);
   const taskLifecycle = makeTaskLifecycleOps(ctx, { getTask: tasks.getTask });
   const merge = makeMergeOps(ctx);
+  const postMerge = makePostMergeOps(ctx);
   const questionsGates = makeQuestionsGatesOps(ctx, { getTask: tasks.getTask });
   const outbox = makeOutboxOps(ctx);
 
@@ -1017,6 +1076,7 @@ const make = Effect.gen(function* () {
     ...tasks,
     ...taskLifecycle,
     ...merge,
+    ...postMerge,
     ...questionsGates,
     ...outbox,
     ensureSchema,
