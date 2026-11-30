@@ -6,10 +6,22 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
+import { removePathBypassAsar } from "./removePathBypassAsar.ts";
 
 const INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
 // Git's own removal and the checks that mirror it share one bound.
 export const WORKTREE_REMOVE_TIMEOUT_MS = 5 * 60_000;
+
+// Big folders a build or install recreates go first: when something later stops the delete, what
+// is left is the work, not gigabytes of dependencies.
+const REGENERABLE_FOLDERS = ["node_modules", "release", ".cache", "dist", "build", "out", ".turbo"];
+const regenerableFirst = (left: string, right: string) => {
+  const rank = (name: string) => {
+    const index = REGENERABLE_FOLDERS.indexOf(name);
+    return index === -1 ? REGENERABLE_FOLDERS.length : index;
+  };
+  return rank(left) - rank(right);
+};
 
 /**
  * git-annex replaces a linked worktree's `.git` file with a symlink to its admin
@@ -231,23 +243,36 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
 
   // A file held open can stop the delete partway, so `.git` goes last and a retry still
   // finds the worktree. Node's recursive `rm` reports the first error while sibling
-  // deletes still run, so `.git` must not be among them.
+  // deletes still run, so `.git` must not be among them. Everything else is tried even when
+  // one entry fails, so a retry has the least left to do; the failures are reported together.
   const gitFileContents = yield* fileSystem
     .readFileString(gitFile)
     .pipe(Effect.mapError(() => notAWorktree));
-  const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
-  for (const name of yield* fileSystem
+  const failedToDelete = (cause: unknown, names?: ReadonlyArray<string>) =>
+    refuse(
+      `failed to delete '${worktreePath}'${names === undefined ? "" : ` (${names.join(", ")})`}`,
+      cause,
+    );
+  const entries = yield* fileSystem
     .readDirectory(worktreePath)
-    .pipe(Effect.mapError(failedToDelete))) {
+    .pipe(Effect.mapError((cause) => failedToDelete(cause)));
+  const failures: Array<{ readonly name: string; readonly cause: unknown }> = [];
+  for (const name of entries.toSorted(regenerableFirst)) {
     if (name === ".git") continue;
-    yield* fileSystem
-      .remove(path.join(worktreePath, name), { recursive: true })
-      .pipe(Effect.mapError(failedToDelete));
+    yield* removePathBypassAsar(path.join(worktreePath, name)).pipe(
+      Effect.catch((cause) => Effect.sync(() => void failures.push({ name, cause }))),
+    );
   }
-  yield* fileSystem.remove(gitFile).pipe(Effect.mapError(failedToDelete));
-  yield* fileSystem.remove(worktreePath, { recursive: true }).pipe(
+  if (failures.length > 0) {
+    return yield* failedToDelete(
+      failures[0]!.cause,
+      failures.map((failure) => failure.name),
+    );
+  }
+  yield* fileSystem.remove(gitFile).pipe(Effect.mapError((cause) => failedToDelete(cause)));
+  yield* removePathBypassAsar(worktreePath).pipe(
     Effect.tapError(() => fileSystem.writeFileString(gitFile, gitFileContents).pipe(Effect.ignore)),
-    Effect.mapError(failedToDelete),
+    Effect.mapError((cause) => failedToDelete(cause)),
   );
   // The folder is gone, so Git only drops the worktree's metadata. The caller's `cwd` may
   // have been inside it; the common Git directory survives, and is named explicitly

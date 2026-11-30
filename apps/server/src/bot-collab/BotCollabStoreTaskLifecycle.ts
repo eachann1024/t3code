@@ -1,5 +1,5 @@
 import * as Effect from "effect/Effect";
-import { type BotTaskRecord } from "./types.ts";
+import { type BotReclaimState, type BotTaskRecord, EMPTY_RECLAIM_STATE } from "./types.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import {
@@ -7,6 +7,7 @@ import {
   SETTLED_BEFORE_REPLY_ANSWER,
   encodeJson,
   decodeTask,
+  parseJson,
 } from "./BotCollabStoreShared.ts";
 
 export const makeTaskLifecycleOps = (
@@ -539,6 +540,36 @@ export const makeTaskLifecycleOps = (
         Effect.orDie,
       );
 
+  const decodeReclaimState = (raw: string | null): BotReclaimState => ({
+    ...EMPTY_RECLAIM_STATE,
+    ...parseJson<Partial<BotReclaimState>>(raw, {}),
+  });
+
+  const getReclaimState: BotCollabStore["Service"]["getReclaimState"] = (taskId) =>
+    sql<{ readonly reclaim_state_json: string | null }>`
+      SELECT reclaim_state_json FROM bot_collab_tasks WHERE id = ${taskId}
+    `.pipe(
+      Effect.map((rows) => decodeReclaimState(rows[0]?.reclaim_state_json ?? null)),
+      Effect.orDie,
+    );
+
+  const updateReclaimState: BotCollabStore["Service"]["updateReclaimState"] = (taskId, update) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<{ readonly reclaim_state_json: string | null }>`
+            SELECT reclaim_state_json FROM bot_collab_tasks WHERE id = ${taskId}
+          `;
+          const next = update(decodeReclaimState(rows[0]?.reclaim_state_json ?? null));
+          yield* sql`
+            UPDATE bot_collab_tasks SET reclaim_state_json = ${encodeJson(next)}
+            WHERE id = ${taskId}
+          `;
+          return next;
+        }),
+      )
+      .pipe(Effect.orDie);
+
   const markTaskWorktreeCleaned: BotCollabStore["Service"]["markTaskWorktreeCleaned"] = (input) =>
     sql
       .withTransaction(
@@ -659,6 +690,8 @@ export const makeTaskLifecycleOps = (
     cancelQueuedTaskAtomically,
     mergeQueuedTasksAtomically,
     reorderQueuedTasksAtomically,
+    getReclaimState,
+    updateReclaimState,
     markTaskWorktreeCleaned,
     submitWorkerDoneOnce,
     setTaskQueue,

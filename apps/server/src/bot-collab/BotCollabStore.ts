@@ -23,6 +23,7 @@ import {
   type BotPeerRequestRecord,
   type BotPeerRequestStatus,
   type BotQuestionRecord,
+  type BotReclaimState,
   type BotRecord,
   type BotRunRecord,
   type BotRunStatus,
@@ -423,6 +424,12 @@ export class BotCollabStore extends Context.Service<
       readonly updated: boolean;
       readonly tasks: ReadonlyArray<BotTaskRecord>;
     }>;
+    readonly getReclaimState: (taskId: string) => Effect.Effect<BotReclaimState>;
+    /** Applies `update` to the task's stored reclaim state atomically; returns the new state. */
+    readonly updateReclaimState: (
+      taskId: string,
+      update: (state: BotReclaimState) => BotReclaimState,
+    ) => Effect.Effect<BotReclaimState>;
     readonly markTaskWorktreeCleaned: (input: {
       readonly taskId: string;
       readonly runId: string;

@@ -202,6 +202,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
               worker_thread_id = NULL,
               worker_done_submitted_at = NULL,
               worktree_cleaned_at = NULL,
+              reclaim_state_json = NULL,
               result_status = NULL,
               summary = NULL,
               result = NULL,

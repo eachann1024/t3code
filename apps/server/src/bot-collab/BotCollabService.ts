@@ -156,6 +156,11 @@ const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
 const RUNNING_TOOL_WATCHDOG_MIN_MS = 45 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
 const DEFAULT_MAX_PARALLEL_TASKS = 8;
+// A finished worker's folder that could not be reclaimed is retried after 1, 2, 4, 8 minutes,
+// then left to bot_cleanup and wrap-up.
+const RECLAIM_MAX_ATTEMPTS = 5;
+const RECLAIM_BACKOFF_BASE_MS = 30_000;
+const RECLAIM_BACKOFF_MAX_MS = 30 * 60_000;
 /** A merge handed back to its worker this many times goes to the coordinator instead. */
 const MAX_MERGE_RETURNS = 3;
 /** Waits before T3 retries a merge the main checkout's uncommitted edits blocked (about 30 minutes in all). */
@@ -5695,6 +5700,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       readonly removedPaths: ReadonlyArray<string>;
       readonly kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
       readonly reason: string | null;
+      /** Kept only because the worker is still busy: not a failure of the removal itself. */
+      readonly transient?: boolean;
     };
     const keptAll = (
       removedPaths: ReadonlyArray<string>,
@@ -5719,10 +5726,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (!present.value) return removed([]);
     const workerBusy = yield* workerStillUsingFolder(task);
     if (workerBusy !== false) {
-      return keep(
-        worktreePath,
-        workerBusy ? "the worker still has active work" : "could not check the worker's activity",
-      );
+      return {
+        ...keep(
+          worktreePath,
+          workerBusy ? "the worker still has active work" : "could not check the worker's activity",
+        ),
+        transient: true,
+      };
     }
     const realPath = yield* fs.realPath(worktreePath).pipe(Effect.option);
     if (Option.isNone(realPath)) return keep(worktreePath, "could not resolve its real path");
@@ -5769,6 +5779,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (overlaps(userPath)) return keep(worktreePath, `is shared with ${user.label}`);
     }
 
+    // Paths whose checks passed and whose deletion then began, on an earlier attempt that did not
+    // finish: they are deleted on, not judged again, since a half-deleted folder looks like
+    // unsaved work. A path is added only after its checks pass, right before its deletion.
+    const started = new Set((yield* store.getReclaimState(task.id)).removalStartedPaths);
+    const markRemovalStarted = (target: string) =>
+      store
+        .updateReclaimState(task.id, (state) =>
+          state.removalStartedPaths.includes(target)
+            ? state
+            : { ...state, removalStartedPaths: [...state.removalStartedPaths, target] },
+        )
+        .pipe(Effect.asVoid);
+
     // A worker with `repo` must have its work in that repo's target branch; others in the
     // branch checked out in their repository.
     const targetFor = Effect.fn("BotCollabService.reclaimTarget")(function* (
@@ -5784,6 +5807,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       readonly worktreePath: string;
       readonly repositoryPath: string;
     }) {
+      // Still refused when locked: forcing never removes a locked worktree.
+      if (started.has(checkout.worktreePath)) return { keep: null, force: true };
       const reason = yield* BotWorktreeMerge.worktreeKeepReason(gitDriver, {
         fs,
         pathService,
@@ -5807,6 +5832,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               ? "permitted"
               : "agent-below-full-access",
           inspect: inspectCheckout,
+          beforeRemoving: (checkout) => markRemovalStarted(checkout.worktreePath),
         })
         .pipe(Effect.result);
       if (Result.isFailure(removal)) {
@@ -5824,17 +5850,21 @@ const make = Effect.fn("BotCollabService.make")(function* (
       .stat(pathService.join(folder, ".git"))
       .pipe(Effect.orElseSucceed(() => null));
     if (gitMarker?.type === "File") {
-      const reason = yield* BotWorktreeMerge.worktreeKeepReason(gitDriver, {
-        fs,
-        pathService,
-        worktreePath: folder,
-        targetBranch: yield* targetFor(folder),
-      });
+      const resuming = started.has(folder);
+      const reason = resuming
+        ? null
+        : yield* BotWorktreeMerge.worktreeKeepReason(gitDriver, {
+            fs,
+            pathService,
+            worktreePath: folder,
+            targetBranch: yield* targetFor(folder),
+          });
       if (reason !== null) return keep(worktreePath, reason);
       const mainCheckout = yield* BotWorktreeMerge.mainCheckoutOf(gitDriver, folder);
       if (mainCheckout === null) return keep(worktreePath, "could not find its main checkout");
+      if (!resuming) yield* markRemovalStarted(folder);
       const removal = yield* gitDriver
-        .removeWorktree({ cwd: mainCheckout, path: folder, force: false })
+        .removeWorktree({ cwd: mainCheckout, path: folder, force: resuming })
         .pipe(Effect.result);
       if (Result.isFailure(removal)) {
         return keep(
@@ -5858,6 +5888,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
         relatedRepoPaths: [task.repoPath, projectRoot].filter(
           (candidate): candidate is string => candidate !== null,
         ),
+        removalStarted: [...started],
+        onRemoving: markRemovalStarted,
       });
       return reclaim.kept.length === 0
         ? removed(reclaim.removed)
@@ -5949,12 +5981,42 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (task.worktreePath === null || task.worktreeCleanedAt !== null) return;
       const run = yield* store.getRun(task.runId);
       if (!run) return;
+      const nowMs = yield* Clock.currentTimeMillis;
+      const before = yield* store.getReclaimState(task.id);
+      if (before.gaveUpAt !== null) return;
+      if (before.nextAttemptAt !== null && Date.parse(before.nextAttemptAt) > nowMs) return;
       const reclaim = yield* reclaimTaskFolder(task, run);
       if (!reclaim.cleaned) {
-        yield* Effect.logInfo("bot worker folder kept after its turn ended", {
-          taskId: task.id,
-          reason: reclaim.reason,
-        });
+        if (reclaim.transient === true) return;
+        const attempt = before.failures + 1;
+        const gaveUp = attempt >= RECLAIM_MAX_ATTEMPTS;
+        const nextAttemptAt = gaveUp
+          ? null
+          : DateTime.formatIso(
+              DateTime.makeUnsafe(
+                nowMs + Math.min(RECLAIM_BACKOFF_BASE_MS * 2 ** attempt, RECLAIM_BACKOFF_MAX_MS),
+              ),
+            );
+        yield* store.updateReclaimState(task.id, (state) => ({
+          ...state,
+          failures: attempt,
+          nextAttemptAt,
+          lastReason: reclaim.reason,
+          gaveUpAt: gaveUp ? DateTime.formatIso(DateTime.makeUnsafe(nowMs)) : null,
+        }));
+        if (gaveUp) {
+          yield* Effect.logWarning(
+            "bot worker folder not reclaimed after repeated attempts; automatic cleanup stopped until bot_cleanup or wrap-up retries it",
+            { taskId: task.id, attempts: attempt, reason: reclaim.reason },
+          );
+        } else {
+          yield* Effect.logInfo("bot worker folder kept after its turn ended", {
+            taskId: task.id,
+            attempt,
+            nextAttemptAt,
+            reason: reclaim.reason,
+          });
+        }
         return;
       }
       yield* store.markTaskWorktreeCleaned({

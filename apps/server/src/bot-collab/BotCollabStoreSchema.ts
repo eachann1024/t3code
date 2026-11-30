@@ -57,6 +57,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_tasks", "interaction_mode", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "link_origin_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "worktree_cleaned_at", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "reclaim_state_json", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "repo_path", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "target_branch", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "scope_json", "TEXT");

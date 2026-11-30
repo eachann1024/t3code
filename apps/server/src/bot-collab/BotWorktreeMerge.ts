@@ -2,7 +2,6 @@
 // no branch is created. When it finishes, T3 rebases that worktree's commits onto the branch's latest tip, runs the
 // pre-commit hook over the combined change and fast-forwards the branch. Nothing is ever forced
 // or discarded: a conflict, a failing hook or a failing Git step goes back to the worker.
-import * as NodeModule from "node:module";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -10,6 +9,7 @@ import type * as Path from "effect/Path";
 import * as Result from "effect/Result";
 
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { removePathBypassAsar as removePathBypassAsarRaw } from "../vcs/removePathBypassAsar.ts";
 
 type Git = GitVcsDriver.GitVcsDriver["Service"];
 
@@ -481,60 +481,15 @@ export function formatErrorCause(error: unknown): string {
   return String(error);
 }
 
-type FsRmFn = (
-  path: string,
-  options: { recursive: boolean; force: boolean; maxRetries: number; retryDelay: number },
-) => Promise<void>;
-
-let cachedBypassRm: FsRmFn | undefined;
-let cachedUsesOriginalFs = false;
-
-function getBypassAsarRm(): { readonly rm: FsRmFn; readonly usesOriginalFs: boolean } {
-  if (cachedBypassRm === undefined) {
-    const req = NodeModule.createRequire(import.meta.url);
-    if (typeof process.versions.electron === "string") {
-      try {
-        const orig = req("original-fs") as { promises?: { rm?: FsRmFn } };
-        if (typeof orig?.promises?.rm === "function") {
-          cachedBypassRm = orig.promises.rm.bind(orig.promises);
-          cachedUsesOriginalFs = true;
-        }
-      } catch {
-        // Fall back to node:fs/promises with process.noAsar toggle below.
-      }
-    }
-    if (cachedBypassRm === undefined) {
-      const fsp = req("node:fs/promises") as { rm: FsRmFn };
-      cachedBypassRm = fsp.rm.bind(fsp);
-    }
-  }
-  return { rm: cachedBypassRm, usesOriginalFs: cachedUsesOriginalFs };
-}
-
-/**
- * Removes a file or directory without Electron's ASAR fs patch treating `.asar` files inside
- * `node_modules` as virtual directories, and surfaces the underlying OS error instead of `Unknown`.
- */
+/** Removes a path without Electron's ASAR patch getting in the way; never fails. */
 const removePathBypassAsar = Effect.fn("BotWorktreeMerge.removePathBypassAsar")(function* (
   targetPath: string,
 ) {
-  return yield* Effect.tryPromise({
-    try: async () => {
-      const { rm, usesOriginalFs } = getBypassAsarRm();
-      const proc = process as NodeJS.Process & { noAsar?: boolean };
-      const shouldToggleNoAsar = !usesOriginalFs && typeof process.versions.electron === "string";
-      const prevNoAsar = proc.noAsar;
-      if (shouldToggleNoAsar) proc.noAsar = true;
-      try {
-        await rm(targetPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-      } finally {
-        if (shouldToggleNoAsar) proc.noAsar = prevNoAsar;
-      }
-    },
-    catch: (error) => formatErrorCause(error),
-  }).pipe(
+  return yield* removePathBypassAsarRaw(targetPath).pipe(
     Effect.map(() => ({ ok: true as const })),
-    Effect.catch((reason) => Effect.succeed({ ok: false as const, reason })),
+    Effect.catch((error) =>
+      Effect.succeed({ ok: false as const, reason: formatErrorCause(error) }),
+    ),
   );
 });
 
@@ -825,10 +780,25 @@ export const reclaimScratchFolder = Effect.fn("BotWorktreeMerge.reclaimScratchFo
     readonly scratchPath: string;
     /** Repositories whose worktrees may sit under the folder even if their `.git` is gone. */
     readonly relatedRepoPaths: ReadonlyArray<string>;
+    /** Paths finished without checks: a half-deleted folder looks like unsaved work. */
+    readonly removalStarted?: ReadonlyArray<string>;
+    /** Hears each path after its checks passed, right before its deletion starts. */
+    readonly onRemoving?: (path: string) => Effect.Effect<void>;
   },
 ) {
   const { fs, pathService } = input;
   const root = yield* realPathOrSelf(fs, pathService, input.scratchPath);
+  const started = new Set(input.removalStarted ?? []);
+  const announce = (target: string) => input.onRemoving?.(target) ?? Effect.void;
+  if (started.has(root)) {
+    const resumed = yield* removePathBypassAsar(root);
+    return resumed.ok
+      ? { removed: [root], kept: [] as Array<{ readonly path: string; readonly reason: string }> }
+      : {
+          removed: [] as Array<string>,
+          kept: [{ path: root, reason: `could not be removed: ${resumed.reason}` }],
+        };
+  }
   const relPath = (target: string) => pathService.relative(root, target) || ".";
   const within = (target: string) =>
     target === root || target.startsWith(`${root}${pathService.sep}`);
@@ -857,12 +827,14 @@ export const reclaimScratchFolder = Effect.fn("BotWorktreeMerge.reclaimScratchFo
         }
         continue;
       }
-      const reason = yield* worktreeKeepReason(git, {
-        fs,
-        pathService,
-        worktreePath: checkout.path,
-        targetBranch: null,
-      });
+      const reason = started.has(checkout.path)
+        ? null
+        : yield* worktreeKeepReason(git, {
+            fs,
+            pathService,
+            worktreePath: checkout.path,
+            targetBranch: null,
+          });
       if (reason !== null) {
         kept.push({ path: checkout.path, reason: `Worktree ${relPath(checkout.path)} ${reason}` });
         continue;
@@ -908,20 +880,24 @@ export const reclaimScratchFolder = Effect.fn("BotWorktreeMerge.reclaimScratchFo
       right.path.split(pathService.sep).length - left.path.split(pathService.sep).length,
   );
   for (const worktree of ordered) {
-    const reason = yield* worktreeKeepReason(git, {
-      fs,
-      pathService,
-      worktreePath: worktree.path,
-      targetBranch: null,
-    });
+    const resuming = started.has(worktree.path);
+    const reason = resuming
+      ? null
+      : yield* worktreeKeepReason(git, {
+          fs,
+          pathService,
+          worktreePath: worktree.path,
+          targetBranch: null,
+        });
     if (reason !== null) {
       return {
         removed,
         kept: [{ path: worktree.path, reason: `Worktree ${relPath(worktree.path)} ${reason}` }],
       };
     }
+    if (!resuming) yield* announce(worktree.path);
     const removal = yield* git
-      .removeWorktree({ cwd: worktree.mainCheckout, path: worktree.path, force: false })
+      .removeWorktree({ cwd: worktree.mainCheckout, path: worktree.path, force: resuming })
       .pipe(Effect.result);
     if (Result.isFailure(removal)) {
       return {
@@ -956,6 +932,7 @@ export const reclaimScratchFolder = Effect.fn("BotWorktreeMerge.reclaimScratchFo
           }));
     return { removed, kept };
   }
+  yield* announce(root);
   const rootRemoval = yield* removePathBypassAsar(root);
   if (!rootRemoval.ok) {
     return {

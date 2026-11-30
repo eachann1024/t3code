@@ -175,6 +175,8 @@ export class TaskFolders extends Context.Service<
       readonly inspect?: (
         checkout: TaskFolderCheckout,
       ) => Effect.Effect<{ readonly keep: string | null; readonly force: boolean }>;
+      /** Runs after `inspect` let a checkout go and right before its deletion starts. */
+      readonly beforeRemoving?: (checkout: TaskFolderCheckout) => Effect.Effect<void>;
     }) => Effect.Effect<TaskFolderRemoval, TaskFolderError>;
     /**
      * Removes the task folder `path` is the root or the project folder of, for good. False when
@@ -957,6 +959,7 @@ const make = Effect.gen(function* () {
         kept.push({ path: checkout.worktreePath, reason: keep });
         return false;
       }
+      if (input.beforeRemoving !== undefined) yield* input.beforeRemoving(checkout);
       return yield* removeCheckout(
         checkout,
         force,

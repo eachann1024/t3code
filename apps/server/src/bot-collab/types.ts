@@ -250,6 +250,29 @@ export interface BotTaskTarget {
 /** Where a dispatched worker's model came from. */
 export type BotTaskModelSource = "owner_configured" | "owner_named";
 
+/** What reclaiming a finished worker's folder has done so far; kept beside the task record. */
+export interface BotReclaimState {
+  /**
+   * Folders whose "nothing would be lost" check passed and whose deletion then began. A retry
+   * finishes deleting these without judging them again: a half-deleted folder looks dirty.
+   */
+  readonly removalStartedPaths: ReadonlyArray<string>;
+  /** Automatic attempts that ended with something kept, since the last success. */
+  readonly failures: number;
+  readonly nextAttemptAt: string | null;
+  readonly lastReason: string | null;
+  /** Set once the attempt limit is reached; only an explicit cleanup tries again. */
+  readonly gaveUpAt: string | null;
+}
+
+export const EMPTY_RECLAIM_STATE: BotReclaimState = {
+  removalStartedPaths: [],
+  failures: 0,
+  nextAttemptAt: null,
+  lastReason: null,
+  gaveUpAt: null,
+};
+
 export interface BotTaskRecord {
   readonly id: string;
   readonly runId: string;
