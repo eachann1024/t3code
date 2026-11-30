@@ -17,11 +17,8 @@ import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as LinkOrigin from "../mcp/linkOrigin.ts";
 import * as ThreadAccess from "../mcp/threadAccess.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import {
-  type BotCollabError,
-  type BotDispatchTaskInput,
-  BotCollabService,
-} from "./BotCollabService.ts";
+import { BotCollabService } from "./BotCollabService.ts";
+import type { BotCollabError, BotDispatchTaskInput } from "./BotCollabServiceTypes.ts";
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,

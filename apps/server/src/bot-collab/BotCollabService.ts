@@ -21,7 +21,6 @@ import {
   applyBotWrapUpPatch,
   BOT_WRAP_UP_BUSY_PERCENT,
   DEFAULT_BOT_WRAP_UP,
-  type BotWrapUpUpdatePatch,
   applyBotTidyPatch,
   computePatrolTimesOfDay,
   decodeBotStaleItemsSettings,
@@ -29,13 +28,9 @@ import {
   normalizeBotTimeOfDay,
   normalizeBotWeekdays,
   scheduledTaskThreadMode,
-  type BotPatrolUpdatePatch,
-  type BotStaleItemsUpdatePatch,
-  type BotTidyUpdatePatch,
   type BotWeekday,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
-  type OrchestrationV2LinkOrigin,
   type OrchestrationV2TurnItem,
   type ProviderInteractionMode,
   type ProviderOptionDescriptor,
@@ -76,7 +71,6 @@ import {
   runtimeModeRank,
   interactionModeRank,
 } from "../mcp/delegatedTaskModes.ts";
-import type { CallerLimits } from "../mcp/threadAccess.ts";
 import { contextBoundaryOrdinal } from "../orchestration-v2/contextBoundary.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -100,15 +94,13 @@ import * as BotHome from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
-import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH, type BotAvatarColor } from "./types.ts";
+import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH } from "./types.ts";
 import type {
   BotAvatarSpec,
   BotCollabSnapshot,
   BotGateRecord,
-  BotItemAssigneeType,
   BotItemOrigin,
   BotItemRecord,
-  BotItemState,
   BotMemoryBatchRecord,
   BotMemoryKind,
   BotMemoryLineRecord,
@@ -119,7 +111,6 @@ import type {
   BotQuestionRecord,
   BotRecord,
   BotRunRecord,
-  BotStaleAfterDays,
   BotTaskQueue,
   BotTaskRecord,
   BotTaskStats,
@@ -130,6 +121,34 @@ import type {
 } from "./types.ts";
 import { botTaskStatsFrom, type BotTaskStatsPricing } from "./BotTaskStats.ts";
 import * as UsageService from "../usage/UsageService.ts";
+import {
+  BotCollabError,
+  type BotDispatchInput,
+  type BotAskInput,
+  type BotReplyInput,
+  type BotWorkerDoneInput,
+  type BotGateCreateInput,
+  type BotGateResolveInput,
+  type BotCancelTaskInput,
+  type BotTaskActionInput,
+  type BotTaskActionResult,
+  type BotCleanupWorktreeInput,
+  type BotCleanupWorktreeResult,
+  type BotCreateInput,
+  type BotUpdateInput,
+  type BotSelfProfileUpdateInput,
+  type BotSelfProfileResult,
+  type BotWriteFilesInput,
+  type BotPatrolReportInput,
+  type BotItemActionInput,
+  type BotWrapUpInput,
+  type BotMemoryAddFromBotInput,
+  type BotPeerActionInput,
+  type BotDeleteInput,
+  type BotDesktopInstallStatus,
+  type BotRepoStatus,
+  type BotStatusExtras,
+} from "./BotCollabServiceTypes.ts";
 
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
@@ -143,263 +162,6 @@ const MAX_MERGE_RETURNS = 3;
 const MERGE_BLOCKED_RETRY_MS = [1, 3, 10, 15].map((minutes) => minutes * 60_000);
 const EVENT_CHECKPOINT_NAME = "orchestration_event_sink";
 const decodeTrimmedNonEmptyString = Schema.decodeEffect(TrimmedNonEmptyString);
-
-export class BotCollabError extends Schema.TaggedError<BotCollabError>()("BotCollabError", {
-  code: Schema.String,
-  detail: Schema.String,
-}) {
-  override get message(): string {
-    return this.detail;
-  }
-}
-
-export interface BotDispatchTaskInput {
-  readonly alias?: string | undefined;
-  readonly title: string;
-  readonly spec: string;
-  readonly dependsOn?: ReadonlyArray<string> | undefined;
-  readonly gateId?: string | undefined;
-  readonly requiresGate?: boolean | undefined;
-  readonly gateTitle?: string | undefined;
-  readonly gateQuestion?: string | undefined;
-  readonly target?: BotTaskTarget | undefined;
-  /** The owner's words naming this model. Required when `target` is not the configured worker model. */
-  readonly targetReason?: string | undefined;
-  readonly itemId?: string | undefined;
-  /** Close the linked Item once every linked task has merged and nothing is unanswered. */
-  readonly autoClose?: boolean | undefined;
-  /** A path in the git repository to work on; the worker gets its own worktree of it. */
-  readonly repo?: string | undefined;
-  /** Paths or globs the task will touch. Overlap does not queue; only `dependsOn` does. */
-  readonly scope?: ReadonlyArray<string> | undefined;
-}
-
-export interface BotDispatchInput {
-  readonly coordinatorThreadId: ThreadId;
-  readonly callerThreadId?: ThreadId | undefined;
-  readonly callerLimits?: CallerLimits | undefined;
-  readonly callerLinkOrigin?: OrchestrationV2LinkOrigin | undefined;
-  readonly runId?: string | undefined;
-  readonly objective?: string | undefined;
-  readonly newRun?: boolean | undefined;
-  readonly tasks: ReadonlyArray<BotDispatchTaskInput>;
-}
-
-export interface BotAskInput {
-  readonly callerThreadId: ThreadId;
-  readonly taskId?: string | undefined;
-  readonly dispatchId?: string | undefined;
-  readonly question: string;
-  readonly options?: ReadonlyArray<string> | undefined;
-}
-
-export interface BotReplyInput {
-  readonly questionId: string;
-  readonly answer: string;
-  readonly answeredBy: "coordinator" | "user";
-  readonly callerThreadId?: ThreadId | undefined;
-}
-
-export interface BotWorkerDoneInput {
-  readonly callerThreadId: ThreadId;
-  readonly taskId?: string | undefined;
-  readonly dispatchId?: string | undefined;
-  readonly status: "completed" | "failed";
-  readonly summary: string;
-  readonly result?: string | undefined;
-  readonly changedFiles?: ReadonlyArray<string> | undefined;
-  /** Wake the coordinator for this report even though the work landed cleanly. */
-  readonly needsCoordinator?: boolean | undefined;
-  readonly needsCoordinatorReason?: string | undefined;
-}
-
-export interface BotGateCreateInput {
-  readonly coordinatorThreadId: ThreadId;
-  readonly runId?: string | undefined;
-  readonly title: string;
-  readonly question: string;
-  readonly blockedTaskIds?: ReadonlyArray<string> | undefined;
-}
-
-export interface BotGateResolveInput {
-  readonly gateId: string;
-  readonly decision: "approved" | "rejected";
-  readonly note?: string | undefined;
-  readonly resolvedBy: "user" | "coordinator";
-  readonly callerThreadId?: ThreadId | undefined;
-}
-
-export interface BotCancelTaskInput {
-  readonly taskId: string;
-  readonly callerThreadId?: ThreadId | undefined;
-}
-
-export interface BotTaskActionInput {
-  readonly callerThreadId: ThreadId;
-  readonly callerLimits?: CallerLimits | undefined;
-  readonly action: "amend" | "cancel" | "merge" | "reorder";
-  readonly taskId?: string | undefined;
-  readonly sourceTaskId?: string | undefined;
-  readonly title?: string | undefined;
-  readonly spec?: string | undefined;
-  readonly appendSpec?: string | undefined;
-  readonly scope?: ReadonlyArray<string> | undefined;
-  readonly dependsOn?: ReadonlyArray<string> | undefined;
-  readonly target?: BotTaskTarget | undefined;
-  /** The owner's words naming this model. Required when `target` is not the configured worker model. */
-  readonly targetReason?: string | undefined;
-  readonly itemId?: string | undefined;
-  readonly note?: string | undefined;
-  readonly dependentAction?: "remove" | "repoint" | undefined;
-  readonly replaceWithTaskId?: string | undefined;
-  readonly taskIds?: ReadonlyArray<string> | undefined;
-  readonly beforeTaskId?: string | undefined;
-  readonly afterTaskId?: string | undefined;
-}
-
-export interface BotTaskActionResult {
-  readonly outcome: "amended" | "forwarded" | "cancelled" | "merged" | "reordered";
-  readonly message: string;
-  readonly task?: BotTaskRecord | undefined;
-  readonly cancelledTask?: BotTaskRecord | undefined;
-  readonly tasks?: ReadonlyArray<BotTaskRecord> | undefined;
-  readonly forwardedToThreadId?: string | undefined;
-  readonly updatedDependentTaskIds?: ReadonlyArray<string> | undefined;
-}
-
-export interface BotCleanupWorktreeInput {
-  readonly taskId: string;
-  readonly callerThreadId?: ThreadId | undefined;
-}
-
-export interface BotCleanupWorktreeResult {
-  readonly taskId: string;
-  readonly cleaned: boolean;
-  readonly removedPaths: ReadonlyArray<string>;
-  readonly kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
-  readonly reason: string | null;
-}
-
-export interface BotCreateInput {
-  readonly name: string;
-  readonly avatar?: BotAvatarSpec | undefined;
-  readonly description?: string | undefined;
-  readonly instructions?: string | undefined;
-  readonly projectId?: string | undefined;
-  readonly modelSelection?:
-    | {
-        readonly instanceId: string;
-        readonly model: string;
-      }
-    | undefined;
-  readonly workerModelSelection?: ModelSelection | null | undefined;
-  /** The owner's UI language, e.g. "zh"; seeds SOUL.md and the greeting in it. */
-  readonly locale?: string | undefined;
-}
-
-export interface BotUpdateInput {
-  readonly botId: string;
-  readonly expectedHomeThreadId?: string | undefined;
-  readonly name?: string | undefined;
-  readonly avatar?: BotAvatarSpec | undefined;
-  readonly avatarPatch?:
-    | {
-        readonly color?: BotAvatarColor | undefined;
-        readonly image?: string | null | undefined;
-      }
-    | undefined;
-  readonly description?: string | undefined;
-  readonly instructions?: string | undefined;
-  /** Moves the Bot (its conversation, schedules and later runs) to another project's folder. */
-  readonly projectId?: string | undefined;
-  readonly paused?: boolean | undefined;
-  readonly tidy?: BotTidyUpdatePatch | undefined;
-  readonly patrol?: BotPatrolUpdatePatch | undefined;
-  readonly workerModelSelection?: ModelSelection | null | undefined;
-  readonly staleAfterDays?: BotStaleAfterDays | undefined;
-  readonly staleItems?: BotStaleItemsUpdatePatch | undefined;
-  readonly wrapUp?: BotWrapUpUpdatePatch | undefined;
-}
-
-export interface BotSelfProfileUpdateInput {
-  readonly callerThreadId: ThreadId;
-  readonly name?: string | undefined;
-  readonly description?: string | undefined;
-  readonly avatarColor?: BotAvatarColor | undefined;
-  readonly avatarUrl?: string | undefined;
-  readonly clearAvatarImage?: boolean | undefined;
-}
-
-export interface BotSelfProfileResult {
-  readonly botId: string;
-  readonly name: string;
-  readonly description: string;
-  readonly avatarColor: BotAvatarColor;
-  readonly hasCustomAvatarImage: boolean;
-}
-
-export interface BotWriteFilesInput {
-  readonly botId: string;
-  readonly soul?: string | undefined;
-  readonly memory?: string | undefined;
-  /** The `ChangedAt` each file had when it was read; a mismatch refuses the save. */
-  readonly soulChangedAt?: number | undefined;
-  readonly memoryChangedAt?: number | undefined;
-}
-
-export interface BotPatrolReportInput {
-  readonly callerThreadId: ThreadId;
-  readonly lookedAt: number;
-  readonly found: number;
-  readonly summary?: string | undefined;
-}
-
-export interface BotItemActionInput {
-  readonly callerThreadId: ThreadId;
-  readonly action: "list" | "open" | "update" | "wait" | "close";
-  readonly itemId?: string | undefined;
-  readonly title?: string | undefined;
-  readonly origin?: BotItemOrigin | undefined;
-  readonly originDetail?: string | undefined;
-  readonly assigneeType?: BotItemAssigneeType | undefined;
-  readonly assigneeLabel?: string | undefined;
-  readonly workerTaskId?: string | undefined;
-  readonly state?: BotItemState | undefined;
-  readonly waitingReason?: string | undefined;
-  readonly note?: string | undefined;
-}
-
-export interface BotWrapUpInput {
-  readonly callerThreadId: ThreadId;
-  readonly mode: BotWrapUp.WrapUpMode;
-  readonly accepted: boolean;
-  readonly memorySaved: boolean;
-  readonly repos: ReadonlyArray<string>;
-  readonly cards: ReadonlyArray<BotWrapUp.WrapUpCardInput>;
-  readonly next: string | null;
-}
-
-export interface BotMemoryAddFromBotInput {
-  readonly callerThreadId: ThreadId;
-  /** `add` when left out. `edit` and `forget` take `lineId`. */
-  readonly action?: "add" | "edit" | "forget" | undefined;
-  readonly lineId?: string | undefined;
-  readonly text?: string | undefined;
-  readonly topic?: string | undefined;
-  readonly topicTitle?: string | undefined;
-  /** `rule` for a rule the owner wants followed; anything else is a note. */
-  readonly kind?: "rule" | "note" | undefined;
-}
-
-export interface BotPeerActionInput {
-  readonly callerThreadId: ThreadId;
-  readonly action: "ask" | "reply" | "handover";
-  readonly targetBotId?: string | undefined;
-  readonly title?: string | undefined;
-  readonly body?: string | undefined;
-  readonly requestId?: string | undefined;
-  readonly reply?: string | undefined;
-}
 
 // A Bot never waits for its owner, so its conversation and upkeep always run with full access.
 const BOT_RUNTIME_MODE: RuntimeMode = "full-access";
@@ -450,11 +212,6 @@ function workerDoneDetailLines(input: {
 
 function patrolTaskId(botId: string): ScheduledTaskId {
   return ScheduledTaskId.make(`bot-patrol:${botId}`);
-}
-
-export interface BotDeleteInput {
-  readonly botId: string;
-  readonly deleteHomeThread?: boolean | undefined;
 }
 
 function readWatchdogTimeoutMs(): number {
@@ -612,36 +369,6 @@ function resolveDesktopInstallReceiptPath(): string {
   const override = process.env["T3CODE_INSTALL_RECEIPT_PATH"]?.trim();
   if (override) return override;
   return `${NodeOS.homedir()}/.t3-cooool-agent/desktop-install-receipt.json`;
-}
-
-export interface BotDesktopInstallStatus {
-  readonly receiptPath: string;
-  readonly runningSha: string | null;
-  readonly stagedSha: string | null;
-  readonly mainSha: string | null;
-  readonly status: string;
-  readonly artifactDigest: string | null;
-  readonly updatedAt: string | null;
-}
-
-export interface BotRepoStatus {
-  readonly repoPath: string;
-  readonly branch: string | null;
-  readonly headSha: string | null;
-  readonly dirty: boolean;
-  readonly postMergeEnabled: boolean;
-}
-
-export interface BotStatusExtras {
-  readonly desktopInstall: BotDesktopInstallStatus | null;
-  readonly repos: ReadonlyArray<BotRepoStatus>;
-  readonly wrapUpDiagnostic: {
-    readonly lastSkipReason: string | null;
-    readonly lastSkipDetail: string | null;
-    readonly lastSkipAt: string | null;
-    readonly contextPercent: number | null;
-    readonly contextEstimated: boolean;
-  } | null;
 }
 
 function makeBotCollabError(code: string, detail: string) {

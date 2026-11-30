@@ -38,7 +38,8 @@ import {
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
-import { BotCollabError, BotCollabService } from "./BotCollabService.ts";
+import { BotCollabService } from "./BotCollabService.ts";
+import { BotCollabError } from "./BotCollabServiceTypes.ts";
 import * as BotCollabServiceModule from "./BotCollabService.ts";
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
