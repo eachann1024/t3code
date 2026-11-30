@@ -68,11 +68,7 @@ function normalizeReadTable(parsed: BotModelRoutingTable): BotModelRoutingTable 
   const byKind = new Map<BotTaskKind, (typeof parsed.rules)[number]>();
   for (const rule of parsed.rules) {
     if (!byKind.has(rule.kind)) {
-      const keywords = currentRoutingKeywords(rule.kind, rule.keywords);
-      byKind.set(
-        rule.kind,
-        keywords === rule.keywords || keywords === undefined ? rule : { ...rule, keywords },
-      );
+      byKind.set(rule.kind, rule);
     }
   }
   const rules: Array<(typeof parsed.rules)[number]> = [];
@@ -142,32 +138,6 @@ export function routedModelsFor(
 ): ReadonlyArray<ModelSelection> {
   if (!kind) return [];
   return table.rules.find((rule) => rule.kind === kind)?.models ?? [];
-}
-
-// "不再" matched titles that were not bug fixes. Only an unedited copy of that default list is
-// replaced; a list the owner changed is kept, models included.
-const RETIRED_DEFAULT_KEYWORDS: Partial<Record<BotTaskKind, ReadonlyArray<string>>> = {
-  fix: ["修", "失败", "报错", "不消失", "仍显示", "卡住", "误报", "不再", "fix", "bug"],
-};
-
-function sameKeywordList(
-  left: ReadonlyArray<string> | undefined,
-  right: ReadonlyArray<string>,
-): boolean {
-  return (
-    left !== undefined &&
-    left.length === right.length &&
-    left.every((word, index) => word === right[index])
-  );
-}
-
-function currentRoutingKeywords(
-  kind: BotTaskKind,
-  keywords: ReadonlyArray<string> | undefined,
-): ReadonlyArray<string> | undefined {
-  const retired = RETIRED_DEFAULT_KEYWORDS[kind];
-  if (!retired || !sameKeywordList(keywords, retired)) return keywords;
-  return DEFAULT_BOT_MODEL_ROUTING_TABLE.rules.find((rule) => rule.kind === kind)?.keywords;
 }
 
 export function workerModelIdentity(selection: {
@@ -250,7 +220,6 @@ export const readBotModelRouting = Effect.fn("BotModelRouting.read")(function* (
   const filePath = path.join(stateDir, ROUTING_FILENAME);
   const text = yield* fs.readFileString(filePath).pipe(Effect.option);
   if (text._tag === "None") {
-    yield* writeTableAtomically(fs, path, stateDir, BUNDLED_TEXT).pipe(Effect.ignore);
     return {
       table: DEFAULT_BOT_MODEL_ROUTING_TABLE,
       defaults: DEFAULT_BOT_MODEL_ROUTING_TABLE,
@@ -338,10 +307,7 @@ export const saveBotModelRouting = Effect.fn("BotModelRouting.save")(function* (
     const incoming = byKind.get(bundled.kind)!;
     const prev = existingByKind.get(bundled.kind);
     const label = incoming.label.trim() || prev?.label || bundled.label;
-    const keywords = currentRoutingKeywords(
-      bundled.kind,
-      incoming.keywords ?? prev?.keywords ?? bundled.keywords,
-    );
+    const keywords = incoming.keywords ?? prev?.keywords ?? bundled.keywords;
     return {
       kind: bundled.kind,
       label,

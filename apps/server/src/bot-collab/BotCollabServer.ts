@@ -166,9 +166,12 @@ const MemoryBatchIdBody = Schema.Struct({
   botId: TrimmedNonEmptyString,
   batchId: TrimmedNonEmptyString,
 });
-const RepoPostMergeBody = Schema.Struct({
+const RepoSettingsBody = Schema.Struct({
   repoPath: TrimmedNonEmptyString,
-  enabled: Schema.Boolean,
+  autoMerge: Schema.Boolean,
+  setupCommand: Schema.String,
+  checkCommand: Schema.String,
+  installCommand: Schema.String,
 });
 
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);
@@ -722,7 +725,7 @@ const layerMemoryRestoreRoute = HttpRouter.add(
   ),
 );
 
-const decodeRepoPostMergeBody = Schema.decodeUnknownEffect(RepoPostMergeBody);
+const decodeRepoSettingsBody = Schema.decodeUnknownEffect(RepoSettingsBody);
 
 const layerMemoryUndoRoute = HttpRouter.add(
   "POST",
@@ -737,15 +740,27 @@ const layerMemoryUndoRoute = HttpRouter.add(
   ),
 );
 
-const layerRepoPostMergeRoute = HttpRouter.add(
-  "POST",
-  "/api/bot/repo-post-merge",
+const layerListRepoSettingsRoute = HttpRouter.add(
+  "GET",
+  "/api/bot/repo-settings",
   mapRouteError(
     Effect.gen(function* () {
       yield* authenticate(AuthOrchestrationOperateScope);
-      const body = yield* readJsonBody(decodeRepoPostMergeBody);
       const service = yield* BotCollabService;
-      return HttpServerResponse.jsonUnsafe(yield* service.setRepoPostMergeEnabled(body));
+      return HttpServerResponse.jsonUnsafe(yield* service.listRepoSettings());
+    }),
+  ),
+);
+
+const layerSetRepoSettingsRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/repo-settings",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeRepoSettingsBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.setRepoSettings(body));
     }),
   ),
 );
@@ -818,7 +833,8 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerMemoryForgetRoute,
   layerMemoryRestoreRoute,
   layerMemoryUndoRoute,
-  layerRepoPostMergeRoute,
+  layerListRepoSettingsRoute,
+  layerSetRepoSettingsRoute,
   layerGetModelRoutingRoute,
   layerUpdateModelRoutingRoute,
   layerResetModelRoutingRoute,

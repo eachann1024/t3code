@@ -107,6 +107,16 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
         updated_at TEXT NOT NULL
       )
     `;
+    yield* ensureColumn("bot_collab_repo_settings", "auto_merge", "INTEGER");
+    yield* ensureColumn("bot_collab_repo_settings", "setup_command", "TEXT");
+    yield* ensureColumn("bot_collab_repo_settings", "check_command", "TEXT");
+    yield* ensureColumn("bot_collab_repo_settings", "install_command", "TEXT");
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_migrations (
+        id TEXT PRIMARY KEY,
+        applied_at TEXT NOT NULL
+      )
+    `;
     // One row per repo. The phase and its start time stay here so a restart keeps the clock.
     // `running` means the step was still in progress; `interrupted` means a restart found it gone.
     yield* sql`

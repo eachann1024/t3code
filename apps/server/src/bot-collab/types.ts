@@ -543,3 +543,27 @@ export interface BotTaskStats {
   /** True when costUsd was estimated from the pricing table rather than provider-reported. */
   readonly costEstimated: boolean;
 }
+
+/**
+ * What a code project asks the Bots to do on their own. Everything is off or empty until its
+ * owner sets it; a command runs in the project folder.
+ */
+export interface BotRepoSettings {
+  readonly repoPath: string;
+  /** Finished worker commits are merged into the project's branch; off keeps them on the worker's own branch. */
+  readonly autoMerge: boolean;
+  /** Run in a new worker folder, e.g. to install dependencies. */
+  readonly setupCommand: string;
+  /** Run after a merge; `{since}` is the last commit it passed on, or empty. */
+  readonly checkCommand: string;
+  /** Run after the check passes. */
+  readonly installCommand: string;
+}
+
+export const defaultRepoSettings = (repoPath: string): BotRepoSettings => ({
+  repoPath,
+  autoMerge: false,
+  setupCommand: "",
+  checkCommand: "",
+  installCommand: "",
+});

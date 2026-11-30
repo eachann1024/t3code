@@ -25,6 +25,7 @@ import {
   type BotPeerRequestStatus,
   type BotQuestionRecord,
   type BotReclaimState,
+  type BotRepoSettings,
   type BotRecord,
   type BotRunRecord,
   type BotRunStatus,
@@ -623,12 +624,24 @@ export class BotCollabStore extends Context.Service<
       readonly taskId: string;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
-    readonly getRepoPostMergeEnabled: (repoPath: string) => Effect.Effect<boolean | null>;
-    readonly setRepoPostMergeEnabled: (input: {
-      readonly repoPath: string;
-      readonly enabled: boolean;
+    readonly getRepoSettings: (repoPath: string) => Effect.Effect<BotRepoSettings | null>;
+    readonly listRepoSettings: () => Effect.Effect<ReadonlyArray<BotRepoSettings>>;
+    readonly setRepoSettings: (input: {
+      readonly settings: BotRepoSettings;
       readonly now: string;
     }) => Effect.Effect<void>;
+    /** The yes/no an owner once gave per project for checks after a merge; before project settings existed. */
+    readonly listLegacyPostMergeFlags: () => Effect.Effect<
+      ReadonlyArray<{ readonly repoPath: string; readonly enabled: boolean }>
+    >;
+    /** Every repository a Bot task ever ran in. */
+    readonly listTaskRepoPaths: () => Effect.Effect<ReadonlyArray<string>>;
+    /** Runs `apply` once per `id`; true when it ran now, false when it had already run. */
+    readonly runMigrationOnce: (
+      id: string,
+      now: string,
+      apply: Effect.Effect<void>,
+    ) => Effect.Effect<boolean>;
     /** Records a post-merge phase from its original start, replacing any row for that repo. */
     readonly savePostMergePhase: (input: {
       readonly attemptId: string;

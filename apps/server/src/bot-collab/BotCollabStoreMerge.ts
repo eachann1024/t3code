@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import type { BotCollabStore } from "./BotCollabStore.ts";
+import type { BotRepoSettings } from "./types.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import { type RawTaskRow, decodeTask, encodeJson, parseJson } from "./BotCollabStoreShared.ts";
 
@@ -395,24 +396,94 @@ export const makeMergeOps = (ctx: StoreCtx) => {
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
-  const getRepoPostMergeEnabled: BotCollabStore["Service"]["getRepoPostMergeEnabled"] = (
-    repoPath,
-  ) =>
-    sql<{ readonly post_merge_enabled: number }>`
-      SELECT post_merge_enabled FROM bot_collab_repo_settings WHERE repo_path = ${repoPath} LIMIT 1
+  interface RepoSettingsRow {
+    readonly repo_path: string;
+    readonly auto_merge: number | null;
+    readonly setup_command: string | null;
+    readonly check_command: string | null;
+    readonly install_command: string | null;
+  }
+  const decodeRepoSettings = (row: RepoSettingsRow): BotRepoSettings => ({
+    repoPath: row.repo_path,
+    autoMerge: row.auto_merge === 1,
+    setupCommand: row.setup_command ?? "",
+    checkCommand: row.check_command ?? "",
+    installCommand: row.install_command ?? "",
+  });
+
+  const getRepoSettings: BotCollabStore["Service"]["getRepoSettings"] = (repoPath) =>
+    sql<RepoSettingsRow>`
+      SELECT repo_path, auto_merge, setup_command, check_command, install_command
+      FROM bot_collab_repo_settings WHERE repo_path = ${repoPath} LIMIT 1
     `.pipe(
-      Effect.map((rows) => (rows[0] ? rows[0].post_merge_enabled === 1 : null)),
+      Effect.map((rows) => (rows[0] ? decodeRepoSettings(rows[0]) : null)),
       Effect.orDie,
     );
 
-  const setRepoPostMergeEnabled: BotCollabStore["Service"]["setRepoPostMergeEnabled"] = (input) =>
+  const listRepoSettings: BotCollabStore["Service"]["listRepoSettings"] = () =>
+    sql<RepoSettingsRow>`
+      SELECT repo_path, auto_merge, setup_command, check_command, install_command
+      FROM bot_collab_repo_settings ORDER BY repo_path ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodeRepoSettings)),
+      Effect.orDie,
+    );
+
+  const setRepoSettings: BotCollabStore["Service"]["setRepoSettings"] = ({ settings, now }) =>
     sql`
-      INSERT INTO bot_collab_repo_settings (repo_path, post_merge_enabled, updated_at)
-      VALUES (${input.repoPath}, ${input.enabled ? 1 : 0}, ${input.now})
+      INSERT INTO bot_collab_repo_settings (
+        repo_path, post_merge_enabled, auto_merge, setup_command, check_command, install_command,
+        updated_at
+      ) VALUES (
+        ${settings.repoPath},
+        ${settings.checkCommand !== "" || settings.installCommand !== "" ? 1 : 0},
+        ${settings.autoMerge ? 1 : 0},
+        ${settings.setupCommand},
+        ${settings.checkCommand},
+        ${settings.installCommand},
+        ${now}
+      )
       ON CONFLICT(repo_path) DO UPDATE SET
         post_merge_enabled = excluded.post_merge_enabled,
+        auto_merge = excluded.auto_merge,
+        setup_command = excluded.setup_command,
+        check_command = excluded.check_command,
+        install_command = excluded.install_command,
         updated_at = excluded.updated_at
     `.pipe(Effect.asVoid, Effect.orDie);
+
+  const listLegacyPostMergeFlags: BotCollabStore["Service"]["listLegacyPostMergeFlags"] = () =>
+    sql<{ readonly repo_path: string; readonly post_merge_enabled: number }>`
+      SELECT repo_path, post_merge_enabled FROM bot_collab_repo_settings WHERE auto_merge IS NULL
+    `.pipe(
+      Effect.map((rows) =>
+        rows.map((row) => ({ repoPath: row.repo_path, enabled: row.post_merge_enabled === 1 })),
+      ),
+      Effect.orDie,
+    );
+
+  const listTaskRepoPaths: BotCollabStore["Service"]["listTaskRepoPaths"] = () =>
+    sql<{ readonly repo_path: string }>`
+      SELECT DISTINCT repo_path FROM bot_collab_tasks WHERE repo_path IS NOT NULL
+    `.pipe(
+      Effect.map((rows) => rows.map((row) => row.repo_path)),
+      Effect.orDie,
+    );
+
+  const runMigrationOnce: BotCollabStore["Service"]["runMigrationOnce"] = (id, now, apply) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const done = yield* sql<{ readonly id: string }>`
+            SELECT id FROM bot_collab_migrations WHERE id = ${id}
+          `;
+          if (done.length > 0) return false;
+          yield* apply;
+          yield* sql`INSERT INTO bot_collab_migrations (id, applied_at) VALUES (${id}, ${now})`;
+          return true;
+        }),
+      )
+      .pipe(Effect.orDie);
 
   const listMergingTasks: BotCollabStore["Service"]["listMergingTasks"] = () =>
     sql<RawTaskRow>`
@@ -436,8 +507,12 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     retryFailedTask,
     dismissFailedTask,
     resumeConflictedTask,
-    getRepoPostMergeEnabled,
-    setRepoPostMergeEnabled,
+    getRepoSettings,
+    listRepoSettings,
+    setRepoSettings,
+    listLegacyPostMergeFlags,
+    listTaskRepoPaths,
+    runMigrationOnce,
     listMergingTasks,
   };
 };

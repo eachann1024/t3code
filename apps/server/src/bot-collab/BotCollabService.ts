@@ -1,4 +1,3 @@
-import * as NodeOS from "node:os";
 import {
   CommandId,
   DEFAULT_BOT_PATROL,
@@ -93,6 +92,7 @@ import * as BotAvatarImage from "./BotAvatarImage.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
 import * as BotDesktopRestart from "./BotDesktopRestart.ts";
 import * as BotHome from "./BotHome.ts";
+import * as BotLegacyMigration from "./BotLegacyMigration.ts";
 import { ownerStartedTurn } from "./BotTurnOrigin.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
@@ -110,7 +110,12 @@ import {
   workerModelIdentity,
   type BotModelRoutingReadResult,
 } from "./BotModelRouting.ts";
-import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH } from "./types.ts";
+import {
+  BOT_DESCRIPTION_MAX_LENGTH,
+  BOT_NAME_MAX_LENGTH,
+  defaultRepoSettings,
+  type BotRepoSettings,
+} from "./types.ts";
 import type {
   BotAvatarSpec,
   BotCollabSnapshot,
@@ -168,7 +173,6 @@ import {
   type BotTeamActionResult,
   type BotTeamMember,
   type BotDeleteInput,
-  type BotDesktopInstallStatus,
   type BotRepoStatus,
   type BotDemandStatus,
   type BotStatusExtras,
@@ -313,7 +317,7 @@ function postMergeLimitText(input: {
     `Elapsed: ${formatWorkSpan(input.elapsedMs)} (notice ${input.bucket})`,
     `Merged tasks: ${input.taskIds.join(", ") || "(none)"}`,
     input.attached
-      ? `check:changed is stopped after 15 min and desktop-install after 20 min when they exceed that. This notice is because the phase itself has lasted this long. T3 has not killed the current command.`
+      ? `The check is stopped after 15 min and the install after 20 min when they exceed that. This notice is because the phase itself has lasted this long. T3 has not killed the current command.`
       : `The command for this step is still running after a restart, so the clock continues from the original start. T3 is not attached to its output and has not killed it.`,
     `Optional: wait for that timeout, or decide what to do if this step is the one that is stuck.`,
   ].join("\n");
@@ -350,7 +354,9 @@ function buildWorkerPreamble(input: {
         readonly repoPath: string;
         readonly targetBranch: string;
         readonly worktreePath: string;
-        /** T3 started the dependency install in the background; its status file says when it ends. */
+        /** The folder's own branch; null when its commits are merged for the worker. */
+        readonly branch: string | null;
+        /** A setup command is running in the background; its status file says when it ends. */
         readonly installing?: boolean | undefined;
       }
     | undefined;
@@ -358,22 +364,20 @@ function buildWorkerPreamble(input: {
   const ws = input.workspace;
   const folderLines = ws
     ? [
-        `- Work ONLY in ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath} (not a branch; other workers have their own). Never edit, commit, stash, reset or check out in ${ws.repoPath} or another checkout, even if the spec says so.`,
-        ws.installing
-          ? `- T3 is installing dependencies here in the background; do not start another install. Before you need \`node_modules\`, wait: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/t3-install" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/t3-install"\`. Keep waiting while it says \`running\`; install yourself only when it says \`failed\`.`
-          : `- Dependencies and build output are not installed; install them here first if needed (e.g. \`pnpm install --frozen-lockfile --prefer-offline\`).`,
-        `- Commit here and leave the directory clean. Never bypass hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`); if a hook fails, fix the cause, or \`bot_ask\` if you cannot. Do not create a branch, or merge, rebase onto or push \`${ws.targetBranch}\`: after \`bot_worker_done\` with \`completed\`, T3 rebases your commits onto \`${ws.targetBranch}\`, runs the hook and fast-forwards it. On a conflict or failing hook you get a message here: fix it (\`git rebase ${ws.targetBranch}\`, resolve, commit) and call \`bot_worker_done\` again.`,
-        `- Do not run \`desktop-install\` or other post-merge install steps; T3 runs them after merging.`,
+        ws.branch === null
+          ? `- Work ONLY in ${ws.worktreePath}, a detached checkout of the latest \`${ws.targetBranch}\` of ${ws.repoPath}. Never edit, commit or check out in ${ws.repoPath} or another checkout. Commit here and leave the directory clean; do not create a branch, merge, rebase onto or push \`${ws.targetBranch}\`: after \`bot_worker_done\` with \`completed\` T3 rebases your commits onto \`${ws.targetBranch}\` and fast-forwards it. On a conflict or a failing hook you get a message here: fix it and call \`bot_worker_done\` again.`
+          : `- Work ONLY in ${ws.worktreePath}, a checkout of branch \`${ws.branch}\`, made from \`${ws.targetBranch}\` of ${ws.repoPath}. Never edit, commit or check out in ${ws.repoPath} or another checkout. Commit here and leave the directory clean; nothing is merged for you, the commits stay on \`${ws.branch}\`.`,
+        ...(ws.installing
+          ? [
+              `- A setup command is running here in the background. Before you need what it installs, wait: \`for i in $(seq 150); do grep -qE '^(done|failed)' "$(git rev-parse --git-dir)/bot-setup" && break; sleep 2; done; cat "$(git rev-parse --git-dir)/bot-setup"\`. Keep waiting while it says \`running\`.`,
+            ]
+          : []),
       ]
-    : [
-        `- Your working folder is yours alone. When the spec names a repository and branch, work and commit there directly and leave its working tree clean; never leave changes only in your own folder or as a patch. Never bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`).`,
-        `- If the repository's AGENTS.md defines an install or build step after changes, run it after your last commit and put its outcome in \`bot_worker_done\`.`,
-      ];
+    : [];
   return [
     `[Bot Worker Assignment] ${input.title.replace(/\s+/g, " ").trim()}`,
     ``,
     ...folderLines,
-    `- Do not start subagents unless explicitly asked.`,
     `- To ask the coordinator, call \`bot_ask\` (if MCP tools are deferred, \`tool_search("bot")\` first), then end your turn.`,
     `- When finished, success or failure, call \`bot_worker_done\` once.`,
     ``,
@@ -486,12 +490,6 @@ function knownModelContextWindowTokens(
   if (slug.includes("grok")) return 256_000;
   if (slug.includes("deepseek") || slug.includes("qwen") || slug.includes("kimi")) return 128_000;
   return 200_000;
-}
-
-function resolveDesktopInstallReceiptPath(): string {
-  const override = process.env["T3CODE_INSTALL_RECEIPT_PATH"]?.trim();
-  if (override) return override;
-  return `${NodeOS.homedir()}/.t3-cooool-agent/desktop-install-receipt.json`;
 }
 
 function makeBotCollabError(code: string, detail: string) {
@@ -677,10 +675,8 @@ export class BotCollabService extends Context.Service<
       readonly callerThreadId: ThreadId;
       readonly runId?: string | undefined;
     }) => Effect.Effect<BotStatusExtras, BotCollabError>;
-    readonly setRepoPostMergeEnabled: (input: {
-      readonly repoPath: string;
-      readonly enabled: boolean;
-    }) => Effect.Effect<{ readonly repoPath: string; readonly postMergeEnabled: boolean }>;
+    readonly setRepoSettings: (input: BotRepoSettings) => Effect.Effect<BotRepoSettings>;
+    readonly listRepoSettings: () => Effect.Effect<ReadonlyArray<BotRepoSettings>>;
     readonly subscribeChanges: Stream.Stream<BotCollabSnapshot>;
     readonly subscribeWithSnapshot: Stream.Stream<BotCollabSnapshot>;
     readonly dispatch: (
@@ -2390,16 +2386,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
    * T3 starts the install the moment the checkout exists, so it overlaps the worker's startup; the
    * status file lives in the git dir (never in the working tree) for the worker to wait on.
    */
-  const startDependencyInstall = Effect.fn("BotCollabService.startDependencyInstall")(function* (
+  /** Runs the project's setup command in a new worker folder; its status file says when it ends. */
+  const startSetupCommand = Effect.fn("BotCollabService.startSetupCommand")(function* (
     worktreePath: string,
+    command: string,
   ) {
-    const hasLockfile = yield* fs
-      .exists(pathService.join(worktreePath, "pnpm-lock.yaml"))
-      .pipe(Effect.orElseSucceed(() => false));
-    if (!hasLockfile) return false;
     const gitDir = yield* gitDriver
       .execute({
-        operation: "BotCollab.installDependencies",
+        operation: "BotCollab.setupCommand",
         cwd: worktreePath,
         args: ["rev-parse", "--absolute-git-dir"],
         allowNonZeroExit: true,
@@ -2410,20 +2404,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
         Effect.orElseSucceed(() => null),
       );
     if (gitDir === null || gitDir === "") return false;
-    const statusPath = pathService.join(gitDir, "t3-install");
-    const installArgs = ["install", "--frozen-lockfile", "--prefer-offline"];
-    const installed = yield* fs.writeFileString(statusPath, "running\n").pipe(
+    const statusPath = pathService.join(gitDir, "bot-setup");
+    return yield* fs.writeFileString(statusPath, "running\n").pipe(
       Effect.andThen(
         Effect.gen(function* () {
-          let res = yield* runShellCommand(worktreePath, "pnpm", installArgs, 15 * 60_000);
-          if (!res.ok && /ENOENT/.test(res.output)) {
-            res = yield* runShellCommand(
-              worktreePath,
-              "corepack",
-              ["pnpm", ...installArgs],
-              15 * 60_000,
-            );
-          }
+          const res = yield* runShellCommand(worktreePath, "/bin/sh", ["-c", command], 15 * 60_000);
           yield* fs
             .writeFileString(
               statusPath,
@@ -2435,7 +2420,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       Effect.as(true),
       Effect.orElseSucceed(() => false),
     );
-    return installed;
   });
 
   type WorkerCandidate =
@@ -2679,6 +2663,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
                   readonly targetBranch: string;
                   readonly worktreePath: string;
                   readonly installing: boolean;
+                  readonly branch: string | null;
                 }
               | undefined;
           }
@@ -2693,6 +2678,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               readonly targetBranch: string;
               readonly worktreePath: string;
               readonly installing: boolean;
+              readonly branch: string | null;
             }
           | undefined;
         if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
@@ -2705,23 +2691,32 @@ const make = Effect.fn("BotCollabService.make")(function* (
           const worktreeExisted = yield* fs
             .exists(worktreePath)
             .pipe(Effect.orElseSucceed(() => false));
+          const repoSettings = yield* repoSettingsFor(activeTask.repoPath);
+          const ownBranch = repoSettings.autoMerge
+            ? undefined
+            : `${BotWorktreeMerge.WORKER_BRANCH_PREFIX}${activeTask.id}`;
           const ensured = yield* BotWorktreeMerge.ensureTaskWorktree(gitDriver, {
             repoPath: activeTask.repoPath,
             targetBranch: activeTask.targetBranch,
             worktreePath,
             exists: worktreeExisted,
+            branch: ownBranch,
           });
           if (!ensured.ok) {
             return yield* makeBotCollabError("launch_failed", ensured.reason);
           }
-          const installing = worktreeExisted ? false : yield* startDependencyInstall(worktreePath);
+          const installing =
+            worktreeExisted || repoSettings.setupCommand === ""
+              ? false
+              : yield* startSetupCommand(worktreePath, repoSettings.setupCommand);
           taskWorkspace = {
             repoPath: activeTask.repoPath,
             targetBranch: activeTask.targetBranch,
             worktreePath,
             installing,
+            branch: ownBranch ?? null,
           };
-          // No branch: the checkout is detached, so the launch must not name one either.
+          // The launch must not name a branch: the folder is already checked out.
           workspaceStrategy = { type: "existing_worktree", worktreePath };
         } else if (yield* threadLaunch.isNonGitProject(projectId)) {
           workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
@@ -2763,6 +2758,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 readonly targetBranch: string;
                 readonly worktreePath: string;
                 readonly installing: boolean;
+                readonly branch: string | null;
               }
             | undefined;
         },
@@ -2819,6 +2815,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             readonly targetBranch: string;
             readonly worktreePath: string;
             readonly installing: boolean;
+            readonly branch: string | null;
           }
         | undefined;
       let cooldownWaitAtMs: number | null = null;
@@ -4209,8 +4206,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
       );
     }
 
+    // A folder on its own branch keeps its commits there; only a detached one is merged.
+    const keptBranch =
+      input.status === "completed" && task.repoPath !== null && task.worktreePath !== null
+        ? yield* gitText(task.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]).pipe(
+            Effect.map((branch) =>
+              branch?.startsWith(BotWorktreeMerge.WORKER_BRANCH_PREFIX) ? branch : null,
+            ),
+          )
+        : null;
     const mergeInto =
       input.status === "completed" &&
+      keptBranch === null &&
       task.repoPath !== null &&
       task.targetBranch !== null &&
       task.worktreePath !== null
@@ -4220,11 +4227,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
             worktreePath: task.worktreePath,
           }
         : null;
-    if (mergeInto !== null) {
+    if (mergeInto !== null || (keptBranch !== null && task.worktreePath !== null)) {
       const notReady = yield* BotWorktreeMerge.worktreeNotReady(
         gitDriver,
         fs,
-        mergeInto.worktreePath,
+        mergeInto?.worktreePath ?? task.worktreePath!,
       );
       if (notReady !== null) {
         // Nothing is recorded, so fixing the directory and calling worker_done again is accepted.
@@ -4253,7 +4260,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const now = yield* nowIso;
     // A worker can paste a key into its report; blank it before the database and the wake message.
     const redact = yield* Effect.promise(() => BotVault.secretRedactor());
-    const safeSummary = redact(input.summary.trim());
+    const safeSummary = redact(
+      keptBranch === null
+        ? input.summary.trim()
+        : `${input.summary.trim()}\n\nThe commits are on branch ${keptBranch} of ${task.repoPath}; nothing was merged.`,
+    );
     changedFiles = changedFiles.map(redact);
     const safeResult = input.result?.trim() ? redact(input.result.trim()) : null;
     const needsCoordinator = input.needsCoordinator === true;
@@ -4483,16 +4494,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
   // merged since, instead of every unpushed commit again.
   const lastCheckedShaByRepo = new Map<string, string>();
 
-  const isPostMergeEnabledForRepo = Effect.fn("BotCollabService.isPostMergeEnabledForRepo")(
-    function* (repoPath: string): Effect.fn.Return<boolean> {
-      const configured = yield* store.getRepoPostMergeEnabled(repoPath);
-      if (configured !== null) return configured;
-      // Default off globally, enabled automatically for repos with fork/fast-build.mjs (t3code).
-      return yield* fs
-        .exists(pathService.join(repoPath, "fork", "fast-build.mjs"))
-        .pipe(Effect.orElseSucceed(() => false));
-    },
-  );
+  const repoSettingsFor = Effect.fn("BotCollabService.repoSettingsFor")(function* (
+    repoPath: string,
+  ) {
+    return (yield* store.getRepoSettings(repoPath)) ?? defaultRepoSettings(repoPath);
+  });
 
   const runShellCommand = (
     cwd: string,
@@ -4500,60 +4506,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     args: ReadonlyArray<string>,
     timeoutMs: number,
   ) => Effect.promise(() => BotVault.runRepoCommand(cwd, command, args, timeoutMs));
-
-  const readDesktopInstallStatus = Effect.fn("BotCollabService.readDesktopInstallStatus")(
-    function* (
-      candidateRepos: ReadonlyArray<string>,
-    ): Effect.fn.Return<BotDesktopInstallStatus | null> {
-      const receiptPath = resolveDesktopInstallReceiptPath();
-      const rawText = yield* fs.readFileString(receiptPath).pipe(Effect.orElseSucceed(() => null));
-      const parsed = BotWrapUp.parseJsonObject(rawText);
-      const active =
-        parsed && typeof parsed.active === "object" && parsed.active !== null
-          ? (parsed.active as Record<string, unknown>)
-          : null;
-      const staged =
-        parsed && typeof parsed.staged === "object" && parsed.staged !== null
-          ? (parsed.staged as Record<string, unknown>)
-          : null;
-      const receiptRepo =
-        (typeof staged?.repoPath === "string" ? staged.repoPath : null) ??
-        (typeof active?.repoPath === "string" ? active.repoPath : null);
-      let mainRepo: string | null = receiptRepo;
-      if (!mainRepo) {
-        for (const repo of candidateRepos) {
-          const hasFastBuild = yield* fs
-            .exists(pathService.join(repo, "fork", "fast-build.mjs"))
-            .pipe(Effect.orElseSucceed(() => false));
-          if (hasFastBuild) {
-            mainRepo = repo;
-            break;
-          }
-        }
-      }
-      if (!parsed && !mainRepo) return null;
-      const mainSha = mainRepo ? yield* gitText(mainRepo, ["rev-parse", "HEAD"]) : null;
-      const runningSha = typeof active?.sourceSha === "string" ? active.sourceSha : null;
-      const stagedSha = typeof staged?.sourceSha === "string" ? staged.sourceSha : null;
-      const status = staged
-        ? "staged"
-        : typeof active?.status === "string"
-          ? active.status
-          : "unknown";
-      const artifactDigest =
-        (typeof staged?.artifactDigest === "string" ? staged.artifactDigest : null) ??
-        (typeof active?.artifactDigest === "string" ? active.artifactDigest : null);
-      return {
-        receiptPath,
-        runningSha,
-        stagedSha,
-        mainSha,
-        status,
-        artifactDigest,
-        updatedAt: typeof parsed?.updatedAt === "string" ? parsed.updatedAt : null,
-      };
-    },
-  );
 
   const hasCjk = (...texts: ReadonlyArray<string | null | undefined>) =>
     texts.some((text) => text !== null && text !== undefined && /[\u3400-\u9fff]/.test(text));
@@ -4676,8 +4628,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
         itemId: item.id,
         state: "waiting",
         waitingReason: input.zh
-          ? `代码已合入，但新版没装上：${input.step} 没过，自动修复也没成。`
-          : `The code is merged, but the new version is not installed: ${input.step} failed and the automatic fix did not help.`,
+          ? `代码已合入，但合入后的 ${input.step} 没过，自动修复也没成。`
+          : `The code is merged, but the ${input.step} after the merge failed and the automatic fix did not help.`,
         bumpMovedAt: true,
         now: yield* nowIso,
       });
@@ -4762,108 +4714,51 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
         return result;
       });
-      const pkgText = yield* fs
-        .readFileString(pathService.join(repoPath, "package.json"))
-        .pipe(Effect.orElseSucceed(() => null));
-      const parsedPkg = BotWrapUp.parseJsonObject(pkgText);
-      const scripts =
-        parsedPkg && typeof parsedPkg.scripts === "object" && parsedPkg.scripts !== null
-          ? (parsedPkg.scripts as Record<string, unknown>)
-          : {};
+      const settings = yield* repoSettingsFor(repoPath);
+      const runCommand = (command: string, timeoutMs: number) =>
+        runTracked(repoPath, "/bin/sh", ["-c", command], timeoutMs);
 
-      const localVp = pathService.join(repoPath, "node_modules", ".bin", "vp");
-      const hasLocalVp = yield* fs.exists(localVp).pipe(Effect.orElseSucceed(() => false));
-      const runScript = (scriptName: string) =>
-        hasLocalVp
-          ? runTracked(repoPath, localVp, ["run", scriptName], 15 * 60_000)
-          : runTracked(repoPath, "corepack", ["pnpm", "run", scriptName], 15 * 60_000);
-
-      const fastBuildPath = pathService.join(repoPath, "fork", "fast-build.mjs");
-      const hasFastBuild = yield* fs.exists(fastBuildPath).pipe(Effect.orElseSucceed(() => false));
-      yield* setStep(
-        hasFastBuild && typeof scripts["check:changed"] === "string"
-          ? "check:changed and desktop-app build"
-          : typeof scripts["check:changed"] === "string"
-            ? "check:changed"
-            : "post-merge checks",
-      );
-      // The build does not depend on the checks, so it runs beside them; the install below then
-      // finds everything cached. A failed check still skips the install.
-      const prebuild =
-        hasFastBuild && typeof scripts["check:changed"] === "string"
-          ? yield* runTracked(
-              repoPath,
-              process.execPath,
-              [fastBuildPath, "--target", "desktop-app"],
-              20 * 60_000,
-            ).pipe(Effect.forkIn(serviceScope))
-          : null;
-
-      let checkSummary = "skipped (no check script)";
+      yield* setStep(settings.checkCommand !== "" ? "check" : "install");
+      let checkSummary = "skipped (no check command)";
       let checkOk = true;
       let failedStep: { readonly step: string; readonly log: string } | null = null;
-      if (typeof scripts["check:changed"] === "string") {
+      if (settings.checkCommand !== "") {
         const headBeforeCheck = yield* gitText(repoPath, ["rev-parse", "HEAD"]);
         const lastChecked = lastCheckedShaByRepo.get(repoPath);
-        const checkSince =
+        const since =
           lastChecked !== undefined &&
           (yield* BotWorktreeMerge.isAncestor(gitDriver, repoPath, lastChecked, "HEAD")) === true
-            ? [lastChecked]
-            : [];
-        const res = yield* hasLocalVp
-          ? runTracked(repoPath, localVp, ["run", "check:changed", ...checkSince], 15 * 60_000)
-          : runScript("check:changed");
+            ? lastChecked
+            : "";
+        const res = yield* runCommand(
+          settings.checkCommand.replaceAll("{since}", since),
+          15 * 60_000,
+        );
         if (res.ok && headBeforeCheck !== null) lastCheckedShaByRepo.set(repoPath, headBeforeCheck);
         checkOk = res.ok;
-        if (!res.ok) failedStep = { step: "check:changed", log: res.output.slice(-3000) };
+        if (!res.ok) failedStep = { step: "check", log: res.output.slice(-3000) };
         checkSummary = res.ok
-          ? "check:changed passed"
-          : `check:changed failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
-      } else {
-        const fallbacks = ["typecheck", "lint"].filter((name) => typeof scripts[name] === "string");
-        if (fallbacks.length > 0) {
-          const parts: Array<string> = [];
-          for (const name of fallbacks) {
-            const res = yield* runScript(name);
-            if (!res.ok) {
-              checkOk = false;
-              failedStep = { step: name, log: res.output.slice(-3000) };
-              parts.push(`${name} failed (exit ${res.exitCode}): ${res.output.slice(-400)}`);
-              break;
-            }
-            parts.push(`${name} passed`);
-          }
-          checkSummary = parts.join("; ");
-        }
+          ? "check passed"
+          : `check failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
       }
 
-      if (prebuild !== null) {
-        yield* setStep("desktop-app build");
-        yield* Fiber.await(prebuild);
-      }
       let installSummary = "skipped";
-      if (!checkOk) {
-        installSummary = "skipped (checks failed)";
-      } else if (hasFastBuild) {
-        yield* setStep("desktop-install");
-        const res = yield* runTracked(
-          repoPath,
-          process.execPath,
-          [fastBuildPath, "--target", "desktop-install"],
-          20 * 60_000,
-        );
+      if (settings.installCommand === "") {
+        installSummary = "skipped (no install command)";
+      } else if (!checkOk) {
+        installSummary = "skipped (check failed)";
+      } else {
+        yield* setStep("install");
+        const res = yield* runCommand(settings.installCommand, 20 * 60_000);
         const lastLines = res.output.split("\n").filter(Boolean).slice(-4).join(" | ");
         installSummary = res.ok
-          ? lastLines || "desktop-install completed"
-          : `desktop-install failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
-        if (!res.ok) failedStep = { step: "desktop-install", log: res.output.slice(-3000) };
+          ? lastLines || "install completed"
+          : `install failed (exit ${res.exitCode}): ${res.output.slice(-600)}`;
+        if (!res.ok) failedStep = { step: "install", log: res.output.slice(-3000) };
       }
 
-      const desktopInstall = yield* readDesktopInstallStatus([repoPath]);
       const headSha = yield* gitText(repoPath, ["rev-parse", "HEAD"]);
-      const shaLine = desktopInstall
-        ? `Running SHA: ${desktopInstall.runningSha?.slice(0, 10) ?? "(unknown)"} | Staged SHA: ${desktopInstall.stagedSha?.slice(0, 10) ?? "(none)"} | Main SHA: ${(desktopInstall.mainSha ?? headSha)?.slice(0, 10) ?? "(unknown)"}`
-        : `Main SHA: ${headSha?.slice(0, 10) ?? "(unknown)"}`;
+      const shaLine = `Main SHA: ${headSha?.slice(0, 10) ?? "(unknown)"}`;
 
       const coordinatorIsBot =
         (yield* store.getBotByHomeThread(batch.run.coordinatorThreadId))?.deletedAt === null;
@@ -4871,18 +4766,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const sha = (headSha ?? batch.latestSha).slice(0, 10);
         if (failedStep === null) {
           const zh = hasCjk(batch.run.objective);
-          const installed = hasFastBuild;
+          const installed = settings.installCommand !== "";
           yield* recordQuiet({
             threadId: batch.run.coordinatorThreadId,
             dedupeKey: `post-merge:${repoPath}:${headSha ?? batch.latestSha}:${taskIds.join(",")}`,
             line: installed
-              ? `New version ${sha} is installed; the owner reopens the app to use it.`
+              ? `Installed at ${sha}.`
               : `Post-merge checks passed at ${sha}; nothing to install.`,
             notice: {
               title: installed
                 ? zh
-                  ? `新版 ${sha} 已装好，重开生效`
-                  : `New version ${sha} installed. Reopen to use it.`
+                  ? `已安装（${sha}）`
+                  : `Installed (${sha}).`
                 : zh
                   ? `合入后检查通过（${sha}）`
                   : `Post-merge checks passed (${sha}).`,
@@ -4922,7 +4817,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           `Repo: ${repoPath} (${batch.targetBranch})`,
           `Merged Tasks: ${taskIds.join(", ")}`,
           `Checks: ${checkSummary}`,
-          `Desktop Install: ${installSummary}`,
+          `Install: ${installSummary}`,
           shaLine,
           ...(failedStep && coordinatorIsBot
             ? [
@@ -4955,8 +4850,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (!batch || postMergeRunningThreadByRepo.has(repoPath)) return;
       const active = yield* store.listActiveTasks();
       if (active.some((t) => t.repoPath === repoPath)) return;
-      const enabled = yield* isPostMergeEnabledForRepo(repoPath);
-      if (!enabled) {
+      const settings = yield* repoSettingsFor(repoPath);
+      if (!settings.autoMerge || (settings.checkCommand === "" && settings.installCommand === "")) {
         pendingPostMergeByRepo.delete(repoPath);
         yield* maybeRunPendingWrapUpByThread(batch.run.coordinatorThreadId);
         return;
@@ -10796,6 +10691,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   yield* forkParked(
     Effect.gen(function* () {
+      yield* BotLegacyMigration.migrateLegacyBehavior(store, {
+        stateDir: serverConfig.stateDir,
+        now: yield* nowIso,
+      }).pipe(Effect.ignoreCause({ log: true }));
       yield* adoptExistingBots;
       yield* reconcileOnStartup;
       const savedCheckpoint = yield* store.getCheckpoint(EVENT_CHECKPOINT_NAME);
@@ -10906,12 +10805,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
       const repos: Array<BotRepoStatus> = [];
       for (const repoPath of repoCandidates) {
-        const [branch, headSha, porcelain, postMergeEnabled] = yield* Effect.all([
+        const [branch, headSha, porcelain, repoSettings] = yield* Effect.all([
           gitText(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
           gitText(repoPath, ["rev-parse", "HEAD"]),
           gitText(repoPath, ["status", "--porcelain"]),
-          isPostMergeEnabledForRepo(repoPath),
+          repoSettingsFor(repoPath),
         ]);
+        const postMergeEnabled =
+          repoSettings.autoMerge &&
+          (repoSettings.checkCommand !== "" || repoSettings.installCommand !== "");
         repos.push({
           repoPath,
           branch,
@@ -10920,7 +10822,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           postMergeEnabled,
         });
       }
-      const desktopInstall = yield* readDesktopInstallStatus([...repoCandidates]);
+      const desktopInstall = null;
       let wrapUpDiagnostic: BotStatusExtras["wrapUpDiagnostic"] = null;
       if (bot && bot.deletedAt === null) {
         const usage = yield* readContextUsage(bot.homeThreadId);
@@ -10950,17 +10852,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
       return { demandCount, demands: listedDemands, desktopInstall, repos, wrapUpDiagnostic };
     });
 
-  const setRepoPostMergeEnabled: BotCollabService["Service"]["setRepoPostMergeEnabled"] = Effect.fn(
-    "BotCollabService.setRepoPostMergeEnabled",
+  const setRepoSettings: BotCollabService["Service"]["setRepoSettings"] = Effect.fn(
+    "BotCollabService.setRepoSettings",
   )(function* (input) {
-    const resolved = pathService.resolve(input.repoPath);
-    yield* store.setRepoPostMergeEnabled({
-      repoPath: resolved,
-      enabled: input.enabled,
-      now: yield* nowIso,
-    });
-    return { repoPath: resolved, postMergeEnabled: input.enabled };
+    const settings: BotRepoSettings = {
+      repoPath: pathService.resolve(input.repoPath),
+      autoMerge: input.autoMerge,
+      setupCommand: input.setupCommand.trim(),
+      checkCommand: input.checkCommand.trim(),
+      installCommand: input.installCommand.trim(),
+    };
+    yield* store.setRepoSettings({ settings, now: yield* nowIso });
+    yield* maybeTriggerPostMergeForRepo(settings.repoPath).pipe(Effect.ignoreCause({ log: true }));
+    return settings;
   });
+
+  const listRepoSettings: BotCollabService["Service"]["listRepoSettings"] = () =>
+    store.listRepoSettings();
 
   const resolveBotProjectId = Effect.fn("BotCollabService.resolveBotProjectId")(function* (
     requestedProjectId?: string,
@@ -13318,7 +13226,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     getSnapshotForCaller,
     isCoordinatorThread,
     getStatusExtrasForCaller,
-    setRepoPostMergeEnabled,
+    setRepoSettings,
+    listRepoSettings,
     subscribeChanges: Stream.fromPubSub(updatesPubSub),
     subscribeWithSnapshot,
     dispatch,

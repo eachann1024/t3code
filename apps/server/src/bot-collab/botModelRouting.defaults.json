@@ -2,149 +2,52 @@
   "version": 1,
   "rules": [
     {
+      "kind": "implement",
+      "label": "Implement",
+      "keywords": [],
+      "models": []
+    },
+    {
       "kind": "fix",
-      "label": "修缺陷",
-      "keywords": ["修", "失败", "报错", "不消失", "仍显示", "卡住", "误报", "fix", "bug"],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-opus-5-5"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-sonnet-5-5"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        }
-      ]
+      "label": "Bug fix",
+      "keywords": [],
+      "models": []
+    },
+    {
+      "kind": "investigate",
+      "label": "Investigate",
+      "keywords": [],
+      "models": []
+    },
+    {
+      "kind": "chore",
+      "label": "Chore",
+      "keywords": [],
+      "models": []
     },
     {
       "kind": "review",
       "label": "Review",
-      "keywords": ["复核", "复查", "评审", "review", "验收", "审查", "审计", "audit"],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-opus-5-5"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-sonnet-5-5"
-        }
-      ]
-    },
-    {
-      "kind": "design",
-      "label": "设计",
-      "keywords": ["设计稿", "设计方案", "原型", "画布", "mockup", "prototype"],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-opus-5-5"
-        }
-      ]
+      "keywords": [],
+      "models": []
     },
     {
       "kind": "web",
-      "label": "联网搜索",
-      "keywords": ["联网", "搜索", "推文", "线上版本", "search"],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-sonnet-5-5"
-        }
-      ]
+      "label": "Web search",
+      "keywords": [],
+      "models": []
     },
     {
-      "kind": "investigate",
-      "label": "只读排查",
-      "keywords": ["只读", "排查", "巡检", "盘点", "调查", "查原因"],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-sonnet-5-5"
-        }
-      ]
-    },
-    {
-      "kind": "chore",
-      "label": "收尾杂活",
-      "keywords": ["提交", "清点", "清掉", "重装", "备份", "回收", "commit", "cleanup", "同步上游"],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/gpt-6-luna"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        }
-      ]
+      "kind": "design",
+      "label": "Design",
+      "keywords": [],
+      "models": []
     },
     {
       "kind": "hard",
-      "label": "难题",
-      "keywords": ["难题", "疑难"],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-opus-5-5"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        }
-      ]
-    },
-    {
-      "kind": "implement",
-      "label": "实施",
-      "keywords": [
-        "实现",
-        "新增",
-        "新做",
-        "改成",
-        "改为",
-        "加上",
-        "支持",
-        "做一个",
-        "重构",
-        "简化",
-        "去掉",
-        "移除"
-      ],
-      "models": [
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-sonnet-5-5"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/codex/gpt-6.2-sol"
-        },
-        {
-          "instanceId": "pi",
-          "model": "magpie/r/claude-opus-5-5"
-        }
-      ]
+      "label": "Hard problem",
+      "keywords": [],
+      "models": []
     }
   ]
 }

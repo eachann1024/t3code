@@ -68,7 +68,13 @@ export const resolveRepository = Effect.fn("BotWorktreeMerge.resolveRepository")
   return { ok: true as const, repoPath: top.stdout, targetBranch: branch.stdout };
 });
 
-/** Creates (or reuses, after a restart) a detached worktree at the target branch's latest tip. */
+/** Branches of workers whose commits are kept, not merged. */
+export const WORKER_BRANCH_PREFIX = "bot/";
+
+/**
+ * Creates (or reuses, after a restart) a worktree at the target branch's latest tip: detached
+ * when its commits are merged for the worker, on its own `branch` when they are kept as they are.
+ */
 export const ensureTaskWorktree = Effect.fn("BotWorktreeMerge.ensureTaskWorktree")(function* (
   git: Git,
   input: {
@@ -76,6 +82,7 @@ export const ensureTaskWorktree = Effect.fn("BotWorktreeMerge.ensureTaskWorktree
     readonly targetBranch: string;
     readonly worktreePath: string;
     readonly exists: boolean;
+    readonly branch?: string | undefined;
   },
 ) {
   if (input.exists) {
@@ -86,11 +93,10 @@ export const ensureTaskWorktree = Effect.fn("BotWorktreeMerge.ensureTaskWorktree
       reason: `${input.worktreePath} exists but is not a git worktree; remove it and retry.`,
     };
   }
-  // `--detach` checks the tip out without creating a branch.
   const created = yield* run(git, input.repoPath, [
     "worktree",
     "add",
-    "--detach",
+    ...(input.branch === undefined ? ["--detach"] : ["-b", input.branch]),
     input.worktreePath,
     `refs/heads/${input.targetBranch}`,
   ]);
@@ -645,6 +651,8 @@ export const worktreeKeepReason = Effect.fn("BotWorktreeMerge.worktreeKeepReason
 
   const head = yield* run(git, realWorktree, ["rev-parse", "--verify", "HEAD"]);
   if (!head.ok || head.stdout === "") return "has no readable HEAD";
+  // Commits on a branch of their own stay there when the folder goes.
+  if (entries[entryIndex]!.branch?.startsWith(WORKER_BRANCH_PREFIX)) return null;
   const mainCheckout = entries[0]!.path;
   const targetBranch = input.targetBranch ?? (yield* resolveTargetBranch(git, mainCheckout));
   if (targetBranch === null) return "its repository has no branch to check its commits against";

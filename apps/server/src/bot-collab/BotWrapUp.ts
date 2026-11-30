@@ -697,7 +697,7 @@ export const jsonLength = (value: unknown): number => {
 
 export const encodePayload = (value: unknown): string => JSON.stringify(value);
 
-export const parseJsonObject = (raw: string | null): Record<string, unknown> | null => {
+const parseJsonObject = (raw: string | null): Record<string, unknown> | null => {
   if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
