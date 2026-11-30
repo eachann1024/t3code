@@ -356,6 +356,8 @@ export interface DispatchItemLink {
   readonly assigneeLabel: string;
   /** Title of this dispatch as one iteration of the Item. */
   readonly iterationTitle: string;
+  /** The coordinator turn the dispatch came from; two dispatches of one turn are one iteration. */
+  readonly originRunId: string | null;
   readonly autoClose: boolean;
 }
 

@@ -51,7 +51,10 @@ export function botDemandConclusion(gt: Gt, demand: BotDemand): string {
   }
 }
 
-export function BotStepIcon(props: { readonly state: BotStepState }) {
+export function BotStepIcon(props: {
+  readonly state: BotStepState;
+  readonly queued?: boolean | undefined;
+}) {
   return (
     <span
       aria-hidden="true"
@@ -73,7 +76,7 @@ export function BotStepIcon(props: { readonly state: BotStepState }) {
         <span
           className={cn(
             "size-3 rounded-full border-2 bg-background",
-            props.state === "run" && "border-info",
+            props.state === "run" && (props.queued ? "border-muted-foreground/40" : "border-info"),
             props.state === "wait" && "border-destructive",
             props.state === "retried" && "border-muted-foreground/40",
           )}

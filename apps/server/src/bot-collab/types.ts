@@ -101,6 +101,8 @@ export interface BotItemIteration {
   readonly number: number;
   readonly title: string;
   readonly taskIds: ReadonlyArray<string>;
+  /** The Bot turn that dispatched it; later dispatches of the same turn join this round. */
+  readonly originRunId?: string | null | undefined;
   readonly createdAt: string;
 }
 

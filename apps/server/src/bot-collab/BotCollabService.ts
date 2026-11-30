@@ -1813,7 +1813,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
    */
   const migrateOutdatedDefaultRules = Effect.fn("BotCollabService.migrateOutdatedDefaultRules")(
     function* () {
-      const checkpoint = "default-rules-wording-1";
+      const checkpoint = "default-rules-wording-2";
       if ((yield* store.getCheckpoint(checkpoint)) !== null) return;
       for (const bot of yield* store.listBots()) {
         const lines = yield* store.listMemoryLines(bot.id);
@@ -3697,6 +3697,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             workerTaskId: primary.id,
             assigneeLabel: primary.title,
             iterationTitle: entry.titles[0] ?? primary.title,
+            originRunId: shell.activeRunId == null ? null : String(shell.activeRunId),
             autoClose: entry.autoClose,
           });
         }

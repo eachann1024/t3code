@@ -25,10 +25,12 @@ function stepStateLabel(gt: Gt, step: BotDemandStep): string {
     case "done":
       return gt("Done", { $context: "Bot step status" });
     case "run":
+      if (step.task.status === "queued") return gt("Queued", { $context: "Bot step status" });
       return gt("Working", { $context: "Bot step status" });
     case "wait":
       return gt("Waiting for you", { $context: "Bot step status" });
     case "retried":
+      if (step.task.status === "cancelled") return gt("Cancelled", { $context: "Bot step status" });
       return gt("Replaced by a retry", { $context: "Bot step status" });
   }
 }
@@ -264,7 +266,7 @@ function DemandDetailBody(props: {
                           "cursor-pointer outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                       )}
                     >
-                      <BotStepIcon state={step.state} />
+                      <BotStepIcon state={step.state} queued={step.task.status === "queued"} />
                       <div className="min-w-0 flex-1">
                         <p className="text-sm leading-snug font-medium break-words">
                           {step.task.title}

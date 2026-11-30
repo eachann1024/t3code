@@ -246,15 +246,25 @@ export const makeTasksOps = (ctx: StoreCtx) => {
             const item = itemRows[0] ? decodeItem(itemRows[0]) : null;
             if (!item) continue;
             const taskIds = [...new Set([...(item.workerTaskIds ?? []), ...link.taskIds])];
-            const iterations = [
-              ...(item.iterations ?? []),
-              {
-                number: (item.iterations?.length ?? 0) + 1,
-                title: link.iterationTitle,
-                taskIds: link.taskIds,
-                createdAt: input.now,
-              },
-            ];
+            const earlier = item.iterations ?? [];
+            const last = earlier.at(-1);
+            const sameTurn =
+              last && link.originRunId !== null && last.originRunId === link.originRunId;
+            const iterations = sameTurn
+              ? [
+                  ...earlier.slice(0, -1),
+                  { ...last, taskIds: [...new Set([...last.taskIds, ...link.taskIds])] },
+                ]
+              : [
+                  ...earlier,
+                  {
+                    number: earlier.length + 1,
+                    title: link.iterationTitle,
+                    taskIds: link.taskIds,
+                    originRunId: link.originRunId,
+                    createdAt: input.now,
+                  },
+                ];
             yield* sql`
               UPDATE bot_collab_items
               SET assignee_type = 'worker',
