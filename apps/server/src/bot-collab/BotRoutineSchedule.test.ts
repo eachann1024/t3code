@@ -68,6 +68,8 @@ function makeTestLayer() {
     }),
     Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
       list: () => Effect.succeed(["codex" as never]),
+      getMetadata: () =>
+        Effect.succeed({ capabilities: { context: { supportsBotCoordinator: true } } } as never),
     }),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadShell: (id: ThreadId) =>
