@@ -20,6 +20,12 @@ import type { BotMemoryBatchRecord, BotMemoryLineRecord } from "./types";
 
 type MemoryFilter = "always" | "topic" | "archived";
 
+const ROW_ACTION_CLASSNAME =
+  "cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+const FILTER_TAB_CLASSNAME =
+  "cursor-pointer rounded-lg px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
 function formatShortMemoryDate(
   dateStr: string | null,
   createdAt: string,
@@ -229,7 +235,7 @@ export function BotMemoryTab({
   const renderLineList = (list: ReadonlyArray<BotMemoryLineRecord>, isArchived = false) => {
     if (list.length === 0) {
       return (
-        <div className="rounded-xl border border-border px-3 py-4 text-center text-xs text-muted-foreground">
+        <div className="rounded-xl bg-muted/35 px-3 py-5 text-center text-xs text-muted-foreground">
           {isArchived
             ? gt("No archived lines.")
             : filter === "topic"
@@ -240,15 +246,12 @@ export function BotMemoryTab({
     }
 
     return (
-      <ul className="m-0 flex list-none flex-col overflow-hidden rounded-xl border border-border p-0 text-xs">
+      <ul className="m-0 flex list-none flex-col divide-y divide-border/50 overflow-hidden rounded-xl bg-muted/35 p-0 text-xs">
         {list.map((line) => {
           const isEditing = editingLineId === line.id;
           const isPointer = line.source === "topic_pointer" && line.topic !== null;
           return (
-            <li
-              key={line.id}
-              className="flex items-center gap-2.5 border-b border-border px-3 py-2 last:border-b-0"
-            >
+            <li key={line.id} className="group/mem-row flex items-center gap-2.5 px-3.5 py-2.5">
               {isEditing ? (
                 <div className="flex flex-1 items-center gap-2">
                   <Input
@@ -318,50 +321,55 @@ export function BotMemoryTab({
                         : lineSubtitle(gt, line, topicCounts, nowMs)}
                     </div>
                   </div>
-                  {isArchived ? (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleRestore(line.id)}
-                      className="shrink-0 cursor-pointer rounded px-2 py-1 text-xs font-medium text-primary hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    >
-                      {gt("Restore")}
-                    </button>
-                  ) : isPointer ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedTopic(line.topic);
-                        setFilter("topic");
-                      }}
-                      className="shrink-0 cursor-pointer rounded px-2 py-1 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    >
-                      {gt("Open")}
-                    </button>
-                  ) : (
-                    <>
+                  <div className="flex shrink-0 items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover/mem-row:opacity-100 sm:group-focus-within/mem-row:opacity-100 pointer-coarse:opacity-100">
+                    {isArchived ? (
                       <button
                         type="button"
                         disabled={busy}
+                        onClick={() => void handleRestore(line.id)}
+                        className={ROW_ACTION_CLASSNAME}
+                      >
+                        {gt("Restore")}
+                      </button>
+                    ) : isPointer ? (
+                      <button
+                        type="button"
                         onClick={() => {
-                          setEditingLineId(line.id);
-                          setEditDraft(line.text);
-                          setEditBaseUpdatedAt(line.updatedAt);
+                          setSelectedTopic(line.topic);
+                          setFilter("topic");
                         }}
-                        className="shrink-0 cursor-pointer rounded px-2 py-1 text-xs font-medium text-primary hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        className={ROW_ACTION_CLASSNAME}
                       >
-                        {gt("Edit")}
+                        {gt("Open")}
                       </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleForget(line.id)}
-                        className="shrink-0 cursor-pointer rounded px-2 py-1 text-xs font-medium text-destructive hover:underline disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                      >
-                        {gt("Forget", { $context: "memory" })}
-                      </button>
-                    </>
-                  )}
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setEditingLineId(line.id);
+                            setEditDraft(line.text);
+                            setEditBaseUpdatedAt(line.updatedAt);
+                          }}
+                          className={ROW_ACTION_CLASSNAME}
+                        >
+                          {gt("Edit")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleForget(line.id)}
+                          className={cn(
+                            ROW_ACTION_CLASSNAME,
+                            "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+                          )}
+                        >
+                          {gt("Forget", { $context: "memory" })}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </>
               )}
             </li>
@@ -373,12 +381,14 @@ export function BotMemoryTab({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-1.5 rounded-xl border border-input bg-muted/30 px-1.5 py-1">
         <label htmlFor="bot-memory-add" className="sr-only">
           {gt("Add a memory")}
         </label>
         <Input
           id="bot-memory-add"
+          unstyled
+          className="flex-1"
           value={newText}
           onChange={(event) => setNewText(event.target.value)}
           onKeyDown={(event) => {
@@ -391,7 +401,7 @@ export function BotMemoryTab({
         />
         <Button
           type="button"
-          size="default"
+          size="sm"
           disabled={!newText.trim() || busy}
           onClick={() => void handleAdd()}
         >
@@ -399,50 +409,35 @@ export function BotMemoryTab({
         </Button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          aria-pressed={filter === "always"}
-          onClick={() => setFilter("always")}
-          className={cn(
-            "cursor-pointer rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-            filter === "always"
-              ? "border-foreground bg-foreground text-background font-medium"
-              : "border-border bg-background text-foreground hover:bg-muted",
-          )}
-        >
-          {gt("Always carried · {count}", { count: alwaysLines.length })}
-        </button>
-        <button
-          type="button"
-          aria-pressed={filter === "topic"}
-          onClick={() => setFilter("topic")}
-          className={cn(
-            "cursor-pointer rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-            filter === "topic"
-              ? "border-foreground bg-foreground text-background font-medium"
-              : "border-border bg-background text-foreground hover:bg-muted",
-          )}
-        >
-          {gt("Topics · {count}", { count: topicNames.length })}
-        </button>
-        <button
-          type="button"
-          aria-pressed={filter === "archived"}
-          onClick={() => setFilter("archived")}
-          className={cn(
-            "cursor-pointer rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-            filter === "archived"
-              ? "border-foreground bg-foreground text-background font-medium"
-              : "border-border bg-background text-foreground hover:bg-muted",
-          )}
-        >
-          {gt("Archived · {count}", { count: archivedLines.length })}
-        </button>
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex items-center gap-0.5 rounded-xl bg-muted/45 p-1">
+          {(
+            [
+              ["always", gt("Always carried · {count}", { count: alwaysLines.length })],
+              ["topic", gt("Topics · {count}", { count: topicNames.length })],
+              ["archived", gt("Archived · {count}", { count: archivedLines.length })],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={filter === value}
+              onClick={() => setFilter(value)}
+              className={cn(
+                FILTER_TAB_CLASSNAME,
+                filter === value
+                  ? "rounded-lg bg-background font-medium text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         {nonUndoBatches.length > 0 ? (
           <Button
             type="button"
-            variant="outline"
+            variant={showAllHistory ? "secondary" : "ghost-muted"}
             size="compact"
             aria-pressed={showAllHistory}
             onClick={() => setShowAllHistory((value) => !value)}
@@ -466,10 +461,10 @@ export function BotMemoryTab({
                 aria-pressed={active}
                 onClick={() => setSelectedTopic(slug)}
                 className={cn(
-                  "cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  "cursor-pointer rounded-lg px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                   active
-                    ? "border-primary/40 bg-primary/10 font-medium text-foreground"
-                    : "border-border bg-background text-muted-foreground hover:text-foreground",
+                    ? "bg-primary/14 font-medium text-foreground"
+                    : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
                 {gt("{topic} ({count})", { topic: label, count })}
@@ -512,7 +507,7 @@ export function BotMemoryTab({
             return (
               <div
                 key={batch.id}
-                className="flex items-center gap-2.5 rounded-xl border border-border px-3 py-2 text-xs"
+                className="flex items-center gap-2.5 rounded-xl bg-muted/35 px-3.5 py-2.5 text-xs"
               >
                 <div className="min-w-0 flex-1">
                   <div
@@ -527,7 +522,7 @@ export function BotMemoryTab({
                 </div>
                 <Button
                   type="button"
-                  variant="outline"
+                  variant="ghost"
                   size="compact"
                   onClick={() => onOpenDiffBatch(batch)}
                 >
@@ -536,7 +531,7 @@ export function BotMemoryTab({
                 {!isUndone ? (
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="ghost"
                     size="compact"
                     disabled={busy}
                     onClick={() => void handleUndoBatch(batch.id)}

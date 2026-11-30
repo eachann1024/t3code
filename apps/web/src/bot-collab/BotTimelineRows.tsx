@@ -78,7 +78,7 @@ export function BotQuietGroupRow({
   const { timestampFormat } = useEnvironmentSettings(environmentId);
 
   return (
-    <div className="my-1.5 flex flex-col overflow-hidden rounded-xl border border-border bg-card text-xs">
+    <div className="my-1.5 flex flex-col divide-y divide-border/50 overflow-hidden rounded-xl border border-border/50 bg-muted/30 text-xs">
       {records.map((record) => {
         const time = formatDayAwareTimestamp(
           record.createdAt,
@@ -94,10 +94,7 @@ export function BotQuietGroupRow({
             ? gt('Used saved vault secret "{name}"', { name: secretName })
             : (record.detail ?? record.title);
           return (
-            <div
-              key={record.id}
-              className="flex items-center gap-2.5 border-b border-border px-3 py-2.5 text-foreground/85 last:border-b-0"
-            >
+            <div key={record.id} className="flex items-center gap-3 px-3.5 py-3 text-foreground/85">
               <LockIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="min-w-0 flex-1">{copy}</span>
               <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">{time}</span>
@@ -112,10 +109,7 @@ export function BotQuietGroupRow({
 
         if (record.kind === "worker_qa") {
           return (
-            <div
-              key={record.id}
-              className="flex items-start gap-2.5 border-b border-border px-3 py-2.5 last:border-b-0"
-            >
+            <div key={record.id} className="flex items-start gap-3 px-3.5 py-3">
               <span aria-hidden="true" className="mt-1.5 size-1.5 shrink-0 rounded-full bg-info" />
               <div className="min-w-0 flex-1 leading-relaxed">
                 <div className="text-foreground">
@@ -154,10 +148,7 @@ export function BotQuietGroupRow({
             ? record.secondaryDetail.trim()
             : null;
         return (
-          <div
-            key={record.id}
-            className="flex items-start gap-2.5 border-b border-border px-3 py-2.5 last:border-b-0"
-          >
+          <div key={record.id} className="flex items-start gap-3 px-3.5 py-3">
             <span aria-hidden="true" className="mt-1.5 size-1.5 shrink-0 rounded-full bg-info" />
             <div className="min-w-0 flex-1 leading-relaxed">
               <div className="text-foreground">
@@ -243,7 +234,7 @@ export function BotPeerRequestRow({
   );
 
   return (
-    <div className="my-1.5 flex items-start gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 text-xs">
+    <div className="my-1.5 flex items-start gap-3 rounded-xl border border-border/50 bg-muted/30 px-3.5 py-3 text-xs">
       {peerBot && onOpenPeerThread ? (
         <button
           type="button"
@@ -373,7 +364,7 @@ export function BotUpkeepSummaryRow({
   const breakdown = formatUpkeepChangesBreakdown(batch, gt, record.detail);
 
   return (
-    <div className="my-1.5 flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-muted/40 px-3 py-2.5 text-xs">
+    <div className="my-1.5 flex flex-wrap items-center gap-3 rounded-xl border border-border/50 bg-muted/30 px-3.5 py-3 text-xs">
       <AlignLeftIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1 leading-relaxed">
         <span
@@ -512,14 +503,14 @@ export function BotMemoryNoteRow({
   };
 
   return (
-    <div className="flex flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2 text-xs">
+    <div className="flex flex-col gap-2 rounded-xl border border-border/50 bg-muted/30 px-3.5 py-3 text-xs">
       <div className="flex items-center justify-between gap-2">
         {pendingSuggestions.length > 0 ? (
           <span className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-2xs font-medium text-muted-foreground">
             {gt("Remember this?")}
           </span>
         ) : (
-          <span className="inline-flex items-center rounded-full bg-success/12 px-2 py-0.5 text-2xs font-medium text-success-foreground">
+          <span className="inline-flex items-center rounded-full bg-success/14 px-2 py-0.5 text-2xs font-medium text-success-foreground">
             {gt("Memory +{count}", { count: batch.changes.length })}
           </span>
         )}
@@ -643,6 +634,22 @@ function changeOpLabel(gt: ReturnType<typeof useGT>, op: BotMemoryChangeItem["op
   }
 }
 
+function changeOpClass(op: BotMemoryChangeItem["op"]): string {
+  switch (op) {
+    case "add":
+    case "restore":
+      return "bg-success/14 text-success-foreground";
+    case "edit":
+    case "merge":
+      return "bg-primary/12 text-primary";
+    case "move_to_topic":
+      return "bg-warning/16 text-warning-foreground";
+    case "archive":
+    case "forget":
+      return "bg-muted text-muted-foreground";
+  }
+}
+
 export function BotMemoryDiffDialog({
   environmentId,
   batch,
@@ -674,7 +681,7 @@ export function BotMemoryDiffDialog({
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogPopup className="max-w-lg">
+      <DialogPopup className="max-w-xl">
         <DialogHeader>
           <DialogTitle>{gt("Memory changes")}</DialogTitle>
           <DialogDescription>
@@ -685,14 +692,19 @@ export function BotMemoryDiffDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
-          <ul className="m-0 flex list-none flex-col overflow-hidden rounded-xl border border-border p-0 text-xs">
+          <ul className="m-0 flex list-none flex-col divide-y divide-border/50 overflow-hidden rounded-xl bg-muted/35 p-0 text-xs">
             {batch.changes.map((change) => (
               <li
                 key={`${change.op}:${change.lineId}:${change.text}`}
-                className="flex flex-col gap-1 border-b border-border px-3 py-2.5 last:border-b-0"
+                className="flex flex-col gap-1.5 px-3.5 py-3"
               >
                 <div className="flex items-center gap-2">
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                  <span
+                    className={cn(
+                      "rounded-full px-2 py-0.5 text-2xs font-medium",
+                      changeOpClass(change.op),
+                    )}
+                  >
                     {changeOpLabel(gt, change.op)}
                   </span>
                   {change.topic ? (

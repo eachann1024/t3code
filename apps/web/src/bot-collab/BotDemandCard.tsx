@@ -1,8 +1,8 @@
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { ChevronDownIcon, MessageCircleIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { ArrowUpRightIcon, CheckIcon, ChevronDownIcon } from "lucide-react";
+import { useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { Input } from "../components/ui/input";
@@ -61,23 +61,15 @@ export function BotStepIcon(props: {
       className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center"
     >
       {props.state === "done" ? (
-        <svg viewBox="0 0 16 16" className="size-4">
-          <circle cx="8" cy="8" r="7" className="fill-success" />
-          <path
-            d="M5 8.2l2 2 4-4.2"
-            className="stroke-white"
-            strokeWidth="1.6"
-            fill="none"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <span className="inline-flex size-4 items-center justify-center rounded-full bg-success/16 text-success-foreground">
+          <CheckIcon className="size-2.5" strokeWidth={3} />
+        </span>
       ) : (
         <span
           className={cn(
             "size-3 rounded-full border-2 bg-background",
             props.state === "run" && (props.queued ? "border-muted-foreground/40" : "border-info"),
-            props.state === "wait" && "border-destructive",
+            props.state === "wait" && "border-warning",
             props.state === "retried" && "border-muted-foreground/40",
           )}
         />
@@ -145,24 +137,30 @@ export function BotDecisionOptions(props: {
 
   const freeText = decision.kind === "question" && decision.question.options.length === 0;
   return (
-    <div className="mt-2.5 flex flex-col gap-1.5">
+    <div
+      className={cn(
+        "mt-3",
+        options.length === 2 ? "grid grid-cols-1 gap-2 sm:grid-cols-2" : "flex flex-col gap-1.5",
+      )}
+    >
       {options.map((option) => (
         <button
           key={option.label}
           type="button"
           disabled={busy}
           onClick={() => void run(async () => void (await option.act()))}
-          className="group/opt flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-lg border border-input bg-background px-3 py-1.5 text-left text-sm leading-snug outline-none transition-colors hover:border-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-60"
+          className="group/opt flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-border/70 bg-muted/35 px-3.5 py-2.5 text-left text-sm leading-snug outline-none transition-colors hover:border-primary/50 hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-60"
         >
           <span
             aria-hidden="true"
-            className="size-3.5 shrink-0 rounded-full border border-muted-foreground/60 group-hover/opt:border-foreground"
+            className="size-3.5 shrink-0 rounded-full border-2 border-muted-foreground/50 transition-colors group-hover/opt:border-primary"
           />
           <span className="min-w-0 flex-1">{option.label}</span>
         </button>
       ))}
       {freeText ? (
         <form
+          className={options.length === 2 ? "sm:col-span-2" : undefined}
           onSubmit={(event) => {
             event.preventDefault();
             const answer = draft.trim();
@@ -214,7 +212,8 @@ export function BotDemandCard(props: {
   const [stepsOpen, setStepsOpen] = useState(false);
   const open = () => openBotDemand(environmentId, props.homeThreadKey, demand);
   const unseen = demand.status === "accepted" && demand.item !== null && !demand.item.seenAt;
-  const stacked = demand.steps.length > 1;
+  const doneSteps = demand.steps.filter((step) => step.state === "done").length;
+  const progress = demand.steps.length > 0 ? doneSteps / demand.steps.length : 0;
 
   const seenRef = (node: HTMLDivElement | null) => {
     if (!node || !unseen || typeof IntersectionObserver === "undefined") return;
@@ -227,97 +226,94 @@ export function BotDemandCard(props: {
     return () => observer.disconnect();
   };
 
-  let body: ReactNode = (
-    <button
-      type="button"
-      onClick={open}
-      className="block w-full cursor-pointer text-left leading-relaxed text-pretty break-words whitespace-pre-wrap outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-    >
-      {botDemandConclusion(gt, demand)}
-    </button>
-  );
-  if (demand.decision) {
-    body = (
-      <>
-        {body}
-        <BotDecisionOptions environmentId={environmentId} decision={demand.decision} />
-      </>
-    );
-  }
-
   return (
-    <div ref={seenRef} className="my-1 flex w-full max-w-xl flex-col items-start gap-0.5">
-      <div className="relative ms-3.5 max-w-[calc(100%-0.875rem)]">
+    <div
+      ref={seenRef}
+      className={cn(
+        "my-1 flex w-full max-w-xl flex-col gap-2.5 rounded-2xl border bg-card/80 p-4 text-sm text-foreground",
+        demand.status === "needs_you" ? "border-warning/30" : "border-border/70",
+      )}
+    >
+      <div className="flex items-center gap-2">
         <span
           aria-hidden="true"
-          className="absolute -start-3 top-3 h-6 w-3 rounded-tl-lg border-t border-s border-border"
+          className={cn(
+            "size-2 shrink-0 rounded-full",
+            demand.status === "needs_you" && "bg-warning",
+            demand.status === "in_progress" && "bg-info",
+            demand.status === "accepted" && "bg-success",
+          )}
         />
         <button
           type="button"
           onClick={open}
-          className="flex h-7.5 max-w-full cursor-pointer items-center gap-2 rounded-lg bg-muted/60 ps-2.5 pe-1.5 text-xs text-foreground/80 outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="group/title flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
-          <MessageCircleIcon aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="truncate">{demand.title}</span>
-          <BotStatusBadge status={demand.status} />
+          <span className="truncate text-sm font-semibold text-foreground">{demand.title}</span>
+          <ArrowUpRightIcon
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover/title:opacity-100"
+          />
         </button>
+        <BotStatusBadge status={demand.status} />
       </div>
-      <div className="w-full rounded-2xl bg-message px-3 pt-2 pb-2.5 text-sm text-message-foreground">
-        {body}
-        {demand.steps.length > 0 ? (
-          <>
-            <div className="mt-2 border-t border-border/70 pt-1.5">
-              <button
-                type="button"
-                aria-expanded={stepsOpen}
-                onClick={() => setStepsOpen((value) => !value)}
-                className="flex cursor-pointer items-center gap-1 py-0.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                <ChevronDownIcon
-                  aria-hidden="true"
-                  className={cn("size-3 transition-transform", stepsOpen && "rotate-180")}
-                />
-                {stepsSummary(gt, demand)}
-              </button>
+      <button
+        type="button"
+        onClick={open}
+        className="block w-full cursor-pointer text-left text-sm leading-relaxed text-pretty break-words whitespace-pre-wrap text-foreground/85 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        {botDemandConclusion(gt, demand)}
+      </button>
+      {demand.decision ? (
+        <BotDecisionOptions environmentId={environmentId} decision={demand.decision} />
+      ) : null}
+      {demand.steps.length > 0 ? (
+        <div className="flex flex-col">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              aria-expanded={stepsOpen}
+              onClick={() => setStepsOpen((value) => !value)}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-md py-0.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <ChevronDownIcon
+                aria-hidden="true"
+                className={cn("size-3 transition-transform", stepsOpen && "rotate-180")}
+              />
+              {stepsSummary(gt, demand)}
+            </button>
+            <div aria-hidden="true" className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-primary transition-[width]"
+                style={{ width: `${progress * 100}%` }}
+              />
             </div>
-            {stepsOpen ? (
-              <div className="mt-1.5 flex flex-col rounded-xl bg-background/60 px-2.5">
-                {demand.steps.map((step) => (
-                  <button
-                    key={step.task.id}
-                    type="button"
-                    onClick={open}
-                    className="flex w-full cursor-pointer items-start gap-2 border-t border-border/70 py-1.75 text-left outline-none first:border-t-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  >
-                    <BotStepIcon state={step.state} queued={step.task.status === "queued"} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-sm leading-snug font-medium">
-                        {step.task.title}
-                      </span>
-                      {step.line ? (
-                        <span className="block text-xs leading-snug text-muted-foreground">
-                          {step.line}
-                        </span>
-                      ) : null}
+          </div>
+          {stepsOpen ? (
+            <div className="mt-2 flex flex-col gap-0.5 border-t border-border/50 pt-2">
+              {demand.steps.map((step) => (
+                <button
+                  key={step.task.id}
+                  type="button"
+                  onClick={open}
+                  className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-1.5 py-1.5 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <BotStepIcon state={step.state} queued={step.task.status === "queued"} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm leading-snug font-medium">
+                      {step.task.title}
                     </span>
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </>
-        ) : null}
-      </div>
-      {stacked ? (
-        <>
-          <div
-            aria-hidden="true"
-            className="h-1.25 w-[calc(100%-20px)] self-center rounded-b-lg bg-message/80 -mt-0.5"
-          />
-          <div
-            aria-hidden="true"
-            className="h-1.25 w-[calc(100%-40px)] self-center rounded-b-lg bg-message/50 -mt-0.5"
-          />
-        </>
+                    {step.line ? (
+                      <span className="block text-xs leading-snug text-muted-foreground">
+                        {step.line}
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

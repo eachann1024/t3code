@@ -25,7 +25,7 @@ import { type EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/con
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
-import { ChevronDownIcon, PlusIcon } from "lucide-react";
+import { ChevronDownIcon, PlusIcon, Settings2Icon } from "lucide-react";
 import {
   memo,
   useLayoutEffect,
@@ -190,7 +190,11 @@ function BotStatusDot({
   readonly count: number;
 }) {
   const gt = useGT();
+  if (status === "idle") return null;
   const label = botLiveStateLabel(gt, status);
+  if (status === "paused") {
+    return <span className="shrink-0 text-2xs text-sidebar-muted-foreground">{label}</span>;
+  }
   return (
     <SharedTooltipTrigger
       render={
@@ -200,7 +204,7 @@ function BotStatusDot({
           className={cn(
             "flex shrink-0 items-center gap-1 text-3xs leading-4 font-semibold tabular-nums",
             status === "needs_you" &&
-              "rounded-full bg-warning/20 py-px pr-1.5 pl-1 text-warning-foreground",
+              "rounded-full bg-warning/18 py-px pr-1.5 pl-1 text-warning-foreground",
             status === "working" && "text-info-foreground",
           )}
         />
@@ -211,10 +215,8 @@ function BotStatusDot({
         aria-hidden="true"
         className={cn(
           "shrink-0 rounded-full",
-          status === "needs_you" && "size-2 bg-warning",
+          status === "needs_you" && "size-1.5 bg-warning",
           status === "working" && "size-1.5 bg-info",
-          status === "idle" && "size-1.5 bg-muted-foreground/40",
-          status === "paused" && "size-1.5 ring-1 ring-muted-foreground/50 ring-inset",
         )}
       />
       {count > 0 ? <span>{count}</span> : null}
@@ -234,6 +236,7 @@ function SidebarBotEntry({
   onToggleFold,
   revealActiveRow,
   onActivate,
+  onOpenSettings,
   onContextMenu,
 }: {
   readonly environmentId: EnvironmentId;
@@ -246,6 +249,7 @@ function SidebarBotEntry({
   readonly onToggleFold: () => void;
   readonly revealActiveRow: (row: HTMLElement, threadKey: string) => (() => void) | undefined;
   readonly onActivate: () => void;
+  readonly onOpenSettings: () => void;
   readonly onContextMenu: (event: ReactMouseEvent) => void;
 }) {
   const gt = useGT();
@@ -344,7 +348,7 @@ function SidebarBotEntry({
         ref={setActivatorNodeRef}
         {...listeners}
         className={cn(
-          "group/bot-row flex items-start gap-2 rounded-md py-1.25 pr-1 pl-1.25 transition-colors select-none",
+          "group/bot-row flex items-center gap-1.5 rounded-lg py-1.5 pr-1.5 pl-1.5 transition-colors select-none",
           isHomeActive ? "bg-sidebar-row-active text-foreground" : "hover:bg-sidebar-row-hover",
           isDragging && "bg-sidebar shadow-lg",
         )}
@@ -356,7 +360,7 @@ function SidebarBotEntry({
           aria-expanded={hasChildRows ? !isFolded : undefined}
           onClick={activateFromRow}
           onKeyDown={activateFromKey}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <BotAvatar
             color={bot.avatar.color}
@@ -365,18 +369,45 @@ function SidebarBotEntry({
             lead={bot.role === "lead"}
             status={bot.paused ? "paused" : "idle"}
           />
-          <span
-            className={cn(
-              "min-w-0 flex-1 truncate text-sm leading-5 text-foreground",
-              unread ? "font-bold" : "font-medium",
-              bot.paused && "opacity-70",
-            )}
-          >
-            {bot.name}
-            {bot.role === "lead" ? <span className="sr-only"> {gt("Lead Bot")}</span> : null}
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span
+              className={cn(
+                "min-w-0 truncate text-sm leading-5 text-foreground",
+                unread ? "font-semibold" : "font-medium",
+                bot.paused && "opacity-65",
+              )}
+            >
+              {bot.name}
+            </span>
+            {bot.role === "lead" ? (
+              <span className="shrink-0 rounded-full bg-primary/14 px-1.5 py-px text-3xs font-semibold text-primary">
+                {gt("Lead", { $context: "short badge for Lead Bot" })}
+              </span>
+            ) : null}
           </span>
           <BotStatusDot status={statusWord} count={statusCount} />
         </button>
+
+        <SharedTooltipTrigger
+          render={
+            <button
+              type="button"
+              aria-label={gt("Bot settings")}
+              data-bot-drag-ignore=""
+              onPointerDown={(event) => {
+                event.stopPropagation();
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenSettings();
+              }}
+              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-0 transition-opacity outline-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-hover/bot-row:opacity-100 pointer-coarse:opacity-100"
+            />
+          }
+          label={gt("Bot settings")}
+        >
+          <Settings2Icon aria-hidden="true" className="size-3.5" />
+        </SharedTooltipTrigger>
 
         {hasChildRows ? (
           <button
@@ -389,7 +420,7 @@ function SidebarBotEntry({
             }}
             onClick={toggleFromChevron}
             onKeyDown={toggleChevronFromKey}
-            className="inline-flex size-4 shrink-0 cursor-pointer self-center items-center justify-center rounded text-sidebar-muted-foreground hover:text-foreground"
+            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground hover:text-foreground"
           >
             <ChevronDownIcon
               aria-hidden="true"
@@ -401,7 +432,7 @@ function SidebarBotEntry({
 
       {!isFolded && hasChildRows ? (
         <div
-          className="mt-0.5 flex flex-col gap-px pl-4"
+          className="mt-0.5 mb-1 ml-4.5 flex flex-col gap-0.5 border-l border-sidebar-border/70 pl-2.5"
           data-bot-drag-ignore=""
           onPointerDown={(event) => {
             event.stopPropagation();
@@ -411,7 +442,7 @@ function SidebarBotEntry({
             <BotDemandRow
               key={demand.key}
               demand={demand}
-              className="rounded-md py-1 pr-1.5 pl-6 hover:bg-sidebar-row-hover [&>span:first-child]:text-xs"
+              className="rounded-md px-2 py-1 hover:bg-sidebar-row-hover [&>span:nth-child(2)]:text-xs"
               onOpen={() => {
                 onActivate();
                 openBotDemand(environmentId, homeThreadKey, demand);
@@ -657,6 +688,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
               )}
             />
             <span className="truncate">{gt("Bots")}</span>
+            {visibleBots.length > 0 ? (
+              <span className="text-2xs font-medium text-sidebar-muted-foreground/70 tabular-nums">
+                {visibleBots.length}
+              </span>
+            ) : null}
           </button>
 
           <div
@@ -742,6 +778,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                         }
                         revealActiveRow={revealActiveRow}
                         onActivate={() => onThreadActivate(homeThreadRef)}
+                        onOpenSettings={() => setEditingBotId(bot.id)}
                         onContextMenu={(event) => handleBotRowContextMenu(bot, event)}
                       />
                     );

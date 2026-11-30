@@ -34,7 +34,7 @@ export function BotStatusBar(props: {
           render={
             <button
               type="button"
-              className="flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-full bg-muted/60 px-3 text-xs text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="group/status flex h-7.5 max-w-full cursor-pointer items-center gap-2 rounded-full border border-border/60 bg-card/90 px-3.5 text-xs font-medium text-foreground shadow-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             />
           }
         >
@@ -42,11 +42,17 @@ export function BotStatusBar(props: {
             aria-hidden="true"
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              needsYou > 0 ? "bg-destructive" : "bg-info",
+              needsYou > 0 ? "bg-warning" : "bg-info",
             )}
           />
           <span className="truncate">{parts.join(" · ")}</span>
-          <ChevronDownIcon aria-hidden="true" className="size-3 shrink-0" />
+          <ChevronDownIcon
+            aria-hidden="true"
+            className={cn(
+              "size-3 shrink-0 text-muted-foreground transition-transform duration-200",
+              open && "rotate-180",
+            )}
+          />
         </PopoverTrigger>
         <PopoverPopup align="center" padding="none" width="md">
           <ul className="m-0 flex list-none flex-col p-1">
@@ -58,9 +64,11 @@ export function BotStatusBar(props: {
                     setOpen(false);
                     props.onOpenDemand(demand);
                   }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-start text-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-start text-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
-                  <span className="min-w-0 flex-1 truncate text-foreground">{demand.title}</span>
+                  <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                    {demand.title}
+                  </span>
                   <BotStatusText status={demand.status} />
                 </button>
               </li>

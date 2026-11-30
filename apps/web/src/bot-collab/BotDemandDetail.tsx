@@ -2,12 +2,14 @@ import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { useGT, useMessages } from "gt-react";
+import { ArrowUpRightIcon } from "lucide-react";
 import type { KeyboardEvent, MouseEvent } from "react";
 
 import { cn } from "~/lib/utils";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { formatDayAwareTimestamp } from "../timestampFormat";
+import { BotAvatar } from "./BotAvatar";
 import { openBotChildThread } from "./BotChildThreads";
 import { BotDecisionOptions, BotStepIcon, botDemandConclusion } from "./BotDemandCard";
 import { botRunInfoForTasks } from "./BotRunCard";
@@ -136,24 +138,17 @@ function DemandDetailBody(props: {
   );
   const duration = span(info.startedAt, demand.status === "accepted" ? info.endedAt : null);
   const cost = costText(info.costUsd);
-  const metaLine = [
-    item ? `#${item.number}` : null,
-    demand.iterations.length > 1
-      ? gt("{count, plural, one {{count} iteration} other {{count} iterations}}", {
-          count: demand.iterations.length,
-        })
-      : null,
-    gt("started {time}", { time: past(info.startedAt) }),
-    duration
-      ? demand.status === "accepted"
-        ? gt("took {duration}", { duration })
-        : gt("{duration} so far", { duration })
-      : null,
-    cost ? gt("cost {cost}", { cost }) : null,
+  const metrics = [
+    duration ? { label: gt("Duration"), value: duration } : null,
+    cost ? { label: gt("Cost"), value: cost } : null,
     info.totalTokens !== null
-      ? gt("{tokens} tokens", { tokens: formatTokens(info.totalTokens) })
+      ? { label: gt("Tokens"), value: formatTokens(info.totalTokens) }
       : null,
-  ].filter((part) => part !== null);
+    { label: gt("Started"), value: past(info.startedAt) },
+    demand.iterations.length > 1
+      ? { label: gt("Iterations"), value: String(demand.iterations.length) }
+      : null,
+  ].filter((metric) => metric !== null);
 
   const review =
     demand.status === "accepted"
@@ -169,44 +164,73 @@ function DemandDetailBody(props: {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center gap-2.5 border-b px-4 py-3.5">
+        {item ? (
+          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground tabular-nums">
+            #{item.number}
+          </span>
+        ) : null}
         <h2 className="min-w-0 flex-1 truncate text-base font-semibold">{demand.title}</h2>
         <BotStatusBadge status={demand.status} />
       </div>
       <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
-        <section className="px-4 py-3.5">
-          <p className="mb-1.5 text-xs text-muted-foreground">{gt("Conclusion")}</p>
-          <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
-            {demand.status === "accepted" && item?.conclusion
-              ? item.conclusion
-              : botDemandConclusion(gt, demand)}
-          </p>
-          <p className="mt-0.5 text-xs break-words text-muted-foreground tabular-nums">
-            {metaLine.join(" · ")}
-          </p>
+        <section className="flex flex-col gap-3 px-4 py-3.5">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {metrics.map((metric) => (
+              <div
+                key={metric.label}
+                className="flex min-w-0 flex-col gap-0.5 rounded-xl bg-muted/35 px-3 py-2"
+              >
+                <span className="truncate text-2xs font-medium text-muted-foreground">
+                  {metric.label}
+                </span>
+                <span className="truncate font-mono text-sm font-semibold tabular-nums">
+                  {metric.value}
+                </span>
+              </div>
+            ))}
+          </div>
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-muted-foreground">{gt("Conclusion")}</p>
+            <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
+              {demand.status === "accepted" && item?.conclusion
+                ? item.conclusion
+                : botDemandConclusion(gt, demand)}
+            </p>
+          </div>
           {demand.decision ? (
             <BotDecisionOptions environmentId={props.environmentId} decision={demand.decision} />
           ) : null}
         </section>
         {review ? (
-          <section className="border-t px-4 py-3.5">
-            <p className="mb-1.5 text-xs text-muted-foreground">{gt("Acceptance note")}</p>
-            <div className="rounded-xl bg-muted px-3 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap">
-              {review}
-              {item?.closedAt ? (
-                <div className="mt-1 text-2xs text-muted-foreground">
-                  {props.bot.name} · {past(item.closedAt)}
-                </div>
-              ) : null}
+          <section className="px-4 py-3.5">
+            <p className="mb-1.5 text-xs font-medium text-muted-foreground">
+              {gt("Acceptance note")}
+            </p>
+            <div className="flex items-start gap-3 rounded-xl bg-muted/35 p-3.5">
+              <BotAvatar
+                color={props.bot.avatar.color}
+                image={props.bot.avatar.image}
+                size="xs"
+                className="mt-0.5 shrink-0"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">{review}</p>
+                {item?.closedAt ? (
+                  <p className="mt-1.5 text-2xs text-muted-foreground tabular-nums">
+                    {props.bot.name} · {past(item.closedAt)}
+                  </p>
+                ) : null}
+              </div>
             </div>
           </section>
         ) : null}
         {demand.steps.length > 0 ? (
-          <section className="border-t px-4 py-3.5">
-            <p className="mb-1.5 text-xs text-muted-foreground">{gt("Steps")}</p>
+          <section className="px-4 py-3.5">
+            <p className="mb-2 text-xs font-medium text-muted-foreground">{gt("Steps")}</p>
             {groups.map((group) => (
-              <div key={group.number}>
+              <div key={group.number} className="flex flex-col gap-1.5">
                 {group.title ? (
-                  <p className="pt-2 text-2xs font-medium text-muted-foreground">
+                  <p className="pt-1.5 text-2xs font-medium text-muted-foreground">
                     {gt("Round {number}: {title}", { number: group.number, title: group.title })}
                   </p>
                 ) : null}
@@ -253,15 +277,21 @@ function DemandDetailBody(props: {
                           : undefined
                       }
                       className={cn(
-                        "-mx-1 flex gap-2.5 rounded-lg border-t px-1 py-2.5 first:border-t-0",
+                        "flex items-start gap-3 rounded-xl bg-muted/30 px-3.5 py-3 transition-colors",
                         openWorker &&
-                          "cursor-pointer outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                          "cursor-pointer outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                       )}
                     >
                       <BotStepIcon state={step.state} queued={step.task.status === "queued"} />
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm leading-snug font-medium break-words">
-                          {step.task.title}
+                        <p className="flex items-start gap-1.5 text-sm leading-snug font-medium break-words">
+                          <span className="min-w-0 flex-1">{step.task.title}</span>
+                          {openWorker ? (
+                            <ArrowUpRightIcon
+                              aria-hidden
+                              className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                            />
+                          ) : null}
                         </p>
                         {step.line && !onlyRunningStep ? (
                           <p className="mt-px text-xs leading-snug break-words text-muted-foreground">
@@ -270,11 +300,15 @@ function DemandDetailBody(props: {
                         ) : null}
                         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground tabular-nums">
                           {onlyRunningStep ? null : (
-                            <span className="inline-flex h-4 items-center rounded bg-muted px-1.5 font-medium text-foreground/80">
+                            <span className="inline-flex items-center rounded bg-background/70 px-1.5 py-0.5 font-medium text-foreground/80">
                               {stepStateLabel(gt, step)}
                             </span>
                           )}
-                          {model ? <span>{model}</span> : null}
+                          {model ? (
+                            <span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-2xs">
+                              {model}
+                            </span>
+                          ) : null}
                           {stepDuration ? <span>{stepDuration}</span> : null}
                           {stepCost ? <span>{stepCost}</span> : null}
                           {earlierThreadIds.map((earlierId) => (

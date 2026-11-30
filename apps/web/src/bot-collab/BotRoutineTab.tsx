@@ -169,35 +169,47 @@ function WeekdayToggleRow({
   disabled,
   days,
   onChange,
+  compact = false,
 }: {
   readonly ariaLabel: string;
   readonly disabled: boolean;
   readonly days: ReadonlyArray<BotWeekday>;
   readonly onChange: (days: ReadonlyArray<BotWeekday>) => void;
+  readonly compact?: boolean;
 }) {
   const messages = useMessages();
 
   return (
-    <ToggleGroup
-      multiple
-      variant="outline"
-      size="sm"
-      disabled={disabled}
-      aria-label={ariaLabel}
-      value={days.map(String)}
-      onValueChange={(values) => onChange(normalizeBotWeekdays(values.map(Number)))}
-    >
-      {BOT_WEEKDAY_ORDER_MON_FIRST.map((day) => (
-        <Toggle
-          key={day}
-          value={String(day)}
-          aria-label={fullWeekdayLabel(day, messages)}
-          className="min-w-9"
-        >
-          {shortWeekdayToggleLabel(day, messages)}
-        </Toggle>
-      ))}
-    </ToggleGroup>
+    <div role="group" aria-label={ariaLabel} className="grid grid-cols-7 gap-1.5">
+      {BOT_WEEKDAY_ORDER_MON_FIRST.map((day) => {
+        const active = days.includes(day);
+        return (
+          <button
+            key={day}
+            type="button"
+            disabled={disabled}
+            aria-pressed={active}
+            aria-label={fullWeekdayLabel(day, messages)}
+            onClick={() =>
+              onChange(
+                normalizeBotWeekdays(
+                  active ? days.filter((entry) => entry !== day) : [...days, day],
+                ),
+              )
+            }
+            className={cn(
+              "cursor-pointer rounded-lg text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+              compact ? "h-7" : "h-9",
+              active
+                ? "bg-primary text-primary-foreground"
+                : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            {shortWeekdayToggleLabel(day, messages)}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -557,9 +569,19 @@ export function BotRoutineTab({
     />
   );
 
+  const patrolFromMin = parseBotTimeOfDayMinutes(normalizedFrom);
+  const patrolToMin = parseBotTimeOfDayMinutes(normalizedTo);
+  const showActiveWindow =
+    patrolMode === "interval" &&
+    showPatrolToday &&
+    patrolFromMin !== null &&
+    patrolToMin !== null &&
+    patrolFromMin < patrolToMin;
+  const weekdaysPreset = BOT_WEEKDAY_ORDER_MON_FIRST.slice(0, 5);
+
   if (part === "patrol") {
     return (
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-5">
         <div className="flex items-center gap-3">
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="text-sm font-medium text-foreground">{gt("Patrol")}</span>
@@ -575,7 +597,7 @@ export function BotRoutineTab({
         </div>
         <section
           aria-label={gt("Today's schedule")}
-          className="flex flex-col gap-2 rounded-xl bg-muted/40 px-4 pt-3 pb-2.5"
+          className="flex flex-col gap-2 rounded-xl bg-muted/35 px-4 pt-3.5 pb-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-foreground tabular-nums">{todayLabel}</span>
@@ -592,10 +614,21 @@ export function BotRoutineTab({
           </div>
           <div aria-hidden="true" className="relative h-7">
             <div className="absolute inset-x-0 top-[13px] h-0.5 rounded-full bg-border" />
+            {showActiveWindow ? (
+              <div
+                className="absolute top-[11px] h-2 rounded-full bg-primary/18"
+                style={{
+                  left: timelinePercent(patrolFromMin),
+                  width: `${(((patrolToMin - patrolFromMin) / 1440) * 100).toFixed(2)}%`,
+                }}
+              />
+            ) : null}
             <div
-              className="absolute top-1 bottom-1 w-0 border-l border-dashed border-muted-foreground/80"
+              className="absolute top-0 bottom-0 w-px bg-info/70"
               style={{ left: timelinePercent(nowMinutes) }}
-            />
+            >
+              <span className="absolute top-0 left-1/2 size-1.5 -translate-x-1/2 rounded-full bg-info" />
+            </div>
             {showPatrolToday
               ? patrolRunMinutes.map((minutes) => {
                   const label = formatTimeOfDay(formatBotMinutesOfDay(minutes), timestampFormat);
@@ -604,7 +637,10 @@ export function BotRoutineTab({
                       key={`p-${minutes}`}
                       render={
                         <span
-                          className="absolute top-[9px] -ml-[5px] size-2.5 rounded-full bg-primary ring-2 ring-background"
+                          className={cn(
+                            "absolute top-[9px] -ml-[5px] size-2.5 rounded-full ring-2 ring-background",
+                            minutes < nowMinutes ? "bg-primary/45" : "bg-primary",
+                          )}
                           style={{ left: timelinePercent(minutes) }}
                         />
                       }
@@ -621,7 +657,10 @@ export function BotRoutineTab({
                       key={`t-${minutes}`}
                       render={
                         <span
-                          className="absolute top-[9px] -ml-[5px] size-2.5 rounded-xs bg-warning ring-2 ring-background"
+                          className={cn(
+                            "absolute top-[9px] -ml-[5px] size-2.5 rounded-xs ring-2 ring-background",
+                            minutes < nowMinutes ? "bg-warning/45" : "bg-warning",
+                          )}
                           style={{ left: timelinePercent(minutes) }}
                         />
                       }
@@ -641,162 +680,193 @@ export function BotRoutineTab({
             <span className="translate-x-[38%] text-center">18:00</span>
             <span className="text-right">24:00</span>
           </div>
-          {todayScheduleEntries.length > 0 ? (
-            <ul
-              aria-label={gt("Today's scheduled times")}
-              className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-2xs text-muted-foreground tabular-nums"
-            >
-              {todayScheduleEntries.map((entry) => {
-                const label = formatTimeOfDay(
-                  formatBotMinutesOfDay(entry.minutes),
-                  timestampFormat,
-                );
-                return (
-                  <li
-                    key={`${entry.kind}-${entry.minutes}`}
-                    className="inline-flex items-center gap-1"
-                  >
-                    <span
-                      aria-hidden
-                      className={
-                        entry.kind === "patrol"
-                          ? "size-1.5 rounded-full bg-primary"
-                          : "size-1.5 rounded-xs bg-warning"
-                      }
-                    />
-                    <span>
-                      <span className="sr-only">
-                        {entry.kind === "patrol" ? gt("Patrol") : gt("Memory upkeep")}{" "}
-                      </span>
-                      {label}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p className="pt-0.5 text-2xs text-muted-foreground">{gt("No runs scheduled today")}</p>
-          )}
-        </section>
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-2">
-            <span className="text-xs text-muted-foreground">
-              {gt("When", { $context: "when a schedule runs" })}
-            </span>
-            <ToggleGroup
-              variant="segmented"
-              disabled={!patrolOn}
-              aria-label={gt("Patrol schedule mode")}
-              value={[patrolMode]}
-              onValueChange={(values) => {
-                const next = values[0];
-                if (next === "interval" || next === "times") onPatrolModeChange(next);
-              }}
-            >
-              <Toggle value="interval">{gt("At intervals")}</Toggle>
-              <Toggle value="times">{gt("Fixed times")}</Toggle>
-            </ToggleGroup>
-
-            {patrolMode === "interval" ? (
-              <div className="flex flex-wrap items-center gap-2 text-xs text-foreground">
-                <T>
-                  Every <Var>{intervalHoursEl}</Var> hours, from <Var>{fromInputEl}</Var> to{" "}
-                  <Var>{toInputEl}</Var>
-                </T>
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                {patrolTimes.map((time) => {
-                  const label = formatTimeOfDay(time, timestampFormat);
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 pt-1">
+            {todayScheduleEntries.length > 0 ? (
+              <ul
+                aria-label={gt("Today's scheduled times")}
+                className="m-0 flex list-none flex-wrap items-center gap-1 p-0 text-2xs text-muted-foreground tabular-nums"
+              >
+                {todayScheduleEntries.map((entry) => {
+                  const label = formatTimeOfDay(
+                    formatBotMinutesOfDay(entry.minutes),
+                    timestampFormat,
+                  );
                   return (
-                    <span
-                      key={time}
-                      className="inline-flex h-8 items-center gap-0.5 rounded-full border border-primary/25 bg-primary/10 ps-3 pe-1 text-xs font-medium text-foreground tabular-nums"
+                    <li
+                      key={`${entry.kind}-${entry.minutes}`}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-md bg-background/60 px-1.5 py-0.5",
+                        entry.minutes < nowMinutes && "opacity-60",
+                      )}
                     >
-                      <span>{label}</span>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        disabled={!patrolOn}
-                        aria-label={gt("Remove {time}", { time: label })}
-                        onClick={() =>
-                          onPatrolTimesChange(patrolTimes.filter((entry) => entry !== time))
+                      <span
+                        aria-hidden
+                        className={
+                          entry.kind === "patrol"
+                            ? "size-1.5 rounded-full bg-primary"
+                            : "size-1.5 rounded-xs bg-warning"
                         }
-                      >
-                        <XIcon className="size-3" />
-                      </Button>
-                    </span>
+                      />
+                      <span>
+                        <span className="sr-only">
+                          {entry.kind === "patrol" ? gt("Patrol") : gt("Memory upkeep")}{" "}
+                        </span>
+                        {label}
+                      </span>
+                    </li>
                   );
                 })}
-                <div className="inline-flex items-center gap-1.5">
-                  <TimeField
-                    id="bot-patrol-new-time"
-                    size="sm"
-                    disabled={!patrolOn}
-                    aria-label={gt("New patrol time")}
-                    className="w-24"
-                    value={newPatrolTime}
-                    onChange={setNewPatrolTime}
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={
-                      !patrolOn ||
-                      !normalizeBotTimeOfDay(newPatrolTime) ||
-                      patrolTimes.length >= BOT_PATROL_MAX_FIXED_TIMES
-                    }
-                    onClick={handleAddPatrolTime}
-                  >
-                    {gt("Add")}
-                  </Button>
-                </div>
-              </div>
+              </ul>
+            ) : (
+              <p className="m-0 text-2xs text-muted-foreground">{gt("No runs scheduled today")}</p>
             )}
+            {nextPatrolRun ? (
+              <span className="text-2xs font-medium text-primary tabular-nums">
+                {gt("Next {next}", { next: nextPatrolText })}
+              </span>
+            ) : null}
           </div>
+        </section>
 
-          <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-2">
+          <span className="text-xs text-muted-foreground">
+            {gt("When", { $context: "when a schedule runs" })}
+          </span>
+          <ToggleGroup
+            variant="segmented"
+            disabled={!patrolOn}
+            aria-label={gt("Patrol schedule mode")}
+            value={[patrolMode]}
+            onValueChange={(values) => {
+              const next = values[0];
+              if (next === "interval" || next === "times") onPatrolModeChange(next);
+            }}
+          >
+            <Toggle value="interval">{gt("At intervals")}</Toggle>
+            <Toggle value="times">{gt("Fixed times")}</Toggle>
+          </ToggleGroup>
+
+          {patrolMode === "interval" ? (
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-foreground">
+              <T>
+                Every <Var>{intervalHoursEl}</Var> hours, from <Var>{fromInputEl}</Var> to{" "}
+                <Var>{toInputEl}</Var>
+              </T>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {patrolTimes.map((time) => {
+                const label = formatTimeOfDay(time, timestampFormat);
+                return (
+                  <span
+                    key={time}
+                    className="inline-flex h-8 items-center gap-0.5 rounded-lg bg-primary/14 ps-3 pe-1 text-xs font-medium text-foreground tabular-nums"
+                  >
+                    <span>{label}</span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      disabled={!patrolOn}
+                      aria-label={gt("Remove {time}", { time: label })}
+                      onClick={() =>
+                        onPatrolTimesChange(patrolTimes.filter((entry) => entry !== time))
+                      }
+                    >
+                      <XIcon className="size-3" />
+                    </Button>
+                  </span>
+                );
+              })}
+              <div className="inline-flex items-center gap-1.5">
+                <TimeField
+                  id="bot-patrol-new-time"
+                  size="sm"
+                  disabled={!patrolOn}
+                  aria-label={gt("New patrol time")}
+                  className="w-24"
+                  value={newPatrolTime}
+                  onChange={setNewPatrolTime}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={
+                    !patrolOn ||
+                    !normalizeBotTimeOfDay(newPatrolTime) ||
+                    patrolTimes.length >= BOT_PATROL_MAX_FIXED_TIMES
+                  }
+                  onClick={handleAddPatrolTime}
+                >
+                  {gt("Add")}
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">
               {gt("Which days · {days}", { days: patrolDaysLabel })}
             </span>
-            <WeekdayToggleRow
-              ariaLabel={gt("Patrol days")}
-              disabled={!patrolOn}
-              days={patrolDays}
-              onChange={onPatrolDaysChange}
-            />
+            <div className="flex items-center gap-0.5">
+              <Button
+                type="button"
+                variant="ghost-muted"
+                size="compact"
+                disabled={!patrolOn}
+                onClick={() => onPatrolDaysChange(BOT_WEEKDAY_ORDER_MON_FIRST)}
+              >
+                {gt("Every day")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost-muted"
+                size="compact"
+                disabled={!patrolOn}
+                onClick={() => onPatrolDaysChange(weekdaysPreset)}
+              >
+                {gt("Weekdays")}
+              </Button>
+            </div>
           </div>
+          <WeekdayToggleRow
+            ariaLabel={gt("Patrol days")}
+            disabled={!patrolOn}
+            days={patrolDays}
+            onChange={onPatrolDaysChange}
+          />
+        </div>
 
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="bot-patrol-focus" className="text-xs text-muted-foreground">
-              {gt("Focus (optional)")}
-            </label>
-            <Textarea
-              id="bot-patrol-focus"
-              rows={2}
-              disabled={!patrolOn}
-              value={patrolFocus}
-              onChange={(event) => onPatrolFocusChange(event.target.value)}
-              placeholder={gt("Expiring certificates, disk usage, failed scheduled jobs")}
-            />
-          </div>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="bot-patrol-focus" className="text-xs text-muted-foreground">
+            {gt("Focus (optional)")}
+          </label>
+          <Textarea
+            id="bot-patrol-focus"
+            rows={2}
+            disabled={!patrolOn}
+            value={patrolFocus}
+            onChange={(event) => onPatrolFocusChange(event.target.value)}
+            placeholder={gt("Expiring certificates, disk usage, failed scheduled jobs")}
+          />
+        </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 flex-1 text-xs text-muted-foreground tabular-nums">
-              {patrolStatusLine}
-            </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={patrolling || botDisabled}
-              onClick={onPatrolNow}
-            >
-              {gt("Patrol now")}
-            </Button>
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="min-w-0 flex-1 text-xs text-muted-foreground tabular-nums">
+            {patrolStatusLine}
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={patrolling || botDisabled}
+            onClick={onPatrolNow}
+          >
+            {gt("Patrol now")}
+          </Button>
         </div>
       </div>
     );
@@ -804,7 +874,7 @@ export function BotRoutineTab({
 
   if (part === "tidy") {
     return (
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3.5 rounded-xl bg-muted/35 p-4">
         <div className="flex items-center gap-3">
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="text-sm font-medium text-foreground">{gt("Memory upkeep")}</span>
@@ -812,75 +882,69 @@ export function BotRoutineTab({
               {tidySummary}
             </span>
           </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={tidying || botDisabled}
+            onClick={onTidyNow}
+          >
+            {gt("Tidy now")}
+          </Button>
           <Switch
             aria-label={gt("Memory upkeep")}
             checked={tidyOn}
             onCheckedChange={onTidyOnChange}
           />
         </div>
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-end gap-3">
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="bot-tidy-time" className="text-xs text-muted-foreground">
-                {gt("Time", { $context: "time of day to run memory upkeep" })}
-              </label>
-              <TimeField
-                id="bot-tidy-time"
-                size="sm"
-                disabled={!tidyOn}
-                className="w-24"
-                value={tidyTimeOfDay}
-                onChange={onTidyTimeOfDayChange}
-              />
-            </div>
 
-            <div className="flex min-w-48 flex-1 flex-col gap-1.5">
-              <span className="text-xs text-muted-foreground">{gt("Which model")}</span>
-              <BotModelSelectionControl
-                environmentId={environmentId}
-                projectId={bot.projectId}
-                botModelSelection={botModelSelection}
-                value={tidyModel}
-                onChange={onTidyModelChange}
-                disabled={!tidyOn}
-              />
-            </div>
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="bot-tidy-time" className="text-xs text-muted-foreground">
+              {gt("Time", { $context: "time of day to run memory upkeep" })}
+            </label>
+            <TimeField
+              id="bot-tidy-time"
+              size="sm"
+              disabled={!tidyOn}
+              className="w-24"
+              value={tidyTimeOfDay}
+              onChange={onTidyTimeOfDayChange}
+            />
           </div>
-
-          <div className="flex flex-col gap-2">
+          <div className="flex min-w-48 flex-1 flex-col gap-1.5">
+            <span className="text-xs text-muted-foreground">{gt("Which model")}</span>
+            <BotModelSelectionControl
+              environmentId={environmentId}
+              projectId={bot.projectId}
+              botModelSelection={botModelSelection}
+              value={tidyModel}
+              onChange={onTidyModelChange}
+              disabled={!tidyOn}
+            />
+          </div>
+          <div className="flex min-w-64 flex-1 flex-col gap-1.5">
             <span className="text-xs text-muted-foreground">
               {gt("Which days · {days}", { days: tidyDaysLabel })}
             </span>
             <WeekdayToggleRow
+              compact
               ariaLabel={gt("Memory upkeep days")}
               disabled={!tidyOn}
               days={tidyDays}
               onChange={onTidyDaysChange}
             />
           </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 flex-1 text-xs text-muted-foreground tabular-nums">
-              {tidyStatusLine}
-            </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={tidying || botDisabled}
-              onClick={onTidyNow}
-            >
-              {gt("Tidy now")}
-            </Button>
-          </div>
         </div>
+
+        <span className="text-xs text-muted-foreground tabular-nums">{tidyStatusLine}</span>
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col gap-4">
-      <section className="flex items-center gap-3">
+    <div className="flex flex-col divide-y divide-border/50 rounded-xl bg-muted/35">
+      <section className="flex items-center gap-3 px-4 py-3.5">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <h2 className="text-sm font-medium text-foreground">{gt("Stale items")}</h2>
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
@@ -896,12 +960,12 @@ export function BotRoutineTab({
         />
       </section>
 
-      <section className="flex items-center gap-3">
+      <section className="flex items-center gap-3 px-4 py-3.5">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <h2 className="text-sm font-medium text-foreground">
             {gt("Wrap up and fold context when idle")}
           </h2>
-          <p className="text-xs text-muted-foreground">
+          <p className="m-0 text-xs text-muted-foreground">
             {gt("Fold finished items with a short summary as soon as nothing is running")}
           </p>
         </div>

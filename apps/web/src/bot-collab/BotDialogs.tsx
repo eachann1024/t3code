@@ -15,6 +15,18 @@ import {
   toLegacyBotTidyUpdate,
 } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react";
+import {
+  ArrowUpRightIcon,
+  CheckIcon,
+  ClockIcon,
+  CopyIcon,
+  FolderIcon,
+  LayersIcon,
+  PlayIcon,
+  ShieldCheckIcon,
+  SlidersHorizontalIcon,
+  UserIcon,
+} from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { Button } from "../components/ui/button";
@@ -28,6 +40,8 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
+import { ScrollArea } from "../components/ui/scroll-area";
+import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import {
   Select,
   SelectItem,
@@ -38,10 +52,16 @@ import {
 import { Switch } from "../components/ui/switch";
 import { Textarea } from "../components/ui/textarea";
 import { toastManager } from "../components/ui/toast";
+import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useProjects, useServerConfigs } from "../state/entities";
 import { formatRelativeTimeLabel } from "../timestampFormat";
 import { cn } from "~/lib/utils";
-import { BOT_AVATAR_COLORS, BotAvatar, shrinkAvatarImage } from "./BotAvatar";
+import {
+  BOT_AVATAR_COLORS,
+  BotAvatar,
+  botAvatarSwatchDotClass,
+  shrinkAvatarImage,
+} from "./BotAvatar";
 import { BotMemoryTab } from "./BotMemoryTab";
 import { BotModelSelectionControl, BotRoutineTab } from "./BotRoutineTab";
 import { BotMemoryDiffDialog } from "./BotTimelineRows";
@@ -68,6 +88,8 @@ import {
   type BotWeekday,
 } from "./types";
 
+const SOUL_FILE_NAME = "SOUL.md";
+
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 function avatarColorLabel(gt: ReturnType<typeof useGT>, color: BotAvatarColor): string {
@@ -85,6 +107,41 @@ function avatarColorLabel(gt: ReturnType<typeof useGT>, color: BotAvatarColor): 
     case "violet":
       return gt("Violet", { $context: "avatar color" });
   }
+}
+
+function AvatarColorDots({
+  value,
+  onChange,
+}: {
+  readonly value: BotAvatarColor;
+  readonly onChange: (color: BotAvatarColor) => void;
+}) {
+  const gt = useGT();
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {BOT_AVATAR_COLORS.map((swatch) => {
+        const active = value === swatch;
+        return (
+          <button
+            key={swatch}
+            type="button"
+            aria-label={avatarColorLabel(gt, swatch)}
+            aria-pressed={active}
+            onClick={() => onChange(swatch)}
+            className={cn(
+              "inline-flex size-6.5 cursor-pointer items-center justify-center rounded-full p-1 transition-all outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              active ? "ring-2 ring-inset ring-foreground" : "opacity-80 hover:opacity-100",
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn("size-full rounded-full", botAvatarSwatchDotClass(swatch))}
+            />
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 function BotIdentityFields({
@@ -125,27 +182,27 @@ function BotIdentityFields({
   };
 
   return (
-    <>
-      <div className="flex items-center gap-3">
-        <button
-          type="button"
-          aria-label={gt("Upload avatar")}
-          onClick={() => fileInputRef.current?.click()}
-          className="cursor-pointer rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          <BotAvatar color={color} image={image} size="lg" />
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
-          className="hidden"
-          onChange={(event) => {
-            void handleFile(event.target.files?.[0]);
-            event.target.value = "";
-          }}
-        />
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
+    <div className="flex items-start gap-4">
+      <button
+        type="button"
+        aria-label={gt("Upload avatar")}
+        onClick={() => fileInputRef.current?.click()}
+        className="shrink-0 cursor-pointer rounded-full outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <BotAvatar color={color} image={image} size="xl" />
+      </button>
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        className="hidden"
+        onChange={(event) => {
+          void handleFile(event.target.files?.[0]);
+          event.target.value = "";
+        }}
+      />
+      <div className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className="flex flex-col gap-1.5">
           <label htmlFor={`${idPrefix}-name`} className="text-xs font-medium text-foreground">
             {gt("Bot name")}
           </label>
@@ -158,55 +215,36 @@ function BotIdentityFields({
             placeholder={namePlaceholder ?? gt("Bot name")}
           />
         </div>
-      </div>
 
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs font-medium text-foreground">{gt("Avatar")}</span>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="compact"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            {image ? gt("Change picture") : gt("Upload picture")}
-          </Button>
-          {image ? (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Button
               type="button"
-              variant="ghost"
+              variant="secondary"
               size="compact"
-              onClick={() => onImageChange(undefined)}
+              onClick={() => fileInputRef.current?.click()}
             >
-              {gt("Remove picture")}
+              {image ? gt("Change picture") : gt("Upload picture")}
             </Button>
-          ) : null}
-        </div>
-      </div>
+            {image ? (
+              <Button
+                type="button"
+                variant="ghost-muted"
+                size="compact"
+                onClick={() => onImageChange(undefined)}
+              >
+                {gt("Remove picture")}
+              </Button>
+            ) : null}
+          </div>
 
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs font-medium text-foreground">{gt("Avatar color")}</span>
-        <div className="flex flex-wrap items-center gap-2">
-          {BOT_AVATAR_COLORS.map((swatch) => (
-            <button
-              key={swatch}
-              type="button"
-              aria-label={avatarColorLabel(gt, swatch)}
-              aria-pressed={color === swatch}
-              onClick={() => onColorChange(swatch)}
-              className={cn(
-                "cursor-pointer rounded-md p-0.5 outline-none transition-shadow focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                color === swatch
-                  ? "ring-2 ring-inset ring-foreground"
-                  : "opacity-80 hover:opacity-100",
-              )}
-            >
-              <BotAvatar color={swatch} size="sm" />
-            </button>
-          ))}
+          <div className="flex items-center gap-2.5">
+            <span className="text-xs text-muted-foreground">{gt("Avatar color")}</span>
+            <AvatarColorDots value={color} onChange={onColorChange} />
+          </div>
         </div>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -227,7 +265,7 @@ function BotProjectSelect({
   const projectLabel = (project: EnvironmentProject) =>
     project.isScratch ? gt("No project") : project.title;
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex flex-col gap-1.5">
       <label htmlFor={id} className="text-xs font-medium text-foreground">
         {label}
       </label>
@@ -298,6 +336,7 @@ export function NewBotDialog({
     BOT_AVATAR_COLORS[existingBots.length % BOT_AVATAR_COLORS.length] ?? "indigo";
 
   const [description, setDescription] = useState("");
+  const [selectedColor, setSelectedColor] = useState<BotAvatarColor>(defaultColor);
   const [submitting, setSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const submittingRef = useRef(false);
@@ -309,10 +348,19 @@ export function NewBotDialog({
     setWasOpen(open);
     if (open) {
       setDescription("");
+      setSelectedColor(defaultColor);
       setCreateError(null);
       setSubmitting(false);
     }
   }
+
+  const initialProjectId = resolveInitialProjectId();
+  const initialProject = envProjects.find((project) => project.id === initialProjectId);
+  const initialProjectName = initialProject
+    ? initialProject.isScratch
+      ? gt("No project")
+      : initialProject.title
+    : null;
 
   const examples = [
     gt("Watch release progress and tell me what shipped"),
@@ -327,11 +375,10 @@ export function NewBotDialog({
     submittingRef.current = true;
     setSubmitting(true);
     setCreateError(null);
-    const initialProjectId = resolveInitialProjectId();
     try {
       const bot = await createBot(environmentId, {
         name: defaultName,
-        avatar: { color: defaultColor },
+        avatar: { color: selectedColor },
         description: trimmedDescription,
         ...(initialProjectId ? { projectId: initialProjectId } : {}),
         locale,
@@ -355,20 +402,41 @@ export function NewBotDialog({
         onOpenChange(nextOpen);
       }}
     >
-      <DialogPopup className="max-w-md">
+      <DialogPopup className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>{gt("New bot")}</DialogTitle>
+          <div className="flex items-center gap-3">
+            <BotAvatar color={selectedColor} size="header" />
+            <DialogTitle>{gt("New bot")}</DialogTitle>
+          </div>
         </DialogHeader>
         <DialogPanel>
           <form
             id={CREATE_FORM_ID}
             onSubmit={(event) => void handleSubmit(event)}
-            className="flex flex-col gap-3"
+            className="flex flex-col gap-4"
           >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs text-muted-foreground">{gt("Avatar color")}</span>
+                <AvatarColorDots value={selectedColor} onChange={setSelectedColor} />
+              </div>
+              {initialProjectName ? (
+                <span className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-muted/45 px-2.5 text-xs text-muted-foreground">
+                  <FolderIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="max-w-36 truncate">{initialProjectName}</span>
+                </span>
+              ) : null}
+            </div>
+
             <div className="flex flex-col gap-2">
-              <label htmlFor="bot-create-desc" className="text-sm font-medium text-foreground">
-                {gt("What it is in charge of")}
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="bot-create-desc" className="text-sm font-medium text-foreground">
+                  {gt("What it is in charge of")}
+                </label>
+                <span className="text-2xs text-muted-foreground tabular-nums">
+                  {description.length} / {BOT_DESCRIPTION_MAX_LENGTH}
+                </span>
+              </div>
               <Textarea
                 ref={textareaRef}
                 id="bot-create-desc"
@@ -388,9 +456,9 @@ export function NewBotDialog({
                   }
                 }}
                 placeholder={gt("e.g. Watch release progress and tell me what shipped")}
-                className="min-h-23 resize-none"
+                className="min-h-24 resize-none"
               />
-              <div className="flex flex-wrap gap-2 pt-0.5">
+              <div className="flex flex-col gap-1.5 pt-1">
                 {examples.map((example) => (
                   <button
                     key={example}
@@ -401,9 +469,13 @@ export function NewBotDialog({
                       if (createError) setCreateError(null);
                       textareaRef.current?.focus();
                     }}
-                    className="min-h-8 cursor-pointer rounded-full border border-border bg-background/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                    className="group flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl bg-muted/40 px-3.5 py-2.5 text-left text-xs text-foreground/85 transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
                   >
-                    {example}
+                    <span className="min-w-0 flex-1 truncate">{example}</span>
+                    <ArrowUpRightIcon
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover:opacity-100"
+                    />
                   </button>
                 ))}
               </div>
@@ -411,7 +483,7 @@ export function NewBotDialog({
             {createError ? (
               <div
                 role="alert"
-                className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                className="rounded-xl bg-destructive/12 px-3 py-2 text-xs text-destructive"
               >
                 {createError}
               </div>
@@ -444,7 +516,7 @@ export function NewBotDialog({
   );
 }
 
-function SettingLine({
+function SettingRow({
   label,
   description,
   children,
@@ -454,8 +526,8 @@ function SettingLine({
   readonly children: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-      <div className="flex min-w-40 flex-1 flex-col gap-0.5">
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3.5">
+      <div className="flex min-w-44 flex-1 flex-col gap-0.5">
         <span className="text-sm font-medium text-foreground">{label}</span>
         {description ? <span className="text-xs text-muted-foreground">{description}</span> : null}
       </div>
@@ -484,6 +556,8 @@ function parseLastTidy(line: string): LastTidy | null {
   };
 }
 
+type BotSettingsTab = "basic" | "behavior" | "memory" | "patrol";
+
 const FORM_ID = "bot-settings-form";
 
 function BotSettingsForm({
@@ -505,6 +579,8 @@ function BotSettingsForm({
     serverConfig !== undefined
       ? serverConfig.environment.capabilities.botCustomRoutine === true
       : (readBotSupportsCustomRoutine(environmentId, bot) ?? true);
+
+  const [activeTab, setActiveTab] = useState<BotSettingsTab>("basic");
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description);
   const [color, setColor] = useState<BotAvatarColor>(bot.avatar.color);
@@ -555,6 +631,7 @@ function BotSettingsForm({
   const [tidying, setTidying] = useState(false);
   const [diffBatch, setDiffBatch] = useState<BotMemoryBatchRecord | null>(null);
   const [undoingBatchId, setUndoingBatchId] = useState<string | null>(null);
+  const { copyToClipboard: copyHomeDir, isCopied: homeDirCopied } = useCopyToClipboard<void>();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the Bot's SOUL.md from the server when its settings open
   useEffect(() => {
@@ -592,6 +669,7 @@ function BotSettingsForm({
     setUndoingChangeId(null);
   };
   const memoryLines = (botState.snapshot.memoryLines ?? []).filter((line) => line.botId === bot.id);
+  const activeMemoryCount = memoryLines.filter((line) => line.kind !== "archived").length;
   const memoryBatches = (botState.snapshot.memoryBatches ?? [])
     .filter((batch) => batch.botId === bot.id)
     .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -808,198 +886,421 @@ function BotSettingsForm({
     onWrapUpOnChange: setWrapUpOn,
   } as const;
 
+  const navGroups: ReadonlyArray<{
+    readonly heading: string;
+    readonly items: ReadonlyArray<{
+      readonly id: BotSettingsTab;
+      readonly label: string;
+      readonly icon: ReactNode;
+      readonly badge?: ReactNode;
+    }>;
+  }> = [
+    {
+      heading: gt("General", { $context: "Bot settings nav group" }),
+      items: [
+        {
+          id: "basic",
+          label: gt("Basic info", { $context: "Bot settings section" }),
+          icon: <UserIcon aria-hidden="true" className="size-4 shrink-0" />,
+        },
+        {
+          id: "behavior",
+          label: gt("Behavior & model", { $context: "Bot settings section" }),
+          icon: <SlidersHorizontalIcon aria-hidden="true" className="size-4 shrink-0" />,
+        },
+      ],
+    },
+    {
+      heading: gt("Autonomy", { $context: "Bot settings nav group" }),
+      items: [
+        {
+          id: "memory",
+          label: gt("Long-term memory", { $context: "Bot settings section" }),
+          icon: <LayersIcon aria-hidden="true" className="size-4 shrink-0" />,
+          badge:
+            activeMemoryCount > 0 ? (
+              <span className="rounded-full bg-muted px-1.5 py-px text-2xs font-medium text-muted-foreground tabular-nums">
+                {activeMemoryCount}
+              </span>
+            ) : null,
+        },
+        {
+          id: "patrol",
+          label: gt("Patrol schedule", { $context: "Bot settings section" }),
+          icon: <ClockIcon aria-hidden="true" className="size-4 shrink-0" />,
+          badge: (
+            <span
+              aria-hidden="true"
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                enabled && patrolOn ? "bg-success" : "bg-muted-foreground/35",
+              )}
+            />
+          ),
+        },
+      ],
+    },
+  ];
+
+  const activeSectionTitle =
+    activeTab === "basic"
+      ? gt("Basic info", { $context: "Bot settings section" })
+      : activeTab === "behavior"
+        ? gt("Behavior & model", { $context: "Bot settings section" })
+        : activeTab === "memory"
+          ? gt("Long-term memory", { $context: "Bot settings section" })
+          : gt("Patrol schedule", { $context: "Bot settings section" });
+
   return (
     <>
-      <DialogHeader>
-        <div className="flex items-center gap-3">
-          <BotAvatar color={color} image={image} size="header" lead={lead} />
-          <div className="min-w-0">
-            <DialogTitle>{gt("Bot settings")}</DialogTitle>
-            <DialogDescription>
-              <span className="block truncate">{name.trim() || bot.name}</span>
-            </DialogDescription>
-          </div>
-        </div>
-      </DialogHeader>
-      <DialogPanel>
-        <form
-          id={FORM_ID}
-          onSubmit={(event) => void handleSubmit(event)}
-          className="flex flex-col gap-8"
-        >
-          <section aria-labelledby="bot-edit-who" className="flex flex-col gap-4">
-            <h3 id="bot-edit-who" className="text-base font-semibold text-foreground">
-              {gt("Who it is")}
-            </h3>
-            <BotIdentityFields
-              idPrefix="bot-edit"
-              name={name}
-              onNameChange={setName}
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        {/* Left Vertical Grouped Navigation Rail */}
+        <aside className="flex shrink-0 flex-col border-b border-border/60 bg-muted/25 md:w-56 md:border-r md:border-b-0">
+          <div className="flex items-center gap-3 border-b border-border/60 px-4 py-4 pr-12 md:py-5 md:pr-4">
+            <BotAvatar
               color={color}
-              onColorChange={setColor}
               image={image}
-              onImageChange={setImage}
+              size="lg"
+              lead={lead}
+              status={enabled ? "idle" : "paused"}
             />
-            <div className="flex flex-col gap-1">
-              <label htmlFor="bot-edit-desc" className="text-xs font-medium text-foreground">
-                {gt("Description", { $context: "short summary of what a Bot is for" })}
-              </label>
-              <Input
-                id="bot-edit-desc"
-                maxLength={BOT_DESCRIPTION_MAX_LENGTH}
-                value={description}
-                onChange={(event) => setDescription(event.target.value)}
-                placeholder={gt("Looks after releases and reports what shipped")}
-              />
-            </div>
-            {envProjects.length > 0 ? (
-              <BotProjectSelect
-                id="bot-edit-project"
-                label={gt("Work folder")}
-                projects={envProjects}
-                value={projectId}
-                onChange={setProjectId}
-              />
-            ) : null}
-            <div className="flex flex-col gap-0.5">
-              <span className="text-xs font-medium text-foreground">{gt("Home folder")}</span>
-              <code className="break-all text-xs text-muted-foreground">{bot.homeDir}</code>
-            </div>
-            <SettingLine label={gt("Enabled", { $context: "Bot is switched on" })}>
-              <Switch
-                aria-label={gt("Enabled", { $context: "Bot is switched on" })}
-                checked={enabled}
-                onCheckedChange={setEnabled}
-              />
-            </SettingLine>
-            <SettingLine
-              label={gt("Lead Bot")}
-              description={gt(
-                "Can give your other Bots work, change them, and create new ones. Only one Bot is the lead.",
-              )}
-            >
-              <Switch aria-label={gt("Lead Bot")} checked={lead} onCheckedChange={setLead} />
-            </SettingLine>
-            {leadChanges.length > 0 ? (
-              <div className="flex flex-col gap-2">
-                <span className="text-xs font-medium text-foreground">
-                  {gt("Changed by the lead Bot")}
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-sm font-semibold text-foreground">
+                  {name.trim() || bot.name}
                 </span>
-                <ul className="flex flex-col gap-1.5">
-                  {leadChanges.map((change) => (
-                    <li key={change.id} className="flex items-center justify-between gap-3">
-                      <span className="min-w-0 flex-1 text-sm text-foreground">
-                        {change.summary}
-                        <span className="ml-2 text-xs text-muted-foreground">
-                          {formatRelativeTimeLabel(change.createdAt, undefined, messages)}
-                        </span>
-                      </span>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={undoingChangeId !== null}
-                        onClick={() => void takeBackChange(change.id)}
+                {lead ? (
+                  <span className="shrink-0 rounded-full bg-primary/14 px-1.5 py-px text-3xs font-semibold text-primary">
+                    {gt("Lead", { $context: "short badge for Lead Bot" })}
+                  </span>
+                ) : null}
+              </div>
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    enabled ? "bg-info" : "bg-muted-foreground/40",
+                  )}
+                />
+                <span>
+                  {enabled ? gt("Enabled", { $context: "Bot is switched on" }) : gt("Paused")}
+                </span>
+              </span>
+            </div>
+          </div>
+
+          <nav
+            aria-label={gt("Bot settings")}
+            className="flex flex-row gap-1 overflow-x-auto px-3 py-2 md:flex-1 md:flex-col md:gap-4 md:overflow-x-visible md:overflow-y-auto md:px-2.5 md:py-4"
+          >
+            {navGroups.map((group) => (
+              <div
+                key={group.heading}
+                className="flex shrink-0 flex-row gap-1 md:flex-col md:gap-0.5"
+              >
+                <span className="hidden px-2.5 pb-1 text-2xs font-medium text-muted-foreground md:block">
+                  {group.heading}
+                </span>
+                {group.items.map((item) => {
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => setActiveTab(item.id)}
+                      className={cn(
+                        "flex h-9 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:w-full",
+                        active
+                          ? "bg-accent font-medium text-foreground"
+                          : "font-normal text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "inline-flex shrink-0",
+                          active ? "text-primary" : "text-muted-foreground",
+                        )}
                       >
-                        {gt("Take back")}
-                      </Button>
-                    </li>
-                  ))}
-                </ul>
+                        {item.icon}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {item.badge ?? null}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </nav>
+
+          <div className="hidden border-t border-border/60 p-2.5 md:block">
+            <button
+              type="button"
+              disabled={patrolling || bot.paused || !enabled}
+              onClick={() => void handlePatrolNow()}
+              className="flex h-8.5 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45"
+            >
+              <PlayIcon aria-hidden="true" className="size-3.5 shrink-0" />
+              <span>{gt("Patrol now")}</span>
+            </button>
+          </div>
+        </aside>
+
+        {/* Right Active Section Content Pane */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border/60 pl-6 pr-12">
+            <div className="min-w-0">
+              <DialogTitle className="sr-only">{gt("Bot settings")}</DialogTitle>
+              <DialogDescription className="sr-only">{name.trim() || bot.name}</DialogDescription>
+              <h2 className="truncate text-base font-semibold text-foreground">
+                {activeSectionTitle}
+              </h2>
+            </div>
+          </div>
+
+          <form
+            id={FORM_ID}
+            onSubmit={(event) => void handleSubmit(event)}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <ScrollArea scrollFade className="min-h-0 flex-1">
+              <div className="flex flex-col gap-5 px-6 py-5">
+                {activeTab === "basic" ? (
+                  <>
+                    <BotIdentityFields
+                      idPrefix="bot-edit"
+                      name={name}
+                      onNameChange={setName}
+                      color={color}
+                      onColorChange={setColor}
+                      image={image}
+                      onImageChange={setImage}
+                    />
+
+                    <div className="flex flex-col gap-1.5">
+                      <label
+                        htmlFor="bot-edit-desc"
+                        className="text-xs font-medium text-foreground"
+                      >
+                        {gt("Description", { $context: "short summary of what a Bot is for" })}
+                      </label>
+                      <Input
+                        id="bot-edit-desc"
+                        maxLength={BOT_DESCRIPTION_MAX_LENGTH}
+                        value={description}
+                        onChange={(event) => setDescription(event.target.value)}
+                        placeholder={gt("Looks after releases and reports what shipped")}
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      {envProjects.length > 0 ? (
+                        <BotProjectSelect
+                          id="bot-edit-project"
+                          label={gt("Work folder")}
+                          projects={envProjects}
+                          value={projectId}
+                          onChange={setProjectId}
+                        />
+                      ) : null}
+
+                      <div className="flex min-w-0 flex-col gap-1.5">
+                        <span className="text-xs font-medium text-foreground">
+                          {gt("Home folder")}
+                        </span>
+                        <div className="flex h-8.5 items-center gap-2 rounded-lg border border-border/60 bg-muted/30 pr-1 pl-3">
+                          <SharedTooltipTrigger
+                            render={
+                              <code className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground" />
+                            }
+                            label={bot.homeDir}
+                          >
+                            {bot.homeDir}
+                          </SharedTooltipTrigger>
+                          <Button
+                            type="button"
+                            variant="ghost-muted"
+                            size="icon-xs"
+                            aria-label={homeDirCopied ? gt("Copied") : gt("Copy home folder path")}
+                            onClick={() => copyHomeDir(bot.homeDir)}
+                          >
+                            {homeDirCopied ? (
+                              <CheckIcon className="size-3.5 text-success-foreground" />
+                            ) : (
+                              <CopyIcon className="size-3.5" />
+                            )}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col divide-y divide-border/50 overflow-hidden rounded-xl bg-muted/35">
+                      <SettingRow label={gt("Enabled", { $context: "Bot is switched on" })}>
+                        <Switch
+                          aria-label={gt("Enabled", { $context: "Bot is switched on" })}
+                          checked={enabled}
+                          onCheckedChange={setEnabled}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label={gt("Lead Bot")}
+                        description={gt(
+                          "Can give your other Bots work, change them, and create new ones. Only one Bot is the lead.",
+                        )}
+                      >
+                        <Switch
+                          aria-label={gt("Lead Bot")}
+                          checked={lead}
+                          onCheckedChange={setLead}
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        label={gt("Access", { $context: "what a Bot is allowed to do" })}
+                        description={gt(
+                          "Never asks for approval and reuses passwords you gave once.",
+                        )}
+                      >
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-primary/14 px-2.5 py-1 text-xs font-medium text-primary">
+                          <ShieldCheckIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                          <span>{gt("Full access, always")}</span>
+                        </span>
+                      </SettingRow>
+                    </div>
+
+                    {leadChanges.length > 0 ? (
+                      <div className="flex flex-col gap-2">
+                        <span className="text-xs font-medium text-foreground">
+                          {gt("Changed by the lead Bot")}
+                        </span>
+                        <ul className="m-0 flex list-none flex-col divide-y divide-border/50 overflow-hidden rounded-xl bg-muted/35 p-0">
+                          {leadChanges.map((change) => (
+                            <li
+                              key={change.id}
+                              className="flex items-center justify-between gap-3 px-4 py-2.5"
+                            >
+                              <span className="min-w-0 flex-1 text-sm text-foreground">
+                                {change.summary}
+                                <span className="ml-2 text-xs text-muted-foreground">
+                                  {formatRelativeTimeLabel(change.createdAt, undefined, messages)}
+                                </span>
+                              </span>
+                              <Button
+                                size="compact"
+                                variant="outline"
+                                disabled={undoingChangeId !== null}
+                                onClick={() => void takeBackChange(change.id)}
+                              >
+                                {gt("Take back")}
+                              </Button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+
+                {activeTab === "behavior" ? (
+                  <>
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="bot-edit-soul"
+                          className="text-xs font-medium text-foreground"
+                        >
+                          {gt("Its character and rules")}
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <span className="rounded-md bg-muted/60 px-2 py-0.5 font-mono text-2xs text-muted-foreground">
+                            {SOUL_FILE_NAME}
+                          </span>
+                          <span className="text-2xs text-muted-foreground tabular-nums">
+                            {soul.length}
+                          </span>
+                        </div>
+                      </div>
+                      <Textarea
+                        id="bot-edit-soul"
+                        rows={9}
+                        disabled={files === null}
+                        value={soul}
+                        onChange={(event) => setSoul(event.target.value)}
+                      />
+                      {filesNotice}
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-xs font-medium text-foreground">
+                          {gt("Model for the tasks it hands out")}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {gt(
+                            "Tried first, including fixes after a merge, patrols and wrap-up notes. Bot model routing is the fallback when it runs out of quota or fails.",
+                          )}
+                        </span>
+                      </div>
+                      <BotModelSelectionControl
+                        environmentId={environmentId}
+                        projectId={bot.projectId}
+                        botModelSelection={botModelSelection}
+                        value={workerModel}
+                        onChange={setWorkerModel}
+                        unavailableHint={gt("Unavailable, using the Bot's own model.")}
+                      />
+                    </div>
+
+                    <BotRoutineTab part="behavior" {...routineProps} />
+                  </>
+                ) : null}
+
+                {activeTab === "memory" ? (
+                  <>
+                    <BotMemoryTab
+                      environmentId={environmentId}
+                      botId={bot.id}
+                      lines={memoryLines}
+                      batches={memoryBatches}
+                      onOpenDiffBatch={setDiffBatch}
+                    />
+                    <BotRoutineTab part="tidy" {...routineProps} />
+                  </>
+                ) : null}
+
+                {activeTab === "patrol" ? <BotRoutineTab part="patrol" {...routineProps} /> : null}
+              </div>
+            </ScrollArea>
+
+            {saveError ? (
+              <div
+                role="alert"
+                className="mx-6 mb-2 flex items-center justify-between gap-2 rounded-xl bg-destructive/12 px-3 py-2 text-xs text-destructive"
+              >
+                <span className="min-w-0 flex-1">{saveError}</span>
+                <Button
+                  type="submit"
+                  form={FORM_ID}
+                  size="compact"
+                  variant="outline"
+                  disabled={!name.trim() || submitting}
+                >
+                  {gt("Retry")}
+                </Button>
               </div>
             ) : null}
-            <SettingLine
-              label={gt("Access", { $context: "what a Bot is allowed to do" })}
-              description={gt("Never asks for approval and reuses passwords you gave once.")}
-            >
-              <span className="text-sm text-muted-foreground">{gt("Full access, always")}</span>
-            </SettingLine>
-          </section>
 
-          <section aria-labelledby="bot-edit-how" className="flex flex-col gap-4">
-            <h3 id="bot-edit-how" className="text-base font-semibold text-foreground">
-              {gt("How it works")}
-            </h3>
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="bot-edit-soul" className="text-xs font-medium text-foreground">
-                {gt("Its character and rules")}
-              </label>
-              <Textarea
-                id="bot-edit-soul"
-                rows={10}
-                disabled={files === null}
-                value={soul}
-                onChange={(event) => setSoul(event.target.value)}
-              />
-              {filesNotice}
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border/60 px-6 py-3.5">
+              <Button type="button" variant="outline" size="sm" onClick={onClose}>
+                {gt("Cancel")}
+              </Button>
+              <Button type="submit" form={FORM_ID} size="sm" disabled={!name.trim() || submitting}>
+                {gt("Save changes")}
+              </Button>
             </div>
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-foreground">
-                {gt("Model for the tasks it hands out")}
-              </span>
-              <span className="text-xs text-muted-foreground">
-                {gt(
-                  "Tried first, including fixes after a merge, patrols and wrap-up notes. Bot model routing is the fallback when it runs out of quota or fails.",
-                )}
-              </span>
-              <BotModelSelectionControl
-                environmentId={environmentId}
-                projectId={bot.projectId}
-                botModelSelection={botModelSelection}
-                value={workerModel}
-                onChange={setWorkerModel}
-                unavailableHint={gt("Unavailable, using the Bot's own model.")}
-              />
-            </div>
-            <BotRoutineTab part="behavior" {...routineProps} />
-          </section>
-
-          <section aria-labelledby="bot-edit-memory" className="flex flex-col gap-4">
-            <h3 id="bot-edit-memory" className="text-base font-semibold text-foreground">
-              {gt("What it remembers")}
-            </h3>
-            <BotMemoryTab
-              environmentId={environmentId}
-              botId={bot.id}
-              lines={memoryLines}
-              batches={memoryBatches}
-              onOpenDiffBatch={setDiffBatch}
-            />
-            <BotRoutineTab part="tidy" {...routineProps} />
-          </section>
-
-          <section aria-labelledby="bot-edit-patrol" className="flex flex-col gap-4">
-            <h3 id="bot-edit-patrol" className="text-base font-semibold text-foreground">
-              {gt("How often it checks in")}
-            </h3>
-            <BotRoutineTab part="patrol" {...routineProps} />
-          </section>
-        </form>
-      </DialogPanel>
-      {saveError ? (
-        <div
-          role="alert"
-          className="mx-6 mb-2 flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-        >
-          <span className="min-w-0 flex-1">{saveError}</span>
-          <Button
-            type="submit"
-            form={FORM_ID}
-            size="compact"
-            variant="outline"
-            disabled={!name.trim() || submitting}
-          >
-            {gt("Retry")}
-          </Button>
+          </form>
         </div>
-      ) : null}
-      <DialogFooter>
-        <Button type="button" variant="outline" size="sm" onClick={onClose}>
-          {gt("Cancel")}
-        </Button>
-        <Button type="submit" form={FORM_ID} size="sm" disabled={!name.trim() || submitting}>
-          {gt("Save changes")}
-        </Button>
-      </DialogFooter>
+      </div>
 
       <BotMemoryDiffDialog
         environmentId={environmentId}
@@ -1028,7 +1329,7 @@ export function BotSettingsDialog({
   if (!bot) return null;
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogPopup className="h-[52rem] max-w-xl">
+      <DialogPopup className="h-[min(42rem,calc(100dvh-2rem))] max-w-4xl overflow-hidden">
         <BotSettingsForm
           key={bot.id}
           bot={bot}
