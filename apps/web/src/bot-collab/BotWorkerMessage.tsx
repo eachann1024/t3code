@@ -267,7 +267,7 @@ export function BotWorkerMessage(props: {
           {phase === "running" ? (
             <span
               role="img"
-              aria-label={gt("Running")}
+              aria-label={botStatusWordLabel(gt, "working")}
               className="size-1.5 shrink-0 rounded-full bg-info"
             />
           ) : null}

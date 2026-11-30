@@ -34,7 +34,7 @@ import { useEnvironmentSettings } from "../hooks/useSettings";
 import { cn } from "../lib/utils";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFormat";
 import { continueBotItem, dropBotItem, patrolBotNow, useBotCollabState } from "./botCollabClient";
-import { botStatusWordLabel } from "./botStatusWords";
+import { botLiveStateLabel, botStatusWordCountLabel, botStatusWordLabel } from "./botStatusWords";
 import {
   BotRunHoverCard,
   botRunInfoForTasks,
@@ -105,12 +105,7 @@ export function BotStatusSection({
   const time = useTimeFormatting(environmentId);
   const [patrolling, setPatrolling] = useState(false);
   const state = bot.paused ? "paused" : isWorking ? "working" : "idle";
-  const stateLabel =
-    state === "paused"
-      ? gt("Paused")
-      : state === "working"
-        ? botStatusWordLabel(gt, "working")
-        : gt("Idle");
+  const stateLabel = botLiveStateLabel(gt, state);
 
   const lastPatrol = bot.patrol.lastPatrolAt ? time.past(bot.patrol.lastPatrolAt) : null;
   const nextPatrol =
@@ -455,13 +450,7 @@ export function BotItemsSection({
           ) : (
             <ul className="m-0 list-none p-0">
               {needsYou.length > 0
-                ? groupHeading(
-                    gt("Needs you · {count}", {
-                      $context: "Bot item group heading",
-                      count: needsYou.length,
-                    }),
-                    true,
-                  )
+                ? groupHeading(botStatusWordCountLabel(gt, "needs_you", needsYou.length), true)
                 : null}
               {limited(needsYou).map((item) => {
                 const hoverMeta = itemHoverMeta(item);
@@ -517,12 +506,7 @@ export function BotItemsSection({
               })}
 
               {working.length > 0
-                ? groupHeading(
-                    gt("Working · {count}", {
-                      $context: "Bot item group heading",
-                      count: working.length,
-                    }),
-                  )
+                ? groupHeading(botStatusWordCountLabel(gt, "working", working.length))
                 : null}
               {limited(working).map((item) => (
                 <ItemRow
@@ -536,12 +520,7 @@ export function BotItemsSection({
               ))}
 
               {doneThisWeek.length > 0
-                ? groupHeading(
-                    gt("Done · {count}", {
-                      $context: "Bot item group heading",
-                      count: doneThisWeek.length,
-                    }),
-                  )
+                ? groupHeading(botStatusWordCountLabel(gt, "done", doneThisWeek.length))
                 : null}
               {limited(doneThisWeek).map((item) => (
                 <ItemRow
@@ -692,7 +671,7 @@ function ClosedItemsDialog({
                     }}
                   >
                     <Toggle value="all">{gt("All · {count}", { count: items.length })}</Toggle>
-                    <Toggle value="done">{gt("Done · {count}", { count: doneCount })}</Toggle>
+                    <Toggle value="done">{botStatusWordCountLabel(gt, "done", doneCount)}</Toggle>
                     <Toggle value="dropped">
                       {gt("Dropped · {count}", { count: droppedCount })}
                     </Toggle>
@@ -758,7 +737,7 @@ function ClosedItemsDialog({
                           />
                         ) : (
                           <CircleCheckIcon
-                            aria-label={gt("Done")}
+                            aria-label={botStatusWordLabel(gt, "done")}
                             className="mt-0.5 size-4 shrink-0 text-success-foreground"
                           />
                         )}

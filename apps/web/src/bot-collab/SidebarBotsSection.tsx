@@ -47,7 +47,7 @@ import {
 } from "./botSelectors";
 import {
   botItemStatusWord,
-  botStatusWordLabel,
+  botLiveStateLabel,
   botTaskStatusWord,
   type BotStatusWord,
 } from "./botStatusWords";
@@ -119,14 +119,7 @@ function BotStatusDot({
   readonly count: number;
 }) {
   const gt = useGT();
-  const label =
-    status === "needs_you"
-      ? botStatusWordLabel(gt, "needs_you")
-      : status === "working"
-        ? botStatusWordLabel(gt, "working")
-        : status === "paused"
-          ? gt("Paused")
-          : gt("Idle");
+  const label = botLiveStateLabel(gt, status);
   return (
     <SharedTooltipTrigger
       render={

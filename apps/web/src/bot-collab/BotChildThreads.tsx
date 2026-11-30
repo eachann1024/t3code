@@ -9,6 +9,7 @@ import { useEnvironmentSettings } from "../hooks/useSettings";
 import { useRightPanelStore } from "../rightPanelStore";
 import { formatDayAwareTimestamp } from "../timestampFormat";
 import { formatUpkeepChangesBreakdown } from "./BotTimelineRows";
+import { botStatusWordParts, botTaskStatusWord, type BotStatusTone } from "./botStatusWords";
 import type {
   BotCollabSnapshot,
   BotMemoryBatchRecord,
@@ -24,45 +25,19 @@ export function openBotChildThread(homeRef: ScopedThreadRef, childThreadId: stri
   useRightPanelStore.getState().openThread(homeRef, ThreadId.make(childThreadId));
 }
 
-export type BotChildStatusTone = "running" | "waiting" | "done" | "failed";
-
-function botChildTaskStatus(
-  gt: Gt,
-  status: BotTaskRecord["status"],
-): { readonly label: string; readonly tone: BotChildStatusTone } {
-  switch (status) {
-    case "queued":
-      return { label: gt("Queued"), tone: "waiting" };
-    case "running":
-      return { label: gt("Running"), tone: "running" };
-    case "waiting_reply":
-      return { label: gt("Waiting for a reply"), tone: "waiting" };
-    case "waiting_gate":
-      return { label: gt("Waiting for approval"), tone: "waiting" };
-    case "stuck":
-      return { label: gt("Stuck"), tone: "failed" };
-    case "completed":
-      return { label: gt("Done"), tone: "done" };
-    case "failed":
-      return { label: gt("Failed"), tone: "failed" };
-    case "cancelled":
-      return { label: gt("Cancelled"), tone: "waiting" };
-  }
-}
-
 function upkeepRunStatus(
   gt: Gt,
   status: string,
-): { readonly label: string; readonly tone: BotChildStatusTone } {
+): { readonly label: string; readonly tone: BotStatusTone } {
   switch (status) {
     case "running":
-      return { label: gt("Running"), tone: "running" };
+      return botStatusWordParts(gt, "working");
     case "completed":
-      return { label: gt("Done"), tone: "done" };
+      return botStatusWordParts(gt, "done");
     case "cancelled":
       return { label: gt("Stopped"), tone: "waiting" };
     default:
-      return { label: gt("Failed"), tone: "failed" };
+      return botStatusWordParts(gt, "problem");
   }
 }
 
@@ -104,14 +79,14 @@ function describeUpkeepRun(
   return upkeepDetailText(gt, record?.detail ?? null);
 }
 
-const STATUS_DOT: Record<BotChildStatusTone, string> = {
+const STATUS_DOT: Record<BotStatusTone, string> = {
   running: "bg-info animate-pulse",
   waiting: "bg-warning",
   done: "bg-success",
   failed: "bg-destructive",
 };
 
-const STATUS_TEXT: Record<BotChildStatusTone, string> = {
+const STATUS_TEXT: Record<BotStatusTone, string> = {
   running: "text-info-foreground",
   waiting: "text-warning-foreground",
   done: "text-success-foreground",
@@ -120,7 +95,7 @@ const STATUS_TEXT: Record<BotChildStatusTone, string> = {
 
 export function BotChildStatus(props: {
   readonly label: string;
-  readonly tone: BotChildStatusTone;
+  readonly tone: BotStatusTone;
   readonly className?: string;
 }) {
   return (
@@ -191,7 +166,7 @@ export function BotChildThreadCard(props: {
 
   const title = task ? task.title : gt("Memory upkeep");
   const status = task
-    ? botChildTaskStatus(gt, task.status)
+    ? botStatusWordParts(gt, botTaskStatusWord(task))
     : upkeepRunStatus(gt, record?.status ?? "running");
   const detail = task
     ? task.status === "failed"
@@ -289,7 +264,7 @@ export function BotUpkeepRunsSummary(props: {
       {entries.map((entry) => {
         const status = entry.record
           ? upkeepRunStatus(gt, entry.record.status)
-          : { label: gt("Done"), tone: "done" as const };
+          : botStatusWordParts(gt, "done");
         const time = formatDayAwareTimestamp(
           entry.createdAt,
           timestampFormat,

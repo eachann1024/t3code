@@ -43,7 +43,7 @@ import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useBotCollabState } from "../../bot-collab/botCollabClient";
 import { getBotChildThreadOwner } from "../../bot-collab/botSelectors";
-import { botStatusWordLabel, botTaskStatusWord } from "../../bot-collab/botStatusWords";
+import { botStatusWordParts, botTaskStatusWord } from "../../bot-collab/botStatusWords";
 import { BotWorkerSummary } from "../../bot-collab/BotWorkerSummary";
 import {
   BotChildStatus,
@@ -160,16 +160,7 @@ export default function SideThreadPane(props: {
     botChild?.kind === "worker"
       ? (botCollab.snapshot.tasks.find((task) => task.workerThreadId === threadId) ?? null)
       : null;
-  const botTaskStatusWordValue = botTask ? botTaskStatusWord(botTask) : null;
-  const botTaskStatus =
-    botTaskStatusWordValue === null
-      ? null
-      : {
-          label: botStatusWordLabel(gt, botTaskStatusWordValue),
-          tone: (
-            { needs_you: "waiting", working: "running", done: "done", problem: "failed" } as const
-          )[botTaskStatusWordValue],
-        };
+  const botTaskStatus = botTask ? botStatusWordParts(gt, botTaskStatusWord(botTask)) : null;
   const [rawOpen, toggleRaw] = useRawThreadToggle();
   // A finished helper's conversation is the detail; its summary is what the owner reads first.
   const botWorkerSettled =
