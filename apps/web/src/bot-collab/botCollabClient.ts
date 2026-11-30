@@ -26,6 +26,7 @@ import type {
   BotMemoryLineRecord,
   BotPatrolUpdatePatch,
   BotRecord,
+  BotRole,
   BotStaleAfterDays,
   BotStaleItemsUpdatePatch,
   BotWrapUpUpdatePatch,
@@ -374,6 +375,7 @@ export async function updateBot(
     readonly instructions?: string;
     readonly projectId?: string;
     readonly paused?: boolean;
+    readonly role?: BotRole;
     readonly tidy?: BotTidyUpdatePatch | Record<string, unknown>;
     readonly patrol?: BotPatrolUpdatePatch | Record<string, unknown>;
     readonly workerModelSelection?: ModelSelection | null;
@@ -392,6 +394,17 @@ export async function updateBot(
   );
   void refreshBotSnapshot(environmentId);
   return normalizeBotResponse(environmentId, result.bot);
+}
+
+export async function undoBotTeamChange(
+  environmentId: EnvironmentId | null,
+  changeId: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/team/undo", {
+    method: "POST",
+    body: JSON.stringify({ changeId }),
+  });
+  void refreshBotSnapshot(environmentId);
 }
 
 export async function reorderBots(

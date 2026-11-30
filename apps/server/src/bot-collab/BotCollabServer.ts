@@ -119,6 +119,7 @@ const UpdateBotBody = Schema.Struct({
   instructions: Schema.optional(Schema.String),
   projectId: Schema.optional(TrimmedNonEmptyString),
   paused: Schema.optional(Schema.Boolean),
+  role: Schema.optional(Schema.Literals(["member", "lead"])),
   tidy: Schema.optional(BotTidyUpdatePatch),
   patrol: Schema.optional(BotPatrolUpdatePatch),
   workerModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
@@ -133,6 +134,7 @@ const WriteBotFilesBody = Schema.Struct({
   soulChangedAt: Schema.optional(Schema.Number),
   memoryChangedAt: Schema.optional(Schema.Number),
 });
+const TeamChangeIdBody = Schema.Struct({ changeId: TrimmedNonEmptyString });
 const BotIdBody = Schema.Struct({
   botId: TrimmedNonEmptyString,
   deleteHomeThread: Schema.optional(Schema.Boolean),
@@ -178,6 +180,7 @@ const decodeCreateBotBody = Schema.decodeUnknownEffect(CreateBotBody);
 const decodeUpdateBotBody = Schema.decodeUnknownEffect(UpdateBotBody);
 const decodeReorderBotsBody = Schema.decodeUnknownEffect(ReorderBotsBody);
 const decodeBotIdBody = Schema.decodeUnknownEffect(BotIdBody);
+const decodeTeamChangeIdBody = Schema.decodeUnknownEffect(TeamChangeIdBody);
 const decodeWriteBotFilesBody = Schema.decodeUnknownEffect(WriteBotFilesBody);
 const decodeItemActionBody = Schema.decodeUnknownEffect(ItemActionBody);
 const decodeMemoryAddBody = Schema.decodeUnknownEffect(MemoryAddBody);
@@ -527,6 +530,20 @@ const layerUpdateBotRoute = HttpRouter.add(
   ),
 );
 
+const layerUndoTeamChangeRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/team/undo",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeTeamChangeIdBody);
+      const service = yield* BotCollabService;
+      const change = yield* service.undoTeamChange(body);
+      return HttpServerResponse.jsonUnsafe({ change });
+    }),
+  ),
+);
+
 const layerReorderBotsRoute = HttpRouter.add(
   "POST",
   "/api/bot/bots/reorder",
@@ -786,6 +803,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerCleanupTaskRoute,
   layerCreateBotRoute,
   layerUpdateBotRoute,
+  layerUndoTeamChangeRoute,
   layerReorderBotsRoute,
   layerDeleteBotRoute,
   layerReadBotFilesRoute,

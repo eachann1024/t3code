@@ -44,9 +44,13 @@ export interface BotAvatarSpec {
   readonly image?: string | undefined;
 }
 
+export type BotRole = "member" | "lead";
+
 export interface BotRecord {
   readonly id: string;
   readonly name: string;
+  readonly role?: BotRole | undefined;
+  readonly createdByBotId?: string | null | undefined;
   readonly avatar: BotAvatarSpec;
   readonly description: string;
   readonly instructions: string;
@@ -349,10 +353,22 @@ export interface BotCollabSnapshot {
   readonly memoryBatches?: ReadonlyArray<BotMemoryBatchRecord>;
   readonly peerRequests?: ReadonlyArray<BotPeerRequestRecord>;
   readonly timelineRecords?: ReadonlyArray<BotTimelineRecord>;
+  readonly teamChanges?: ReadonlyArray<BotTeamChangeRecord>;
   readonly patrolNextRunByBotId?: Readonly<Record<string, string | null>>;
   readonly tidyNextRunByBotId?: Readonly<Record<string, string | null>>;
   readonly taskStatsByTaskId?: Readonly<Record<string, BotTaskStats>>;
   readonly timeZone?: string | undefined;
+}
+
+/** One change the lead Bot made to another Bot. */
+export interface BotTeamChangeRecord {
+  readonly id: string;
+  readonly actorBotId: string;
+  readonly targetBotId: string;
+  readonly kind: "update" | "create";
+  readonly summary: string;
+  readonly createdAt: string;
+  readonly undoneAt: string | null;
 }
 
 /** A worker task's run, read from its thread on the server. */

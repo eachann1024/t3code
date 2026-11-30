@@ -195,6 +195,7 @@ export const layer = Layer.effect(
         readonly home_thread_id: string;
         readonly home_dir: string;
         readonly paused: number;
+        readonly role: string | null;
         readonly updated_at: string;
       }>`
         SELECT
@@ -206,6 +207,7 @@ export const layer = Layer.effect(
           home_thread_id,
           home_dir,
           paused,
+          role,
           updated_at
         FROM bot_collab_bots
         WHERE home_thread_id = ${threadId} AND deleted_at IS NULL
@@ -247,8 +249,9 @@ export const layer = Layer.effect(
         readonly home_thread_id: string;
         readonly home_dir: string;
         readonly paused: number;
+        readonly role: string | null;
       }>`
-        SELECT id, name, description, home_thread_id, home_dir, paused
+        SELECT id, name, description, home_thread_id, home_dir, paused, role
         FROM bot_collab_bots
         WHERE deleted_at IS NULL AND id <> ${selfBot.id}
         ORDER BY created_at ASC
@@ -264,6 +267,7 @@ export const layer = Layer.effect(
             name: peer.name,
             threadId: peer.home_thread_id,
             paused: peer.paused === 1,
+            lead: peer.role === "lead",
             purpose:
               (peer.home_dir === ""
                 ? ""
@@ -441,6 +445,7 @@ export const layer = Layer.effect(
             threadId: selfBot.home_thread_id,
             homeDir: selfBot.home_dir,
             paused: selfBot.paused === 1,
+            lead: selfBot.role === "lead",
             soul: files.soul,
             memory,
             peers,

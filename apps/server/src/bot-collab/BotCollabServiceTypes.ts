@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
 import { type CallerLimits } from "../mcp/threadAccess.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
 import { type BotTaskKind } from "./BotModelRouting.ts";
-import { type BotAvatarColor } from "./types.ts";
+import { type BotAvatarColor, type BotRole } from "./types.ts";
 import {
   type BotAvatarSpec,
   type BotItemAssigneeType,
@@ -175,6 +175,8 @@ export interface BotCreateInput {
   readonly workerModelSelection?: ModelSelection | null | undefined;
   /** The owner's UI language, e.g. "zh"; seeds SOUL.md and the greeting in it. */
   readonly locale?: string | undefined;
+  /** Set when the lead creates it: the Bot starts switched off and says nothing until the owner turns it on. */
+  readonly createdByBotId?: string | undefined;
 }
 
 export interface BotUpdateInput {
@@ -193,6 +195,8 @@ export interface BotUpdateInput {
   /** Moves the Bot (its conversation, schedules and later runs) to another project's folder. */
   readonly projectId?: string | undefined;
   readonly paused?: boolean | undefined;
+  /** Only the owner sets this; naming a lead stands the previous one down. */
+  readonly role?: BotRole | undefined;
   readonly tidy?: BotTidyUpdatePatch | undefined;
   readonly patrol?: BotPatrolUpdatePatch | undefined;
   readonly workerModelSelection?: ModelSelection | null | undefined;
@@ -279,6 +283,44 @@ export interface BotPeerActionInput {
   readonly body?: string | undefined;
   readonly requestId?: string | undefined;
   readonly reply?: string | undefined;
+}
+
+export interface BotTeamActionInput {
+  readonly callerThreadId: ThreadId;
+  readonly action: "list" | "read" | "update" | "create";
+  readonly targetBotId?: string | undefined;
+  readonly name?: string | undefined;
+  readonly description?: string | undefined;
+  readonly avatarColor?: BotAvatarColor | undefined;
+  /** The whole new SOUL.md text. */
+  readonly soul?: string | undefined;
+  /** A lead may switch a Bot off; only the owner switches one on. */
+  readonly paused?: boolean | undefined;
+  readonly patrol?: BotPatrolUpdatePatch | undefined;
+  /** One line saying why, shown to the owner beside the change. */
+  readonly reason?: string | undefined;
+}
+
+export interface BotTeamMember {
+  readonly botId: string;
+  readonly name: string;
+  readonly role: BotRole;
+  readonly description: string;
+  readonly paused: boolean;
+  /** True for a Bot the lead created that the owner has not switched on yet. */
+  readonly awaitingOwner: boolean;
+  readonly patrolOn: boolean;
+  readonly openItems: number;
+  readonly waitingItems: number;
+}
+
+export interface BotTeamActionResult {
+  readonly members?: ReadonlyArray<BotTeamMember> | undefined;
+  readonly member?: BotTeamMember | undefined;
+  readonly soul?: string | undefined;
+  readonly items?: ReadonlyArray<string> | undefined;
+  readonly changeId?: string | undefined;
+  readonly message: string;
 }
 
 export interface BotDeleteInput {

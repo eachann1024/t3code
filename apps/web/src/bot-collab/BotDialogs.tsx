@@ -52,6 +52,7 @@ import {
   readBotSupportsCustomRoutine,
   tidyBotNow,
   undoBotMemoryBatch,
+  undoBotTeamChange,
   updateBot,
   useBotCollabState,
   writeBotFiles,
@@ -513,6 +514,8 @@ function BotSettingsForm({
   const initialStaleItems = decodeBotStaleItemsSettings(bot.staleItems, bot.staleAfterDays);
 
   const [enabled, setEnabled] = useState(!bot.paused);
+  const [lead, setLead] = useState(bot.role === "lead");
+  const [undoingChangeId, setUndoingChangeId] = useState<string | null>(null);
   const [patrolOn, setPatrolOn] = useState(initialPatrol.on);
   const [patrolMode, setPatrolMode] = useState<BotPatrolMode>(initialPatrol.mode);
   const [patrolIntervalHoursInput, setPatrolIntervalHoursInput] = useState(
@@ -571,6 +574,23 @@ function BotSettingsForm({
     };
   }, [environmentId, bot.id]);
 
+  const leadChanges = (botState.snapshot.teamChanges ?? []).filter(
+    (change) =>
+      change.targetBotId === bot.id && change.kind === "update" && change.undoneAt === null,
+  );
+  const takeBackChange = async (changeId: string) => {
+    setUndoingChangeId(changeId);
+    try {
+      await undoBotTeamChange(environmentId, changeId);
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt("Could not take the change back"),
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+    setUndoingChangeId(null);
+  };
   const memoryLines = (botState.snapshot.memoryLines ?? []).filter((line) => line.botId === bot.id);
   const memoryBatches = (botState.snapshot.memoryBatches ?? [])
     .filter((batch) => batch.botId === bot.id)
@@ -632,6 +652,7 @@ function BotSettingsForm({
         description: description.trim(),
         avatar: { color, ...(image ? { image } : {}) },
         paused: !enabled,
+        ...(lead !== (bot.role === "lead") ? { role: lead ? "lead" : "member" } : {}),
         ...(projectId !== bot.projectId ? { projectId } : {}),
         patrol: supportsCustomRoutine
           ? {
@@ -851,6 +872,41 @@ function BotSettingsForm({
                 onCheckedChange={setEnabled}
               />
             </SettingLine>
+            <SettingLine
+              label={gt("Lead Bot")}
+              description={gt(
+                "Can give your other Bots work, change them, and create new ones. Only one Bot is the lead.",
+              )}
+            >
+              <Switch aria-label={gt("Lead Bot")} checked={lead} onCheckedChange={setLead} />
+            </SettingLine>
+            {leadChanges.length > 0 ? (
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-medium text-foreground">
+                  {gt("Changed by the lead Bot")}
+                </span>
+                <ul className="flex flex-col gap-1.5">
+                  {leadChanges.map((change) => (
+                    <li key={change.id} className="flex items-center justify-between gap-3">
+                      <span className="min-w-0 flex-1 text-sm text-foreground">
+                        {change.summary}
+                        <span className="ml-2 text-xs text-muted-foreground">
+                          {formatRelativeTimeLabel(change.createdAt, undefined, messages)}
+                        </span>
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={undoingChangeId !== null}
+                        onClick={() => void takeBackChange(change.id)}
+                      >
+                        {gt("Take back")}
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
             <SettingLine
               label={gt("Access", { $context: "what a Bot is allowed to do" })}
               description={gt("Never asks for approval and reuses passwords you gave once.")}

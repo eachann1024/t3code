@@ -43,6 +43,8 @@ import {
   type BotTaskRecord,
   type BotTaskStatus,
   type BotTaskTarget,
+  type BotTeamChangeFields,
+  type BotTeamChangeRecord,
   type BotTimelineRecord,
   type BotTimelineRecordKind,
 } from "./types.ts";
@@ -66,6 +68,8 @@ export interface RawBotRow {
   readonly next_item_number: number;
   readonly paused: number;
   readonly sidebar_order?: number | null;
+  readonly role?: string | null;
+  readonly created_by_bot_id?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly deleted_at: string | null;
@@ -408,6 +412,8 @@ export function decodeBot(row: RawBotRow): BotRecord {
     nextItemNumber: row.next_item_number ?? 1,
     paused: row.paused === 1,
     sidebarOrder: row.sidebar_order ?? 0,
+    role: row.role === "lead" ? "lead" : "member",
+    createdByBotId: row.created_by_bot_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     deletedAt: row.deleted_at,
@@ -484,6 +490,32 @@ export function decodeMemoryBatch(row: RawMemoryBatchRow): BotMemoryBatchRecord 
     undoneByBatchId: row.undone_by_batch_id,
     revertsBatchId: row.reverts_batch_id,
     createdAt: row.created_at,
+  };
+}
+
+export interface RawTeamChangeRow {
+  readonly id: string;
+  readonly actor_bot_id: string;
+  readonly target_bot_id: string;
+  readonly kind: string;
+  readonly summary: string;
+  readonly before_json: string;
+  readonly after_json: string;
+  readonly created_at: string;
+  readonly undone_at: string | null;
+}
+
+export function decodeTeamChange(row: RawTeamChangeRow): BotTeamChangeRecord {
+  return {
+    id: row.id,
+    actorBotId: row.actor_bot_id,
+    targetBotId: row.target_bot_id,
+    kind: row.kind === "create" ? "create" : "update",
+    summary: row.summary,
+    before: parseJson<BotTeamChangeFields>(row.before_json, {}),
+    after: parseJson<BotTeamChangeFields>(row.after_json, {}),
+    createdAt: row.created_at,
+    undoneAt: row.undone_at,
   };
 }
 

@@ -1,4 +1,5 @@
 import {
+  BotPatrolUpdatePatch,
   OrchestratorMcpFailure,
   OrchestratorMcpInteractionMode,
   OrchestratorMcpRuntimeMode,
@@ -483,6 +484,50 @@ const BotProfileTool = Tool.make("bot_profile", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const BotTeamMemberSchema = Schema.Struct({
+  botId: Schema.String,
+  name: Schema.String,
+  role: Schema.Literals(["member", "lead"]),
+  description: Schema.String,
+  paused: Schema.Boolean,
+  awaitingOwner: Schema.Boolean,
+  patrolOn: Schema.Boolean,
+  openItems: Schema.Int,
+  waitingItems: Schema.Int,
+});
+
+const BotTeamTool = Tool.make("bot_team", {
+  description:
+    "Lead Bot only. Manage the other Bots: `list` them with their open Items, `read` one (its SOUL.md and Items), `update` one (`name`, `description`, `avatarColor`, `soul` as the whole new SOUL.md, `patrol` schedule, or `paused: true` to switch it off), or `create` one (`name`, optional `description` and `soul`). An update takes effect at once, is recorded with the old values, and your owner can take it back; give `reason` in one line. A created Bot stays switched off until your owner switches it on. You cannot switch a Bot on, delete one, or change yourself. To give a Bot work use `bot_peer` `handover`; you are woken when it closes that job.",
+  parameters: Schema.Struct({
+    action: Schema.Literals(["list", "read", "update", "create"]),
+    targetBotId: Schema.optional(TrimmedNonEmptyString),
+    name: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_LENGTH))),
+    description: Schema.optional(
+      Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_LENGTH)),
+    ),
+    avatarColor: Schema.optional(BotAvatarColor),
+    soul: Schema.optional(Schema.String),
+    paused: Schema.optional(Schema.Boolean),
+    patrol: Schema.optional(BotPatrolUpdatePatch),
+    reason: Schema.optional(Schema.String),
+  }),
+  success: Schema.Struct({
+    members: Schema.optional(Schema.Array(BotTeamMemberSchema)),
+    member: Schema.optional(BotTeamMemberSchema),
+    soul: Schema.optional(Schema.String),
+    items: Schema.optional(Schema.Array(Schema.String)),
+    changeId: Schema.optional(Schema.String),
+    message: Schema.String,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Manage the Bot team")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const BotWrapUpTool = Tool.make("bot_wrap_up", {
   description:
     "Wrap up: verify finished workers from their recorded merge SHAs and pre-commit exit status, check that every repo you or your workers touched is clean (`repos` adds others) and that Items are in order, and report every blocker at once; a check that cannot run is a blocker. Worker folders are cleaned only when nothing blocks. Then the conversation folds by Item once this turn and any queued messages end: closed Items become result cards, other turns and the latest ones stay word for word. Nothing is deleted from the thread.",
@@ -581,6 +626,7 @@ export const BotCollabToolkit = Toolkit.make(
   BotMemoryTool,
   BotPeerTool,
   BotProfileTool,
+  BotTeamTool,
   BotWrapUpTool,
 );
 
@@ -1266,6 +1312,35 @@ export const handlersLayer = McpToolAccess.toLayer(
               reply: input.reply,
             })
             .pipe(Effect.mapError(mapCollabError));
+        }),
+      ),
+      bot_team: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_team");
+          const service = yield* requireService();
+          const result = yield* service
+            .teamAction({
+              callerThreadId: threadScope.thread.threadId,
+              action: input.action,
+              targetBotId: input.targetBotId,
+              name: input.name,
+              description: input.description,
+              avatarColor: input.avatarColor,
+              soul: input.soul,
+              paused: input.paused,
+              patrol: input.patrol,
+              reason: input.reason,
+            })
+            .pipe(Effect.mapError(mapCollabError));
+          return {
+            message: result.message,
+            ...(result.members !== undefined ? { members: [...result.members] } : {}),
+            ...(result.member !== undefined ? { member: result.member } : {}),
+            ...(result.soul !== undefined ? { soul: result.soul } : {}),
+            ...(result.items !== undefined ? { items: [...result.items] } : {}),
+            ...(result.changeId !== undefined ? { changeId: result.changeId } : {}),
+          };
         }),
       ),
       bot_profile: McpToolAccess.actsAsCaller((input) =>

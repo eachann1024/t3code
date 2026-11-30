@@ -265,6 +265,25 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_bots", "next_item_number", "INTEGER NOT NULL DEFAULT 1");
     // 0 keeps bots created before this column in created_at order. A later reorder writes 10, 20, 30…
     yield* ensureColumn("bot_collab_bots", "sidebar_order", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_bots", "role", "TEXT NOT NULL DEFAULT 'member'");
+    yield* ensureColumn("bot_collab_bots", "created_by_bot_id", "TEXT");
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_team_changes (
+        id TEXT PRIMARY KEY,
+        actor_bot_id TEXT NOT NULL,
+        target_bot_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        before_json TEXT NOT NULL,
+        after_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        undone_at TEXT
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_team_changes_created
+      ON bot_collab_team_changes (created_at DESC)
+    `;
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_pending_wrap_ups (
         bot_id TEXT PRIMARY KEY,

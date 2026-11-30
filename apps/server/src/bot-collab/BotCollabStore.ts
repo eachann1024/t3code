@@ -34,6 +34,9 @@ import {
   type BotTaskRecord,
   type BotTaskStatus,
   type BotTaskTarget,
+  type BotRole,
+  type BotTeamChangeFields,
+  type BotTeamChangeRecord,
   type BotTidySettings,
   type BotTimelineRecord,
   type BotTimelineRecordKind,
@@ -52,8 +55,10 @@ import {
   decodeMemoryLine,
   decodeMemoryBatch,
   decodePeerRequest,
+  decodeTeamChange,
   decodeTimeline,
   type RawBotRow,
+  type RawTeamChangeRow,
   type RawItemRow,
   type RawMemoryLineRow,
   type RawMemoryBatchRow,
@@ -137,8 +142,20 @@ export class BotCollabStore extends Context.Service<
       readonly staleItems?: BotStaleItemsSettings | undefined;
       readonly wrapUp?: BotWrapUpSettings | undefined;
       readonly paused?: boolean | undefined;
+      readonly role?: BotRole | undefined;
       readonly updatedAt: string;
     }) => Effect.Effect<BotRecord | null>;
+    readonly insertTeamChange: (change: BotTeamChangeRecord) => Effect.Effect<BotTeamChangeRecord>;
+    readonly getTeamChange: (changeId: string) => Effect.Effect<BotTeamChangeRecord | null>;
+    readonly listTeamChanges: (limit: number) => Effect.Effect<ReadonlyArray<BotTeamChangeRecord>>;
+    readonly countTeamChangesSince: (input: {
+      readonly actorBotId: string;
+      readonly sinceIso: string;
+    }) => Effect.Effect<number>;
+    readonly markTeamChangeUndone: (input: {
+      readonly changeId: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
     readonly recordTidyRunCompletion: (input: {
       readonly botId: string;
       readonly lastTidyAt: string;
@@ -809,9 +826,13 @@ const make = Effect.gen(function* () {
       memoryLines,
       memoryBatches,
       peerRequests,
+      teamChanges,
       timelineRecords,
       ownedThreads,
     } = yield* Effect.all({
+      teamChanges: sql<RawTeamChangeRow>`
+        SELECT * FROM bot_collab_team_changes ORDER BY created_at DESC LIMIT 30
+      `,
       bots: sql<RawBotRow>`
         SELECT * FROM bot_collab_bots
         WHERE deleted_at IS NULL
@@ -1055,6 +1076,11 @@ const make = Effect.gen(function* () {
       memoryLines: memoryLines.map(decodeMemoryLine),
       memoryBatches: memoryBatches.map(decodeMemoryBatch),
       peerRequests: peerRequests.map(decodePeerRequest),
+      teamChanges: teamChanges.map(decodeTeamChange).map((change) => ({
+        ...change,
+        before: clipTeamChangeSoul(change.before),
+        after: clipTeamChangeSoul(change.after),
+      })),
       timelineRecords: timelineRecords.map(decodeTimeline),
       ownedThreads: ownedThreads.map((row) => ({
         threadId: row.thread_id,
@@ -1083,5 +1109,12 @@ const make = Effect.gen(function* () {
     ensureSchema,
   });
 });
+
+/** A whole SOUL.md would ride every snapshot; the list only needs to show that it changed. */
+function clipTeamChangeSoul(fields: BotTeamChangeFields): BotTeamChangeFields {
+  return fields.soul !== undefined && fields.soul.length > 280
+    ? { ...fields, soul: `${fields.soul.slice(0, 280)}…` }
+    : fields;
+}
 
 export const layer = Layer.effect(BotCollabStore, make);

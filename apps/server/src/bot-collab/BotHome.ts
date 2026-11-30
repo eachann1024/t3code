@@ -702,6 +702,8 @@ export interface BotPersonaInput {
   readonly threadId: string;
   readonly homeDir: string;
   readonly paused: boolean;
+  /** True for the one Bot the owner lets manage the others. */
+  readonly lead?: boolean | undefined;
   readonly soul: string;
   readonly memory: string;
   readonly peers: ReadonlyArray<{
@@ -709,6 +711,7 @@ export interface BotPersonaInput {
     readonly name: string;
     readonly threadId: string;
     readonly paused: boolean;
+    readonly lead?: boolean | undefined;
     readonly purpose: string;
   }>;
 }
@@ -852,8 +855,23 @@ export function botPersonaText(input: BotPersonaInput): string {
       ? ["(none)"]
       : input.peers.map(
           (peer) =>
-            `- ${peer.name} (botId: ${peer.id}, threadId: ${peer.threadId}${peer.paused ? ", paused and will refuse requests" : ""})${peer.purpose ? `: ${peer.purpose}` : ""}`,
+            `- ${peer.name} (botId: ${peer.id}, threadId: ${peer.threadId}${peer.lead ? ", the lead" : ""}${peer.paused ? ", paused and will refuse requests" : ""})${peer.purpose ? `: ${peer.purpose}` : ""}`,
         )),
+    ...(input.lead
+      ? [
+          "",
+          "## You are the lead Bot",
+          "- Your owner lets you run the other Bots. Give one a job with `bot_peer` `handover`: pick the Bot whose purpose fits, write what done looks like, and you are woken with its result when it closes the job. Do not ask how it is going in between; a Bot that is stuck says so.",
+          "- `bot_team` (find it with `tool_search`) lists the Bots, reads one, changes one's name, description, SOUL.md or patrol schedule, switches one off, or creates one. Every change is in effect at once, recorded, and your owner can take it back.",
+          "- Change another Bot's SOUL.md only when your owner asked for that outcome or its work keeps going wrong for a reason the SOUL explains; read it first and change the least that fixes it.",
+          "- Create a Bot only for work that keeps coming back and that no Bot's purpose covers. One job is a handover or a worker, not a new Bot. A Bot you create stays switched off until your owner switches it on.",
+          "- Only your owner switches a Bot on, deletes one, or names the lead.",
+        ]
+      : input.peers.some((peer) => peer.lead)
+        ? [
+            "The lead Bot may put jobs on your plate and change your settings on your owner's behalf; a change it makes is noted for you when it happens.",
+          ]
+        : []),
   ];
   return lines.filter((line): line is string => line !== null).join("\n");
 }

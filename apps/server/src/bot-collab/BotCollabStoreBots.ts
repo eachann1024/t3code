@@ -4,10 +4,21 @@ import {
   type BotStaleItemsSettings,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { type BotPatrolSettings, type BotRecord, type BotTidySettings } from "./types.ts";
+import {
+  type BotPatrolSettings,
+  type BotRecord,
+  type BotTeamChangeRecord,
+  type BotTidySettings,
+} from "./types.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
-import { type RawBotRow, encodeJson, decodeBot } from "./BotCollabStoreShared.ts";
+import {
+  type RawBotRow,
+  type RawTeamChangeRow,
+  encodeJson,
+  decodeBot,
+  decodeTeamChange,
+} from "./BotCollabStoreShared.ts";
 
 export const makeBotsOps = (ctx: StoreCtx) => {
   const { sql, bumpSnapshot } = ctx;
@@ -63,7 +74,8 @@ export const makeBotsOps = (ctx: StoreCtx) => {
             INSERT INTO bot_collab_bots (
               id, name, avatar_json, description, instructions, project_id, home_thread_id,
               home_dir, tidy_json, patrol_json, worker_model_json, stale_after_days, stale_items_on,
-              wrap_up_json, next_item_number, paused, sidebar_order, created_at, updated_at, deleted_at
+              wrap_up_json, next_item_number, paused, sidebar_order, role, created_by_bot_id,
+              created_at, updated_at, deleted_at
             ) VALUES (
               ${stored.id}, ${stored.name}, ${encodeJson(stored.avatar)}, ${stored.description},
               ${stored.instructions}, ${stored.projectId}, ${stored.homeThreadId},
@@ -71,7 +83,9 @@ export const makeBotsOps = (ctx: StoreCtx) => {
               ${stored.workerModelSelection ? encodeJson(stored.workerModelSelection) : null},
               ${staleItems.days}, ${staleItems.on ? 1 : 0},
               ${stored.wrapUp ? encodeJson(stored.wrapUp) : null}, ${stored.nextItemNumber},
-              ${stored.paused ? 1 : 0}, ${stored.sidebarOrder ?? 0}, ${stored.createdAt},
+              ${stored.paused ? 1 : 0}, ${stored.sidebarOrder ?? 0},
+              ${stored.role === "lead" ? "lead" : "member"}, ${stored.createdByBotId ?? null},
+              ${stored.createdAt},
               ${stored.updatedAt}, ${stored.deletedAt}
             )
           `;
@@ -83,6 +97,58 @@ export const makeBotsOps = (ctx: StoreCtx) => {
         Effect.orDie,
       );
   };
+
+  const insertTeamChange: BotCollabStore["Service"]["insertTeamChange"] = (change) =>
+    sql`
+      INSERT INTO bot_collab_team_changes (
+        id, actor_bot_id, target_bot_id, kind, summary, before_json, after_json, created_at, undone_at
+      ) VALUES (
+        ${change.id}, ${change.actorBotId}, ${change.targetBotId}, ${change.kind}, ${change.summary},
+        ${encodeJson(change.before)}, ${encodeJson(change.after)}, ${change.createdAt}, ${change.undoneAt}
+      )
+    `.pipe(
+      Effect.tap(() => bumpSnapshot),
+      Effect.as(change),
+      Effect.orDie,
+    );
+
+  const getTeamChange: BotCollabStore["Service"]["getTeamChange"] = (changeId) =>
+    sql<RawTeamChangeRow>`
+      SELECT * FROM bot_collab_team_changes WHERE id = ${changeId} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTeamChange(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const listTeamChanges: BotCollabStore["Service"]["listTeamChanges"] = (limit) =>
+    sql<RawTeamChangeRow>`
+      SELECT * FROM bot_collab_team_changes ORDER BY created_at DESC LIMIT ${limit}
+    `.pipe(
+      Effect.map((rows): ReadonlyArray<BotTeamChangeRecord> => rows.map(decodeTeamChange)),
+      Effect.orDie,
+    );
+
+  const countTeamChangesSince: BotCollabStore["Service"]["countTeamChangesSince"] = (input) =>
+    sql<{ readonly total: number }>`
+      SELECT COUNT(*) AS total FROM bot_collab_team_changes
+      WHERE actor_bot_id = ${input.actorBotId} AND created_at >= ${input.sinceIso}
+    `.pipe(
+      Effect.map((rows) => Number(rows[0]?.total ?? 0)),
+      Effect.orDie,
+    );
+
+  /** Marks a change taken back; false when it already was, so two clicks undo once. */
+  const markTeamChangeUndone: BotCollabStore["Service"]["markTeamChangeUndone"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_team_changes
+      SET undone_at = ${input.now}
+      WHERE id = ${input.changeId} AND undone_at IS NULL
+      RETURNING id
+    `.pipe(
+      Effect.tap((rows) => (rows.length > 0 ? bumpSnapshot : Effect.void)),
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
 
   const reorderBots: BotCollabStore["Service"]["reorderBots"] = (botIds) =>
     sql
@@ -176,8 +242,17 @@ export const makeBotsOps = (ctx: StoreCtx) => {
               staleItems: nextStaleItems,
               wrapUp: input.wrapUp ?? existing.wrapUp,
               paused: input.paused ?? existing.paused,
+              role: input.role ?? existing.role ?? "member",
               updatedAt: input.updatedAt,
             };
+            // One lead at most: naming a new one stands the old one down in the same write.
+            if (updated.role === "lead" && existing.role !== "lead") {
+              yield* sql`
+                UPDATE bot_collab_bots
+                SET role = 'member', updated_at = ${updated.updatedAt}
+                WHERE role = 'lead' AND id <> ${updated.id}
+              `;
+            }
             yield* sql`
               UPDATE bot_collab_bots
               SET name = ${updated.name},
@@ -194,6 +269,7 @@ export const makeBotsOps = (ctx: StoreCtx) => {
                   stale_items_on = ${nextStaleItems.on ? 1 : 0},
                   wrap_up_json = ${updated.wrapUp ? encodeJson(updated.wrapUp) : null},
                   paused = ${updated.paused ? 1 : 0},
+                  role = ${updated.role === "lead" ? "lead" : "member"},
                   updated_at = ${updated.updatedAt}
               WHERE id = ${updated.id} AND deleted_at IS NULL
             `;
@@ -348,6 +424,11 @@ export const makeBotsOps = (ctx: StoreCtx) => {
     insertBot,
     reorderBots,
     updateBot,
+    insertTeamChange,
+    getTeamChange,
+    listTeamChanges,
+    countTeamChangesSince,
+    markTeamChangeUndone,
     recordTidyRunCompletion,
     recordPatrolRunCompletion,
     setRoutineTaskId,

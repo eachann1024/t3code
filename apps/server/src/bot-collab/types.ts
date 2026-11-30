@@ -1,5 +1,6 @@
 import type {
   BotPatrolSettings,
+  BotPatrolUpdatePatch,
   BotStaleAfterDays,
   BotTidySettings,
   ModelSelection,
@@ -67,9 +68,15 @@ export interface BotAvatarSpec {
   readonly image?: string | undefined;
 }
 
+/** `lead` is the one Bot the owner lets manage the others; everyone else is a `member`. */
+export type BotRole = "member" | "lead";
+
 export interface BotRecord {
   readonly id: string;
   readonly name: string;
+  readonly role?: BotRole | undefined;
+  /** The lead that created this Bot; null when the owner did. */
+  readonly createdByBotId?: string | null | undefined;
   readonly avatar: BotAvatarSpec;
   readonly description: string;
   readonly instructions: string;
@@ -191,6 +198,29 @@ export interface BotMemoryBatchRecord {
   readonly undoneByBatchId: string | null;
   readonly revertsBatchId: string | null;
   readonly createdAt: string;
+}
+
+/** The fields a lead may change on another Bot, as they were and as they became. */
+export interface BotTeamChangeFields {
+  readonly name?: string | undefined;
+  readonly description?: string | undefined;
+  readonly avatarColor?: BotAvatarColor | undefined;
+  readonly soul?: string | undefined;
+  readonly paused?: boolean | undefined;
+  readonly patrol?: BotPatrolUpdatePatch | undefined;
+}
+
+/** One change a lead made to the team, kept so the owner can read it and take it back. */
+export interface BotTeamChangeRecord {
+  readonly id: string;
+  readonly actorBotId: string;
+  readonly targetBotId: string;
+  readonly kind: "update" | "create";
+  readonly summary: string;
+  readonly before: BotTeamChangeFields;
+  readonly after: BotTeamChangeFields;
+  readonly createdAt: string;
+  readonly undoneAt: string | null;
 }
 
 export type BotPeerRequestKind = "ask" | "handover";
@@ -484,6 +514,7 @@ export interface BotCollabSnapshot {
   readonly memoryLines: ReadonlyArray<BotMemoryLineRecord>;
   readonly memoryBatches: ReadonlyArray<BotMemoryBatchRecord>;
   readonly peerRequests: ReadonlyArray<BotPeerRequestRecord>;
+  readonly teamChanges?: ReadonlyArray<BotTeamChangeRecord> | undefined;
   readonly timelineRecords: ReadonlyArray<BotTimelineRecord>;
   readonly patrolNextRunByBotId: Readonly<Record<string, string | null>>;
   readonly tidyNextRunByBotId: Readonly<Record<string, string | null>>;
