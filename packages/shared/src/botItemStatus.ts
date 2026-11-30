@@ -10,8 +10,8 @@ const BOT_OWNER_GRACE_MS = 60_000;
 const BOT_AUTO_HANDLING_MS = 3 * 60_000;
 /** A failed worker stops asking after this long if nobody retried or gave it up. */
 const FAILED_ASKS_MS = 24 * 3_600_000;
-/** A finished demand the owner has seen stays in the lists this long. */
-export const BOT_SEEN_LISTED_MS = 30 * 60_000;
+/** A finished demand stays in the lists this long after it closed. Seeing it does not extend that. */
+const BOT_ACCEPTED_LISTED_MS = 30 * 60_000;
 
 export interface BotStatusItemLike {
   readonly state: "in_progress" | "waiting" | "stale" | "done" | "dropped";
@@ -141,15 +141,25 @@ export function botItemPublicStatus(input: {
   return { status: needsOwner ? "needs_you" : "in_progress", nextDueAtMs };
 }
 
-/** A finished demand leaves the lists this long after the owner first saw it; unseen ones stay. */
+/** When an accepted demand leaves the lists. Close time wins; `lastMovedAt` covers a missing one. */
+export function botAcceptedListedUntilMs(input: {
+  readonly closedAt?: string | null | undefined;
+  readonly lastMovedAt?: string | null | undefined;
+}): number | null {
+  const closedMs = Date.parse(input.closedAt ?? "");
+  const startMs = Number.isFinite(closedMs) ? closedMs : Date.parse(input.lastMovedAt ?? "");
+  return Number.isFinite(startMs) ? startMs + BOT_ACCEPTED_LISTED_MS : null;
+}
+
+/** Accepted demands leave the lists 30 minutes after they closed. Every other status stays. */
 export function isBotDemandListed(input: {
   readonly status: BotPublicStatus | null;
-  readonly seenAt: string | null | undefined;
+  readonly closedAt?: string | null | undefined;
+  readonly lastMovedAt?: string | null | undefined;
   readonly nowMs: number;
 }): boolean {
   if (input.status === null) return false;
   if (input.status !== "accepted") return true;
-  if (!input.seenAt) return true;
-  const seenMs = Date.parse(input.seenAt);
-  return !Number.isFinite(seenMs) || input.nowMs - seenMs < BOT_SEEN_LISTED_MS;
+  const untilMs = botAcceptedListedUntilMs(input);
+  return untilMs === null || input.nowMs < untilMs;
 }

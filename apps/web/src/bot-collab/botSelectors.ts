@@ -2,25 +2,10 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { type EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { BotCollabSnapshot, BotItemRecord, BotRecord, BotTaskRecord } from "./types";
-import { parseBotWrapUpDetail } from "./botWrapUp";
 
 /** A worker cancelled by the owner or the Bot is stored as a failure with this fixed note. */
 export function isCancelledTask(task: BotTaskRecord): boolean {
   return task.status === "cancelled" || task.errorMessage === "Cancelled.";
-}
-
-/** Every Item whose conversation a wrap-up folded away; they have no card left to look at. */
-export function getWrappedUpItemIds(
-  snapshot: BotCollabSnapshot,
-  botId: string,
-): ReadonlySet<string> {
-  const ids = new Set<string>();
-  for (const record of snapshot.timelineRecords ?? []) {
-    if (record.botId !== botId || record.kind !== "wrap_up") continue;
-    if (record.status !== "completed" && record.status !== "rebuilding") continue;
-    for (const card of parseBotWrapUpDetail(record.detail).cards) ids.add(card.itemId);
-  }
-  return ids;
 }
 
 export interface ThreadHierarchyLike {

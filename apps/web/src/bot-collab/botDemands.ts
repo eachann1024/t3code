@@ -1,5 +1,5 @@
 import {
-  BOT_SEEN_LISTED_MS,
+  botAcceptedListedUntilMs,
   botItemPublicStatus,
   botItemTaskIds,
   botTasksNeedOwner,
@@ -11,7 +11,7 @@ import {
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../i18n/messages";
-import { getWrappedUpItemIds, isCancelledTask } from "./botSelectors";
+import { isCancelledTask } from "./botSelectors";
 import { readableWorkerReport } from "./botWorkerReport";
 import type {
   BotCollabSnapshot,
@@ -76,6 +76,7 @@ export interface BotDemand {
   readonly review: string | null;
   /** Accepted by the server once every step landed, with no note of the coordinator's own. */
   readonly autoAccepted: boolean;
+  /** When the owner first saw this finished demand. Drives the faded row, not how long it stays listed. */
   readonly listedSeenAt: string | null;
   /** When the card sits in the chat. */
   readonly anchorAt: string;
@@ -117,7 +118,7 @@ export interface BotDemands {
   readonly all: ReadonlyArray<BotDemand>;
   /** The demands the sidebar and the Items list show. */
   readonly listed: ReadonlyArray<BotDemand>;
-  /** When something changes without a new snapshot: a grace period or the seen window ends. */
+  /** When something changes without a new snapshot: a grace period or an accepted demand's list window ends. */
   readonly nextDueAtMs: number | null;
 }
 
@@ -139,7 +140,6 @@ export function selectBotDemands(
   const tasksById = new Map(snapshot.tasks.map((task) => [task.id, task] as const));
   const questions = snapshot.questions;
   const gates = snapshot.gates;
-  const folded = getWrappedUpItemIds(snapshot, bot.id);
   let nextDueAtMs: number | null = null;
   const due = (ms: number | null) => {
     if (ms !== null && ms > nowMs)
@@ -266,14 +266,9 @@ export function selectBotDemands(
                 null)
           : (newestDone?.line ?? null);
     const closedMs = Date.parse(item.closedAt ?? "");
-    const listedSeenAt =
-      status === "accepted"
-        ? (item.seenAt ??
-          (inChat && !folded.has(item.id) ? null : (item.closedAt ?? item.updatedAt)))
-        : null;
-    if (status === "accepted" && listedSeenAt !== null) {
-      const seenMs = Date.parse(listedSeenAt);
-      if (Number.isFinite(seenMs)) due(seenMs + BOT_SEEN_LISTED_MS);
+    const listedSeenAt = status === "accepted" ? (item.seenAt ?? null) : null;
+    if (status === "accepted") {
+      due(botAcceptedListedUntilMs({ closedAt: item.closedAt, lastMovedAt: item.lastMovedAt }));
     }
     demands.push({
       key: item.id,
@@ -338,7 +333,12 @@ export function selectBotDemands(
     (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.sortAt.localeCompare(a.sortAt),
   );
   const listed = all.filter((demand) =>
-    isBotDemandListed({ status: demand.status, seenAt: demand.listedSeenAt, nowMs }),
+    isBotDemandListed({
+      status: demand.status,
+      closedAt: demand.item?.closedAt,
+      lastMovedAt: demand.item?.lastMovedAt,
+      nowMs,
+    }),
   );
   return { all, listed, nextDueAtMs };
 }

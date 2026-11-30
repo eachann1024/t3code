@@ -10,7 +10,7 @@ import type { BotRecord } from "./types";
 
 const NO_DEMANDS: BotDemands = { all: [], listed: [], nextDueAtMs: null };
 
-/** The Bot's demands, looked at again when a grace period or a seen window runs out. */
+/** The Bot's demands, looked at again when a grace period or an accepted list window runs out. */
 export function useBotDemands(environmentId: EnvironmentId, bot: BotRecord | null): BotDemands {
   const { snapshot } = useBotCollabState(environmentId);
   const messages = useMessages();
