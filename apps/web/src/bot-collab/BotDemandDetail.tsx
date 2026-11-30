@@ -2,7 +2,9 @@ import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { useGT, useMessages } from "gt-react";
+import type { KeyboardEvent, MouseEvent } from "react";
 
+import { cn } from "~/lib/utils";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { formatDayAwareTimestamp } from "../timestampFormat";
@@ -34,6 +36,31 @@ function stepStateLabel(gt: Gt, step: BotDemandStep): string {
 function costText(costUsd: number | null): string | null {
   if (costUsd === null) return null;
   return costUsd > 0 && costUsd < 0.01 ? `<${formatUsd(0.01)}` : formatUsd(costUsd);
+}
+
+const NESTED_STEP_CONTROL =
+  "a, button, input, textarea, select, label, [contenteditable='true'], [contenteditable='plaintext-only']";
+
+/** A click on a decision, answer field, or link stays there. A drag that selected text does too. */
+function stepClickOpensWorker(event: MouseEvent<HTMLElement>): boolean {
+  const node = event.target;
+  const target = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
+  if (!target || !event.currentTarget.contains(target)) return false;
+  if (target.closest(NESTED_STEP_CONTROL)) return false;
+  const selection = window.getSelection();
+  return !(
+    selection &&
+    !selection.isCollapsed &&
+    (event.currentTarget.contains(selection.anchorNode) ||
+      event.currentTarget.contains(selection.focusNode))
+  );
+}
+
+function stepKeyOpensWorker(event: KeyboardEvent<HTMLElement>): boolean {
+  if (event.target !== event.currentTarget) return false;
+  if (event.key !== "Enter" && event.key !== " ") return false;
+  event.preventDefault();
+  return true;
 }
 
 /**
@@ -204,13 +231,38 @@ function DemandDetailBody(props: {
                   const stepCost = costText(stepInfo.costUsd);
                   const model = stepInfo.models[0] ?? step.task.model;
                   const threadId = step.task.workerThreadId;
+                  const openWorker = threadId === null ? null : () => props.onOpenWorker(threadId);
                   const earlierThreadIds = (snapshot.ownedThreads ?? [])
                     .filter((owned) => owned.taskId === step.task.id && owned.threadId !== threadId)
                     .map((owned) => owned.threadId);
                   return (
                     <div
                       key={step.task.id}
-                      className="flex gap-2.5 border-t py-2.5 first:border-t-0"
+                      role={openWorker ? "button" : undefined}
+                      tabIndex={openWorker ? 0 : undefined}
+                      aria-label={
+                        openWorker ? step.task.title.trim() || stepStateLabel(gt, step) : undefined
+                      }
+                      onClick={
+                        openWorker
+                          ? (event) => {
+                              if (!stepClickOpensWorker(event)) return;
+                              openWorker();
+                            }
+                          : undefined
+                      }
+                      onKeyDown={
+                        openWorker
+                          ? (event) => {
+                              if (stepKeyOpensWorker(event)) openWorker();
+                            }
+                          : undefined
+                      }
+                      className={cn(
+                        "-mx-1 flex gap-2.5 rounded-lg border-t px-1 py-2.5 first:border-t-0",
+                        openWorker &&
+                          "cursor-pointer outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      )}
                     >
                       <BotStepIcon state={step.state} />
                       <div className="min-w-0 flex-1">
@@ -229,20 +281,14 @@ function DemandDetailBody(props: {
                           {model ? <span>{model}</span> : null}
                           {stepDuration ? <span>{stepDuration}</span> : null}
                           {stepCost ? <span>{stepCost}</span> : null}
-                          {threadId ? (
-                            <button
-                              type="button"
-                              onClick={() => props.onOpenWorker(threadId)}
-                              className="cursor-pointer underline underline-offset-2 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                            >
-                              {gt("Open the original conversation")}
-                            </button>
-                          ) : null}
                           {earlierThreadIds.map((earlierId) => (
                             <button
                               key={earlierId}
                               type="button"
-                              onClick={() => props.onOpenWorker(earlierId)}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                props.onOpenWorker(earlierId);
+                              }}
                               className="cursor-pointer underline underline-offset-2 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                             >
                               {gt("Open the earlier attempt")}
