@@ -159,6 +159,7 @@ import {
   type BotCleanupWorktreeInput,
   type BotCleanupWorktreeResult,
   type BotCreateInput,
+  type BotModelCandidates,
   type BotUpdateInput,
   type BotSelfProfileUpdateInput,
   type BotSelfProfileResult,
@@ -750,6 +751,9 @@ export class BotCollabService extends Context.Service<
       input: BotCleanupWorktreeInput,
     ) => Effect.Effect<BotCleanupWorktreeResult, BotCollabError>;
     readonly createBot: (input: BotCreateInput) => Effect.Effect<BotRecord, BotCollabError>;
+    readonly listBotModelOptions: (input: {
+      readonly projectId?: string | undefined;
+    }) => Effect.Effect<BotModelCandidates, BotCollabError>;
     readonly updateBot: (input: BotUpdateInput) => Effect.Effect<BotRecord, BotCollabError>;
     readonly reorderBots: (input: {
       readonly botIds: ReadonlyArray<string>;
@@ -10933,15 +10937,56 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
   });
 
+  const listBotModelCandidates = Effect.fn("BotCollabService.listBotModelCandidates")(function* (
+    projectId: ProjectId,
+  ): Effect.fn.Return<BotModelCandidates> {
+    const providers = yield* providersRegistry.getProviders;
+    const capableIds = yield* providerAdapters.list().pipe(Effect.map((ids) => new Set(ids)));
+    const available: Array<ServerProvider> = [];
+    for (const entry of providers) {
+      if (
+        entry.enabled &&
+        entry.installed &&
+        entry.auth.status !== "unauthenticated" &&
+        isProviderAvailable(entry) &&
+        capableIds.has(entry.instanceId) &&
+        entry.models.length > 0 &&
+        (yield* adapterSupportsBotCoordinator(entry.instanceId))
+      ) {
+        available.push(entry);
+      }
+    }
+
+    let preferred: ServerProvider | undefined;
+    for (const candidate of available) {
+      const enabledForProject = yield* threadManagement
+        .isProviderInstanceEnabledForProject({
+          projectId,
+          instanceId: candidate.instanceId,
+        })
+        .pipe(Effect.orElseSucceed(() => false));
+      if (enabledForProject) {
+        preferred = candidate;
+        break;
+      }
+    }
+    const first = preferred ?? available[0];
+    return {
+      instanceIds: available.map((entry) => entry.instanceId),
+      defaultSelection: first
+        ? { instanceId: first.instanceId, model: first.models[0]!.slug }
+        : null,
+    };
+  });
+
   const resolveBotModelSelection = Effect.fn("BotCollabService.resolveBotModelSelection")(
     function* (
       projectId: ProjectId,
-      requested?: { readonly instanceId: string; readonly model: string },
+      requested?: BotCreateInput["modelSelection"],
     ): Effect.fn.Return<ModelSelection, BotCollabError> {
-      const providers = yield* providersRegistry.getProviders;
-      const capableIds = yield* providerAdapters.list().pipe(Effect.map((ids) => new Set(ids)));
-
       if (requested) {
+        const providers = yield* providersRegistry.getProviders;
+        const capableIds = yield* providerAdapters.list().pipe(Effect.map((ids) => new Set(ids)));
         const provider = providers.find((entry) => entry.instanceId === requested.instanceId);
         const coordinatorCapable = provider
           ? yield* adapterSupportsBotCoordinator(provider.instanceId)
@@ -10968,47 +11013,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
         return {
           instanceId: provider.instanceId,
           model: parsedModel,
+          ...(requested.options && requested.options.length > 0
+            ? { options: requested.options }
+            : {}),
         };
       }
 
-      const candidateProviders = providers.filter(
-        (entry) =>
-          entry.enabled &&
-          entry.installed &&
-          entry.auth.status !== "unauthenticated" &&
-          isProviderAvailable(entry) &&
-          capableIds.has(entry.instanceId) &&
-          entry.models.length > 0,
-      );
-      const available: Array<ServerProvider> = [];
-      for (const entry of candidateProviders) {
-        if (yield* adapterSupportsBotCoordinator(entry.instanceId)) {
-          available.push(entry);
-        }
-      }
-
-      for (const candidate of available) {
-        const enabledForProject = yield* threadManagement
-          .isProviderInstanceEnabledForProject({
-            projectId,
-            instanceId: candidate.instanceId,
-          })
-          .pipe(Effect.orElseSucceed(() => false));
-        if (enabledForProject) {
-          return {
-            instanceId: candidate.instanceId,
-            model: candidate.models[0]!.slug,
-          };
-        }
-      }
-
-      if (available.length > 0) {
-        return {
-          instanceId: available[0]!.instanceId,
-          model: available[0]!.models[0]!.slug,
-        };
-      }
-
+      const { defaultSelection } = yield* listBotModelCandidates(projectId);
+      if (defaultSelection) return defaultSelection;
       return yield* makeBotCollabError(
         "provider_unavailable",
         "No authenticated and enabled AI provider with models is available.",
@@ -11049,6 +11061,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
         ),
       );
     return result.threadId;
+  });
+
+  const listBotModelOptions: BotCollabService["Service"]["listBotModelOptions"] = Effect.fn(
+    "BotCollabService.listBotModelOptions",
+  )(function* (input) {
+    const projectId = yield* resolveBotProjectId(input.projectId);
+    return yield* listBotModelCandidates(projectId);
   });
 
   const createBot: BotCollabService["Service"]["createBot"] = Effect.fn(
@@ -13263,6 +13282,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     cleanupWorktree,
     wrapUp,
     createBot,
+    listBotModelOptions,
     updateBot,
     reorderBots,
     updateSelfProfile,

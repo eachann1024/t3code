@@ -67,6 +67,7 @@ import { BotMemoryDiffDialog } from "./BotTimelineRows";
 import {
   createBot,
   patrolBotNow,
+  readBotModelOptions,
   readBotFiles,
   readBotSupportsCustomRoutine,
   tidyBotNow,
@@ -338,6 +339,13 @@ export function NewBotDialog({
   const [selectedColor, setSelectedColor] = useState<BotAvatarColor>(defaultColor);
   const [submitting, setSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [botModel, setBotModel] = useState<ModelSelection | null>(null);
+  const [workerModel, setWorkerModel] = useState<ModelSelection | null>(null);
+  const [modelOptions, setModelOptions] = useState<{
+    readonly key: string;
+    readonly instanceIds: ReadonlyArray<string> | null;
+    readonly defaultSelection: ModelSelection | null;
+  } | null>(null);
   const submittingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -346,6 +354,8 @@ export function NewBotDialog({
   if (open !== wasOpen) {
     setWasOpen(open);
     if (open) {
+      setBotModel(null);
+      setWorkerModel(null);
       setDescription("");
       setSelectedColor(defaultColor);
       setCreateError(null);
@@ -361,6 +371,35 @@ export function NewBotDialog({
       : initialProject.title
     : null;
 
+  const modelOptionsKey = `${environmentId ?? ""}:${initialProjectId}`;
+  const loadedOptions = modelOptions?.key === modelOptionsKey ? modelOptions : null;
+  const pickedBotModel =
+    botModel &&
+    (!loadedOptions?.instanceIds || loadedOptions.instanceIds.includes(botModel.instanceId))
+      ? botModel
+      : null;
+  const shownBotModel = pickedBotModel ?? loadedOptions?.defaultSelection ?? null;
+  const noModelAvailable = loadedOptions !== null && loadedOptions.instanceIds?.length === 0;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the server which models can host a Bot and which one it picks by default
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    readBotModelOptions(environmentId, initialProjectId || undefined).then(
+      (loaded) => {
+        if (!cancelled) setModelOptions({ key: modelOptionsKey, ...loaded });
+      },
+      () => {
+        if (!cancelled) {
+          setModelOptions({ key: modelOptionsKey, instanceIds: null, defaultSelection: null });
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [open, environmentId, initialProjectId, modelOptionsKey]);
+
   const examples = [
     gt("Watch release progress and tell me what shipped"),
     gt("Organize the Downloads folder every morning"),
@@ -370,7 +409,7 @@ export function NewBotDialog({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     const trimmedDescription = description.trim();
-    if (!trimmedDescription || submittingRef.current) return;
+    if (!trimmedDescription || noModelAvailable || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     setCreateError(null);
@@ -380,6 +419,8 @@ export function NewBotDialog({
         avatar: { color: selectedColor },
         description: trimmedDescription,
         ...(initialProjectId ? { projectId: initialProjectId } : {}),
+        ...(pickedBotModel ? { modelSelection: pickedBotModel } : {}),
+        ...(workerModel ? { workerModelSelection: workerModel } : {}),
         locale,
       });
       submittingRef.current = false;
@@ -479,6 +520,38 @@ export function NewBotDialog({
                 ))}
               </div>
             </div>
+            {environmentId !== null && initialProjectId ? (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-muted-foreground">{gt("Model")}</span>
+                  <BotModelSelectionControl
+                    environmentId={environmentId}
+                    projectId={initialProjectId}
+                    botModelSelection={shownBotModel}
+                    value={shownBotModel}
+                    onChange={(model) => setBotModel(model)}
+                    disabled={submitting}
+                    onlyInstanceIds={loadedOptions?.instanceIds ?? null}
+                    resettable={false}
+                    followLabel={gt("Model")}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-muted-foreground">{gt("Worker model")}</span>
+                  <BotModelSelectionControl
+                    environmentId={environmentId}
+                    projectId={initialProjectId}
+                    botModelSelection={shownBotModel}
+                    value={workerModel}
+                    onChange={setWorkerModel}
+                    disabled={submitting}
+                  />
+                </div>
+                {noModelAvailable ? (
+                  <span className="text-xs text-warning">{gt("No model is available.")}</span>
+                ) : null}
+              </div>
+            ) : null}
             {createError ? (
               <div
                 role="alert"
@@ -503,7 +576,7 @@ export function NewBotDialog({
             type="submit"
             form={CREATE_FORM_ID}
             size="sm"
-            disabled={!description.trim() || submitting}
+            disabled={!description.trim() || submitting || noModelAvailable}
           >
             {submitting
               ? gt("Creating…", { $context: "button, creates a new Bot" })

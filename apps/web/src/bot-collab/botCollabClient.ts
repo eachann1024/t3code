@@ -340,6 +340,19 @@ export async function resolveBotGate(
   });
 }
 
+export async function readBotModelOptions(
+  environmentId: EnvironmentId | null,
+  projectId: string | undefined,
+): Promise<{
+  readonly instanceIds: ReadonlyArray<string>;
+  readonly defaultSelection: ModelSelection | null;
+}> {
+  return await requestJson(environmentId, "/api/bot/bots/model-options", {
+    method: "POST",
+    body: JSON.stringify(projectId ? { projectId } : {}),
+  });
+}
+
 export async function createBot(
   environmentId: EnvironmentId | null,
   input: {
@@ -348,7 +361,7 @@ export async function createBot(
     readonly description?: string;
     readonly instructions?: string;
     readonly projectId?: string;
-    readonly modelSelection?: { readonly instanceId: string; readonly model: string };
+    readonly modelSelection?: ModelSelection;
     readonly workerModelSelection?: ModelSelection | null;
     readonly locale?: string;
   },

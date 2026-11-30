@@ -99,14 +99,12 @@ const CreateBotBody = Schema.Struct({
   description: Schema.optional(Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_LENGTH))),
   instructions: Schema.optional(Schema.String),
   projectId: Schema.optional(TrimmedNonEmptyString),
-  modelSelection: Schema.optional(
-    Schema.Struct({
-      instanceId: TrimmedNonEmptyString,
-      model: TrimmedNonEmptyString,
-    }),
-  ),
+  modelSelection: Schema.optional(ModelSelection),
   workerModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   locale: Schema.optional(Schema.String),
+});
+const BotModelOptionsBody = Schema.Struct({
+  projectId: Schema.optional(TrimmedNonEmptyString),
 });
 const ReorderBotsBody = Schema.Struct({
   botIds: Schema.Array(TrimmedNonEmptyString),
@@ -182,6 +180,7 @@ const decodeTaskIdBody = Schema.decodeUnknownEffect(TaskIdBody);
 const decodeTakeoverBody = Schema.decodeUnknownEffect(TakeoverBody);
 const decodeDispatchBody = Schema.decodeUnknownEffect(DispatchBody);
 const decodeCreateBotBody = Schema.decodeUnknownEffect(CreateBotBody);
+const decodeBotModelOptionsBody = Schema.decodeUnknownEffect(BotModelOptionsBody);
 const decodeUpdateBotBody = Schema.decodeUnknownEffect(UpdateBotBody);
 const decodeReorderBotsBody = Schema.decodeUnknownEffect(ReorderBotsBody);
 const decodeBotIdBody = Schema.decodeUnknownEffect(BotIdBody);
@@ -497,6 +496,19 @@ const layerCreateBotRoute = HttpRouter.add(
   ),
 );
 
+const layerBotModelOptionsRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/model-options",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationReadScope);
+      const body = yield* readJsonBody(decodeBotModelOptionsBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.listBotModelOptions(body));
+    }),
+  ),
+);
+
 const layerUpdateBotRoute = HttpRouter.add(
   "POST",
   "/api/bot/bots/update",
@@ -793,6 +805,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerResolveConflictRoute,
   layerCleanupTaskRoute,
   layerCreateBotRoute,
+  layerBotModelOptionsRoute,
   layerUpdateBotRoute,
   layerUndoTeamChangeRoute,
   layerReorderBotsRoute,

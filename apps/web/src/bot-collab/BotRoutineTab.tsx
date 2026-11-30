@@ -70,6 +70,8 @@ export function BotModelSelectionControl({
   unavailableHint,
   followLabel,
   resetLabel,
+  onlyInstanceIds,
+  resettable = true,
 }: {
   readonly environmentId: EnvironmentId;
   readonly projectId: string;
@@ -80,6 +82,8 @@ export function BotModelSelectionControl({
   readonly unavailableHint?: string;
   readonly followLabel?: string;
   readonly resetLabel?: string;
+  readonly onlyInstanceIds?: ReadonlyArray<string> | null;
+  readonly resettable?: boolean;
 }) {
   const gt = useGT();
   const settings = useEnvironmentSettings(environmentId);
@@ -89,7 +93,7 @@ export function BotModelSelectionControl({
     providers,
     settings,
     ProjectId.make(projectId),
-  );
+  ).filter((entry) => !onlyInstanceIds || onlyInstanceIds.includes(entry.instanceId));
 
   const shownSelection = value ?? botModelSelection;
   const shownInstanceId =
@@ -150,7 +154,7 @@ export function BotModelSelectionControl({
             }
           />
         ) : null}
-        {value !== null ? (
+        {value !== null && resettable ? (
           <SettingResetButton
             ariaLabel={resetLabel ?? gt("Use the Bot's own model")}
             tooltip={resetLabel ?? gt("Use the Bot's own model")}

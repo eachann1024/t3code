@@ -160,6 +160,12 @@ export interface BotCleanupWorktreeResult {
   readonly reason: string | null;
 }
 
+/** Providers that can host a Bot's conversation, and the model a new Bot gets when none is picked. */
+export interface BotModelCandidates {
+  readonly instanceIds: ReadonlyArray<string>;
+  readonly defaultSelection: ModelSelection | null;
+}
+
 export interface BotCreateInput {
   readonly name: string;
   readonly avatar?: BotAvatarSpec | undefined;
@@ -167,10 +173,7 @@ export interface BotCreateInput {
   readonly instructions?: string | undefined;
   readonly projectId?: string | undefined;
   readonly modelSelection?:
-    | {
-        readonly instanceId: string;
-        readonly model: string;
-      }
+    | (Omit<ModelSelection, "instanceId"> & { readonly instanceId: string })
     | undefined;
   readonly workerModelSelection?: ModelSelection | null | undefined;
   /** The owner's UI language, e.g. "zh"; seeds SOUL.md and the greeting in it. */
