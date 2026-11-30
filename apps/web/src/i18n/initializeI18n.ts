@@ -3,10 +3,16 @@ import { initializeGTSPA } from "gt-react";
 
 import { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./locales";
 
+const CATALOGS: Readonly<Record<string, () => Promise<{ readonly default: unknown }>>> = {
+  zh: () => import("./translations/zh.json"),
+};
+
 // English is the source text, so it never loads a chunk.
 async function loadTranslations(locale: string): Promise<unknown> {
-  if (locale === DEFAULT_LOCALE) return {};
-  const module: { default: unknown } = await import(`./translations/${locale}.json`);
+  if (locale === DEFAULT_LOCALE || !SUPPORTED_LOCALES.includes(locale)) return {};
+  const loader = CATALOGS[locale];
+  if (!loader) return {};
+  const module = await loader();
   return replaceUpstreamBrandInCatalog(module.default);
 }
 

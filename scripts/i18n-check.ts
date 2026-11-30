@@ -7,6 +7,8 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { filterForkLocales } from "@t3tools/shared/forkFeatures";
+
 // Desktop only depends on gt-i18n, so the gt CLI hides `generate` there; its script adds it back.
 // The gt CLI runs through Node because the `.bin/gt` shim is a shell script Windows cannot spawn.
 const GENERATE: Record<string, readonly [string, ...string[]]> = {
@@ -64,7 +66,7 @@ for (const [app, [command, ...args]] of Object.entries(GENERATE)) {
     NodeFS.rmSync(tmp, { recursive: true, force: true });
   }
 
-  for (const locale of config.locales) {
+  for (const locale of filterForkLocales(config.locales)) {
     const catalog: Catalog = readJson(NodePath.join(catalogDir, `${locale}.json`));
     for (const key of missingFrom(source, catalog)) {
       problems.push(`${app}: ${locale}.json is missing ${key} ${JSON.stringify(source[key])}`);

@@ -725,7 +725,7 @@ describe("bounded binary previews", () => {
     database.close();
     try {
       startI18n();
-      await setLanguage("de");
+      await setLanguage("zh");
       {
         await using screen = await render(
           <I18nProvider>
@@ -733,12 +733,12 @@ describe("bounded binary previews", () => {
           </I18nProvider>,
         );
         await vi.waitFor(() => {
-          expect(screen.container.textContent).toContain("1.000 Einträge");
+          expect(screen.container.textContent).toContain("1,000 个条目");
           expect(
             [...screen.container.querySelectorAll("tbody td")].map((cell) =>
               cell.textContent?.trim(),
             ),
-          ).toContain("25.11.2026");
+          ).toContain("2026/11/25");
         }, 10_000);
       }
       {
@@ -748,9 +748,9 @@ describe("bounded binary previews", () => {
           </I18nProvider>,
         );
         await vi.waitFor(() => {
-          expect(screen.container.textContent).toContain("items (1.050 Zeilen)");
-          expect(screen.container.textContent).toContain("1–50 von 1.050");
-          expect(screen.container.textContent).toContain("1.050 Zeilen · 1 Spalte");
+          expect(screen.container.textContent).toContain("items (1,050 行)");
+          expect(screen.container.textContent).toContain("1–50，共 1,050");
+          expect(screen.container.textContent).toContain("1,050 行 · 1 列");
         }, 10_000);
       }
     } finally {
@@ -1356,14 +1356,14 @@ describe("large text preview recovery", () => {
     };
     try {
       startI18n();
-      await setLanguage("de");
+      await setLanguage("zh");
       await using screen = await render(
         <I18nProvider>
           <LargeTextViewer name="log.txt" text={"line\n".repeat(1234)} delimiter={null} />
         </I18nProvider>,
       );
       const status = () => screen.container.querySelector('[role="status"]')?.textContent ?? "";
-      await vi.waitFor(() => expect(status()).toMatch(/^1\.234 Zeilen/), 10_000);
+      await vi.waitFor(() => expect(status()).toMatch(/^1,234 行/), 10_000);
     } finally {
       await setLanguage("en");
       __resetClientSettingsPersistenceForTests();
@@ -1698,7 +1698,7 @@ it("groups a truncated attachment's byte count in the app language, not the brow
   };
   try {
     startI18n();
-    await setLanguage("de");
+    await setLanguage("zh");
     const file = new Blob(["a".repeat(2_345_678)], { type: "text/markdown" });
     await using screen = await render(
       <I18nProvider>
@@ -1710,8 +1710,8 @@ it("groups a truncated attachment's byte count in the app language, not the brow
         />
       </I18nProvider>,
     );
-    const byteCount = () => /Datei mit (\S+) Byte/.exec(screen.container.textContent ?? "")?.[1];
-    await vi.waitFor(() => expect(byteCount()).toBe("2.345.678"), 10_000);
+    const byteCount = () => /(\S+) 字节文件的前 1 MB/.exec(screen.container.textContent ?? "")?.[1];
+    await vi.waitFor(() => expect(byteCount()).toBe("2,345,678"), 10_000);
   } finally {
     await setLanguage("en");
     __resetClientSettingsPersistenceForTests();

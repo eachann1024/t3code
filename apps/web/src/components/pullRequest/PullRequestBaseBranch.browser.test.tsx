@@ -8,7 +8,7 @@ import {
 } from "~/hooks/useSettings";
 import { I18nProvider } from "~/i18n/I18nProvider";
 import { initializeI18n } from "~/i18n/initializeI18n";
-import { startI18n, whenLocaleReady } from "~/i18n/runtime";
+import { getFormattingLocale, startI18n, whenLocaleReady } from "~/i18n/runtime";
 import { ensureLocalApi } from "~/localApi";
 import { PullRequestBaseBranch } from "./PullRequestBaseBranch";
 
@@ -32,7 +32,9 @@ it("groups the commits-behind count in the app language, not the browser's", asy
   };
   // Pick an app language whose grouping differs from the browser's, so the browser locale cannot pass.
   const [language, expected] =
-    new Intl.NumberFormat().format(1234) === "1.234" ? ["en", "1,234"] : ["de", "1.234"];
+    new Intl.NumberFormat().format(1234) === "1.234"
+      ? ["en", "1,234 commits"]
+      : ["zh", "此分支落后于 main 1,234 个提交。"];
   try {
     startI18n();
     await setLanguage(language);
@@ -47,11 +49,12 @@ it("groups the commits-behind count in the app language, not the browser's", asy
         />
       </I18nProvider>,
     );
-    await vi.waitFor(() =>
+    await vi.waitFor(() => {
+      expect(getFormattingLocale()).toBe(language);
       expect(screen.container.querySelector("button")?.getAttribute("aria-label")).toContain(
         expected,
-      ),
-    );
+      );
+    });
   } finally {
     await setLanguage("en");
     __resetClientSettingsPersistenceForTests();

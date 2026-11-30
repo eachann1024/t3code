@@ -115,10 +115,10 @@ it("shows the number error in the UI language when the thread has no repository"
   initializeI18n(() => {});
   linking.changeLink.mockReset().mockResolvedValue(undefined);
   appAtomRegistry.reset();
-  const translations = await getTranslationsSnapshot("de");
+  const translations = await getTranslationsSnapshot("zh");
   await using _screen = await render(
     <RegistryContext.Provider value={appAtomRegistry}>
-      <GTProvider locale="de" translations={translations}>
+      <GTProvider locale="zh" translations={translations}>
         <LinkPullRequestDialogHost />
       </GTProvider>
     </RegistryContext.Provider>,
@@ -134,11 +134,7 @@ it("shows the number error in the UI language when the thread has no repository"
   await userEvent.keyboard("{Enter}");
 
   await expect
-    .element(
-      page.getByText(
-        "Füge die vollständige Pull-Request-URL ein. Dieser Thread hat kein Repository, in dem die Nummer aufgelöst werden kann.",
-      ),
-    )
+    .element(page.getByText("请粘贴完整的 pull request URL；此会话没有可用于解析编号的仓库。"))
     .toBeVisible();
   expect(page.getByText(/this thread has no repository/).query()).toBeNull();
   initializeI18n(() => {});

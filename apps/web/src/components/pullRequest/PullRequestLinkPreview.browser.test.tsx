@@ -133,9 +133,9 @@ it("shows who commented on a linked comment in the active language", async () =>
       commits: [],
     },
   });
-  const translations = await getTranslationsSnapshot("ja");
+  const translations = await getTranslationsSnapshot("zh");
   await using screen = await render(
-    <GTProvider locale="ja" translations={translations}>
+    <GTProvider locale="zh" translations={translations}>
       <PullRequestLinkPreview
         link={<a href={commentUrl}>#1</a>}
         originalUrl={commentUrl}
@@ -149,7 +149,7 @@ it("shows who commented on a linked comment in the active language", async () =>
 
   await userEvent.hover(screen.getByRole("link"));
 
-  await expect.element(page.getByText(/octocat\s*がコメントしました/)).toBeVisible();
+  await expect.element(page.getByText(/octocat\s*已评论/)).toBeVisible();
 });
 
 it("shows when a pull request was opened in the active language", async () => {
@@ -166,10 +166,10 @@ it("shows when a pull request was opened in the active language", async () => {
       createdAt: "2026-08-01T00:00:00Z",
     },
   });
-  const translations = await getTranslationsSnapshot("de");
+  const translations = await getTranslationsSnapshot("zh");
   using _now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-08-03T00:00:00Z"));
   await using screen = await render(
-    <GTProvider locale="de" translations={translations}>
+    <GTProvider locale="zh" translations={translations}>
       <PullRequestLinkPreview
         link={<a href={known.url}>#1</a>}
         originalUrl={known.url}
@@ -183,6 +183,6 @@ it("shows when a pull request was opened in the active language", async () => {
 
   await userEvent.hover(screen.getByRole("link"));
 
-  await expect.element(page.getByText("eröffnet vor 2 T.", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("2 天前 打开", { exact: true })).toBeVisible();
   expect(page.getByText(/\bopened\b/i).query()).toBeNull();
 });

@@ -130,7 +130,7 @@ it("Escape cancels a review reply without closing the right panel sheet", async 
 });
 
 it("renders the outdated label in the UI language", async () => {
-  const translations = await getTranslationsSnapshot("de");
+  const translations = await getTranslationsSnapshot("zh");
   using _locale = {
     [Symbol.dispose]() {
       // GTProvider leaves its locale in a cookie; this sets it back to English.
@@ -138,7 +138,7 @@ it("renders the outdated label in the UI language", async () => {
     },
   };
   await using screen = await render(
-    <GTProvider locale="de" translations={translations}>
+    <GTProvider locale="zh" translations={translations}>
       <ReviewThreadCard
         thread={{ ...thread, isOutdated: true }}
         workspaceRoot="/workspace"
@@ -159,5 +159,5 @@ it("renders the outdated label in the UI language", async () => {
     </GTProvider>,
   );
 
-  await expect.element(screen.getByText("Veraltet", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("已过时", { exact: true })).toBeVisible();
 });

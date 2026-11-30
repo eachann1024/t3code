@@ -134,8 +134,8 @@ describe("ThemeImportDialog", () => {
       await userEvent.fill(page.getByRole("searchbox"), "night");
       await expect.element(page.getByText("acme · 1.2M downloads", { exact: true })).toBeVisible();
 
-      await setLanguage("ru");
-      await expect.element(page.getByText(/^acme · Скачиваний: 1,2\s+млн$/)).toBeVisible();
+      await setLanguage("zh");
+      await expect.element(page.getByText("acme · 120万 次下载", { exact: true })).toBeVisible();
     } finally {
       await setLanguage("en");
       __resetClientSettingsPersistenceForTests();
@@ -377,9 +377,9 @@ it("sizes an oversized theme file just under 1 MB as 1.00 MB", async () => {
 
 it("names an oversized file in a batch import in the UI language", async () => {
   using _themes = isolateThemes();
-  const translations = await getTranslationsSnapshot("de");
+  const translations = await getTranslationsSnapshot("zh");
   // Mirrors the runtime: `m()` reads the active locale once its catalog is loaded.
-  setActiveLocale("de");
+  setActiveLocale("zh");
   using _locale = {
     [Symbol.dispose]() {
       setActiveLocale("en");
@@ -388,7 +388,7 @@ it("names an oversized file in a batch import in the UI language", async () => {
     },
   };
   await using _screen = await render(
-    <GTProvider locale="de" translations={translations}>
+    <GTProvider locale="zh" translations={translations}>
       <ThemeImportDialog
         open
         onOpenChange={() => {}}
@@ -406,7 +406,7 @@ it("names an oversized file in a batch import in the UI language", async () => {
   await expect
     .element(page.getByRole("alert"))
     .toHaveTextContent(
-      "huge.json: Diese Datei ist 1.00 MB groß. Design-Dateien haben nur wenige KB, daher wurde sie nicht gelesen (Limit 256 KB).",
+      "huge.json: 文件大小为 1.00 MB。主题文件通常只有几 KB，因此未读取此文件（上限 256 KB）。",
     );
 });
 

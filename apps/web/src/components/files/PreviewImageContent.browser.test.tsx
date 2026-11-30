@@ -9,7 +9,7 @@ import {
 } from "~/hooks/useSettings";
 import { I18nProvider } from "~/i18n/I18nProvider";
 import { initializeI18n } from "~/i18n/initializeI18n";
-import { startI18n, whenLocaleReady } from "~/i18n/runtime";
+import { getFormattingLocale, startI18n, whenLocaleReady } from "~/i18n/runtime";
 import { ensureLocalApi } from "~/localApi";
 import PreviewImageContent from "./PreviewImageContent";
 
@@ -84,7 +84,7 @@ it("groups the image size in the app language, not the browser's", async () => {
   };
   try {
     startI18n();
-    await setLanguage("de");
+    await setLanguage("zh");
     const host = document.createElement("div");
     host.style.cssText = "display:flex;flex-direction:column;width:500px;height:600px";
     await using _screen = await render(
@@ -93,7 +93,11 @@ it("groups the image size in the app language, not the browser's", async () => {
       </I18nProvider>,
       { container: host },
     );
-    await vi.waitFor(() => expect(host.textContent).toContain("1.600 × 900"));
+    await vi.waitFor(() => {
+      expect(getFormattingLocale()).toBe("zh");
+      expect(host.textContent).toContain("1,600 × 900");
+      expect(host.querySelector('button[aria-label="放大"]')).not.toBeNull();
+    });
   } finally {
     await setLanguage("en");
     __resetClientSettingsPersistenceForTests();

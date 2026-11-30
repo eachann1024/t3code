@@ -16,15 +16,6 @@ const DEFAULT_LOCALE = FORK_FALLBACK_LOCALE || "en";
 
 // English is the source text and loads nothing. Keep the keys in step with gt.config.json.
 const CATALOGS: Readonly<Record<string, () => Promise<{ readonly default: Catalog }>>> = {
-  de: () => import("./translations/de.json", { with: { type: "json" } }),
-  es: () => import("./translations/es.json", { with: { type: "json" } }),
-  fr: () => import("./translations/fr.json", { with: { type: "json" } }),
-  ja: () => import("./translations/ja.json", { with: { type: "json" } }),
-  ko: () => import("./translations/ko.json", { with: { type: "json" } }),
-  pl: () => import("./translations/pl.json", { with: { type: "json" } }),
-  "pt-BR": () => import("./translations/pt-BR.json", { with: { type: "json" } }),
-  ru: () => import("./translations/ru.json", { with: { type: "json" } }),
-  sv: () => import("./translations/sv.json", { with: { type: "json" } }),
   zh: () => import("./translations/zh.json", { with: { type: "json" } }),
 };
 const filteredLocales = filterForkLocales([DEFAULT_LOCALE, ...Object.keys(CATALOGS)]);
@@ -68,7 +59,9 @@ export function onLocaleChange(listener: () => void): () => void {
 const loadCatalog = async (locale: string): Promise<Catalog> => {
   const loaded = loadedCatalogs.get(locale);
   if (loaded) return loaded;
-  const raw = (await CATALOGS[locale]!()).default;
+  const loader = CATALOGS[locale];
+  if (!loader) return {};
+  const raw = (await loader()).default;
   const catalog = replaceUpstreamBrandInCatalog(raw) as Catalog;
   loadedCatalogs.set(locale, catalog);
   return catalog;
