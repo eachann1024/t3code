@@ -96,7 +96,15 @@ import * as BotHome from "./BotHome.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotWorktreeMerge from "./BotWorktreeMerge.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
-import { classifyBotTask, loadBotModelRouting, routedModelsFor } from "./BotModelRouting.ts";
+import {
+  classifyBotTask,
+  loadBotModelRouting,
+  readBotModelRouting,
+  resetBotModelRouting,
+  routedModelsFor,
+  saveBotModelRouting,
+  type BotModelRoutingReadResult,
+} from "./BotModelRouting.ts";
 import { BOT_DESCRIPTION_MAX_LENGTH, BOT_NAME_MAX_LENGTH } from "./types.ts";
 import type {
   BotAvatarSpec,
@@ -648,6 +656,11 @@ export class BotCollabService extends Context.Service<
     readonly writeBotFiles: (
       input: BotWriteFilesInput,
     ) => Effect.Effect<BotHome.BotFiles, BotCollabError>;
+    readonly getModelRouting: () => Effect.Effect<BotModelRoutingReadResult, BotCollabError>;
+    readonly updateModelRouting: (
+      input: unknown,
+    ) => Effect.Effect<BotModelRoutingReadResult, BotCollabError>;
+    readonly resetModelRouting: () => Effect.Effect<BotModelRoutingReadResult, BotCollabError>;
     readonly tidyNow: (botId: string) => Effect.Effect<BotRecord, BotCollabError>;
     readonly patrolNow: (botId: string) => Effect.Effect<BotRecord, BotCollabError>;
     readonly patrolReport: (
@@ -12062,6 +12075,40 @@ const make = Effect.fn("BotCollabService.make")(function* (
     };
   });
 
+  const modelRoutingWriteLock = yield* Semaphore.make(1);
+
+  const getModelRouting: BotCollabService["Service"]["getModelRouting"] = Effect.fn(
+    "BotCollabService.getModelRouting",
+  )(function* () {
+    return yield* readBotModelRouting(fs, pathService, serverConfig.stateDir);
+  });
+
+  const mapRoutingError = (error: { readonly code: string; readonly detail: string }) =>
+    makeBotCollabError(
+      error.code === "invalid_routing" ? "invalid_request" : "bot_files_failed",
+      error.detail,
+    );
+
+  const updateModelRouting: BotCollabService["Service"]["updateModelRouting"] = Effect.fn(
+    "BotCollabService.updateModelRouting",
+  )(function* (input) {
+    return yield* modelRoutingWriteLock.withPermits(1)(
+      saveBotModelRouting(fs, pathService, serverConfig.stateDir, input).pipe(
+        Effect.mapError(mapRoutingError),
+      ),
+    );
+  });
+
+  const resetModelRouting: BotCollabService["Service"]["resetModelRouting"] = Effect.fn(
+    "BotCollabService.resetModelRouting",
+  )(function* () {
+    return yield* modelRoutingWriteLock.withPermits(1)(
+      resetBotModelRouting(fs, pathService, serverConfig.stateDir).pipe(
+        Effect.mapError(mapRoutingError),
+      ),
+    );
+  });
+
   return BotCollabService.of({
     getSnapshot,
     getSnapshotForCaller,
@@ -12091,6 +12138,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
     deleteBot,
     readBotFiles,
     writeBotFiles,
+    getModelRouting,
+    updateModelRouting,
+    resetModelRouting,
     tidyNow,
     patrolNow,
     patrolReport,

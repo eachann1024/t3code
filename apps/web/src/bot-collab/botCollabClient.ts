@@ -417,6 +417,59 @@ export async function writeBotFiles(
   });
 }
 
+export type BotTaskKind =
+  | "implement"
+  | "fix"
+  | "investigate"
+  | "chore"
+  | "review"
+  | "web"
+  | "design"
+  | "hard";
+
+export interface BotModelRoutingRule {
+  readonly kind: BotTaskKind;
+  readonly label: string;
+  readonly keywords?: ReadonlyArray<string>;
+  readonly models: ReadonlyArray<ModelSelection>;
+}
+
+export interface BotModelRoutingTable {
+  readonly version: 1;
+  readonly rules: ReadonlyArray<BotModelRoutingRule>;
+}
+
+export interface BotModelRoutingResponse {
+  readonly table: BotModelRoutingTable;
+  readonly defaults: BotModelRoutingTable;
+  readonly fellBackToDefault: boolean;
+}
+
+export async function readBotModelRouting(
+  environmentId: EnvironmentId | null,
+): Promise<BotModelRoutingResponse> {
+  return await requestJson<BotModelRoutingResponse>(environmentId, "/api/bot/model-routing");
+}
+
+export async function writeBotModelRouting(
+  environmentId: EnvironmentId | null,
+  table: BotModelRoutingTable,
+): Promise<BotModelRoutingResponse> {
+  return await requestJson<BotModelRoutingResponse>(environmentId, "/api/bot/model-routing", {
+    method: "POST",
+    body: JSON.stringify(table),
+  });
+}
+
+export async function resetBotModelRouting(
+  environmentId: EnvironmentId | null,
+): Promise<BotModelRoutingResponse> {
+  return await requestJson<BotModelRoutingResponse>(environmentId, "/api/bot/model-routing/reset", {
+    method: "POST",
+    body: "{}",
+  });
+}
+
 export async function tidyBotNow(
   environmentId: EnvironmentId | null,
   botId: string,

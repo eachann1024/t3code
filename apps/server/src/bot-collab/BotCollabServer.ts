@@ -173,6 +173,7 @@ const decodeMemoryAddBody = Schema.decodeUnknownEffect(MemoryAddBody);
 const decodeMemoryEditBody = Schema.decodeUnknownEffect(MemoryEditBody);
 const decodeMemoryLineIdBody = Schema.decodeUnknownEffect(MemoryLineIdBody);
 const decodeMemoryBatchIdBody = Schema.decodeUnknownEffect(MemoryBatchIdBody);
+const decodeUnknownBody = Schema.decodeUnknownEffect(Schema.Unknown);
 const encodeSnapshotJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 type BotCollabRouteError =
@@ -688,6 +689,43 @@ const layerRepoPostMergeRoute = HttpRouter.add(
   ),
 );
 
+const layerGetModelRoutingRoute = HttpRouter.add(
+  "GET",
+  "/api/bot/model-routing",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationReadScope);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.getModelRouting());
+    }),
+  ),
+);
+
+const layerUpdateModelRoutingRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/model-routing",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeUnknownBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.updateModelRouting(body));
+    }),
+  ),
+);
+
+const layerResetModelRoutingRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/model-routing/reset",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.resetModelRouting());
+    }),
+  ),
+);
+
 export const httpRoutesLayer = Layer.mergeAll(
   layerStateRoute,
   layerEventsRoute,
@@ -717,6 +755,9 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerMemoryRestoreRoute,
   layerMemoryUndoRoute,
   layerRepoPostMergeRoute,
+  layerGetModelRoutingRoute,
+  layerUpdateModelRoutingRoute,
+  layerResetModelRoutingRoute,
 );
 
 export const layer = BotCollabServiceModule.layer.pipe(

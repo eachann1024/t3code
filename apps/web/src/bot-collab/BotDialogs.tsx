@@ -15,11 +15,9 @@ import {
   toLegacyBotTidyUpdate,
 } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react";
-import { ChevronRightIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { Button } from "../components/ui/button";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../components/ui/collapsible";
 import {
   Dialog,
   DialogDescription,
@@ -299,13 +297,10 @@ export function NewBotDialog({
     BOT_AVATAR_COLORS[existingBots.length % BOT_AVATAR_COLORS.length] ?? "indigo";
 
   const [description, setDescription] = useState("");
-  const [name, setName] = useState("");
-  const [color, setColor] = useState<BotAvatarColor | null>(null);
-  const [image, setImage] = useState<string | undefined>(undefined);
-  const [projectId, setProjectId] = useState<string>(resolveInitialProjectId);
-  const [botModel, setBotModel] = useState<ModelSelection | null>(null);
-  const [newWorkerModel, setNewWorkerModel] = useState<ModelSelection | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Reset the form each time the dialog opens fresh.
   const [wasOpen, setWasOpen] = useState(open);
@@ -313,138 +308,123 @@ export function NewBotDialog({
     setWasOpen(open);
     if (open) {
       setDescription("");
-      setName("");
-      setColor(null);
-      setImage(undefined);
-      setProjectId(resolveInitialProjectId());
-      setBotModel(null);
-      setNewWorkerModel(null);
+      setCreateError(null);
+      setSubmitting(false);
     }
   }
+
+  const examples = [
+    gt("Watch release progress and tell me what shipped"),
+    gt("Organize the Downloads folder every morning"),
+    gt("Check production errors and summarize them"),
+  ];
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     const trimmedDescription = description.trim();
-    if (!trimmedDescription || submitting) return;
+    if (!trimmedDescription || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
+    setCreateError(null);
+    const initialProjectId = resolveInitialProjectId();
     try {
       const bot = await createBot(environmentId, {
-        name: name.trim() || defaultName,
-        avatar: { color: color ?? defaultColor, ...(image ? { image } : {}) },
+        name: defaultName,
+        avatar: { color: defaultColor },
         description: trimmedDescription,
-        ...(projectId ? { projectId } : {}),
-        ...(botModel
-          ? { modelSelection: { instanceId: botModel.instanceId, model: botModel.model } }
-          : {}),
-        ...(newWorkerModel ? { workerModelSelection: newWorkerModel } : {}),
+        ...(initialProjectId ? { projectId: initialProjectId } : {}),
         locale,
       });
+      submittingRef.current = false;
       setSubmitting(false);
       onOpenChange(false);
       onCreated(bot);
     } catch (error) {
+      submittingRef.current = false;
       setSubmitting(false);
-      toastManager.add({
-        type: "error",
-        title: gt("Failed to create bot"),
-        description: errorText(error),
-      });
+      setCreateError(errorText(error));
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && submittingRef.current) return;
+        onOpenChange(nextOpen);
+      }}
+    >
       <DialogPopup className="max-w-md">
         <DialogHeader>
           <DialogTitle>{gt("New bot")}</DialogTitle>
-          <DialogDescription>{gt("Bots always run with full access.")}</DialogDescription>
         </DialogHeader>
         <DialogPanel>
           <form
             id={CREATE_FORM_ID}
             onSubmit={(event) => void handleSubmit(event)}
-            className="flex flex-col gap-5"
+            className="flex flex-col gap-3"
           >
             <div className="flex flex-col gap-2">
               <label htmlFor="bot-create-desc" className="text-sm font-medium text-foreground">
-                {gt("What is it in charge of?")}
+                {gt("What it is in charge of")}
               </label>
-              <Input
+              <Textarea
+                ref={textareaRef}
                 id="bot-create-desc"
                 autoFocus
+                rows={3}
+                disabled={submitting}
                 maxLength={BOT_DESCRIPTION_MAX_LENGTH}
                 value={description}
-                onChange={(event) => setDescription(event.target.value)}
-                placeholder={gt("Looks after releases and reports what shipped")}
+                onChange={(event) => {
+                  setDescription(event.target.value);
+                  if (createError) setCreateError(null);
+                }}
+                onKeyDown={(event) => {
+                  if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }}
+                placeholder={gt("e.g. Watch release progress and tell me what shipped")}
+                className="min-h-23 resize-none"
               />
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                {examples.map((example) => (
+                  <button
+                    key={example}
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => {
+                      setDescription(example);
+                      if (createError) setCreateError(null);
+                      textareaRef.current?.focus();
+                    }}
+                    className="min-h-8 cursor-pointer rounded-full border border-border bg-background/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    {example}
+                  </button>
+                ))}
+              </div>
             </div>
-
-            <Collapsible>
-              <CollapsibleTrigger className="flex cursor-pointer items-center gap-1 rounded-md text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-panel-open:[&_svg]:rotate-90">
-                <ChevronRightIcon aria-hidden className="size-3.5 transition-transform" />
-                {gt("More settings")}
-              </CollapsibleTrigger>
-              <CollapsiblePanel>
-                <div className="flex flex-col gap-4 pt-4">
-                  <BotIdentityFields
-                    idPrefix="bot-create"
-                    name={name}
-                    namePlaceholder={defaultName}
-                    onNameChange={setName}
-                    color={color ?? defaultColor}
-                    onColorChange={setColor}
-                    image={image}
-                    onImageChange={setImage}
-                  />
-
-                  {envProjects.length > 0 ? (
-                    <BotProjectSelect
-                      id="bot-create-project"
-                      label={gt("Work folder")}
-                      projects={envProjects}
-                      value={projectId}
-                      onChange={setProjectId}
-                    />
-                  ) : null}
-
-                  {projectId && environmentId !== null ? (
-                    <>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-xs font-medium text-foreground">
-                          {gt("Bot model")}
-                        </span>
-                        <BotModelSelectionControl
-                          environmentId={environmentId}
-                          projectId={projectId}
-                          botModelSelection={null}
-                          value={botModel}
-                          onChange={setBotModel}
-                          followLabel={gt("Use the default model")}
-                          resetLabel={gt("Use the default model")}
-                        />
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <span className="text-xs font-medium text-foreground">
-                          {gt("Model for the tasks it hands out")}
-                        </span>
-                        <BotModelSelectionControl
-                          environmentId={environmentId}
-                          projectId={projectId}
-                          botModelSelection={botModel}
-                          value={newWorkerModel}
-                          onChange={setNewWorkerModel}
-                          followLabel={gt("Use the Bot's own model")}
-                        />
-                      </div>
-                    </>
-                  ) : null}
-                </div>
-              </CollapsiblePanel>
-            </Collapsible>
+            {createError ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                {createError}
+              </div>
+            ) : null}
           </form>
         </DialogPanel>
         <DialogFooter>
-          <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={submitting}
+            onClick={() => onOpenChange(false)}
+          >
             {gt("Cancel")}
           </Button>
           <Button
@@ -453,7 +433,9 @@ export function NewBotDialog({
             size="sm"
             disabled={!description.trim() || submitting}
           >
-            {gt("Create bot")}
+            {submitting
+              ? gt("Creating…", { $context: "button, creates a new Bot" })
+              : gt("Create", { $context: "button, creates a new Bot" })}
           </Button>
         </DialogFooter>
       </DialogPopup>

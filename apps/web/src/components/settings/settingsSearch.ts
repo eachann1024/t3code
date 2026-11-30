@@ -1159,6 +1159,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     textGeneratorsOnly: true,
   },
   {
+    id: "bot-model-routing",
+    title: msg("Bot model routing"),
+    to: "/settings/providers",
+    searchTerms: [
+      msg("bot model routing fallback implement fix investigate chore review web design hard"),
+    ],
+    providerSettingsOnly: true,
+  },
+  {
     id: "provider-health-check-interval",
     title: msg("Health check interval"),
     to: "/settings/providers",

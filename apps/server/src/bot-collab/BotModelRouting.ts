@@ -1,4 +1,5 @@
 import { ModelSelection } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -32,12 +33,83 @@ const RoutingTable = Schema.Struct({
 });
 export type BotModelRoutingTable = typeof RoutingTable.Type;
 
+export interface BotModelRoutingReadResult {
+  readonly table: BotModelRoutingTable;
+  readonly defaults: BotModelRoutingTable;
+  readonly fellBackToDefault: boolean;
+}
+
+export class BotModelRoutingError extends Schema.TaggedError<BotModelRoutingError>()(
+  "BotModelRoutingError",
+  {
+    code: Schema.Literals(["invalid_routing", "io_failed"]),
+    detail: Schema.String,
+  },
+) {}
+
+const decodeTable = Schema.decodeUnknownEffect(RoutingTable);
 const decodeTableText = Schema.decodeUnknownEffect(Schema.fromJsonString(RoutingTable));
 
-const BUNDLED_ROUTING_TABLE: BotModelRoutingTable =
+const DEFAULT_BOT_MODEL_ROUTING_TABLE: BotModelRoutingTable =
   Schema.decodeUnknownSync(RoutingTable)(defaultsJson);
 
 const BUNDLED_TEXT = `${JSON.stringify(defaultsJson, null, 2)}\n`;
+const ROUTING_FILENAME = "bot-model-routing.json";
+let tempWriteCounter = 0;
+
+function formatRoutingTableJson(table: BotModelRoutingTable): string {
+  return `${JSON.stringify(table, null, 2)}\n`;
+}
+
+function normalizeReadTable(parsed: BotModelRoutingTable): BotModelRoutingTable {
+  const byKind = new Map<BotTaskKind, (typeof parsed.rules)[number]>();
+  for (const rule of parsed.rules) {
+    if (!byKind.has(rule.kind)) {
+      byKind.set(rule.kind, rule);
+    }
+  }
+  const rules: Array<(typeof parsed.rules)[number]> = [];
+  for (const kind of byKind.keys()) {
+    const rule = byKind.get(kind);
+    if (rule) rules.push(rule);
+  }
+  for (const def of DEFAULT_BOT_MODEL_ROUTING_TABLE.rules) {
+    if (!byKind.has(def.kind)) {
+      rules.push(def);
+    }
+  }
+  return { version: 1, rules };
+}
+
+function writeTableAtomically(
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  stateDir: string,
+  text: string,
+): Effect.Effect<void, BotModelRoutingError> {
+  const filePath = path.join(stateDir, ROUTING_FILENAME);
+  return Effect.gen(function* () {
+    const nowMs = yield* Clock.currentTimeMillis;
+    tempWriteCounter += 1;
+    const tempPath = path.join(
+      stateDir,
+      `.${ROUTING_FILENAME}.${process.pid}.${nowMs}.${tempWriteCounter}.tmp`,
+    );
+    yield* Effect.gen(function* () {
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.writeFileString(tempPath, text);
+      yield* fs.rename(tempPath, filePath);
+    }).pipe(Effect.tapError(() => fs.remove(tempPath).pipe(Effect.ignore)));
+  }).pipe(
+    Effect.mapError(
+      (error) =>
+        new BotModelRoutingError({
+          code: "io_failed",
+          detail: `Failed to write ${ROUTING_FILENAME}: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+    ),
+  );
+}
 
 /** Titles only: every spec carries the same commit/cleanup boilerplate. Ties go to the earlier rule. */
 export function classifyBotTask(
@@ -69,22 +141,129 @@ export function routedModelsFor(
  * The owner's table lives beside the Bot data so it can be edited by hand. The first read writes the
  * bundled one; a file that no longer parses is ignored rather than stopping dispatch.
  */
+export const readBotModelRouting = Effect.fn("BotModelRouting.read")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  stateDir: string,
+): Effect.fn.Return<BotModelRoutingReadResult> {
+  const filePath = path.join(stateDir, ROUTING_FILENAME);
+  const text = yield* fs.readFileString(filePath).pipe(Effect.option);
+  if (text._tag === "None") {
+    yield* writeTableAtomically(fs, path, stateDir, BUNDLED_TEXT).pipe(Effect.ignore);
+    return {
+      table: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+      defaults: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+      fellBackToDefault: false,
+    };
+  }
+  return yield* decodeTableText(text.value).pipe(
+    Effect.map((table) => ({
+      table: normalizeReadTable(table),
+      defaults: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+      fellBackToDefault: false,
+    })),
+    Effect.catch((error) =>
+      Effect.logWarning(`bot-model-routing.json ignored: ${String(error)}`).pipe(
+        Effect.as({
+          table: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+          defaults: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+          fellBackToDefault: true,
+        }),
+      ),
+    ),
+  );
+});
+
 export const loadBotModelRouting = Effect.fn("BotModelRouting.load")(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
   stateDir: string,
 ) {
-  const filePath = path.join(stateDir, "bot-model-routing.json");
-  const text = yield* fs.readFileString(filePath).pipe(Effect.option);
-  if (text._tag === "None") {
-    yield* fs.writeFileString(filePath, BUNDLED_TEXT).pipe(Effect.ignore);
-    return BUNDLED_ROUTING_TABLE;
-  }
-  return yield* decodeTableText(text.value).pipe(
-    Effect.catch((error) =>
-      Effect.logWarning(`bot-model-routing.json ignored: ${String(error)}`).pipe(
-        Effect.as(BUNDLED_ROUTING_TABLE),
-      ),
+  return (yield* readBotModelRouting(fs, path, stateDir)).table;
+});
+
+export const saveBotModelRouting = Effect.fn("BotModelRouting.save")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  stateDir: string,
+  input: unknown,
+): Effect.fn.Return<BotModelRoutingReadResult, BotModelRoutingError> {
+  const decoded = yield* decodeTable(input).pipe(
+    Effect.mapError(
+      (error) =>
+        new BotModelRoutingError({
+          code: "invalid_routing",
+          detail: `Invalid bot model routing table: ${error.message}`,
+        }),
     ),
   );
+
+  const byKind = new Map<BotTaskKind, (typeof decoded.rules)[number]>();
+  for (const rule of decoded.rules) {
+    if (byKind.has(rule.kind)) {
+      return yield* new BotModelRoutingError({
+        code: "invalid_routing",
+        detail: `Duplicate routing rule for task kind "${rule.kind}".`,
+      });
+    }
+    const seenModels = new Set<string>();
+    for (const model of rule.models) {
+      const modelKey = `${model.instanceId}\u0000${model.model}`;
+      if (seenModels.has(modelKey)) {
+        return yield* new BotModelRoutingError({
+          code: "invalid_routing",
+          detail: `Duplicate model "${model.instanceId} / ${model.model}" in "${rule.kind}" rule.`,
+        });
+      }
+      seenModels.add(modelKey);
+    }
+    byKind.set(rule.kind, rule);
+  }
+
+  for (const kind of BOT_TASK_KINDS) {
+    if (!byKind.has(kind)) {
+      return yield* new BotModelRoutingError({
+        code: "invalid_routing",
+        detail: `Missing routing rule for task kind "${kind}".`,
+      });
+    }
+  }
+
+  const existing = (yield* readBotModelRouting(fs, path, stateDir)).table;
+  const existingByKind = new Map(existing.rules.map((rule) => [rule.kind, rule] as const));
+
+  // Keep canonical rule order and keywords so classifyBotTask tie-breaking stays stable.
+  const rules = DEFAULT_BOT_MODEL_ROUTING_TABLE.rules.map((bundled) => {
+    const incoming = byKind.get(bundled.kind)!;
+    const prev = existingByKind.get(bundled.kind);
+    const label = incoming.label.trim() || prev?.label || bundled.label;
+    const keywords = incoming.keywords ?? prev?.keywords ?? bundled.keywords;
+    return {
+      kind: bundled.kind,
+      label,
+      ...(keywords !== undefined ? { keywords } : {}),
+      models: incoming.models,
+    };
+  });
+
+  const normalized: BotModelRoutingTable = { version: 1, rules };
+  yield* writeTableAtomically(fs, path, stateDir, formatRoutingTableJson(normalized));
+  return {
+    table: normalized,
+    defaults: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+    fellBackToDefault: false,
+  };
+});
+
+export const resetBotModelRouting = Effect.fn("BotModelRouting.reset")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  stateDir: string,
+): Effect.fn.Return<BotModelRoutingReadResult, BotModelRoutingError> {
+  yield* writeTableAtomically(fs, path, stateDir, BUNDLED_TEXT);
+  return {
+    table: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+    defaults: DEFAULT_BOT_MODEL_ROUTING_TABLE,
+    fellBackToDefault: false,
+  };
 });
