@@ -19,8 +19,10 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
     sql
       .withTransaction(
         Effect.gen(function* () {
-          const same = yield* sql<{ readonly id: string }>`
-            SELECT id FROM bot_collab_outbox WHERE dedupe_key = ${input.dedupeKey} LIMIT 1
+          const same = yield* sql<{ readonly outbox_id: string }>`
+            SELECT outbox_id FROM bot_collab_outbox_keys
+            WHERE dedupe_key = ${input.dedupeKey}
+            LIMIT 1
           `;
           if (same.length > 0) return;
           if (input.taskId !== null) {
@@ -31,6 +33,7 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
                 SELECT id FROM bot_collab_outbox
                 WHERE kind = 'coordinator_wake'
                   AND status = 'pending'
+                  AND send_attempted = 0
                   AND target_thread_id = ${input.targetThreadId}
                   AND task_id = ${input.taskId}
                 ORDER BY created_at ASC
@@ -38,7 +41,14 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
               )
               RETURNING id
             `;
-            if (merged.length > 0) return;
+            const mergedId = merged[0]?.id;
+            if (mergedId !== undefined) {
+              yield* sql`
+                INSERT INTO bot_collab_outbox_keys (dedupe_key, outbox_id)
+                VALUES (${input.dedupeKey}, ${mergedId})
+              `;
+              return;
+            }
           }
           yield* insertOutboxRow(input);
         }),
@@ -102,9 +112,15 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
       const rows = yield* sql<{ readonly id: string }>`
         UPDATE bot_collab_outbox
         SET text = text || char(10) || ${input.line}
-        WHERE dedupe_key = ${dedupeKey}
-          AND kind = 'coordinator_wake'
-          AND status = 'pending'
+        WHERE id = (
+          SELECT k.outbox_id
+          FROM bot_collab_outbox_keys k
+          JOIN bot_collab_outbox o ON o.id = k.outbox_id
+          WHERE k.dedupe_key = ${dedupeKey}
+            AND o.kind = 'coordinator_wake'
+            AND o.status = 'pending'
+            AND o.send_attempted = 0
+        )
         RETURNING id
       `;
       if (rows.length > 0) return true;
@@ -120,6 +136,17 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
       LIMIT 50
     `.pipe(
       Effect.map((rows) => rows.map(decodeOutbox)),
+      Effect.orDie,
+    );
+
+  const claimOutboxSend: BotCollabStore["Service"]["claimOutboxSend"] = (id) =>
+    sql<{ readonly text: string }>`
+      UPDATE bot_collab_outbox
+      SET send_attempted = 1
+      WHERE id = ${id} AND status = 'pending'
+      RETURNING text
+    `.pipe(
+      Effect.map((rows) => rows[0]?.text ?? null),
       Effect.orDie,
     );
 
@@ -176,6 +203,7 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
     markQuietEventsDelivered,
     appendLineToPendingWake,
     listPendingOutbox,
+    claimOutboxSend,
     markOutboxDelivered,
     markOutboxRetry,
     markOutboxDead,

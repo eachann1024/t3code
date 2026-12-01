@@ -755,7 +755,7 @@ export class BotCollabStore extends Context.Service<
         readonly createdAt: string;
       }>
     >;
-    /** The outbox row with this key, whatever its delivery state. */
+    /** The letter that carries this key, including one folded into another letter. */
     readonly getOutboxByDedupeKey: (dedupeKey: string) => Effect.Effect<BotOutboxRecord | null>;
     readonly askQuestionAtomically: (input: {
       readonly question: BotQuestionRecord;
@@ -807,7 +807,8 @@ export class BotCollabStore extends Context.Service<
     readonly enqueueOutbox: (input: NewOutboxInput) => Effect.Effect<void>;
     /**
      * Queues a coordinator wake, or folds its text into a wake for the same thread and task that
-     * has not been delivered yet, so the coordinator is woken once. A repeated key is ignored.
+     * is still pending and has not been sent yet. A key already recorded, including one folded
+     * into another letter, is ignored.
      */
     readonly enqueueWakeMerging: (input: NewOutboxInput) => Effect.Effect<void>;
     /** Records an event that needs no wake; false when this key was already recorded. */
@@ -833,11 +834,16 @@ export class BotCollabStore extends Context.Service<
       readonly uptoIso: string;
       readonly now: string;
     }) => Effect.Effect<void>;
-    /** Adds a line to the first undelivered wake with one of these keys. False when none is waiting. */
+    /**
+     * Adds a line to the first pending wake that carries one of these keys and has not been sent
+     * yet. False when none can still be changed.
+     */
     readonly appendLineToPendingWake: (input: {
       readonly dedupeKeys: ReadonlyArray<string>;
       readonly line: string;
     }) => Effect.Effect<boolean>;
+    /** Freezes a pending letter's text for send. Null when it is no longer pending. */
+    readonly claimOutboxSend: (id: string) => Effect.Effect<string | null>;
     readonly listPendingOutbox: (nowMs: number) => Effect.Effect<ReadonlyArray<BotOutboxRecord>>;
     readonly markOutboxDelivered: (id: string, now: string) => Effect.Effect<void>;
     readonly markOutboxRetry: (

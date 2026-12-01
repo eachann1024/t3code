@@ -208,6 +208,8 @@ const decodeTrimmedNonEmptyString = Schema.decodeEffect(TrimmedNonEmptyString);
 
 // A Bot never waits for its owner, so its conversation and upkeep always run with full access.
 const BOT_RUNTIME_MODE: RuntimeMode = "full-access";
+/** How long a launch waits after its coordinator thread could not be read. */
+const COORDINATOR_READ_RETRY_MS = 5_000;
 const decodeScheduledTaskInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
 function tidyTaskId(botId: string): ScheduledTaskId {
@@ -1465,6 +1467,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
     PubSub.shutdown,
   );
   const outboxSemaphore = Semaphore.makeUnsafe(1);
+  /** Takeovers whose worker thread could not be read at startup. The watchdog judges them again. */
+  const takeoverUnreadIds = new Set<string>();
+  /** Takeovers a coordinator is running now. Only that call settles them. */
+  const liveTakeoverIds = new Set<string>();
+  /** Tasks whose ended turn could not be judged because a read failed. */
+  const turnUnreadIds = new Set<string>();
   const withKeyedLock = <A, E, R>(
     locks: Map<string, Semaphore.Semaphore>,
     key: string,
@@ -1955,15 +1963,63 @@ const make = Effect.fn("BotCollabService.make")(function* (
     } satisfies BotCollabStore.NewOutboxInput;
   });
 
-  const isPermanentDeliveryError = (detail: string): boolean => {
-    const lower = detail.toLowerCase();
+  /**
+   * A successful read of a missing or deleted thread is absent. A failed read is unread.
+   * `getThreadShell` returns null when the row is gone; it fails with `OrchestratorProjectionError`
+   * when the read itself fails. `getThreadRecords` fails for both, so callers use it only after a
+   * present shell and treat a failure as unread.
+   */
+  const readThreadShell = (threadId: string) =>
+    threadManagement.getThreadShell(ThreadId.make(threadId)).pipe(
+      Effect.map((shell) =>
+        shell === null ? ({ _tag: "absent" } as const) : { _tag: "present" as const, shell },
+      ),
+      Effect.orElseSucceed(() => ({ _tag: "unread" }) as const),
+    );
+
+  const readThreadRecords = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.map((value) => ({ _tag: "present" as const, value })),
+      Effect.orElseSucceed(() => ({ _tag: "unread" as const })),
+    );
+
+  const isPermanentDeliveryCause = (cause: Cause.Cause<unknown>): boolean => {
+    const error = Cause.squash(cause);
+    if (typeof error !== "object" || error === null || !("_tag" in error)) return false;
+    const tag = (error as { readonly _tag: unknown })._tag;
     return (
-      lower.includes("not found") ||
-      lower.includes("deleted") ||
-      lower.includes("archived") ||
-      lower.includes("missing")
+      tag === "ThreadManagementThreadNotFoundError" || tag === "ThreadManagementThreadArchivedError"
     );
   };
+
+  const settleStoppingTakeover = Effect.fn("BotCollabService.settleStoppingTakeover")(function* (
+    task: BotTaskRecord,
+    now: string,
+  ) {
+    if (task.workerThreadId !== null) {
+      const read = yield* readThreadShell(task.workerThreadId);
+      if (read._tag === "unread") return "unread" as const;
+      const shell = read._tag === "present" ? read.shell : null;
+      if (shell !== null && shell.deletedAt === null && shell.activeRunId !== null) {
+        yield* store.clearTakeover(task.id);
+        return "active" as const;
+      }
+    }
+    if (task.dispatchId !== null) {
+      yield* store.releaseTakeoverForRelaunch({
+        taskId: task.id,
+        expectedDispatchId: task.dispatchId,
+        spec: withTakeoverSpec(
+          task.spec,
+          "The previous takeover was interrupted by a restart. Continue in this same folder.",
+        ),
+        now,
+      });
+      return "relaunched" as const;
+    }
+    yield* store.clearTakeover(task.id);
+    return "cleared" as const;
+  });
 
   const flushOutbox = Effect.gen(function* () {
     const deadWakeThreadIds = yield* outboxSemaphore.withPermits(1)(
@@ -1974,6 +2030,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
         const now = yield* nowIso;
         const deadThreads = new Set<string>();
+        const giveUpOrRetry = Effect.fn("BotCollabService.giveUpOrRetry")(function* (
+          item: (typeof pending)[number],
+          errMsg: string,
+          permanent: boolean,
+        ) {
+          if (permanent || item.attempts >= 12) {
+            yield* store.markOutboxDead(item.id, errMsg);
+            if (item.kind === "coordinator_wake") deadThreads.add(item.targetThreadId);
+            return;
+          }
+          const backoffMs = Math.min(60_000, 1_500 * 2 ** Math.min(item.attempts, 5));
+          yield* store.markOutboxRetry(item.id, errMsg, nowMs + backoffMs);
+        });
         for (const item of pending) {
           if (item.kind === "worker_reply" && item.taskId !== null) {
             const task = yield* store.getTask(item.taskId);
@@ -1989,9 +2058,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
             }
           }
 
-          const shell = yield* threadManagement
-            .getThreadShell(ThreadId.make(item.targetThreadId))
-            .pipe(Effect.orElseSucceed(() => null));
+          const read = yield* readThreadShell(item.targetThreadId);
+          if (read._tag === "unread") {
+            yield* giveUpOrRetry(item, "Could not read the target thread.", false);
+            continue;
+          }
+          const shell = read._tag === "present" ? read.shell : null;
           if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) {
             yield* store.markOutboxDead(
               item.id,
@@ -2009,6 +2081,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
             continue;
           }
 
+          const text = yield* store.claimOutboxSend(item.id);
+          if (text === null) continue;
+
           const sendExit = yield* threadManagement
             .sendToThread({
               projectId: ProjectId.make(item.projectId),
@@ -2018,7 +2093,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 ? { senderThreadId: ThreadId.make(item.senderThreadId) }
                 : {}),
               messageId: MessageId.make(item.messageId),
-              text: item.text,
+              text,
               attachments: [],
               mode: item.mode,
               createdBy: "agent",
@@ -2040,14 +2115,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
               }
             }
           } else {
-            const errMsg = String(sendExit.cause);
-            if (isPermanentDeliveryError(errMsg) || item.attempts >= 12) {
-              yield* store.markOutboxDead(item.id, errMsg);
-              if (item.kind === "coordinator_wake") deadThreads.add(item.targetThreadId);
-            } else {
-              const backoffMs = Math.min(60_000, 1_500 * 2 ** Math.min(item.attempts, 5));
-              yield* store.markOutboxRetry(item.id, errMsg, nowMs + backoffMs);
-            }
+            yield* giveUpOrRetry(
+              item,
+              String(sendExit.cause),
+              isPermanentDeliveryCause(sendExit.cause),
+            );
           }
         }
         return [...deadThreads];
@@ -2640,9 +2712,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
     const executeLaunch = Effect.gen(function* () {
       const coordinatorThreadId = ThreadId.make(run.coordinatorThreadId);
-      const coordinatorShell = yield* threadManagement
-        .getThreadShell(coordinatorThreadId)
-        .pipe(Effect.mapError((error) => makeBotCollabError("orchestration_error", String(error))));
+      const coordinatorRead = yield* readThreadShell(String(coordinatorThreadId));
+      if (coordinatorRead._tag === "unread") {
+        const requeued = yield* store.requeueTaskForCooldown({
+          taskId: activeTask.id,
+          expectedDispatchId: activeDispatchId,
+          now: yield* nowIso,
+        });
+        const wakeAtMs = (yield* Clock.currentTimeMillis) + COORDINATOR_READ_RETRY_MS;
+        return { kind: "cooldown_wait" as const, wakeAtMs, task: requeued };
+      }
+      const coordinatorShell = coordinatorRead._tag === "present" ? coordinatorRead.shell : null;
       if (!coordinatorShell || coordinatorShell.deletedAt !== null) {
         return yield* makeBotCollabError(
           "coordinator_not_found",
@@ -5796,7 +5876,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     task.workerThreadId === null &&
     task.worktreePath === null;
 
-  const taskAction: BotCollabService["Service"]["taskAction"] = Effect.fn(
+  const runTaskAction: BotCollabService["Service"]["taskAction"] = Effect.fn(
     "BotCollabService.taskAction",
   )(function* (input) {
     const now = yield* nowIso;
@@ -6846,9 +6926,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
       .getById(ProjectId.make(run.projectId))
       .pipe(Effect.orElseSucceed(() => Option.none()));
     const projectRoot = Option.isSome(projectOpt) ? projectOpt.value.workspaceRoot : null;
-    const coordShell = yield* threadManagement
-      .getThreadShell(ThreadId.make(run.coordinatorThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
+    const coordRead = yield* readThreadShell(run.coordinatorThreadId);
+    if (coordRead._tag === "unread") {
+      return {
+        ...keep(worktreePath, "could not read the coordinator thread"),
+        transient: true,
+      };
+    }
+    const coordShell = coordRead._tag === "present" ? coordRead.shell : null;
     const overlaps = (other: string) =>
       other === folder ||
       other.startsWith(`${folder}${pathService.sep}`) ||
@@ -7170,9 +7255,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (input.runStatus === "failed" || input.runStatus === "interrupted") {
         let runtimeFailureText = "";
         if (input.runStatus === "failed" && task.workerThreadId) {
-          const workerShell = yield* threadManagement
-            .getThreadShell(ThreadId.make(task.workerThreadId))
-            .pipe(Effect.orElseSucceed(() => null));
+          const workerRead = yield* readThreadShell(task.workerThreadId);
+          if (workerRead._tag === "unread") {
+            turnUnreadIds.add(task.id);
+            return;
+          }
+          const workerShell = workerRead._tag === "present" ? workerRead.shell : null;
           runtimeFailureText = [
             workerShell?.lastErrorClass ?? "",
             workerShell?.lastErrorCode ?? "",
@@ -7186,6 +7274,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (input.runStatus === "failed" && run) {
           const classified = classifyRetryableModelError(runtimeFailureText);
           if (classified !== null) {
+            const coordinatorRead = yield* readThreadShell(run.coordinatorThreadId);
+            if (coordinatorRead._tag === "unread") {
+              turnUnreadIds.add(task.id);
+              return;
+            }
+            const coordinatorShell =
+              coordinatorRead._tag === "present" ? coordinatorRead.shell : null;
             const fallbackReason = `${classified.category}: ${classified.detail}`;
             const failedSelection =
               task.providerInstanceId && task.model
@@ -7200,9 +7295,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
             }
             const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
             const isBotOwner = coordinatorBot !== null && coordinatorBot.deletedAt === null;
-            const coordinatorShell = yield* threadManagement
-              .getThreadShell(ThreadId.make(run.coordinatorThreadId))
-              .pipe(Effect.orElseSucceed(() => null));
             if (coordinatorShell && coordinatorShell.deletedAt === null && isBotOwner) {
               const activeLimit = yield* DispatchModeLimit;
               const candidates = yield* buildWorkerCandidates({
@@ -7326,18 +7418,28 @@ const make = Effect.fn("BotCollabService.make")(function* (
       // The worker already has a newer turn than the one that ended, so this is stale.
       if (task.workerThreadId !== null) {
         const workerThreadId = ThreadId.make(task.workerThreadId);
-        const shell = yield* threadManagement
-          .getThreadShell(workerThreadId)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (shell?.activeRunId != null && String(shell.activeRunId) !== input.runId) return;
-        const latestRuns = yield* threadManagement
-          .getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 1 })
-          .pipe(
-            Effect.map((records) => records.runs),
-            Effect.orElseSucceed(() => []),
+        const shellRead = yield* readThreadShell(task.workerThreadId);
+        if (shellRead._tag === "unread") {
+          turnUnreadIds.add(task.id);
+          return;
+        }
+        if (shellRead._tag === "present" && shellRead.shell.deletedAt === null) {
+          if (
+            shellRead.shell.activeRunId != null &&
+            String(shellRead.shell.activeRunId) !== input.runId
+          ) {
+            return;
+          }
+          const latestRead = yield* readThreadRecords(
+            threadManagement.getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 1 }),
           );
-        const latest = latestRuns.toSorted((a, b) => b.ordinal - a.ordinal)[0];
-        if (latest !== undefined && String(latest.id) !== input.runId) return;
+          if (latestRead._tag === "unread") {
+            turnUnreadIds.add(task.id);
+            return;
+          }
+          const latest = latestRead.value.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+          if (latest !== undefined && String(latest.id) !== input.runId) return;
+        }
       }
 
       // One automatic reminder per dispatch. Its turn is judged on its own: a worker that reports
@@ -7413,14 +7515,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
     runId: RunId | null,
   ) {
     if (runId === null) return false;
-    const records = yield* threadManagement
-      .getThreadRecords(workerThreadId, ["turnItems"], {
+    const records = yield* readThreadRecords(
+      threadManagement.getThreadRecords(workerThreadId, ["turnItems"], {
         turnItemRunId: runId,
         turnItemTypes: [...WORKER_TOOL_ITEM_TYPES],
         turnItemStatuses: ["running"],
-      })
-      .pipe(Effect.orElseSucceed(() => null));
-    return (records?.turnItems.length ?? 0) > 0;
+      }),
+    );
+    if (records._tag === "unread") return null;
+    return records.value.turnItems.length > 0;
   });
 
   /** The worker's last tool and message of one turn, so the coordinator need not open the thread. */
@@ -9313,18 +9416,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (task.dispatchId === null) return false;
     if (task.workerThreadId === null) return true;
     const workerThreadId = ThreadId.make(task.workerThreadId);
-    const shell = yield* threadManagement
-      .getThreadShell(workerThreadId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (shell === null || shell.deletedAt !== null || shell.pendingRuntimeRequest !== null) {
+    const shellRead = yield* readThreadShell(task.workerThreadId);
+    if (shellRead._tag === "unread") return null;
+    if (
+      shellRead._tag === "absent" ||
+      shellRead.shell.deletedAt !== null ||
+      shellRead.shell.pendingRuntimeRequest !== null
+    ) {
       return false;
     }
-    const records = yield* threadManagement
-      .getThreadRecords(workerThreadId, ["runtimeRequests"], {
+    const records = yield* readThreadRecords(
+      threadManagement.getThreadRecords(workerThreadId, ["runtimeRequests"], {
         runtimeRequestStatuses: ["pending"],
-      })
-      .pipe(Effect.orElseSucceed(() => null));
-    return !(records?.runtimeRequests.some((req) => req.status === "pending") ?? false);
+      }),
+    );
+    if (records._tag === "unread") return null;
+    return !records.value.runtimeRequests.some((req) => req.status === "pending");
   });
 
   const workLimitFacts = Effect.fn("BotCollabService.workLimitFacts")(function* (
@@ -9581,6 +9688,72 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const prepTimeoutMs = readPrepWatchdogTimeoutMs(execTimeoutMs);
     const toolTimeoutMs = readRunningToolWatchdogTimeoutMs(execTimeoutMs);
 
+    for (const taskId of takeoverUnreadIds) {
+      const task = yield* store.getTask(taskId);
+      if (!task || task.takeoverState !== "stopping") {
+        takeoverUnreadIds.delete(taskId);
+        continue;
+      }
+      if (liveTakeoverIds.has(taskId)) continue;
+      const outcome = yield* settleStoppingTakeover(task, now);
+      if (outcome === "unread") continue;
+      takeoverUnreadIds.delete(taskId);
+      if (outcome === "relaunched") yield* scheduleReadyTasks(task.runId);
+    }
+
+    // The loop over running tasks below judges its own; a stuck task has no other second look.
+    // Judging can add an id back, so this pass works on a copy.
+    const turnsToJudge = Array.from(turnUnreadIds);
+    for (const taskId of turnsToJudge) {
+      const task = yield* store.getTask(taskId);
+      if (!task || task.status !== "stuck" || task.workerThreadId === null) {
+        turnUnreadIds.delete(taskId);
+        continue;
+      }
+      if (task.takeoverState === "stopping") continue;
+      const shellRead = yield* readThreadShell(task.workerThreadId);
+      if (shellRead._tag === "unread") continue;
+      if (shellRead._tag === "absent" || shellRead.shell.deletedAt !== null) {
+        turnUnreadIds.delete(taskId);
+        const failed = yield* store.failTaskFromNonTerminal({
+          taskId: task.id,
+          expectedStatuses: ["stuck"],
+          ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
+          summary: "Worker thread no longer exists.",
+          errorMessage: "Worker thread deleted.",
+          now,
+        });
+        if (failed) {
+          yield* maybeTriggerPostMergeForRepo(task.repoPath);
+          yield* scheduleReadyTasks(task.runId);
+          yield* releaseItemsFromEndedTask(task, now);
+          yield* maybeAutoCloseItemsForTask(task.id);
+          yield* publishSnapshot;
+        }
+        continue;
+      }
+      if (shellRead.shell.activeRunId !== null) {
+        turnUnreadIds.delete(taskId);
+        continue;
+      }
+      const recordsRead = yield* readThreadRecords(
+        threadManagement.getThreadRecords(ThreadId.make(task.workerThreadId), ["runs"], {
+          latestRunLimit: 3,
+        }),
+      );
+      if (recordsRead._tag === "unread") continue;
+      turnUnreadIds.delete(taskId);
+      const latestRun = recordsRead.value.runs[0];
+      if (
+        latestRun &&
+        (latestRun.status === "failed" ||
+          latestRun.status === "interrupted" ||
+          latestRun.status === "completed")
+      ) {
+        yield* handleTerminalWorkerRun({ task, runId: latestRun.id, runStatus: latestRun.status });
+      }
+    }
+
     // A worker that finished keeps its folder until its turn ends, so this catches the ones
     // whose turn ended while no event was being watched.
     for (const task of yield* store.listUncleanedFinishedTasks()) {
@@ -9682,9 +9855,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
 
       const workerThreadId = ThreadId.make(task.workerThreadId);
-      const shell = yield* threadManagement
-        .getThreadShell(workerThreadId)
-        .pipe(Effect.orElseSucceed(() => null));
+      const shellRead = yield* readThreadShell(task.workerThreadId);
+      if (shellRead._tag === "unread") continue;
+      const shell = shellRead._tag === "present" ? shellRead.shell : null;
       if (shell === null || shell.deletedAt !== null) {
         const failed = yield* store.failTaskFromNonTerminal({
           taskId: task.id,
@@ -9707,16 +9880,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
         continue;
       }
 
-      const records = yield* threadManagement
-        .getThreadRecords(workerThreadId, ["runs", "runtimeRequests"], {
+      const recordsRead = yield* readThreadRecords(
+        threadManagement.getThreadRecords(workerThreadId, ["runs", "runtimeRequests"], {
           runtimeRequestStatuses: ["pending"],
           latestRunLimit: 5,
-        })
-        .pipe(Effect.orElseSucceed(() => null));
+        }),
+      );
+      if (recordsRead._tag === "unread") continue;
+      const records = recordsRead.value;
 
       const hasPendingApproval =
         shell.pendingRuntimeRequest !== null ||
-        (records?.runtimeRequests.some((req) => req.status === "pending") ?? false);
+        records.runtimeRequests.some((req) => req.status === "pending");
       if (hasPendingApproval) {
         yield* store.touchTaskActivity({
           taskId: task.id,
@@ -9729,9 +9904,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const activeRun =
         shell.activeRunId !== null
-          ? records?.runs.find((r) => r.id === shell.activeRunId)
+          ? records.runs.find((r) => r.id === shell.activeRunId)
           : undefined;
-      if (shell.activeRunId === null && records?.runs[0]) {
+      if (shell.activeRunId === null && records.runs[0]) {
         const latestRun = records.runs[0];
         if (
           latestRun.status === "failed" ||
@@ -9777,6 +9952,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const liveTool = inPrepOrQueue
         ? false
         : yield* hasRunningWorkerTool(workerThreadId, shell.activeRunId);
+      if (liveTool === null) continue;
       const deadlineMs = liveTool ? Math.max(baseDeadlineMs, toolTimeoutMs) : baseDeadlineMs;
       if (nowMs - lastMs < deadlineMs) continue;
 
@@ -9878,7 +10054,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const countable = yield* isWorkCountable(task);
       const sinceMs = task.workCountingSince ? Date.parse(task.workCountingSince) : Number.NaN;
       const openSegment = Number.isFinite(sinceMs);
-      if (countable || openSegment) {
+      if (countable !== null && (countable || openSegment)) {
         let projected = task.workElapsedMs ?? 0;
         if (countable && openSegment && nowMs > sinceMs) projected += nowMs - sinceMs;
         const bucket = workLimitMs > 0 ? Math.floor(projected / workLimitMs) : 0;
@@ -10007,39 +10183,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
     for (const task of activeTasks) {
       runIds.add(task.runId);
       if (task.takeoverState === "stopping") {
-        const workerThreadId = task.workerThreadId ? ThreadId.make(task.workerThreadId) : null;
-        const shell = workerThreadId
-          ? yield* threadManagement
-              .getThreadShell(workerThreadId)
-              .pipe(Effect.orElseSucceed(() => null))
-          : null;
-        const stillActive =
-          shell !== null && shell.deletedAt === null && shell.activeRunId !== null;
-        if (stillActive) {
-          yield* store.clearTakeover(task.id);
-        } else if (task.dispatchId !== null) {
-          yield* store.releaseTakeoverForRelaunch({
-            taskId: task.id,
-            expectedDispatchId: task.dispatchId,
-            spec: withTakeoverSpec(
-              task.spec,
-              "The previous takeover was interrupted by a restart. Continue in this same folder.",
-            ),
-            now,
-          });
-          continue;
-        } else {
-          yield* store.clearTakeover(task.id);
+        const outcome = yield* settleStoppingTakeover(task, now);
+        if (outcome === "unread") {
+          takeoverUnreadIds.add(task.id);
           continue;
         }
+        if (outcome !== "active") continue;
       }
       // A merging task needs no worker; the merge recovery below settles it from Git.
       if (task.mergeState === "merging" && task.status === "running") continue;
       if ((task.status === "running" || task.status === "stuck") && task.workerThreadId) {
         const workerThreadId = ThreadId.make(task.workerThreadId);
-        const shell = yield* threadManagement
-          .getThreadShell(workerThreadId)
-          .pipe(Effect.orElseSucceed(() => null));
+        const shellRead = yield* readThreadShell(task.workerThreadId);
+        if (shellRead._tag === "unread") {
+          turnUnreadIds.add(task.id);
+          continue;
+        }
+        const shell = shellRead._tag === "present" ? shellRead.shell : null;
         if (shell === null || shell.deletedAt !== null) {
           const failed = yield* store.failTaskFromNonTerminal({
             taskId: task.id,
@@ -10056,10 +10216,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
           continue;
         }
         if (shell.activeRunId === null && workIsWithWorker(task)) {
-          const records = yield* threadManagement
-            .getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 3 })
-            .pipe(Effect.orElseSucceed(() => null));
-          const latestRun = records?.runs[0];
+          const recordsRead = yield* readThreadRecords(
+            threadManagement.getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 3 }),
+          );
+          if (recordsRead._tag === "unread") {
+            turnUnreadIds.add(task.id);
+            continue;
+          }
+          const latestRun = recordsRead.value.runs[0];
           if (
             latestRun &&
             (latestRun.status === "failed" ||
@@ -13546,6 +13710,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
       resetBotModelRouting(fs, pathService, serverConfig.stateDir).pipe(
         Effect.mapError(mapRoutingError),
       ),
+    );
+  });
+
+  /** While a takeover call runs, the watchdog leaves that task to it. */
+  const taskAction: BotCollabService["Service"]["taskAction"] = Effect.fn(
+    "BotCollabService.guardTaskAction",
+  )(function* (input) {
+    const taskId = input.action === "takeover" ? input.taskId : undefined;
+    if (!taskId || liveTakeoverIds.has(taskId)) return yield* runTaskAction(input);
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => liveTakeoverIds.add(taskId)),
+      () => runTaskAction(input),
+      () => Effect.sync(() => liveTakeoverIds.delete(taskId)),
     );
   });
 

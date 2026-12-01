@@ -121,7 +121,11 @@ export const makeQuestionsGatesOps = (
 
   const getOutboxByDedupeKey: BotCollabStore["Service"]["getOutboxByDedupeKey"] = (dedupeKey) =>
     sql<RawOutboxRow>`
-      SELECT * FROM bot_collab_outbox WHERE dedupe_key = ${dedupeKey} LIMIT 1
+      SELECT o.*
+      FROM bot_collab_outbox o
+      JOIN bot_collab_outbox_keys k ON k.outbox_id = o.id
+      WHERE k.dedupe_key = ${dedupeKey}
+      LIMIT 1
     `.pipe(
       Effect.map((rows) => (rows[0] ? decodeOutbox(rows[0]) : null)),
       Effect.orDie,

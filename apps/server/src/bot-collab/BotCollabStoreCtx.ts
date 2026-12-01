@@ -43,18 +43,34 @@ export const makeStoreCtx = Effect.gen(function* () {
     `.pipe(Effect.asVoid);
 
   const insertOutboxRow = (input: NewOutboxInput) =>
-    sql`
-      INSERT OR IGNORE INTO bot_collab_outbox (
-        id, dedupe_key, kind, run_id, task_id, project_id, target_thread_id,
-        sender_thread_id, wait_for_run_id, text, command_id, message_id, mode,
-        status, attempts, last_error, next_attempt_at_ms, created_at, delivered_at
-      ) VALUES (
-        ${input.id}, ${input.dedupeKey}, ${input.kind}, ${input.runId}, ${input.taskId},
-        ${input.projectId}, ${input.targetThreadId}, ${input.senderThreadId},
-        ${input.waitForRunId}, ${input.text}, ${input.commandId}, ${input.messageId},
-        ${input.mode}, 'pending', 0, NULL, ${input.nextAttemptAtMs}, ${input.createdAt}, NULL
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const known = yield* sql<{ readonly outbox_id: string }>`
+            SELECT outbox_id FROM bot_collab_outbox_keys
+            WHERE dedupe_key = ${input.dedupeKey}
+            LIMIT 1
+          `;
+          if (known.length > 0) return;
+          yield* sql`
+            INSERT OR IGNORE INTO bot_collab_outbox (
+              id, dedupe_key, kind, run_id, task_id, project_id, target_thread_id,
+              sender_thread_id, wait_for_run_id, text, command_id, message_id, mode,
+              status, attempts, last_error, next_attempt_at_ms, created_at, delivered_at
+            ) VALUES (
+              ${input.id}, ${input.dedupeKey}, ${input.kind}, ${input.runId}, ${input.taskId},
+              ${input.projectId}, ${input.targetThreadId}, ${input.senderThreadId},
+              ${input.waitForRunId}, ${input.text}, ${input.commandId}, ${input.messageId},
+              ${input.mode}, 'pending', 0, NULL, ${input.nextAttemptAtMs}, ${input.createdAt}, NULL
+            )
+          `;
+          yield* sql`
+            INSERT OR IGNORE INTO bot_collab_outbox_keys (dedupe_key, outbox_id)
+            SELECT dedupe_key, id FROM bot_collab_outbox WHERE dedupe_key = ${input.dedupeKey}
+          `;
+        }),
       )
-    `.pipe(Effect.asVoid);
+      .pipe(Effect.asVoid);
 
   return {
     sql,

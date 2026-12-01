@@ -249,15 +249,34 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
         mode TEXT NOT NULL,
         status TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
+        -- 1 once send starts. The text and command id stay fixed so a retry is the same letter.
+        send_attempted INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
         next_attempt_at_ms INTEGER NOT NULL,
         created_at TEXT NOT NULL,
         delivered_at TEXT
       )
     `;
+    yield* ensureColumn("bot_collab_outbox", "send_attempted", "INTEGER NOT NULL DEFAULT 0");
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_pending
       ON bot_collab_outbox (status, next_attempt_at_ms ASC)
+    `;
+    // One row per wake key, including a key folded into another letter. Kept for the life of the
+    // outbox row it points at; the outbox itself is never deleted.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_outbox_keys (
+        dedupe_key TEXT PRIMARY KEY,
+        outbox_id TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_keys_outbox
+      ON bot_collab_outbox_keys (outbox_id)
+    `;
+    yield* sql`
+      INSERT OR IGNORE INTO bot_collab_outbox_keys (dedupe_key, outbox_id)
+      SELECT dedupe_key, id FROM bot_collab_outbox
     `;
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_checkpoints (
