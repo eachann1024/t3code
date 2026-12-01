@@ -300,7 +300,7 @@ function SidebarBotEntry({
     }
     if (hasChildRows) onToggleFold();
   };
-  const activateFromRow = (event: ReactMouseEvent<HTMLButtonElement>) => {
+  const activateFromRow = (event: ReactMouseEvent) => {
     runRowAction({
       detail: event.detail,
       primary: event.button === 0,
@@ -385,7 +385,6 @@ function SidebarBotEntry({
               </span>
             ) : null}
           </span>
-          <BotStatusDot status={statusWord} count={statusCount} />
         </button>
 
         <SharedTooltipTrigger
@@ -409,6 +408,12 @@ function SidebarBotEntry({
           <Settings2Icon aria-hidden="true" className="size-3.5" />
         </SharedTooltipTrigger>
 
+        {statusWord !== "idle" ? (
+          <span className="flex shrink-0 cursor-pointer items-center" onClick={activateFromRow}>
+            <BotStatusDot status={statusWord} count={statusCount} />
+          </span>
+        ) : null}
+
         {hasChildRows ? (
           <button
             type="button"
@@ -420,7 +425,7 @@ function SidebarBotEntry({
             }}
             onClick={toggleFromChevron}
             onKeyDown={toggleChevronFromKey}
-            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground hover:text-foreground"
+            className="-mx-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground hover:text-foreground"
           >
             <ChevronDownIcon
               aria-hidden="true"
