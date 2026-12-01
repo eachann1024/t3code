@@ -31,6 +31,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
               stuck_notified_at = ${input.status === "stuck" ? input.now : null},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
+              AND dispatch_id = ${input.expectedDispatchId}
               AND status = 'running'
               AND merge_state = 'merging'
             RETURNING *
@@ -76,6 +77,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
               last_activity_at = ${input.now},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
+              AND dispatch_id = ${input.expectedDispatchId}
               AND status = 'running'
               AND merge_state = 'merging'
             RETURNING *
@@ -117,6 +119,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         merge_verified_sha = ${input.verifiedSha},
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
+        AND dispatch_id = ${input.expectedDispatchId}
         AND status = 'running'
         AND merge_state = 'merging'
       RETURNING id
@@ -138,6 +141,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         merge_note = ${input.note},
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
+        AND dispatch_id = ${input.expectedDispatchId}
         AND status = 'running'
         AND merge_state = 'merging'
       RETURNING id

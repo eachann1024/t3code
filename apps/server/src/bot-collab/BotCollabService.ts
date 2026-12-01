@@ -305,6 +305,19 @@ function readWorkLimitOverrideMs(): number | null {
 const TAKEOVER_CONTINUATION =
   "[Takeover continuation] The previous worker was stopped. Continue in this same folder. Keep every uncommitted change and commit. Do not reset, clean, check out another branch, or delete the folder.";
 
+function takeoverLeftAsIs(taskId: string, task: BotTaskRecord | null | undefined): string {
+  if (task?.status === "failed" && task.errorMessage === "Cancelled.") {
+    return `Task ${taskId} was cancelled while its worker was stopping. No new worker was started.`;
+  }
+  if (task?.status === "completed" || task?.status === "failed" || task?.status === "cancelled") {
+    return `Task ${taskId} is already ${task.status}. No new worker was started.`;
+  }
+  if (task?.mergeState === "merging") {
+    return `Task ${taskId} is merging. No new worker was started, and the folder was not reset, cleaned, or deleted.`;
+  }
+  return `Task ${taskId} changed before a new worker could start. No new worker was started, and the folder was not reset, cleaned, or deleted.`;
+}
+
 function withTakeoverSpec(spec: string, note: string | undefined): string {
   const extra = note?.trim() ? `\n\n${note.trim()}` : "";
   if (spec.includes("[Takeover continuation]")) {
@@ -4871,12 +4884,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const isMergingTask = (
     task: BotTaskRecord | null,
+    dispatchId: string,
   ): task is BotTaskRecord & {
+    readonly dispatchId: string;
     readonly repoPath: string;
     readonly targetBranch: string;
     readonly worktreePath: string;
   } =>
     task !== null &&
+    task.dispatchId === dispatchId &&
     task.status === "running" &&
     task.mergeState === "merging" &&
     task.repoPath !== null &&
@@ -4896,7 +4912,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   /** Hands a merge that did not land back to the worker, or to the coordinator after too many. */
   const handBackMerge = Effect.fn("BotCollabService.handBackMerge")(function* (
-    task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string },
+    task: BotTaskRecord & {
+      readonly dispatchId: string;
+      readonly targetBranch: string;
+      readonly worktreePath: string;
+    },
     run: BotRunRecord,
     outcome: {
       readonly kind: "conflict" | "hooks" | "target" | "scope" | "blocked";
@@ -4970,6 +4990,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     yield* store.markTaskMergeFailed({
       taskId: task.id,
+      expectedDispatchId: task.dispatchId,
       status: giveUp ? "stuck" : "running",
       note: outcome.detail,
       preCommitExitCode: outcome.kind === "hooks" ? (outcome.hookExitCode ?? 1) : null,
@@ -5017,7 +5038,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
    * between. Null when the task stopped merging.
    */
   const completeMergedTask = Effect.fn("BotCollabService.completeMergedTask")(function* (input: {
-    readonly task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string };
+    readonly task: BotTaskRecord & {
+      readonly dispatchId: string;
+      readonly targetBranch: string;
+      readonly worktreePath: string;
+    };
     readonly run: BotRunRecord;
     readonly note: string;
     readonly commit: string | null;
@@ -5064,6 +5089,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
     const merged = yield* store.markTaskMerged({
       taskId: task.id,
+      expectedDispatchId: task.dispatchId,
       note: input.note,
       mergedCommitSha: input.commit,
       preCommitExitCode: input.hookExitCode,
@@ -5148,7 +5174,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
    * Bot, leaving those edits alone; once the waits run out, the coordinator hears which files.
    */
   const parkBlockedMerge = Effect.fn("BotCollabService.parkBlockedMerge")(function* (
-    task: BotTaskRecord & { readonly targetBranch: string; readonly worktreePath: string },
+    task: BotTaskRecord & {
+      readonly dispatchId: string;
+      readonly targetBranch: string;
+      readonly worktreePath: string;
+    },
     run: BotRunRecord,
     blocked: { readonly files: ReadonlyArray<string>; readonly detail: string },
   ): Effect.fn.Return<void> {
@@ -5160,6 +5190,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const now = yield* nowIso;
     const parked = yield* store.recordMergeBlocked({
       taskId: task.id,
+      expectedDispatchId: task.dispatchId,
       since: now,
       retryAt: DateTime.formatIso(DateTime.add(DateTime.makeUnsafe(now), { milliseconds: delay })),
       note: blocked.detail,
@@ -5178,17 +5209,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const runTaskMerge = Effect.fn("BotCollabService.runTaskMerge")(
     function* (taskId: string): Effect.fn.Return<void> {
       const initial = yield* store.getTask(taskId);
-      if (!isMergingTask(initial)) return;
-      yield* withKeyedLock(repoMergeLocks, repoLockKey(initial), mergeTaskLocked(taskId));
+      if (initial?.dispatchId == null || !isMergingTask(initial, initial.dispatchId)) return;
+      yield* withKeyedLock(
+        repoMergeLocks,
+        repoLockKey(initial),
+        mergeTaskLocked(taskId, initial.dispatchId),
+      );
     },
     Effect.ignoreCause({ log: true }),
   );
 
   const mergeTaskLocked = Effect.fn("BotCollabService.mergeTaskLocked")(function* (
     taskId: string,
+    dispatchId: string,
   ): Effect.fn.Return<void> {
     const task = yield* store.getTask(taskId);
-    if (!isMergingTask(task)) return;
+    if (!isMergingTask(task, dispatchId)) return;
     const run = yield* store.getRun(task.runId);
     if (!run) return;
     const { repoPath, targetBranch, worktreePath } = task;
@@ -5213,7 +5249,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const merged = yield* landLocked(
           Effect.gen(function* () {
             const current = yield* store.getTask(taskId);
-            if (!isMergingTask(current)) return null;
+            if (!isMergingTask(current, dispatchId)) return null;
             return yield* completeMergedTask({
               task: current,
               run,
@@ -5241,7 +5277,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const merged = yield* landLocked(
           Effect.gen(function* () {
             const current = yield* store.getTask(taskId);
-            if (!isMergingTask(current)) return null;
+            if (!isMergingTask(current, dispatchId)) return null;
             return yield* completeMergedTask({
               task: current,
               run,
@@ -5265,6 +5301,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const now = yield* nowIso;
       const staged = yield* store.recordMergeStage({
         taskId,
+        expectedDispatchId: dispatchId,
         stage: "landing",
         expectedTip: prepared.tip,
         verifiedSha: prepared.head,
@@ -5276,7 +5313,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         Effect.gen(function* () {
           const current = yield* store.getTask(taskId);
           // Cancelled while checking: the branch stays where it was, the worktree keeps the work.
-          if (!isMergingTask(current)) return { kind: "cancelled" as const };
+          if (!isMergingTask(current, dispatchId)) return { kind: "cancelled" as const };
           const landed = yield* BotWorktreeMerge.landTaskMerge(gitDriver, {
             repoPath,
             targetBranch,
@@ -6439,19 +6476,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
         run.id,
         Effect.gen(function* () {
           const current = yield* store.getTask(initialTask.id);
-          if (!current || current.takeoverState !== "stopping") {
-            return {
-              kind: "skipped" as const,
-              task: current,
-            };
+          if (!current || current.takeoverState !== "stopping" || current.dispatchId === null) {
+            if (current?.takeoverState === "stopping") yield* store.clearTakeover(current.id);
+            const latest = current ? ((yield* store.getTask(current.id)) ?? current) : null;
+            return { kind: "unchanged" as const, task: latest };
           }
           const released = yield* store.releaseTakeoverForRelaunch({
             taskId: current.id,
+            expectedDispatchId: current.dispatchId,
             spec: withTakeoverSpec(current.spec, note || undefined),
             now: yield* nowIso,
           });
           if (!released) {
-            return { kind: "skipped" as const, task: current };
+            const latest = (yield* store.getTask(current.id)) ?? current;
+            return { kind: "unchanged" as const, task: latest };
           }
           return yield* launchWorkerTask(run, released);
         }),
@@ -6474,6 +6512,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
           message: `Stopped the previous worker on task ${initialTask.id}. The replacement waits for a model cooldown, then continues in the same folder. Nothing in the folder was reset or deleted.`,
           ...(launched.task ? { task: launched.task } : {}),
         };
+      }
+      if (launched.kind === "unchanged") {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          takeoverLeftAsIs(initialTask.id, launched.task),
+        );
       }
       const detail =
         launched.kind === "failed"
@@ -9826,16 +9870,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
           shell !== null && shell.deletedAt === null && shell.activeRunId !== null;
         if (stillActive) {
           yield* store.clearTakeover(task.id);
-        } else {
-          const released = yield* store.releaseTakeoverForRelaunch({
+        } else if (task.dispatchId !== null) {
+          yield* store.releaseTakeoverForRelaunch({
             taskId: task.id,
+            expectedDispatchId: task.dispatchId,
             spec: withTakeoverSpec(
               task.spec,
               "The previous takeover was interrupted by a restart. Continue in this same folder.",
             ),
             now,
           });
-          if (released) continue;
+          continue;
+        } else {
+          yield* store.clearTakeover(task.id);
+          continue;
         }
       }
       // A merging task needs no worker; the merge recovery below settles it from Git.

@@ -464,9 +464,12 @@ export class BotCollabStore extends Context.Service<
     /**
      * Queues the same task for a new worker after the old run has stopped.
      * Keeps the folder, counted time, and commits. Does not touch the worktree.
+     * Null when the task is no longer the one that was stopping: takeover is cleared
+     * and the task is left as it is. A conflict's merge bookkeeping is cleared on success.
      */
     readonly releaseTakeoverForRelaunch: (input: {
       readonly taskId: string;
+      readonly expectedDispatchId: string;
       readonly spec: string;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
@@ -564,6 +567,7 @@ export class BotCollabStore extends Context.Service<
     /** A failed merge: hand the task back to its worker (`running`) or mark it `stuck`. */
     readonly markTaskMergeFailed: (input: {
       readonly taskId: string;
+      readonly expectedDispatchId: string;
       readonly status: "running" | "stuck";
       readonly note: string;
       readonly preCommitExitCode?: number | null | undefined;
@@ -573,6 +577,7 @@ export class BotCollabStore extends Context.Service<
     /** Completes a merging task, records its folder cleanup and queues its notice in one go. */
     readonly markTaskMerged: (input: {
       readonly taskId: string;
+      readonly expectedDispatchId: string;
       readonly note: string;
       readonly mergedCommitSha?: string | null | undefined;
       readonly preCommitExitCode?: number | null | undefined;
@@ -583,6 +588,7 @@ export class BotCollabStore extends Context.Service<
     /** Records how far a merge got; false once the task stopped merging (cancelled). */
     readonly recordMergeStage: (input: {
       readonly taskId: string;
+      readonly expectedDispatchId: string;
       readonly stage: BotTaskMergeStage;
       readonly expectedTip: string | null;
       readonly verifiedSha: string | null;
@@ -591,6 +597,7 @@ export class BotCollabStore extends Context.Service<
     /** Parks a merge the main checkout's uncommitted edits blocked until `retryAt`; false once it stopped merging. */
     readonly recordMergeBlocked: (input: {
       readonly taskId: string;
+      readonly expectedDispatchId: string;
       readonly since: string;
       readonly retryAt: string;
       readonly note: string;

@@ -377,13 +377,39 @@ export const makeTaskLifecycleOps = (
               error_message = NULL,
               work_counting_since = NULL,
               spec = ${input.spec},
+              merge_state = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_state END,
+              merge_stage = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_stage END,
+              merge_expected_tip = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_expected_tip END,
+              merge_verified_sha = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_verified_sha END,
+              merge_note = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_note END,
+              merge_retry_at = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_retry_at END,
+              merge_blocked_since = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_blocked_since END,
+              merge_blocked_count = CASE WHEN merge_state = 'conflict' THEN 0 ELSE merge_blocked_count END,
+              merge_attempts = CASE WHEN merge_state = 'conflict' THEN 0 ELSE merge_attempts END,
+              merge_started_at = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_started_at END,
+              merge_alerts_sent = CASE WHEN merge_state = 'conflict' THEN 0 ELSE merge_alerts_sent END,
+              merged_commit_sha = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merged_commit_sha END,
+              pre_commit_exit_code = CASE WHEN merge_state = 'conflict' THEN NULL ELSE pre_commit_exit_code END,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND takeover_state = 'stopping'
+              AND status IN ('running', 'stuck', 'waiting_reply')
+              AND dispatch_id = ${input.expectedDispatchId}
+              AND (merge_state IS NULL OR merge_state != 'merging')
             RETURNING *
           `;
           const row = rows[0];
-          if (!row) return null;
+          if (!row) {
+            const cleared = yield* sql<{ readonly id: string }>`
+              UPDATE bot_collab_tasks
+              SET takeover_state = NULL
+              WHERE id = ${input.taskId}
+                AND takeover_state = 'stopping'
+              RETURNING id
+            `;
+            if (cleared[0]) bumpVersion();
+            return null;
+          }
           yield* sql`
             UPDATE bot_collab_questions
             SET
