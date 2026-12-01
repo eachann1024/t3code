@@ -67,15 +67,6 @@ export function startRepoCommand(
   return { pid: child.pid ?? null, result };
 }
 
-export function runRepoCommand(
-  cwd: string,
-  command: string,
-  args: ReadonlyArray<string>,
-  timeoutMs: number,
-): Promise<{ readonly ok: boolean; readonly exitCode: number; readonly output: string }> {
-  return startRepoCommand(cwd, command, args, timeoutMs).result;
-}
-
 function parseEtimeSeconds(raw: string): number | null {
   const text = raw.trim();
   const daySplit = text.split("-");

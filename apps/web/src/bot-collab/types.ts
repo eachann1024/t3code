@@ -274,7 +274,6 @@ export interface BotTaskRecord {
   readonly model: string | null;
   readonly worktreePath: string | null;
   readonly branch: string | null;
-  readonly worktreeCleanedAt: string | null;
   readonly resultStatus: "completed" | "failed" | null;
   readonly summary: string | null;
   readonly result: string | null;
@@ -299,7 +298,7 @@ export interface BotTaskRecord {
 }
 
 export interface BotTaskQueue {
-  readonly reason: "limit" | "depends";
+  readonly reason: "limit" | "depends" | "repo";
   readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 

@@ -53,7 +53,7 @@ export interface BotDemandIteration {
 export type BotDecision =
   | { readonly kind: "question"; readonly question: BotQuestionRecord }
   /** The Bot ran out of ways to handle this one itself. */
-  | { readonly kind: "failed" | "conflict" | "stuck"; readonly task: BotTaskRecord }
+  | { readonly kind: "failed" | "stuck"; readonly task: BotTaskRecord }
   /** Nothing moved for a long while: let it continue or drop it. */
   | { readonly kind: "stale"; readonly item: BotItemRecord };
 
@@ -109,16 +109,20 @@ function stepLine(task: BotTaskRecord, resolve: MessageResolver): string | null 
     if (known !== undefined) return resolve(known);
     return firstSentences(task.errorMessage) ?? firstSentences(task.summary);
   }
-  if (task.status === "stuck" && task.mergeState !== "conflict") {
+  if (task.status === "stuck") {
     return resolve(msg("This step is stuck.", { $context: "Bot step status" }));
   }
   if (task.status === "queued") {
     const waitingOn = task.queue?.waitingOn[0]?.title.trim();
-    return waitingOn
-      ? resolve(
-          msg("Queued until “{title}” is done.", { $context: "Bot step status", title: waitingOn }),
-        )
-      : resolve(msg("Queued; it has not started yet.", { $context: "Bot step status" }));
+    if (waitingOn) {
+      return resolve(
+        msg("Queued until “{title}” is done.", { $context: "Bot step status", title: waitingOn }),
+      );
+    }
+    if (task.queue?.reason === "repo") {
+      return resolve(msg("Waiting for another task in this repo", { $context: "Bot step status" }));
+    }
+    return resolve(msg("Queued; it has not started yet.", { $context: "Bot step status" }));
   }
   if (task.status === "running" && (task.modelFallbackCount ?? 0) > 0) {
     const from = task.modelFallbackFrom?.split("/").at(-1)?.trim();
@@ -193,7 +197,6 @@ export function selectBotDemands(
           case "question":
             return decision.question.taskId === task.id;
           case "failed":
-          case "conflict":
           case "stuck":
             return decision.task.id === task.id;
           case "stale":
@@ -217,7 +220,7 @@ export function selectBotDemands(
           ? "done"
           : retried
             ? "retried"
-            : task.status === "stuck" && task.mergeState !== "conflict"
+            : task.status === "stuck"
               ? "stuck"
               : "run";
       // A failure the Bot is still handling, or already replaced, is not the owner's to read.

@@ -844,7 +844,7 @@ export const makeTaskLifecycleOps = (
           const rows = yield* sql<{ readonly id: string; readonly run_id: string }>`
             UPDATE bot_collab_tasks
             SET
-              status = ${input.holdForMerge ? "running" : input.resultStatus},
+              status = ${input.resultStatus},
               result_status = ${input.resultStatus},
               summary = ${input.summary},
               result = ${input.result},
@@ -855,9 +855,9 @@ export const makeTaskLifecycleOps = (
               last_activity_at = ${input.now},
               stuck_notified_at = NULL,
               work_counting_since = NULL,
-              merge_started_at = ${input.holdForMerge ? input.now : null},
+              merge_started_at = NULL,
               merge_alerts_sent = 0,
-              merge_state = ${input.holdForMerge ? "merging" : null},
+              merge_state = NULL,
               merge_stage = NULL,
               merge_expected_tip = NULL,
               merge_verified_sha = NULL,
@@ -871,7 +871,7 @@ export const makeTaskLifecycleOps = (
               AND worker_thread_id = ${input.workerThreadId}
               AND dispatch_id = ${input.dispatchId}
               AND status IN ('running', 'stuck')
-              AND (worker_done_submitted_at IS NULL OR merge_state = 'conflict')
+              AND worker_done_submitted_at IS NULL
             RETURNING id, run_id
           `;
           const row = rows[0];

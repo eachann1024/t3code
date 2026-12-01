@@ -167,8 +167,6 @@ const MemoryBatchIdBody = Schema.Struct({
 });
 const RepoSettingsBody = Schema.Struct({
   repoPath: TrimmedNonEmptyString,
-  autoMerge: Schema.Boolean,
-  setupCommand: Schema.String,
   checkCommand: Schema.String,
   installCommand: Schema.String,
   prebuildCommand: Schema.String,
@@ -464,20 +462,6 @@ const layerResolveConflictRoute = HttpRouter.add(
       const service = yield* BotCollabService;
       const task = yield* service.resolveConflictWithWorker({ taskId: body.taskId });
       return HttpServerResponse.jsonUnsafe({ task });
-    }),
-  ),
-);
-
-const layerCleanupTaskRoute = HttpRouter.add(
-  "POST",
-  "/api/bot/task/cleanup",
-  mapRouteError(
-    Effect.gen(function* () {
-      yield* authenticate(AuthOrchestrationOperateScope);
-      const body = yield* readJsonBody(decodeTaskIdBody);
-      const service = yield* BotCollabService;
-      const result = yield* service.cleanupWorktree({ taskId: body.taskId });
-      return HttpServerResponse.jsonUnsafe(result);
     }),
   ),
 );
@@ -803,7 +787,6 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerRetryTaskRoute,
   layerDismissTaskRoute,
   layerResolveConflictRoute,
-  layerCleanupTaskRoute,
   layerCreateBotRoute,
   layerBotModelOptionsRoute,
   layerUpdateBotRoute,

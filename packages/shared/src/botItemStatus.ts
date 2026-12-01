@@ -6,7 +6,7 @@ export type BotPublicStatus = "in_progress" | "accepted" | "needs_you";
 
 /** A question the Bot gets this long to answer before it becomes the owner's. */
 const BOT_OWNER_GRACE_MS = 60_000;
-/** A failed worker or merge conflict gets this long for the Bot's own retries before it does. */
+/** A failed worker gets this long for the Bot's own retries before it does. */
 const BOT_AUTO_HANDLING_MS = 3 * 60_000;
 /** A failed worker stops asking after this long if nobody retried or gave it up. */
 const FAILED_ASKS_MS = 24 * 3_600_000;
@@ -66,7 +66,7 @@ function replacedByLaterTask(
 
 /** When a plain stuck task becomes the owner's, or null when this reminder does not apply. */
 function botStuckEscalatesAtMs(task: BotStatusTaskLike): number | null {
-  if (task.status !== "stuck" || task.mergeState === "conflict") return null;
+  if (task.status !== "stuck") return null;
   const started = Date.parse(task.stuckNotifiedAt ?? task.updatedAt);
   if (!Number.isFinite(started)) return null;
   return started + BOT_STUCK_OWNER_AFTER_MS;
@@ -82,19 +82,13 @@ export function botStuckNeedsOwner(
   return at !== null && at <= nowMs;
 }
 
-/** How a task is stuck for good: failed or in conflict, and nobody started the same job again. */
+/** How a task is stuck for good: failed, and nobody started the same job again. */
 export function botTaskTrouble(
   task: BotStatusTaskLike,
   tasks: ReadonlyArray<BotStatusTaskLike>,
-): "failed" | "conflict" | null {
-  const trouble =
-    task.mergeState === "conflict" && task.status === "stuck"
-      ? "conflict"
-      : task.status === "failed" && !isCancelled(task)
-        ? "failed"
-        : null;
-  if (trouble === null) return null;
-  return replacedByLaterTask(task, tasks) ? null : trouble;
+): "failed" | null {
+  if (task.status !== "failed" || isCancelled(task)) return null;
+  return replacedByLaterTask(task, tasks) ? null : "failed";
 }
 
 /**

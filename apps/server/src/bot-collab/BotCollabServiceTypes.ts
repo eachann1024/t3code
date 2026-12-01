@@ -48,7 +48,7 @@ export interface BotDispatchTaskInput {
   readonly itemId?: string | undefined;
   /** Close the linked Item once every linked task has merged and nothing is unanswered. */
   readonly autoClose?: boolean | undefined;
-  /** A path in the git repository to work on; the worker gets its own worktree of it. */
+  /** A path in the git repository to work on directly on its current branch; read-only tasks run concurrently while write tasks queue per repository. */
   readonly repo?: string | undefined;
   /** Paths or globs the task will touch. Overlap does not queue; only `dependsOn` does. */
   readonly scope?: ReadonlyArray<string> | undefined;
@@ -118,7 +118,7 @@ export interface BotCancelTaskInput {
 export interface BotTaskActionInput {
   readonly callerThreadId: ThreadId;
   readonly callerLimits?: CallerLimits | undefined;
-  readonly action: "amend" | "cancel" | "merge" | "reorder" | "takeover";
+  readonly action: "amend" | "cancel" | "reorder" | "takeover";
   readonly taskId?: string | undefined;
   readonly sourceTaskId?: string | undefined;
   readonly title?: string | undefined;
@@ -139,26 +139,13 @@ export interface BotTaskActionInput {
 }
 
 export interface BotTaskActionResult {
-  readonly outcome: "amended" | "forwarded" | "cancelled" | "merged" | "reordered" | "taken_over";
+  readonly outcome: "amended" | "forwarded" | "cancelled" | "reordered" | "taken_over";
   readonly message: string;
   readonly task?: BotTaskRecord | undefined;
   readonly cancelledTask?: BotTaskRecord | undefined;
   readonly tasks?: ReadonlyArray<BotTaskRecord> | undefined;
   readonly forwardedToThreadId?: string | undefined;
   readonly updatedDependentTaskIds?: ReadonlyArray<string> | undefined;
-}
-
-export interface BotCleanupWorktreeInput {
-  readonly taskId: string;
-  readonly callerThreadId?: ThreadId | undefined;
-}
-
-export interface BotCleanupWorktreeResult {
-  readonly taskId: string;
-  readonly cleaned: boolean;
-  readonly removedPaths: ReadonlyArray<string>;
-  readonly kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
-  readonly reason: string | null;
 }
 
 /** Providers that can host a Bot's conversation, and the model a new Bot gets when none is picked. */

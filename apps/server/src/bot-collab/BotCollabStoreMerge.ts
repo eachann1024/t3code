@@ -6,35 +6,21 @@ import { enqueuePostMergePending } from "./BotCollabStorePostMerge.ts";
 import { type RawTaskRow, decodeTask, encodeJson, parseJson } from "./BotCollabStoreShared.ts";
 
 export const makeMergeOps = (ctx: StoreCtx) => {
-  const { sql, bumpSnapshotIf, insertEventRow, insertOutboxRow } = ctx;
+  const { sql, bumpSnapshotIf, insertEventRow } = ctx;
 
-  const markTaskMergeFailed: BotCollabStore["Service"]["markTaskMergeFailed"] = (input) =>
+  const recordTaskCommit: BotCollabStore["Service"]["recordTaskCommit"] = (input) =>
     sql
       .withTransaction(
         Effect.gen(function* () {
           const rows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET
-              status = ${input.status},
-              merge_state = 'conflict',
+              merged_commit_sha = ${input.commitSha},
               merge_note = ${input.note},
-              merge_stage = NULL,
-              merge_expected_tip = NULL,
-              merge_verified_sha = NULL,
-              merge_blocked_since = NULL,
-              merge_retry_at = NULL,
-              merge_blocked_count = 0,
-              merge_started_at = NULL,
-              merge_alerts_sent = 0,
-              merge_attempts = COALESCE(merge_attempts, 0) + 1,
-              pre_commit_exit_code = COALESCE(${input.preCommitExitCode ?? null}, pre_commit_exit_code),
-              last_activity_at = ${input.now},
-              stuck_notified_at = ${input.status === "stuck" ? input.now : null},
+              changed_files_json = ${encodeJson(input.changedFiles)},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND dispatch_id = ${input.expectedDispatchId}
-              AND status = 'running'
-              AND merge_state = 'merging'
             RETURNING *
           `;
           const row = rows[0];
@@ -42,79 +28,21 @@ export const makeMergeOps = (ctx: StoreCtx) => {
           yield* insertEventRow({
             runId: row.run_id,
             taskId: row.id,
-            eventType: "task.merge_conflict",
+            eventType: "task.committed",
             payload: {
+              commitSha: input.commitSha,
               note: input.note,
-              status: input.status,
-              preCommitExitCode: input.preCommitExitCode ?? null,
+              changedFiles: input.changedFiles,
             },
             createdAt: input.now,
           });
-          if (input.outbox) yield* insertOutboxRow(input.outbox);
-          return decodeTask(row);
-        }),
-      )
-      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
-
-  const markTaskMerged: BotCollabStore["Service"]["markTaskMerged"] = (input) =>
-    sql
-      .withTransaction(
-        Effect.gen(function* () {
-          const rows = yield* sql<RawTaskRow>`
-            UPDATE bot_collab_tasks
-            SET
-              status = 'completed',
-              merge_state = 'merged',
-              merge_note = ${input.note},
-              merged_commit_sha = ${input.mergedCommitSha ?? null},
-              pre_commit_exit_code = ${input.preCommitExitCode ?? null},
-              merge_stage = NULL,
-              merge_started_at = NULL,
-              merge_alerts_sent = 0,
-              worktree_cleaned_at = CASE
-                WHEN ${input.removedPaths ? 1 : 0} = 1 THEN COALESCE(worktree_cleaned_at, ${input.now})
-                ELSE worktree_cleaned_at
-              END,
-              last_activity_at = ${input.now},
-              updated_at = ${input.now}
-            WHERE id = ${input.taskId}
-              AND dispatch_id = ${input.expectedDispatchId}
-              AND status = 'running'
-              AND merge_state = 'merging'
-            RETURNING *
-          `;
-          const row = rows[0];
-          if (!row) return null;
-          yield* insertEventRow({
-            runId: row.run_id,
-            taskId: row.id,
-            eventType: "task.merged",
-            payload: {
-              note: input.note,
-              mergedCommitSha: input.mergedCommitSha ?? null,
-              preCommitExitCode: input.preCommitExitCode ?? null,
-            },
-            createdAt: input.now,
-          });
-          if (input.removedPaths) {
-            yield* insertEventRow({
-              runId: row.run_id,
-              taskId: row.id,
-              eventType: "task.worktree_cleaned",
-              payload: { removedPaths: input.removedPaths },
-              createdAt: input.now,
-            });
-          }
-          if (input.outbox) yield* insertOutboxRow(input.outbox);
-          // Same transaction as the merge: a crash cannot leave the task merged and the check forgotten.
-          // A null commit merged nothing, so it does not join a batch.
-          if (row.repo_path && row.target_branch && input.mergedCommitSha) {
+          if (input.enqueuePostMerge && input.commitSha) {
             yield* enqueuePostMergePending(sql, {
-              repoPath: row.repo_path,
-              runId: row.run_id,
-              targetBranch: row.target_branch,
+              repoPath: input.enqueuePostMerge.repoPath,
+              runId: input.enqueuePostMerge.runId,
+              targetBranch: input.enqueuePostMerge.targetBranch,
               taskId: row.id,
-              sha: input.mergedCommitSha,
+              sha: input.commitSha,
               now: input.now,
             });
           }
@@ -122,47 +50,6 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
-
-  const recordMergeStage: BotCollabStore["Service"]["recordMergeStage"] = (input) =>
-    sql<{ readonly id: string }>`
-      UPDATE bot_collab_tasks
-      SET
-        merge_stage = ${input.stage},
-        merge_expected_tip = ${input.expectedTip},
-        merge_verified_sha = ${input.verifiedSha},
-        updated_at = ${input.now}
-      WHERE id = ${input.taskId}
-        AND dispatch_id = ${input.expectedDispatchId}
-        AND status = 'running'
-        AND merge_state = 'merging'
-      RETURNING id
-    `.pipe(
-      Effect.map((rows) => rows.length > 0),
-      Effect.orDie,
-    );
-
-  const recordMergeBlocked: BotCollabStore["Service"]["recordMergeBlocked"] = (input) =>
-    sql<{ readonly id: string }>`
-      UPDATE bot_collab_tasks
-      SET
-        merge_stage = NULL,
-        merge_expected_tip = NULL,
-        merge_verified_sha = NULL,
-        merge_blocked_since = COALESCE(merge_blocked_since, ${input.since}),
-        merge_retry_at = ${input.retryAt},
-        merge_blocked_count = COALESCE(merge_blocked_count, 0) + 1,
-        merge_note = ${input.note},
-        updated_at = ${input.now}
-      WHERE id = ${input.taskId}
-        AND dispatch_id = ${input.expectedDispatchId}
-        AND status = 'running'
-        AND merge_state = 'merging'
-      RETURNING id
-    `.pipe(
-      Effect.map((rows) => rows.length > 0),
-      Effect.tap(bumpSnapshotIf),
-      Effect.orDie,
-    );
 
   const recordTaskModelFallback: BotCollabStore["Service"]["recordTaskModelFallback"] = (input) =>
     sql
@@ -415,16 +302,12 @@ export const makeMergeOps = (ctx: StoreCtx) => {
 
   interface RepoSettingsRow {
     readonly repo_path: string;
-    readonly auto_merge: number | null;
-    readonly setup_command: string | null;
     readonly check_command: string | null;
     readonly install_command: string | null;
     readonly prebuild_command: string | null;
   }
   const decodeRepoSettings = (row: RepoSettingsRow): BotRepoSettings => ({
     repoPath: row.repo_path,
-    autoMerge: row.auto_merge === 1,
-    setupCommand: row.setup_command ?? "",
     checkCommand: row.check_command ?? "",
     installCommand: row.install_command ?? "",
     prebuildCommand: row.prebuild_command ?? "",
@@ -432,7 +315,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
 
   const getRepoSettings: BotCollabStore["Service"]["getRepoSettings"] = (repoPath) =>
     sql<RepoSettingsRow>`
-      SELECT repo_path, auto_merge, setup_command, check_command, install_command, prebuild_command
+      SELECT repo_path, check_command, install_command, prebuild_command
       FROM bot_collab_repo_settings WHERE repo_path = ${repoPath} LIMIT 1
     `.pipe(
       Effect.map((rows) => (rows[0] ? decodeRepoSettings(rows[0]) : null)),
@@ -441,7 +324,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
 
   const listRepoSettings: BotCollabStore["Service"]["listRepoSettings"] = () =>
     sql<RepoSettingsRow>`
-      SELECT repo_path, auto_merge, setup_command, check_command, install_command, prebuild_command
+      SELECT repo_path, check_command, install_command, prebuild_command
       FROM bot_collab_repo_settings ORDER BY repo_path ASC
     `.pipe(
       Effect.map((rows) => rows.map(decodeRepoSettings)),
@@ -456,8 +339,8 @@ export const makeMergeOps = (ctx: StoreCtx) => {
       ) VALUES (
         ${settings.repoPath},
         ${settings.checkCommand !== "" || settings.installCommand !== "" ? 1 : 0},
-        ${settings.autoMerge ? 1 : 0},
-        ${settings.setupCommand},
+        1,
+        '',
         ${settings.checkCommand},
         ${settings.installCommand},
         ${settings.prebuildCommand},
@@ -465,8 +348,8 @@ export const makeMergeOps = (ctx: StoreCtx) => {
       )
       ON CONFLICT(repo_path) DO UPDATE SET
         post_merge_enabled = excluded.post_merge_enabled,
-        auto_merge = excluded.auto_merge,
-        setup_command = excluded.setup_command,
+        auto_merge = 1,
+        setup_command = '',
         check_command = excluded.check_command,
         install_command = excluded.install_command,
         prebuild_command = excluded.prebuild_command,
@@ -527,10 +410,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     );
 
   return {
-    markTaskMergeFailed,
-    markTaskMerged,
-    recordMergeStage,
-    recordMergeBlocked,
+    recordTaskCommit,
     recordTaskModelFallback,
     requeueTaskForCooldown,
     recordModelCooldown,

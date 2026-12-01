@@ -97,7 +97,6 @@ const BotTaskSummarySchema = Schema.Struct({
   model: Schema.NullOr(Schema.String),
   worktreePath: Schema.NullOr(Schema.String),
   branch: Schema.NullOr(Schema.String),
-  worktreeCleanedAt: Schema.NullOr(Schema.String),
   dependsOn: Schema.Array(Schema.String),
   gateId: Schema.NullOr(Schema.String),
   summary: Schema.NullOr(Schema.String),
@@ -113,7 +112,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. They run in parallel, also when their scopes overlap; only `dependsOn` makes one wait. `repo` (absolute path of a git repository) gives each worker its own checkout of the latest branch; when the project's auto-merge setting is on T3 rebases and merges the commits when the worker finishes, otherwise they stay on the worker's own branch. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have merged. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target`, the Bot's worker model is used, or the Bot's own model when none is set; a model table the owner configured by `kind` (implement, fix, investigate, chore, review, web, design, hard) only adds fallbacks. `target` wins and `targetReason` says why. Change a task that exists with `bot_task`.",
+    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. Read-only tasks (`investigate`/`review`) run concurrently with zero isolation; write tasks queue per repository and work directly on the main branch. `dependsOn` also makes a task wait. `repo` (absolute path of a git repository) picks the repository to work in. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have finished. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target`, the Bot's worker model is used, or the Bot's own model when none is set; a model table the owner configured by `kind` (implement, fix, investigate, chore, review, web, design, hard) only adds fallbacks. `target` wins and `targetReason` says why. Change a task that exists with `bot_task`.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -306,32 +305,6 @@ const BotStatusTool = Tool.make("bot_status", {
   .annotate(Tool.Title, "Inspect bot collaboration status")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
-
-const BotCleanupTool = Tool.make("bot_cleanup", {
-  description:
-    "Remove a finished task's worker folder. T3 already removes a successful task's folder itself; use this for failed or cancelled tasks, or once whatever kept it is fixed. Never removes uncommitted, untracked, unmerged or locked work.",
-  parameters: Schema.Struct({
-    taskId: TrimmedNonEmptyString,
-  }),
-  success: Schema.Struct({
-    taskId: Schema.String,
-    cleaned: Schema.Boolean,
-    removedPaths: Schema.Array(Schema.String),
-    kept: Schema.Array(
-      Schema.Struct({
-        path: Schema.String,
-        reason: Schema.String,
-      }),
-    ),
-    reason: Schema.NullOr(Schema.String),
-  }),
-  failure: OrchestratorMcpFailure,
-  failureMode: "return",
-  dependencies,
-})
-  .annotate(Tool.Title, "Clean up finished bot worker worktree")
-  .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const BotPatrolReportTool = Tool.make("bot_patrol_report", {
@@ -557,9 +530,9 @@ const BotWrapUpTool = Tool.make("bot_wrap_up", {
 
 const BotTaskTool = Tool.make("bot_task", {
   description:
-    "Change a task of yours: `amend` (set `spec`, `appendSpec`, `title`, `scope`, `dependsOn`, `target` or `itemId`; on a running task the change reaches its worker as a message), `cancel` (a queued task; when others depend on it pass `dependentAction` `remove`, or `repoint` with `replaceWithTaskId`), `merge` (queued `sourceTaskId` into queued `taskId`; its dependents move to `taskId`), `reorder` (queued tasks of one run via `taskIds`, or `taskId` with `beforeTaskId` or `afterTaskId`) or `takeover` (stop the running worker, then continue the same task in the same folder and Item once that run has stopped; uncommitted changes and commits stay; if the old run cannot be stopped, no new worker starts). `appendSpec` or `note` on takeover is added to the continuation.",
+    "Change a task of yours: `amend` (set `spec`, `appendSpec`, `title`, `scope`, `dependsOn`, `target` or `itemId`; on a running task the change reaches its worker as a message), `cancel` (a queued task; when others depend on it pass `dependentAction` `remove`, or `repoint` with `replaceWithTaskId`), `reorder` (queued tasks of one run via `taskIds`, or `taskId` with `beforeTaskId` or `afterTaskId`) or `takeover` (stop the running worker, then continue the same task in the same folder and Item once that run has stopped; uncommitted changes and commits stay; if the old run cannot be stopped, no new worker starts). `appendSpec` or `note` on takeover is added to the continuation.",
   parameters: Schema.Struct({
-    action: Schema.Literals(["amend", "cancel", "merge", "reorder", "takeover"]),
+    action: Schema.Literals(["amend", "cancel", "reorder", "takeover"]),
     taskId: Schema.optional(TrimmedNonEmptyString),
     sourceTaskId: Schema.optional(TrimmedNonEmptyString),
     title: Schema.optional(TrimmedNonEmptyString),
@@ -580,14 +553,7 @@ const BotTaskTool = Tool.make("bot_task", {
     afterTaskId: Schema.optional(TrimmedNonEmptyString),
   }),
   success: Schema.Struct({
-    outcome: Schema.Literals([
-      "amended",
-      "forwarded",
-      "cancelled",
-      "merged",
-      "reordered",
-      "taken_over",
-    ]),
+    outcome: Schema.Literals(["amended", "forwarded", "cancelled", "reordered", "taken_over"]),
     message: Schema.String,
     task: Schema.optional(BotTaskSummarySchema),
     cancelledTask: Schema.optional(BotTaskSummarySchema),
@@ -599,7 +565,7 @@ const BotTaskTool = Tool.make("bot_task", {
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Amend, cancel, merge, reorder, or take over bot tasks")
+  .annotate(Tool.Title, "Amend, cancel, reorder, or take over bot tasks")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -611,7 +577,6 @@ export const BotCollabToolkit = Toolkit.make(
   BotWorkerDoneTool,
   BotGateTool,
   BotStatusTool,
-  BotCleanupTool,
   BotPatrolReportTool,
   BotItemTool,
   BotMemoryTool,
@@ -649,7 +614,6 @@ function toTaskSummary(task: {
   readonly model: string | null;
   readonly worktreePath: string | null;
   readonly branch: string | null;
-  readonly worktreeCleanedAt: string | null;
   readonly dependsOn: ReadonlyArray<string>;
   readonly gateId: string | null;
   readonly summary: string | null;
@@ -681,7 +645,6 @@ function toTaskSummary(task: {
     model: task.model,
     worktreePath: task.worktreePath,
     branch: task.branch,
-    worktreeCleanedAt: task.worktreeCleanedAt,
     dependsOn: [...task.dependsOn],
     gateId: task.gateId,
     summary: task.summary,
@@ -717,13 +680,15 @@ function describeTaskState(task: {
     const names = task.queue.waitingOn.map((t) => `${t.taskId} (${t.title})`).join(", ");
     switch (task.queue.reason) {
       case "limit":
-        return `queued: parallel limit reached (running: ${names}; can amend/cancel/merge/reorder via bot_task)`;
+        return `queued: parallel limit reached (running: ${names}; can amend/cancel/reorder via bot_task)`;
       case "depends":
-        return `queued: waiting for dependsOn ${names} (can amend/cancel/merge/reorder via bot_task)`;
+        return `queued: waiting for dependsOn ${names} (can amend/cancel/reorder via bot_task)`;
+      case "repo":
+        return `queued: waiting for write task in same repo ${names} (can amend/cancel/reorder via bot_task)`;
     }
   }
   if (task.status === "queued") {
-    return "queued (can amend/cancel/merge/reorder via bot_task)";
+    return "queued (can amend/cancel/reorder via bot_task)";
   }
   return task.status;
 }
@@ -1140,26 +1105,6 @@ export const handlersLayer = McpToolAccess.toLayer(
             demands: [...extras.demands],
             repos: [...extras.repos],
             wrapUpDiagnostic: extras.wrapUpDiagnostic,
-          };
-        }),
-      ),
-      bot_cleanup: McpToolAccess.actsAsCaller((input) =>
-        Effect.gen(function* () {
-          const scope = yield* McpInvocationContext.McpInvocationContext;
-          const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_cleanup");
-          const service = yield* requireService();
-          const result = yield* service
-            .cleanupWorktree({
-              taskId: input.taskId,
-              callerThreadId: threadScope.thread.threadId,
-            })
-            .pipe(Effect.mapError(mapCollabError));
-          return {
-            taskId: result.taskId,
-            cleaned: result.cleaned,
-            removedPaths: [...result.removedPaths],
-            kept: result.kept.map((item) => ({ path: item.path, reason: item.reason })),
-            reason: result.reason,
           };
         }),
       ),

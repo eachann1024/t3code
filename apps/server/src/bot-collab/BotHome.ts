@@ -242,16 +242,26 @@ export async function readBotFiles(homeDir: string): Promise<BotFiles> {
 
 let partialCounter = 0;
 
+/**
+ * Bytes a Bot file is stored as. A trailing newline is added when the text has none.
+ * Nothing else changes: no trim and no cut.
+ */
+export function persistedBotFileText(text: string): string {
+  return text.endsWith("\n") ? text : `${text}\n`;
+}
+
 async function atomicWriteFile(target: string, text: string): Promise<void> {
   partialCounter += 1;
   const partial = `${target}.${process.pid}.${partialCounter}.partial`;
-  await NodeFSP.writeFile(partial, text.endsWith("\n") ? text : `${text}\n`);
+  await NodeFSP.writeFile(partial, text);
   await NodeFSP.rename(partial, target);
 }
 
 /**
  * Saves the given files. A file whose `ChangedAt` no longer matches was edited by the Bot or its
  * upkeep since it was read: nothing is written and that file's name is returned.
+ * `verbatim` writes the given bytes unchanged. Undo uses it: those bytes were already on disk,
+ * and running them through `persistedBotFileText` again would turn an empty file into a newline.
  */
 export async function writeBotFiles(
   homeDir: string,
@@ -261,6 +271,7 @@ export async function writeBotFiles(
     readonly soulChangedAt?: number | undefined;
     readonly memoryChangedAt?: number | undefined;
   },
+  options?: { readonly verbatim?: boolean },
 ): Promise<string | null> {
   await NodeFSP.mkdir(NodePath.join(homeDir, "memory"), { recursive: true });
   const edits = [
@@ -276,8 +287,12 @@ export async function writeBotFiles(
     if (current !== edit.expected) return edit.file;
   }
   for (const edit of edits) {
-    if (edit.text !== undefined)
-      await atomicWriteFile(NodePath.join(homeDir, edit.file), edit.text);
+    if (edit.text !== undefined) {
+      await atomicWriteFile(
+        NodePath.join(homeDir, edit.file),
+        options?.verbatim === true ? edit.text : persistedBotFileText(edit.text),
+      );
+    }
   }
   return null;
 }
@@ -532,8 +547,9 @@ export async function syncMemoryFilesFromLines(
   const zh = isChineseLocale(locale);
   const written: Record<string, string> = {};
   const writeMirrored = async (rel: string, text: string) => {
-    await atomicWriteFile(NodePath.join(homeDir, rel), text);
-    written[rel] = sha256(text.endsWith("\n") ? text : `${text}\n`);
+    const body = persistedBotFileText(text);
+    await atomicWriteFile(NodePath.join(homeDir, rel), body);
+    written[rel] = sha256(body);
   };
 
   const alwaysLines = lines.filter((line) => line.kind === "always");
@@ -589,7 +605,10 @@ export async function syncMemoryFilesFromLines(
   } else {
     await NodeFSP.rm(NodePath.join(homeDir, ARCHIVE_FILE), { force: true }).catch(() => {});
   }
-  await atomicWriteFile(NodePath.join(homeDir, MIRROR_STATE_FILE), JSON.stringify(written));
+  await atomicWriteFile(
+    NodePath.join(homeDir, MIRROR_STATE_FILE),
+    persistedBotFileText(JSON.stringify(written)),
+  );
 }
 
 function clip(text: string, maxChars: number, maxLines?: number): string {

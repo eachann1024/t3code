@@ -15,7 +15,6 @@ import {
   dropBotItem,
   markBotItemSeen,
   replyBotQuestion,
-  resolveBotConflictWithWorker,
   retryBotTask,
   takeoverBotTask,
 } from "./botCollabClient";
@@ -109,13 +108,6 @@ export function BotDecisionOptions(props: {
           {
             label: gt("Give up on it"),
             act: () => dismissBotTask(environmentId, decision.task.id),
-          },
-        ];
-      case "conflict":
-        return [
-          {
-            label: gt("Sort out the conflict and go on"),
-            act: () => resolveBotConflictWithWorker(environmentId, decision.task.id),
           },
         ];
       case "stuck": {

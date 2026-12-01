@@ -340,17 +340,6 @@ export async function dismissBotTask(
   void refreshBotSnapshot(environmentId);
 }
 
-export async function resolveBotConflictWithWorker(
-  environmentId: EnvironmentId | null,
-  taskId: string,
-): Promise<void> {
-  await requestJson(environmentId, "/api/bot/task/resolve-conflict", {
-    method: "POST",
-    body: JSON.stringify({ taskId }),
-  });
-  void refreshBotSnapshot(environmentId);
-}
-
 export async function resolveBotGate(
   environmentId: EnvironmentId | null,
   gateId: string,
@@ -541,8 +530,6 @@ export async function resetBotModelRouting(
 
 export interface BotRepoSettings {
   readonly repoPath: string;
-  readonly autoMerge: boolean;
-  readonly setupCommand: string;
   readonly checkCommand: string;
   readonly installCommand: string;
   readonly prebuildCommand: string;

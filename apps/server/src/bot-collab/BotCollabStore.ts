@@ -31,7 +31,6 @@ import {
   type BotRunRecord,
   type BotRunStatus,
   type BotStaleAfterDays,
-  type BotTaskMergeStage,
   type BotTaskQueue,
   type BotTaskRecord,
   type BotTaskStatus,
@@ -565,8 +564,6 @@ export class BotCollabStore extends Context.Service<
       readonly result: string | null;
       readonly board?: BotBoard | null | undefined;
       readonly changedFiles: ReadonlyArray<string>;
-      /** Keep the task running in `merging` until T3 merges its worktree branch. */
-      readonly holdForMerge: boolean;
       /** The worker asks to be reported to the coordinator even though it landed cleanly. */
       readonly needsCoordinator?: boolean | undefined;
       readonly needsCoordinatorReason?: string | null | undefined;
@@ -578,45 +575,24 @@ export class BotCollabStore extends Context.Service<
       readonly queue: BotTaskQueue | null;
       readonly now: string;
     }) => Effect.Effect<boolean>;
-    /** A failed merge: hand the task back to its worker (`running`) or mark it `stuck`. */
-    readonly markTaskMergeFailed: (input: {
+    /** Records a commit landed in the repository for a task and optionally enqueues post-merge checks. */
+    readonly recordTaskCommit: (input: {
       readonly taskId: string;
       readonly expectedDispatchId: string;
-      readonly status: "running" | "stuck";
-      readonly note: string;
-      readonly preCommitExitCode?: number | null | undefined;
-      readonly now: string;
-      readonly outbox: NewOutboxInput | null;
-    }) => Effect.Effect<BotTaskRecord | null>;
-    /** Completes a merging task, records its folder cleanup and queues its notice in one go. */
-    readonly markTaskMerged: (input: {
-      readonly taskId: string;
-      readonly expectedDispatchId: string;
-      readonly note: string;
-      readonly mergedCommitSha?: string | null | undefined;
-      readonly preCommitExitCode?: number | null | undefined;
-      readonly removedPaths?: ReadonlyArray<string> | null | undefined;
-      readonly outbox?: NewOutboxInput | null | undefined;
+      readonly commitSha: string | null;
+      readonly changedFiles: ReadonlyArray<string>;
+      readonly note: string | null;
+      readonly enqueuePostMerge?:
+        | {
+            readonly repoPath: string;
+            readonly targetBranch: string;
+            readonly runId: string;
+            readonly projectId: string;
+            readonly coordinatorThreadId: string;
+          }
+        | undefined;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
-    /** Records how far a merge got; false once the task stopped merging (cancelled). */
-    readonly recordMergeStage: (input: {
-      readonly taskId: string;
-      readonly expectedDispatchId: string;
-      readonly stage: BotTaskMergeStage;
-      readonly expectedTip: string | null;
-      readonly verifiedSha: string | null;
-      readonly now: string;
-    }) => Effect.Effect<boolean>;
-    /** Parks a merge the main checkout's uncommitted edits blocked until `retryAt`; false once it stopped merging. */
-    readonly recordMergeBlocked: (input: {
-      readonly taskId: string;
-      readonly expectedDispatchId: string;
-      readonly since: string;
-      readonly retryAt: string;
-      readonly note: string;
-      readonly now: string;
-    }) => Effect.Effect<boolean>;
     readonly recordTaskModelFallback: (input: {
       readonly taskId: string;
       readonly from: string;

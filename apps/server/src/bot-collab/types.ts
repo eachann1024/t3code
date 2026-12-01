@@ -425,8 +425,8 @@ export type BotTaskMergeState = "merging" | "conflict" | "merged";
 export type BotTaskMergeStage = "checking" | "landing";
 
 export interface BotTaskQueue {
-  /** limit: the run is at its parallel cap; depends: dependsOn. */
-  readonly reason: "limit" | "depends";
+  /** limit: the run is at its parallel cap; depends: dependsOn; repo: another write task is running in the same repo. */
+  readonly reason: "limit" | "depends" | "repo";
   readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 
@@ -559,11 +559,7 @@ export interface BotTaskStats {
  */
 export interface BotRepoSettings {
   readonly repoPath: string;
-  /** Finished worker commits are merged into the project's branch; off keeps them on the worker's own branch. */
-  readonly autoMerge: boolean;
-  /** Run in a new worker folder, e.g. to install dependencies. */
-  readonly setupCommand: string;
-  /** Run after a merge; `{since}` is the last commit it passed on, or empty. */
+  /** Run after a commit; `{since}` is the last commit it passed on, or empty. */
   readonly checkCommand: string;
   /** Run after the check passes. */
   readonly installCommand: string;
@@ -571,21 +567,13 @@ export interface BotRepoSettings {
   readonly prebuildCommand: string;
 }
 
-/**
- * The worker still has this task. A submitted report hands it off, unless a merge conflict
- * handed the same dispatch back for another try.
- */
-export function workIsWithWorker(task: {
-  readonly workerDoneSubmittedAt: string | null;
-  readonly mergeState?: string | null | undefined;
-}): boolean {
-  return task.workerDoneSubmittedAt === null || task.mergeState === "conflict";
+/** The worker still has this task until it submits its final report. */
+export function workIsWithWorker(task: { readonly workerDoneSubmittedAt: string | null }): boolean {
+  return task.workerDoneSubmittedAt === null;
 }
 
 export const defaultRepoSettings = (repoPath: string): BotRepoSettings => ({
   repoPath,
-  autoMerge: false,
-  setupCommand: "",
   checkCommand: "",
   installCommand: "",
   prebuildCommand: "",

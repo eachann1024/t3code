@@ -10,7 +10,6 @@ import {
 import { useEnvironmentScope } from "../../state/session";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
@@ -25,8 +24,6 @@ function ProjectRow(props: {
   const [draft, setDraft] = useState(props.saved);
   const [saving, setSaving] = useState(false);
   const dirty =
-    draft.autoMerge !== props.saved.autoMerge ||
-    draft.setupCommand !== props.saved.setupCommand ||
     draft.checkCommand !== props.saved.checkCommand ||
     draft.installCommand !== props.saved.installCommand ||
     draft.prebuildCommand !== props.saved.prebuildCommand;
@@ -46,7 +43,7 @@ function ProjectRow(props: {
   };
   const field = (
     label: string,
-    key: "setupCommand" | "checkCommand" | "installCommand" | "prebuildCommand",
+    key: "checkCommand" | "installCommand" | "prebuildCommand",
     placeholder: string,
   ) => (
     <label className="flex flex-col gap-1 text-xs text-muted-foreground">
@@ -75,22 +72,9 @@ function ProjectRow(props: {
           {saving ? gt("Saving…") : dirty ? gt("Save") : gt("Saved")}
         </Button>
       </div>
-      <label className="flex items-center justify-between gap-3 text-sm">
-        <span>{gt("Merge finished work into the project's branch")}</span>
-        <Switch
-          checked={draft.autoMerge}
-          disabled={props.disabled}
-          onCheckedChange={(autoMerge) => setDraft({ ...draft, autoMerge })}
-        />
-      </label>
-      {field(gt("Run in each new worker folder"), "setupCommand", "pnpm install")}
-      {draft.autoMerge ? (
-        <>
-          {field(gt("Run after a merge to check it"), "checkCommand", "npm test")}
-          {field(gt("Run beside the check"), "prebuildCommand", "npm run build")}
-          {field(gt("Run after the check passes"), "installCommand", "npm run build")}
-        </>
-      ) : null}
+      {field(gt("Run after a task commits to check it"), "checkCommand", "npm test")}
+      {field(gt("Run beside the check"), "prebuildCommand", "npm run build")}
+      {field(gt("Run after the check passes"), "installCommand", "npm run build")}
     </div>
   );
 }

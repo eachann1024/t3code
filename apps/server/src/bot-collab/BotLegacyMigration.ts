@@ -29,9 +29,6 @@ const readScripts = async (repoPath: string): Promise<Record<string, unknown>> =
   }
 };
 
-const PNPM_INSTALL = "pnpm install --frozen-lockfile --prefer-offline";
-// Earlier versions fell back to corepack only when pnpm itself was not found.
-const SETUP_COMMAND = `if command -v pnpm >/dev/null 2>&1; then ${PNPM_INSTALL}; else corepack ${PNPM_INSTALL}; fi`;
 const BUILD_COMMAND = "node fork/fast-build.mjs --target desktop-app";
 
 /** What earlier versions did for this project without being asked, written as settings. */
@@ -39,8 +36,7 @@ const legacySettingsFor = async (
   repoPath: string,
   legacyFlag: boolean | undefined,
 ): Promise<BotRepoSettings> => {
-  const [hasLock, hasFastBuild, hasLocalVp, scripts] = await Promise.all([
-    exists(NodePath.join(repoPath, "pnpm-lock.yaml")),
+  const [hasFastBuild, hasLocalVp, scripts] = await Promise.all([
     exists(NodePath.join(repoPath, "fork", "fast-build.mjs")),
     exists(NodePath.join(repoPath, "node_modules", ".bin", "vp")),
     readScripts(repoPath),
@@ -61,8 +57,6 @@ const legacySettingsFor = async (
   }
   return {
     repoPath,
-    autoMerge: true,
-    setupCommand: hasLock ? SETUP_COMMAND : "",
     checkCommand,
     installCommand:
       postMerge && hasFastBuild ? "node fork/fast-build.mjs --target desktop-install" : "",
@@ -214,16 +208,12 @@ const migrateSecond = (
         const postMerge = before.checkCommand !== "" || before.installCommand !== "";
         const after: BotRepoSettings = {
           ...before,
-          setupCommand: before.setupCommand === PNPM_INSTALL ? SETUP_COMMAND : before.setupCommand,
           prebuildCommand:
-            before.prebuildCommand === "" && before.autoMerge && postMerge
+            before.prebuildCommand === "" && postMerge
               ? legacy.prebuildCommand
               : before.prebuildCommand,
         };
-        if (
-          after.setupCommand !== before.setupCommand ||
-          after.prebuildCommand !== before.prebuildCommand
-        ) {
+        if (after.prebuildCommand !== before.prebuildCommand) {
           changes.push({ before, after });
         }
       }

@@ -986,23 +986,17 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
       blockers.push({ kind: "idle", message: detail });
     } else {
       const tasks = yield* deps.listTasksByCoordinator(bot.homeThreadId);
-      finished = tasks.filter(
-        (task) =>
-          (task.status === "completed" || task.status === "failed") &&
-          task.worktreePath !== null &&
-          task.worktreeCleanedAt === null,
-      );
+      finished = [];
       repoScan = yield* deps.repoRootsFor(bot, input.repos);
 
-      // 1. Verify finished workers from recorded merge receipts (commit SHA on target branch + pre-commit exit status).
+      // 1. Verify finished workers from recorded commit receipts (commit SHA on target branch + pre-commit exit status).
       const sinceMs =
         lastDone !== null ? Date.parse(lastDone.createdAt) : (yield* deps.nowMs()) - 3 * 86_400_000;
       const completedToVerify = tasks.filter(
         (task) =>
           task.status === "completed" &&
           task.resultStatus === "completed" &&
-          ((task.worktreePath !== null && task.worktreeCleanedAt === null) ||
-            Date.parse(task.updatedAt) >= sinceMs),
+          Date.parse(task.updatedAt) >= sinceMs,
       );
       const acceptFailures: Array<string> = [];
       let verifiedCount = 0;
@@ -1015,54 +1009,18 @@ const collectBlockers = Effect.fn("BotWrapUp.collectBlockers")(function* (
           acceptFailures.push(`${task.id} (pre-commit exit ${task.preCommitExitCode})`);
           continue;
         }
-        if (task.repoPath && task.targetBranch) {
-          const targetRef = `refs/heads/${task.targetBranch}`;
-          if (task.mergeState === "merged" && !task.mergedCommitSha) {
-            verifiedCount += 1;
-            continue;
-          }
-          if (
-            task.mergedCommitSha &&
-            task.preCommitExitCode !== 0 &&
-            task.mergeVerifiedSha !== task.mergedCommitSha
-          ) {
-            acceptFailures.push(`${task.id} (missing pre-commit receipt)`);
-            continue;
-          }
-          const commit = task.mergedCommitSha ?? task.branch;
-          if (!commit) {
-            acceptFailures.push(`${task.id} (no merge receipt and no branch to check)`);
-            continue;
-          }
-          const onLine = yield* deps.gitIsAncestor(task.repoPath, commit, targetRef);
+        if (task.repoPath && task.mergedCommitSha) {
+          const targetRef = task.targetBranch ? `refs/heads/${task.targetBranch}` : "HEAD";
+          const onLine = yield* deps.gitIsAncestor(task.repoPath, task.mergedCommitSha, targetRef);
           if (onLine === true) verifiedCount += 1;
           else
             acceptFailures.push(
               onLine === null
-                ? `${task.id} (could not check ${commit.slice(0, 10)} against ${task.targetBranch} in ${task.repoPath})`
-                : `${task.id} (${task.mergedCommitSha ? `commit ${commit.slice(0, 10)}` : commit} not on ${task.targetBranch})`,
+                ? `${task.id} (could not check ${task.mergedCommitSha.slice(0, 10)} against ${task.targetBranch ?? "HEAD"} in ${task.repoPath})`
+                : `${task.id} (commit ${task.mergedCommitSha.slice(0, 10)} not on ${task.targetBranch ?? "HEAD"})`,
             );
           continue;
         }
-        if (!task.repoPath && !task.branch && !task.mergedCommitSha && task.mergeState === null)
-          continue;
-        if (!task.branch || !task.worktreePath || task.worktreeCleanedAt !== null) {
-          acceptFailures.push(`${task.id} (no repository receipt to verify)`);
-          continue;
-        }
-        const repoRoot = yield* deps.repoRootOfWorktree(task.worktreePath);
-        if (!repoRoot) {
-          acceptFailures.push(`${task.id} (could not read the repository of ${task.worktreePath})`);
-          continue;
-        }
-        const merged = yield* deps.gitIsAncestor(repoRoot, task.branch, "HEAD");
-        if (merged === true) verifiedCount += 1;
-        else
-          acceptFailures.push(
-            merged === null
-              ? `${task.id} (could not check ${task.branch} in ${repoRoot})`
-              : `${task.id} (${task.branch} not merged)`,
-          );
       }
       steps.push({
         step: "accept",
