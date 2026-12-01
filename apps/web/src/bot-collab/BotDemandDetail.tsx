@@ -172,16 +172,16 @@ function DemandDetailBody(props: {
       </div>
       <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
         <section className="flex flex-col gap-3 px-4 py-3.5">
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="flex flex-wrap gap-2">
             {metrics.map((metric) => (
               <div
                 key={metric.label}
-                className="flex min-w-0 flex-col gap-0.5 rounded-xl bg-muted/35 px-3 py-2"
+                className="flex max-w-full min-w-24 flex-auto flex-col gap-0.5 rounded-xl bg-muted/35 px-3 py-2"
               >
-                <span className="truncate text-2xs font-medium text-muted-foreground">
+                <span className="text-2xs font-medium break-words text-muted-foreground">
                   {metric.label}
                 </span>
-                <span className="truncate font-mono text-sm font-semibold tabular-nums">
+                <span className="font-mono text-sm font-semibold break-words tabular-nums">
                   {metric.value}
                 </span>
               </div>
