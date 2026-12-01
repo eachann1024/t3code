@@ -25,7 +25,7 @@ import { type EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/con
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
-import { ChevronDownIcon, PlusIcon, Settings2Icon } from "lucide-react";
+import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import {
   memo,
   useLayoutEffect,
@@ -236,7 +236,6 @@ function SidebarBotEntry({
   onToggleFold,
   revealActiveRow,
   onActivate,
-  onOpenSettings,
   onContextMenu,
 }: {
   readonly environmentId: EnvironmentId;
@@ -249,7 +248,6 @@ function SidebarBotEntry({
   readonly onToggleFold: () => void;
   readonly revealActiveRow: (row: HTMLElement, threadKey: string) => (() => void) | undefined;
   readonly onActivate: () => void;
-  readonly onOpenSettings: () => void;
   readonly onContextMenu: (event: ReactMouseEvent) => void;
 }) {
   const gt = useGT();
@@ -361,7 +359,7 @@ function SidebarBotEntry({
           aria-expanded={hasChildRows ? !isFolded : undefined}
           onClick={activateFromRow}
           onKeyDown={activateFromKey}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left outline-none"
         >
           <BotAvatar
             color={bot.avatar.color}
@@ -387,27 +385,6 @@ function SidebarBotEntry({
             ) : null}
           </span>
         </button>
-
-        <SharedTooltipTrigger
-          render={
-            <button
-              type="button"
-              aria-label={gt("Bot settings")}
-              data-bot-drag-ignore=""
-              onPointerDown={(event) => {
-                event.stopPropagation();
-              }}
-              onClick={(event) => {
-                event.stopPropagation();
-                onOpenSettings();
-              }}
-              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-0 transition-opacity outline-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-hover/bot-row:opacity-100 pointer-coarse:opacity-100"
-            />
-          }
-          label={gt("Bot settings")}
-        >
-          <Settings2Icon aria-hidden="true" className="size-3.5" />
-        </SharedTooltipTrigger>
 
         {statusWord !== "idle" ? (
           <span className="flex shrink-0 cursor-pointer items-center" onClick={activateFromRow}>
@@ -784,7 +761,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                         }
                         revealActiveRow={revealActiveRow}
                         onActivate={() => onThreadActivate(homeThreadRef)}
-                        onOpenSettings={() => setEditingBotId(bot.id)}
                         onContextMenu={(event) => handleBotRowContextMenu(bot, event)}
                       />
                     );
