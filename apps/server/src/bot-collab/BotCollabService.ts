@@ -4955,8 +4955,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
             ? [
                 `[Bot Merge Blocked]`,
                 `Task: ${task.id} (${task.title})`,
-                `Still blocked after T3 retried for about 30 minutes. Uncommitted edits in the main checkout touch: ${(outcome.files ?? []).join(", ")}.`,
-                `T3 changed nothing there; ${targetBranch} did not move and the worktree ${worktreePath} keeps the commits. Once those edits are committed or moved (they may be the owner's or another session's work, so leave them alone), have the worker (thread ${task.workerThreadId ?? "unknown"}) call \`bot_worker_done\` again with the same taskId and dispatchId, or cancel the task.`,
+                `Still blocked after T3 retried for about 30 minutes. ${outcome.detail}`,
+                `T3 changed nothing there; ${targetBranch} did not move and the worktree ${worktreePath} keeps the commits. Leave those files alone (they may be the owner's or another session's work). Have the worker (thread ${task.workerThreadId ?? "unknown"}) call \`bot_worker_done\` again with the same taskId and dispatchId, or cancel the task.`,
               ].join("\n")
             : [
                 `[Bot Merge Conflict]`,
@@ -5169,7 +5169,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* recordQuiet({
       threadId: run.coordinatorThreadId,
       dedupeKey: `merge-blocked:${task.id}:${task.dispatchId ?? ""}:${task.mergeAttempts}`,
-      line: `Merge of "${task.title}" (${task.id}) is waiting: uncommitted edits in the main checkout touch ${blocked.files.slice(0, 5).join(", ")}${blocked.files.length > 5 ? ` (+${blocked.files.length - 5} more)` : ""}; T3 retries by itself for about 30 minutes.`,
+      line: `Merge of "${task.title}" (${task.id}) is waiting: ${blocked.detail} T3 retries by itself for about 30 minutes.`,
     });
     yield* scheduleMergeRetry(task.id, delay);
   });
@@ -9744,7 +9744,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const retryAtMs = task.mergeRetryAt ? Date.parse(task.mergeRetryAt) : Number.NaN;
       const mergeStep =
         Number.isFinite(retryAtMs) && retryAtMs > nowMs
-          ? `waiting on uncommitted files in the main checkout; T3 retries at ${task.mergeRetryAt}. ${task.mergeNote ?? ""}`.trim()
+          ? `waiting on files in the main checkout this change would overwrite; T3 retries at ${task.mergeRetryAt}. ${task.mergeNote ?? ""}`.trim()
           : task.mergeStage === "landing"
             ? "fast-forwarding the target branch (landing)"
             : task.mergeStage === "checking"

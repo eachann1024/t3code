@@ -23,7 +23,14 @@ interface GitRun {
   readonly stderr: string;
 }
 
-const run = (git: Git, cwd: string, args: ReadonlyArray<string>, timeoutMs?: number, raw = false) =>
+const run = (
+  git: Git,
+  cwd: string,
+  args: ReadonlyArray<string>,
+  timeoutMs?: number,
+  raw = false,
+  stdin?: string,
+) =>
   git
     .execute({
       operation: "BotWorktreeMerge",
@@ -33,6 +40,7 @@ const run = (git: Git, cwd: string, args: ReadonlyArray<string>, timeoutMs?: num
       timeoutMs: timeoutMs ?? 120_000,
       maxOutputBytes: 1_000_000,
       appendTruncationMarker: true,
+      ...(stdin !== undefined ? { stdin } : {}),
     })
     .pipe(
       Effect.map((result): GitRun => ({
@@ -337,14 +345,64 @@ export type LandOutcome =
   | { readonly kind: "landed" }
   /** The target moved since `tip`; prepare again. */
   | { readonly kind: "moved" }
-  /** Uncommitted edits in the main checkout touch files this change lands; nothing was touched there. */
+  /** Ignored or uncommitted files in the main checkout would be overwritten; nothing was touched there. */
   | { readonly kind: "blocked"; readonly files: ReadonlyArray<string>; readonly detail: string }
   | { readonly kind: "target"; readonly detail: string };
 
 /**
- * Files git refused to overwrite when fast-forwarding: the main checkout's uncommitted or
- * untracked paths that the incoming change also touches. Read-only; empty when the failure was
- * about something else.
+ * Paths from a refused fast-forward. Git prints them one per tab-prefixed line in every locale;
+ * the words around them are translated, and the paths themselves are not quoted.
+ */
+function filesNamedInMergeRefusal(stderr: string): Array<string> {
+  const files: Array<string> = [];
+  for (const line of stderr.split("\n")) {
+    if (!line.startsWith("\t")) continue;
+    const path = line.endsWith("\r") ? line.slice(1, -1) : line.slice(1);
+    if (path !== "") files.push(path);
+  }
+  return files;
+}
+
+const listForDetail = (files: ReadonlyArray<string>) =>
+  `${files.slice(0, 10).join(", ")}${files.length > 10 ? `, +${files.length - 10} more` : ""}`;
+
+function blockedCheckoutDetail(
+  repoPath: string,
+  files: ReadonlyArray<string>,
+  ignored: ReadonlySet<string>,
+): string {
+  const ignoredFiles = files.filter((file) => ignored.has(file));
+  const otherFiles = files.filter((file) => !ignored.has(file));
+  if (otherFiles.length === 0) {
+    return `${repoPath} has ignored files this change would overwrite (${listForDetail(files)}); they were left exactly as they are.`;
+  }
+  if (ignoredFiles.length === 0) {
+    return `${repoPath} has uncommitted edits in files this change also touches (${listForDetail(files)}); they were left exactly as they are.`;
+  }
+  return `${repoPath} has ignored files this change would overwrite (${listForDetail(ignoredFiles)}) and uncommitted edits in other files it also touches (${listForDetail(otherFiles)}); they were left exactly as they are.`;
+}
+
+const ignoredPaths = Effect.fn("BotWorktreeMerge.ignoredPaths")(function* (
+  git: Git,
+  repoPath: string,
+  files: ReadonlyArray<string>,
+) {
+  if (files.length === 0) return new Set<string>();
+  const listed = yield* run(
+    git,
+    repoPath,
+    ["check-ignore", "-z", "--stdin"],
+    undefined,
+    true,
+    `${files.join("\0")}\0`,
+  );
+  return new Set(listed.stdout.split("\0").filter((file) => file !== ""));
+});
+
+/**
+ * Files git refused to overwrite when fast-forwarding. Status misses ignored files, and a file
+ * where a directory is (or the reverse); git's own list is the fallback. Read-only; empty when
+ * the failure was about something else.
  */
 const filesBlockingFastForward = Effect.fn("BotWorktreeMerge.filesBlockingFastForward")(function* (
   git: Git,
@@ -372,15 +430,17 @@ const filesBlockingFastForward = Effect.fn("BotWorktreeMerge.filesBlockingFastFo
     .split("\0")
     .filter((entry) => entry.length > 3)
     .map((entry) => entry.slice(3));
-  const overlap = dirtyFiles.filter((file) => incomingFiles.has(file));
-  if (overlap.length > 0) return overlap;
-  // Git's own list, for a case the comparison misses (a file where a directory is, and back).
-  if (!/would be overwritten|overwritten by merge/i.test(stderr)) return [];
-  return stderr
-    .split("\n")
-    .filter((line) => line.startsWith("\t"))
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const files: Array<string> = [];
+  const seen = new Set<string>();
+  for (const file of [
+    ...dirtyFiles.filter((file) => incomingFiles.has(file)),
+    ...filesNamedInMergeRefusal(stderr),
+  ]) {
+    if (seen.has(file)) continue;
+    seen.add(file);
+    files.push(file);
+  }
+  return files;
 });
 
 /** Fast-forwards the target from exactly `tip` to `head`, or reports why it did not move. */
@@ -403,19 +463,20 @@ export const landTaskMerge = Effect.fn("BotWorktreeMerge.landTaskMerge")(functio
 
   const rootBranch = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (rootBranch.ok && rootBranch.stdout === targetBranch) {
-    const merged = yield* run(git, repoPath, ["merge", "--ff-only", head]);
+    const merged = yield* run(git, repoPath, ["merge", "--ff-only", "--no-overwrite-ignore", head]);
     if (!merged.ok) {
       const files = yield* filesBlockingFastForward(git, repoPath, tip, head, merged.stderr);
       if (files.length > 0) {
+        const ignored = yield* ignoredPaths(git, repoPath, files);
         return {
           kind: "blocked",
           files,
-          detail: `${repoPath} has uncommitted edits in files this change also touches (${files.slice(0, 10).join(", ")}${files.length > 10 ? `, +${files.length - 10} more` : ""}); they were left exactly as they are.`,
+          detail: blockedCheckoutDetail(repoPath, files, ignored),
         } satisfies LandOutcome;
       }
       return {
         kind: "target",
-        detail: `Fast-forwarding ${targetBranch} in ${repoPath} failed (usually uncommitted edits there touch the same files): ${tail(merged.stderr || merged.stdout)}`,
+        detail: `Fast-forwarding ${targetBranch} in ${repoPath} failed (usually uncommitted edits or ignored files there would be overwritten): ${tail(merged.stderr || merged.stdout)}`,
       } satisfies LandOutcome;
     }
   } else {
