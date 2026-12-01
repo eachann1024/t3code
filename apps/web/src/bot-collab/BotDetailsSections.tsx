@@ -69,10 +69,17 @@ function useTimeFormatting(environmentId: EnvironmentId) {
 }
 
 const STATE_DOT_CLASS = {
-  needs_you: "bg-destructive",
-  working: "bg-sky-500",
+  needs_you: "bg-warning",
+  working: "bg-info",
   idle: "bg-muted-foreground/40",
   paused: "bg-muted-foreground/40",
+} as const;
+
+const STATE_WORD_CLASS = {
+  needs_you: "text-warning-foreground",
+  working: "text-info-foreground",
+  idle: "text-muted-foreground",
+  paused: "text-muted-foreground",
 } as const;
 
 /** The Bot's state, access level and patrol rhythm, with its patrol and settings actions. */
@@ -113,6 +120,7 @@ export function BotStatusSection({
       : nextPatrol
         ? gt("Next patrol {next}", { next: nextPatrol })
         : null;
+  const lastPatrolLine = lastPatrol ? gt("Last patrol {last}", { last: lastPatrol }) : null;
 
   const handlePatrolNow = async () => {
     if (patrolling || bot.paused) return;
@@ -137,45 +145,7 @@ export function BotStatusSection({
       title={gt("Status")}
       separated={false}
       actions={
-        <SharedTooltipTrigger
-          render={
-            <ThreadDetailsControl
-              size="icon-xs"
-              variant="ghost"
-              part="icon"
-              aria-label={gt("Bot settings")}
-              onClick={onOpenSettings}
-            >
-              <Settings2Icon className="size-3.5" />
-            </ThreadDetailsControl>
-          }
-          label={<T>Bot settings</T>}
-        />
-      }
-    >
-      <div className="mx-2 flex flex-col divide-y divide-border/50 rounded-xl bg-muted/35">
-        <div className="flex min-h-9 items-center gap-2.5 px-3 py-2">
-          <span
-            aria-hidden
-            className={cn("size-2 shrink-0 rounded-full", STATE_DOT_CLASS[state])}
-          />
-          <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/80">
-            {stateLabel}
-          </span>
-        </div>
-        <div className="flex min-h-9 items-center gap-2.5 py-2 pr-1.5 pl-3">
-          <div className="min-w-0 flex-1">
-            {patrolLine ? (
-              <p className="truncate text-sm font-medium text-foreground/80 tabular-nums">
-                {patrolLine}
-              </p>
-            ) : null}
-            {lastPatrol ? (
-              <p className="truncate text-2xs text-muted-foreground tabular-nums">
-                {gt("Last patrol {last}", { last: lastPatrol })}
-              </p>
-            ) : null}
-          </div>
+        <>
           <SharedTooltipTrigger
             render={
               <ThreadDetailsControl
@@ -189,9 +159,46 @@ export function BotStatusSection({
                 <PlayIcon className="size-3.5" />
               </ThreadDetailsControl>
             }
-            label={<T>Patrol now</T>}
+            label={
+              <>
+                <T>Patrol now</T>
+                {lastPatrolLine ? <div>{lastPatrolLine}</div> : null}
+              </>
+            }
           />
-        </div>
+          <SharedTooltipTrigger
+            render={
+              <ThreadDetailsControl
+                size="icon-xs"
+                variant="ghost"
+                part="icon"
+                aria-label={gt("Bot settings")}
+                onClick={onOpenSettings}
+              >
+                <Settings2Icon className="size-3.5" />
+              </ThreadDetailsControl>
+            }
+            label={<T>Bot settings</T>}
+          />
+        </>
+      }
+    >
+      <div
+        className={cn(
+          "flex min-w-0 items-center py-1.5 tabular-nums",
+          THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+        )}
+      >
+        <span
+          aria-hidden
+          className={cn("size-1.5 shrink-0 rounded-full", STATE_DOT_CLASS[state])}
+        />
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/85">
+          {patrolLine ?? lastPatrolLine}
+        </span>
+        <span className={cn("shrink-0 text-2xs font-medium", STATE_WORD_CLASS[state])}>
+          {stateLabel}
+        </span>
       </div>
     </ThreadDetailsSection>
   );
