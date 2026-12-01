@@ -135,6 +135,7 @@ export function BotStatusSection({
     <ThreadDetailsSection
       headingId="bot-details-status-heading"
       title={gt("Status")}
+      separated={false}
       actions={
         <SharedTooltipTrigger
           render={
@@ -224,6 +225,7 @@ export function BotItemsSection({
       <ThreadDetailsSection
         headingId="bot-details-items-heading"
         title={openCount > 0 ? gt("Items · {count}", { count: openCount }) : gt("Items")}
+        separated={false}
         actions={
           closed.length > 0 ? (
             <SharedTooltipTrigger

@@ -292,7 +292,8 @@ export function createWorkspaceFocusController(doc: Document) {
     const lost = event.target;
     if (!(lost instanceof HTMLElement) || event.relatedTarget) return;
     const areaName = workspaceArea(lost)?.dataset.workspaceArea;
-    const recoveryArea = areaName === "conversation" ? "composer" : areaName;
+    const recoveryArea =
+      areaName === "conversation" || areaName === "details" ? "composer" : areaName;
     const label = lost.getAttribute("aria-label");
     requestAnimationFrame(() => {
       if (

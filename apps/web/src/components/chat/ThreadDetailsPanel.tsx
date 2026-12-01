@@ -251,6 +251,26 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           repositories: offersGit && density !== "essential" && visible.gitActions,
         };
         const blocks: Record<ThreadDetailsBlockId, ReactNode> = {
+          botStatus:
+            bot && botVisible.botStatus ? (
+              <BotStatusSection
+                environmentId={props.environmentId}
+                bot={bot.record}
+                demands={bot.demands}
+                patrolNextRunAt={bot.patrolNextRunAt}
+                isWorking={bot.isWorking}
+                onOpenSettings={bot.onOpenSettings}
+              />
+            ) : null,
+          botItems:
+            bot && botVisible.botItems && density !== "essential" ? (
+              <BotItemsSection
+                environmentId={props.environmentId}
+                bot={bot.record}
+                demands={bot.demands}
+                homeThreadKey={bot.homeThreadKey}
+              />
+            ) : null,
           environment: show.environment ? (
             <BranchToolbar
               layout="panel"
@@ -372,26 +392,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
-              {bot && botVisible.botStatus ? (
-                <BotStatusSection
-                  environmentId={props.environmentId}
-                  bot={bot.record}
-                  demands={bot.demands}
-                  patrolNextRunAt={bot.patrolNextRunAt}
-                  isWorking={bot.isWorking}
-                  onOpenSettings={bot.onOpenSettings}
-                />
-              ) : null}
-
-              {bot && botVisible.botItems && density !== "essential" ? (
-                <BotItemsSection
-                  environmentId={props.environmentId}
-                  bot={bot.record}
-                  demands={bot.demands}
-                  homeThreadKey={bot.homeThreadKey}
-                />
-              ) : null}
-
               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}

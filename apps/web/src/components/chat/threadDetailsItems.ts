@@ -80,6 +80,12 @@ export function isDefaultThreadDetailsVisibility(visibility: ThreadDetailsVisibi
 // The card's movable blocks. A block in a group shares one section with group neighbors next to it.
 // Ids are stored in client settings, so never rename one.
 export const THREAD_DETAILS_BLOCKS = [
+  { id: "botStatus", group: null, label: msg("Status and patrol") },
+  {
+    id: "botItems",
+    group: null,
+    label: msg("Items", { $context: "bot details item: work the Bot is tracking" }),
+  },
   { id: "environment", group: "workspace", label: msg("Environment and worktree") },
   { id: "openIn", group: "workspace", label: msg("Open in editor") },
   { id: "scripts", group: "workspace", label: msg("Project scripts") },

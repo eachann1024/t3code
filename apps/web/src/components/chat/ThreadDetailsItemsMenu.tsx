@@ -64,6 +64,7 @@ function RegularThreadDetailsItemsMenuItems() {
 
 function BotDetailsItemsMenuItems() {
   const visibility = useClientSettings(resolveBotDetailsVisibility);
+  const order = useClientSettings(resolveThreadDetailsOrder);
   const m = useMessages();
   return (
     <>
@@ -87,9 +88,12 @@ function BotDetailsItemsMenuItems() {
       </MenuGroup>
       <MenuSeparator />
       <MenuItem
-        disabled={isDefaultBotDetailsVisibility(visibility)}
+        disabled={isDefaultBotDetailsVisibility(visibility) && isDefaultThreadDetailsOrder(order)}
         onClick={() =>
-          updateClientSettings({ threadDetailsItems: resetBotDetailsItems(getClientSettings()) })
+          updateClientSettings({
+            threadDetailsItems: resetBotDetailsItems(getClientSettings()),
+            threadDetailsOrder: [],
+          })
         }
       >
         <T>Reset to default</T>

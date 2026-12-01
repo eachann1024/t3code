@@ -187,8 +187,8 @@ export function ThreadDetailsCard({
         {...(mode === "popover" ? detailsArea : {})}
         role="dialog"
         data-workspace-focus-key={`details:${threadRef.environmentId}:${threadRef.threadId}`}
-        initialFocus={() => {
-          requestWorkspaceFocus({ area: "details" });
+        initialFocus={(interactionType) => {
+          if (interactionType === "keyboard") requestWorkspaceFocus({ area: "details" });
           return false;
         }}
         anchor={anchor}
