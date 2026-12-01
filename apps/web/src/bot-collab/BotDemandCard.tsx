@@ -1,10 +1,11 @@
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { ArrowUpRightIcon, CheckIcon, ChevronDownIcon } from "lucide-react";
+import { ArrowUpRightIcon, CheckIcon, ChevronDownIcon, LayersIcon } from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";
+import type { BotFoldedProcessMessage } from "../components/chat/MessagesTimeline.logic";
 import { Input } from "../components/ui/input";
 import { useRightPanelStore } from "../rightPanelStore";
 import {
@@ -19,6 +20,7 @@ import {
   takeoverBotTask,
 } from "./botCollabClient";
 import type { BotDecision, BotDemand, BotStepState } from "./botDemands";
+import { BotGenUiBoard } from "./BotGenUiBoard";
 import { BotStatusBadge } from "./BotStatusBadge";
 import { useBotAction } from "./useBotAction";
 
@@ -215,10 +217,12 @@ export function BotDemandCard(props: {
   readonly environmentId: EnvironmentId;
   readonly homeThreadKey: string;
   readonly demand: BotDemand;
+  readonly foldedMessages?: ReadonlyArray<BotFoldedProcessMessage> | undefined;
 }) {
   const gt = useGT();
-  const { demand, environmentId } = props;
+  const { demand, environmentId, foldedMessages } = props;
   const [stepsOpen, setStepsOpen] = useState(false);
+  const [processOpen, setProcessOpen] = useState(false);
   const open = () => openBotDemand(environmentId, props.homeThreadKey, demand);
   const unseen = demand.status === "accepted" && demand.item !== null && !demand.item.seenAt;
   const doneSteps = demand.steps.filter((step) => step.state === "done").length;
@@ -273,6 +277,7 @@ export function BotDemandCard(props: {
       >
         {botDemandConclusion(gt, demand)}
       </button>
+      {demand.board ? <BotGenUiBoard board={demand.board} compact /> : null}
       {demand.decision ? (
         <BotDecisionOptions
           environmentId={environmentId}
@@ -326,6 +331,53 @@ export function BotDemandCard(props: {
               ))}
             </div>
           ) : null}
+        </div>
+      ) : null}
+      {foldedMessages && foldedMessages.length > 0 ? (
+        <div className="flex flex-col">
+          <button
+            type="button"
+            aria-expanded={processOpen}
+            onClick={() => setProcessOpen((value) => !value)}
+            className="flex w-full cursor-pointer items-center gap-1.5 rounded-xl border border-border/60 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground outline-none transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <LayersIcon aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 text-left">
+              {gt(
+                "{count, plural, one {{count} process message} other {{count} process messages}}",
+                {
+                  count: foldedMessages.length,
+                },
+              )}
+            </span>
+            <ChevronDownIcon
+              aria-hidden="true"
+              className={cn("size-3.5 shrink-0 transition-transform", processOpen && "rotate-180")}
+            />
+          </button>
+          {!processOpen ? (
+            <>
+              <div
+                aria-hidden="true"
+                className="mx-2 h-1 rounded-b-lg border-x border-b border-border/50 bg-muted/25"
+              />
+              <div
+                aria-hidden="true"
+                className="mx-4 h-1 rounded-b-lg border-x border-b border-border/40 bg-muted/15"
+              />
+            </>
+          ) : (
+            <div className="mt-2 flex flex-col divide-y divide-border/50 rounded-xl border border-border/50 bg-muted/25 px-3 py-1">
+              {foldedMessages.map((message) => (
+                <p
+                  key={message.id}
+                  className="py-2 text-xs leading-relaxed break-words whitespace-pre-wrap text-foreground/85"
+                >
+                  {message.text}
+                </p>
+              ))}
+            </div>
+          )}
         </div>
       ) : null}
     </div>

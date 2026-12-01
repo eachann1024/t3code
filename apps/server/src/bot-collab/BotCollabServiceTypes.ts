@@ -87,6 +87,7 @@ export interface BotWorkerDoneInput {
   readonly status: "completed" | "failed";
   readonly summary: string;
   readonly result?: string | undefined;
+  readonly board?: unknown;
   readonly changedFiles?: ReadonlyArray<string> | undefined;
   /** Wake the coordinator for this report even though the work landed cleanly. */
   readonly needsCoordinator?: boolean | undefined;
@@ -255,6 +256,7 @@ export interface BotItemActionInput {
   readonly state?: BotItemState | undefined;
   readonly waitingReason?: string | undefined;
   readonly note?: string | undefined;
+  readonly board?: unknown;
 }
 
 export interface BotWrapUpInput {

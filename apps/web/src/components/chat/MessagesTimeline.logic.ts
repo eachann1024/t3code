@@ -69,6 +69,7 @@ import {
 } from "@t3tools/contracts";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/shell";
 import type {
+  BotItemRunLink,
   BotMemoryBatchRecord,
   BotMemoryLineRecord,
   BotPeerRequestRecord,
@@ -754,7 +755,15 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       demandKey: string;
+      readonly foldedMessages?: ReadonlyArray<BotFoldedProcessMessage> | undefined;
     };
+
+export interface BotFoldedProcessMessage {
+  readonly id: string;
+  readonly runId: string;
+  readonly text: string;
+  readonly createdAt: string | null;
+}
 
 /** Where a demand's card sits in the Bot's chat. */
 export interface BotDemandAnchor {
@@ -1743,6 +1752,7 @@ export function deriveMessagesTimelineRows(
     botPeerRequests?: ReadonlyArray<BotPeerRequestRecord> | undefined;
     bots?: ReadonlyArray<BotRecord> | undefined;
     botDemandAnchors?: ReadonlyArray<BotDemandAnchor> | undefined;
+    botItemRunLinks?: ReadonlyArray<BotItemRunLink> | undefined;
   },
   resolve: MessageResolver = m,
 ): MessagesTimelineRow[] {
@@ -2708,6 +2718,8 @@ function attachBotTimelineRows(
     | "botPeerRequests"
     | "bots"
     | "botDemandAnchors"
+    | "botItemRunLinks"
+    | "runningRunId"
     | "revealedBotWrapUpRunIds"
   >,
 ): MessagesTimelineRow[] {
@@ -2978,7 +2990,15 @@ function attachBotTimelineRows(
     const row = rows[index];
     if (row) result.push(row);
   }
-  return hideBotWrapUpFoldedRows(result, records, input.revealedBotWrapUpRunIds);
+  const afterWrapUp = hideBotWrapUpFoldedRows(result, records, input.revealedBotWrapUpRunIds);
+  return foldBotDemandProcessRows(
+    afterWrapUp,
+    botId,
+    demandAnchors,
+    input.botItemRunLinks,
+    input.runningRunId,
+    input.revealedBotWrapUpRunIds,
+  );
 }
 
 function foldedRowRunId(row: MessagesTimelineRow): string | null {
@@ -3058,6 +3078,114 @@ function hideBotWrapUpFoldedRows(
     if (!hidden) visible.push(row);
   }
   return visible;
+}
+
+const BOT_TIMELINE_ROW_KINDS = new Set<MessagesTimelineRow["kind"]>([
+  "bot-demand",
+  "bot-memory-note",
+  "bot-peer-request",
+  "bot-upkeep-summary",
+  "bot-quiet-group",
+  "bot-renamed",
+]);
+
+function foldBotDemandProcessRows(
+  rows: MessagesTimelineRow[],
+  botId: string,
+  demandAnchors: ReadonlyArray<BotDemandAnchor>,
+  itemRunLinks: ReadonlyArray<BotItemRunLink> | undefined,
+  runningRunId: RunId | null | undefined,
+  revealedRunIds: ReadonlySet<string> | undefined,
+): MessagesTimelineRow[] {
+  if (!itemRunLinks || itemRunLinks.length === 0 || demandAnchors.length === 0) return rows;
+
+  const itemIdsByRunId = new Map<string, Set<string>>();
+  for (const link of itemRunLinks) {
+    if (link.botId !== botId) continue;
+    let itemIds = itemIdsByRunId.get(link.runId);
+    if (!itemIds) {
+      itemIds = new Set<string>();
+      itemIdsByRunId.set(link.runId, itemIds);
+    }
+    itemIds.add(link.itemId);
+  }
+  if (itemIdsByRunId.size === 0) return rows;
+
+  const demandKeySet = new Set(demandAnchors.map((anchor) => anchor.key));
+  const streamingRunIds = new Set<string>();
+  if (runningRunId) streamingRunIds.add(runningRunId);
+  for (const row of rows) {
+    if (row.kind === "message" && row.message.streaming && row.message.runId) {
+      streamingRunIds.add(row.message.runId);
+    }
+  }
+
+  const foldTargetByRunId = new Map<string, string>();
+  for (const [runId, itemIds] of itemIdsByRunId) {
+    if (itemIds.size !== 1) continue;
+    const itemId = itemIds.values().next().value;
+    if (itemId === undefined || !demandKeySet.has(itemId)) continue;
+    if (streamingRunIds.has(runId)) continue;
+    if (revealedRunIds?.has(runId) === true) continue;
+    foldTargetByRunId.set(runId, itemId);
+  }
+  if (foldTargetByRunId.size === 0) return rows;
+
+  const visible: MessagesTimelineRow[] = [];
+  const foldedMessagesByItemId = new Map<string, BotFoldedProcessMessage[]>();
+  let previousHidden = false;
+
+  for (const row of rows) {
+    if (BOT_TIMELINE_ROW_KINDS.has(row.kind)) {
+      previousHidden = false;
+      visible.push(row);
+      continue;
+    }
+    const isUserMessage = row.kind === "message" && row.message.role === "user";
+    if (isUserMessage) {
+      previousHidden = false;
+      visible.push(row);
+      continue;
+    }
+    const trailing = row.kind === "viewed-images" || row.kind === "thinking";
+    if (trailing) {
+      if (!previousHidden) visible.push(row);
+      continue;
+    }
+    const runId = foldedRowRunId(row);
+    const targetItemId = runId !== null ? foldTargetByRunId.get(runId) : undefined;
+    if (targetItemId !== undefined) {
+      previousHidden = true;
+      if (row.kind === "message" && row.message.role === "assistant") {
+        const text = row.message.text.trim();
+        if (text.length > 0 && runId !== null) {
+          let list = foldedMessagesByItemId.get(targetItemId);
+          if (!list) {
+            list = [];
+            foldedMessagesByItemId.set(targetItemId, list);
+          }
+          list.push({
+            id: row.message.id,
+            runId,
+            text,
+            createdAt: row.createdAt,
+          });
+        }
+      }
+      continue;
+    }
+    previousHidden = false;
+    visible.push(row);
+  }
+
+  if (foldedMessagesByItemId.size === 0) return visible;
+
+  return visible.map((row) => {
+    if (row.kind !== "bot-demand") return row;
+    const foldedMessages = foldedMessagesByItemId.get(row.demandKey);
+    if (!foldedMessages || foldedMessages.length === 0) return row;
+    return { ...row, foldedMessages };
+  });
 }
 
 const WORKTREE_SETUP_ROW_ID = "worktree-setup-row";
@@ -3391,7 +3519,24 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
     }
     case "bot-demand": {
       const bd = b as typeof a;
-      return a.createdAt === bd.createdAt && a.demandKey === bd.demandKey;
+      if (a.createdAt !== bd.createdAt || a.demandKey !== bd.demandKey) return false;
+      const aMsgs = a.foldedMessages;
+      const bMsgs = bd.foldedMessages;
+      if (aMsgs === bMsgs) return true;
+      if (!aMsgs || !bMsgs || aMsgs.length !== bMsgs.length) return false;
+      for (let i = 0; i < aMsgs.length; i += 1) {
+        const am = aMsgs[i]!;
+        const bm = bMsgs[i]!;
+        if (
+          am.id !== bm.id ||
+          am.runId !== bm.runId ||
+          am.text !== bm.text ||
+          am.createdAt !== bm.createdAt
+        ) {
+          return false;
+        }
+      }
+      return true;
     }
     case "working":
       return (

@@ -90,6 +90,7 @@ export const makeItemsOps = (ctx: StoreCtx) => {
               input.waitingReason === undefined ? existing.waitingReason : input.waitingReason,
             closeNote: input.closeNote === undefined ? existing.closeNote : input.closeNote,
             conclusion: input.conclusion === undefined ? existing.conclusion : input.conclusion,
+            board: input.board === undefined ? existing.board : input.board,
             // Finishing again after a reopen is a new thing to look at.
             seenAt: nextClosedAt === null || existing.closedAt === null ? null : existing.seenAt,
             lastMovedAt: nextLastMovedAt,
@@ -108,6 +109,7 @@ export const makeItemsOps = (ctx: StoreCtx) => {
                 waiting_reason = ${next.waitingReason},
                 close_note = ${next.closeNote},
                 conclusion = ${next.conclusion ?? null},
+                board_json = ${next.board ? encodeJson(next.board) : null},
                 seen_at = ${next.seenAt ?? null},
                 last_moved_at = ${next.lastMovedAt},
                 updated_at = ${next.updatedAt},

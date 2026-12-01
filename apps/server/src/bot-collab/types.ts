@@ -1,4 +1,6 @@
 import type {
+  BotBoard,
+  BotItemRunLink,
   BotPatrolSettings,
   BotPatrolUpdatePatch,
   BotStaleAfterDays,
@@ -10,6 +12,8 @@ import type {
   RuntimeMode,
 } from "@t3tools/contracts";
 export {
+  type BotBoard,
+  type BotItemRunLink,
   type BotPatrolSettings,
   type BotPatrolUpdatePatch,
   type BotStaleAfterDays,
@@ -134,6 +138,7 @@ export interface BotItemRecord {
   readonly closeNote: string | null;
   /** What the Item ended up with, in the worker's words; set when it closes. */
   readonly conclusion?: string | null | undefined;
+  readonly board?: BotBoard | null | undefined;
   /** Dispatches to this Item in order, counted by code; empty on Items older than the count. */
   readonly iterations?: ReadonlyArray<BotItemIteration> | undefined;
   /** When the owner first saw this Item finished; the lists drop it a while after. */
@@ -350,6 +355,7 @@ export interface BotTaskRecord {
   readonly resultStatus: "completed" | "failed" | null;
   readonly summary: string | null;
   readonly result: string | null;
+  readonly board?: BotBoard | null | undefined;
   readonly changedFiles: ReadonlyArray<string>;
   readonly workerDoneSubmittedAt: string | null;
   readonly errorMessage: string | null;
@@ -513,6 +519,7 @@ export interface BotCollabSnapshot {
   readonly gates: ReadonlyArray<BotGateRecord>;
   readonly events: ReadonlyArray<BotCollabEventRecord>;
   readonly items: ReadonlyArray<BotItemRecord>;
+  readonly itemRunLinks?: ReadonlyArray<BotItemRunLink> | undefined;
   readonly memoryLines: ReadonlyArray<BotMemoryLineRecord>;
   readonly memoryBatches: ReadonlyArray<BotMemoryBatchRecord>;
   readonly peerRequests: ReadonlyArray<BotPeerRequestRecord>;

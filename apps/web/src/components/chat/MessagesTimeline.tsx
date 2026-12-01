@@ -160,6 +160,7 @@ import { BotDemandCard } from "../../bot-collab/BotDemandCard";
 import type { BotDemand } from "../../bot-collab/botDemands";
 import { useStableBotDemandAnchors } from "../../bot-collab/useBotDemands";
 import type {
+  BotItemRunLink,
   BotMemoryBatchRecord,
   BotMemoryLineRecord,
   BotPeerRequestRecord,
@@ -374,6 +375,7 @@ interface MessagesTimelineProps {
   botMemoryBatches?: ReadonlyArray<BotMemoryBatchRecord> | undefined;
   botPeerRequests?: ReadonlyArray<BotPeerRequestRecord> | undefined;
   botTasks?: ReadonlyArray<BotTaskRecord> | undefined;
+  botItemRunLinks?: ReadonlyArray<BotItemRunLink> | undefined;
   /** The Bot's demands that have a card in this chat. */
   botDemands?: ReadonlyArray<BotDemand> | undefined;
   /** The Bot's home thread, whose detail a demand card opens. */
@@ -483,6 +485,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   botMemoryBatches,
   botPeerRequests,
   botTasks,
+  botItemRunLinks,
   botDemands,
   botHomeThreadKey,
   botMemoryLines,
@@ -873,6 +876,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     botPeerRequests,
     bots,
     botDemandAnchors,
+    botItemRunLinks,
   });
   const rows = useStableRows(rawRows, listIdentityKey);
   const matchedApprovalRequestIds = new Set<string>();
@@ -1956,6 +1960,7 @@ function BotDemandTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "bot-
       environmentId={ctx.activeThreadEnvironmentId}
       homeThreadKey={ctx.botHomeThreadKey}
       demand={demand}
+      foldedMessages={row.foldedMessages}
     />
   );
 }

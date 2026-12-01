@@ -3991,6 +3991,7 @@ export default function ChatView(props: ChatViewProps) {
                         botMemoryBatches: botCollab.snapshot.memoryBatches,
                         botPeerRequests: botCollab.snapshot.peerRequests,
                         botTasks: botCollab.snapshot.tasks,
+                        botItemRunLinks: botCollab.snapshot.itemRunLinks,
                         botDemands: botDemands.all.filter(
                           (demand) => demand.inChat || demand.decision !== null,
                         ),

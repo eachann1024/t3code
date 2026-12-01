@@ -667,7 +667,7 @@ export interface BotRulesInput {
 
 /** A Bot worker's standing note: its assignment is the first message, and T3's general guidance is left out. */
 export function botWorkerRulesText(): string {
-  return "You are a Bot worker. Your assignment and how to report it (`bot_worker_done`, `bot_ask`) are in the first message of this conversation. If an MCP tool is deferred, find it with `tool_search` and call it with `tool_call`.";
+  return "You are a Bot worker. Your assignment and how to report it (`bot_worker_done`, `bot_ask`) are in the first message of this conversation. Optionally attach `board` in `bot_worker_done` for ≥3 metrics/comparisons/trends, and set `needsCoordinator: true` for important owner notices even when the task succeeded. If an MCP tool is deferred, find it with `tool_search` and call it with `tool_call`.";
 }
 
 /**

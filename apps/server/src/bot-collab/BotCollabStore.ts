@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import {
   type BotAvatarSpec,
+  type BotBoard,
   type BotCollabSnapshot,
   type BotGateRecord,
   type BotItemAssigneeType,
@@ -209,6 +210,7 @@ export class BotCollabStore extends Context.Service<
       readonly waitingReason?: string | null | undefined;
       readonly closeNote?: string | null | undefined;
       readonly conclusion?: string | null | undefined;
+      readonly board?: BotBoard | null | undefined;
       readonly bumpMovedAt?: boolean | undefined;
       readonly now: string;
     }) => Effect.Effect<BotItemRecord | null>;
@@ -550,6 +552,7 @@ export class BotCollabStore extends Context.Service<
       readonly resultStatus: "completed" | "failed";
       readonly summary: string;
       readonly result: string | null;
+      readonly board?: BotBoard | null | undefined;
       readonly changedFiles: ReadonlyArray<string>;
       /** Keep the task running in `merging` until T3 merges its worktree branch. */
       readonly holdForMerge: boolean;
@@ -859,6 +862,7 @@ const make = Effect.gen(function* () {
       gates,
       events,
       items,
+      itemRunLinks,
       memoryLines,
       memoryBatches,
       peerRequests,
@@ -1008,6 +1012,21 @@ const make = Effect.gen(function* () {
             WHERE b.deleted_at IS NULL
             ORDER BY i.number ASC
           `,
+      itemRunLinks: coordinatorThreadId
+        ? sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
+            SELECT r.bot_id, r.item_id, r.run_id FROM bot_collab_item_runs r
+            JOIN bot_collab_bots b ON b.id = r.bot_id
+            WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
+            ORDER BY r.created_at DESC
+            LIMIT 2000
+          `
+        : sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
+            SELECT r.bot_id, r.item_id, r.run_id FROM bot_collab_item_runs r
+            JOIN bot_collab_bots b ON b.id = r.bot_id
+            WHERE b.deleted_at IS NULL
+            ORDER BY r.created_at DESC
+            LIMIT 2000
+          `,
       memoryLines: coordinatorThreadId
         ? sql<RawMemoryLineRow>`
             SELECT m.* FROM bot_collab_memory_lines m
@@ -1109,6 +1128,11 @@ const make = Effect.gen(function* () {
       gates: gates.map(decodeGate),
       events: events.map(decodeEvent),
       items: items.map(decodeItem),
+      itemRunLinks: itemRunLinks.map((row) => ({
+        botId: row.bot_id,
+        itemId: row.item_id,
+        runId: row.run_id,
+      })),
       memoryLines: memoryLines.map(decodeMemoryLine),
       memoryBatches: memoryBatches.map(decodeMemoryBatch),
       peerRequests: peerRequests.map(decodePeerRequest),

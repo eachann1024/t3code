@@ -1,5 +1,6 @@
 import {
   DEFAULT_BOT_STALE_AFTER_DAYS,
+  decodeBotBoard,
   decodeBotPatrolSettings,
   decodeBotStaleAfterDays,
   decodeBotStaleItemsSettings,
@@ -93,6 +94,7 @@ export interface RawItemRow {
   readonly waiting_reason: string | null;
   readonly close_note: string | null;
   readonly conclusion?: string | null;
+  readonly board_json?: string | null;
   readonly iterations_json?: string | null;
   readonly seen_at?: string | null;
   readonly last_moved_at: string;
@@ -250,6 +252,7 @@ export interface RawTaskRow {
   readonly takeover_state?: string | null;
   readonly merge_started_at?: string | null;
   readonly merge_alerts_sent?: number | null;
+  readonly board_json?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -447,6 +450,7 @@ export function decodeItem(row: RawItemRow): BotItemRecord {
     waitingReason: row.waiting_reason,
     closeNote: row.close_note,
     conclusion: row.conclusion ?? null,
+    board: decodeBotBoard(parseJson(row.board_json ?? null, null)),
     iterations: row.iterations_json
       ? (JSON.parse(row.iterations_json) as ReadonlyArray<BotItemIteration>)
       : undefined,
@@ -600,6 +604,7 @@ export function decodeTask(row: RawTaskRow): BotTaskRecord {
     resultStatus: row.result_status,
     summary: row.summary,
     result: row.result,
+    board: decodeBotBoard(parseJson(row.board_json ?? null, null)),
     changedFiles: parseJson<string[]>(row.changed_files_json, []),
     workerDoneSubmittedAt: row.worker_done_submitted_at,
     errorMessage: row.error_message,

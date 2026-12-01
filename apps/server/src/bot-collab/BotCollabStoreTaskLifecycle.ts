@@ -848,6 +848,7 @@ export const makeTaskLifecycleOps = (
               result_status = ${input.resultStatus},
               summary = ${input.summary},
               result = ${input.result},
+              board_json = ${input.board ? encodeJson(input.board) : null},
               changed_files_json = ${encodeJson(input.changedFiles)},
               worker_done_submitted_at = ${input.now},
               error_message = ${input.resultStatus === "failed" ? input.summary : null},

@@ -90,6 +90,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_tasks", "takeover_state", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "merge_started_at", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "merge_alerts_sent", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_tasks", "board_json", "TEXT");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_model_cooldowns (
         provider_instance_id TEXT NOT NULL,
@@ -346,6 +347,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_items", "conclusion", "TEXT");
     yield* ensureColumn("bot_collab_items", "iterations_json", "TEXT");
     yield* ensureColumn("bot_collab_items", "seen_at", "TEXT");
+    yield* ensureColumn("bot_collab_items", "board_json", "TEXT");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_item_runs (
         item_id TEXT NOT NULL,

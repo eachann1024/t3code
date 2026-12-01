@@ -521,3 +521,307 @@ export function applyBotWrapUpPatch(
 ): BotWrapUpSettings {
   return { on: patch.on ?? existing.on };
 }
+
+/** Lightweight mapping between a Bot Item and a home-thread run so the UI can fold process turns. */
+export interface BotItemRunLink {
+  readonly botId: string;
+  readonly itemId: string;
+  readonly runId: string;
+}
+
+export const BotBoardTone = Schema.Literals(["ok", "warn", "bad", "info"]);
+export type BotBoardTone = typeof BotBoardTone.Type;
+
+export const BotBoardKpiItem = Schema.Struct({
+  l: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+  v: Schema.Union([TrimmedNonEmptyString.check(Schema.isMaxLength(80)), Schema.Finite]),
+  s: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+  tone: Schema.optional(BotBoardTone),
+});
+export type BotBoardKpiItem = typeof BotBoardKpiItem.Type;
+
+export const BotBoardKpiBlock = Schema.Struct({
+  t: Schema.Literal("kpi"),
+  items: Schema.Array(BotBoardKpiItem).check(Schema.isMinLength(1), Schema.isMaxLength(6)),
+});
+export type BotBoardKpiBlock = typeof BotBoardKpiBlock.Type;
+
+export const BotBoardBarItem = Schema.Struct({
+  l: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+  v: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  v2: Schema.optional(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
+  tag: Schema.optional(Schema.String.check(Schema.isMaxLength(80))),
+  tone: Schema.optional(BotBoardTone),
+});
+export type BotBoardBarItem = typeof BotBoardBarItem.Type;
+
+export const BotBoardBarsBlock = Schema.Struct({
+  t: Schema.Literal("bars"),
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  sub: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+  unit: Schema.optional(Schema.String.check(Schema.isMaxLength(24))),
+  items: Schema.Array(BotBoardBarItem).check(Schema.isMinLength(1), Schema.isMaxLength(16)),
+});
+export type BotBoardBarsBlock = typeof BotBoardBarsBlock.Type;
+
+export const BotBoardLineSeries = Schema.Struct({
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(60)),
+  vals: Schema.Array(Schema.Finite).check(Schema.isMinLength(2), Schema.isMaxLength(40)),
+  tone: Schema.optional(BotBoardTone),
+});
+export type BotBoardLineSeries = typeof BotBoardLineSeries.Type;
+
+export const BotBoardLineBlock = Schema.Struct({
+  t: Schema.Literal("line"),
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  sub: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+  unit: Schema.optional(Schema.String.check(Schema.isMaxLength(24))),
+  x: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(40))).check(
+    Schema.isMinLength(2),
+    Schema.isMaxLength(40),
+  ),
+  series: Schema.Array(BotBoardLineSeries).check(Schema.isMinLength(1), Schema.isMaxLength(6)),
+});
+export type BotBoardLineBlock = typeof BotBoardLineBlock.Type;
+
+export const BotBoardTableBlock = Schema.Struct({
+  t: Schema.Literal("table"),
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  sub: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+  cols: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(60))).check(
+    Schema.isMinLength(2),
+    Schema.isMaxLength(8),
+  ),
+  rows: Schema.Array(
+    Schema.Array(Schema.Union([Schema.String.check(Schema.isMaxLength(240)), Schema.Finite])),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(30)),
+});
+export type BotBoardTableBlock = typeof BotBoardTableBlock.Type;
+
+export const BotBoardCardItem = Schema.Struct({
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+  badge: Schema.optional(Schema.String.check(Schema.isMaxLength(40))),
+  tone: Schema.optional(BotBoardTone),
+  pts: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(200))).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(8),
+  ),
+});
+export type BotBoardCardItem = typeof BotBoardCardItem.Type;
+
+export const BotBoardCardsBlock = Schema.Struct({
+  t: Schema.Literal("cards"),
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  sub: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+  items: Schema.Array(BotBoardCardItem).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
+});
+export type BotBoardCardsBlock = typeof BotBoardCardsBlock.Type;
+
+export const BotBoardBlock = Schema.Union([
+  BotBoardKpiBlock,
+  BotBoardBarsBlock,
+  BotBoardLineBlock,
+  BotBoardTableBlock,
+  BotBoardCardsBlock,
+]);
+export type BotBoardBlock = typeof BotBoardBlock.Type;
+
+export const BotBoard = Schema.Struct({
+  title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(140))),
+  foot: Schema.optional(Schema.String.check(Schema.isMaxLength(240))),
+  blocks: Schema.Array(BotBoardBlock).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
+});
+export type BotBoard = typeof BotBoard.Type;
+
+const BOT_BOARD_MAX_BYTES = 16_384;
+const BOT_BOARD_VALID_TONES = new Set<string>(["ok", "warn", "bad", "info"]);
+const decodeBotBoardOption = Schema.decodeUnknownOption(BotBoard);
+
+export function validateBotBoard(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly board: BotBoard }
+  | { readonly ok: false; readonly error: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, error: "board must be a JSON object" };
+  }
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    return { ok: false, error: "board must be JSON-serializable" };
+  }
+  if (serialized.length > BOT_BOARD_MAX_BYTES) {
+    return { ok: false, error: `board exceeds maximum size (${BOT_BOARD_MAX_BYTES} bytes)` };
+  }
+  if (!Array.isArray(raw.blocks) || raw.blocks.length === 0 || raw.blocks.length > 8) {
+    return { ok: false, error: "board.blocks must contain 1..8 blocks" };
+  }
+  for (let i = 0; i < raw.blocks.length; i += 1) {
+    const block = raw.blocks[i];
+    if (!isRecord(block) || typeof block.t !== "string") {
+      return { ok: false, error: `blocks[${i}]: must be an object with string field t` };
+    }
+    if (block.t === "custom") {
+      return {
+        ok: false,
+        error: `blocks[${i}]: custom HTML blocks are not supported; use kpi, bars, line, table, or cards`,
+      };
+    }
+    if (block.t === "kpi") {
+      if (!Array.isArray(block.items) || block.items.length < 1 || block.items.length > 6) {
+        return { ok: false, error: `blocks[${i}].items: need 1..6 items` };
+      }
+      for (let j = 0; j < block.items.length; j += 1) {
+        const item = block.items[j];
+        if (!isRecord(item))
+          return { ok: false, error: `blocks[${i}].items[${j}]: must be object` };
+        if (
+          item.tone !== undefined &&
+          (typeof item.tone !== "string" || !BOT_BOARD_VALID_TONES.has(item.tone))
+        ) {
+          return {
+            ok: false,
+            error: `blocks[${i}].items[${j}].tone: must be ok, warn, bad, or info`,
+          };
+        }
+      }
+    } else if (block.t === "bars") {
+      if (!Array.isArray(block.items) || block.items.length < 1 || block.items.length > 16) {
+        return { ok: false, error: `blocks[${i}].items: need 1..16 items` };
+      }
+    } else if (block.t === "line") {
+      if (!Array.isArray(block.x) || block.x.length < 2 || block.x.length > 40) {
+        return { ok: false, error: `blocks[${i}].x: need 2..40 labels` };
+      }
+      if (!Array.isArray(block.series) || block.series.length < 1 || block.series.length > 6) {
+        return { ok: false, error: `blocks[${i}].series: need 1..6 series` };
+      }
+      for (let j = 0; j < block.series.length; j += 1) {
+        const series = block.series[j];
+        if (
+          !isRecord(series) ||
+          !Array.isArray(series.vals) ||
+          series.vals.length !== block.x.length
+        ) {
+          return {
+            ok: false,
+            error: `blocks[${i}].series[${j}].vals: length must match x (${block.x.length})`,
+          };
+        }
+      }
+    } else if (block.t === "table") {
+      if (!Array.isArray(block.cols) || block.cols.length < 2 || block.cols.length > 8) {
+        return { ok: false, error: `blocks[${i}].cols: need 2..8 columns` };
+      }
+      if (!Array.isArray(block.rows) || block.rows.length < 1 || block.rows.length > 30) {
+        return { ok: false, error: `blocks[${i}].rows: need 1..30 rows` };
+      }
+      for (let j = 0; j < block.rows.length; j += 1) {
+        const row = block.rows[j];
+        if (!Array.isArray(row) || row.length !== block.cols.length) {
+          return {
+            ok: false,
+            error: `blocks[${i}].rows[${j}]: column count must match cols (${block.cols.length})`,
+          };
+        }
+      }
+    } else if (block.t === "cards") {
+      if (!Array.isArray(block.items) || block.items.length < 1 || block.items.length > 8) {
+        return { ok: false, error: `blocks[${i}].items: need 1..8 cards` };
+      }
+    } else {
+      return {
+        ok: false,
+        error: `blocks[${i}].t: unsupported "${block.t}" (allowed: kpi, bars, line, table, cards)`,
+      };
+    }
+  }
+  const decoded = decodeBotBoardOption(raw);
+  if (Option.isNone(decoded)) {
+    return {
+      ok: false,
+      error:
+        "board fields failed schema validation (check required non-empty strings, finite numbers, tones ok|warn|bad|info, and length limits)",
+    };
+  }
+  return { ok: true, board: decoded.value };
+}
+
+export function decodeBotBoard(raw: unknown): BotBoard | null {
+  if (raw === null || raw === undefined) return null;
+  const result = validateBotBoard(raw);
+  return result.ok ? result.board : null;
+}
+
+export function redactBotBoard(board: BotBoard, redact: (text: string) => string): BotBoard {
+  const opt = (value: string | undefined): string | undefined =>
+    value === undefined ? undefined : redact(value);
+  return {
+    ...(board.title !== undefined ? { title: redact(board.title) } : {}),
+    ...(board.foot !== undefined ? { foot: redact(board.foot) } : {}),
+    blocks: board.blocks.map((block): BotBoardBlock => {
+      switch (block.t) {
+        case "kpi":
+          return {
+            t: "kpi",
+            items: block.items.map((item) => ({
+              l: redact(item.l),
+              v: typeof item.v === "string" ? redact(item.v) : item.v,
+              ...(item.s !== undefined ? { s: redact(item.s) } : {}),
+              ...(item.tone !== undefined ? { tone: item.tone } : {}),
+            })),
+          };
+        case "bars":
+          return {
+            t: "bars",
+            title: redact(block.title),
+            ...(block.sub !== undefined ? { sub: opt(block.sub) } : {}),
+            ...(block.unit !== undefined ? { unit: opt(block.unit) } : {}),
+            items: block.items.map((item) => ({
+              l: redact(item.l),
+              v: item.v,
+              ...(item.v2 !== undefined ? { v2: item.v2 } : {}),
+              ...(item.tag !== undefined ? { tag: redact(item.tag) } : {}),
+              ...(item.tone !== undefined ? { tone: item.tone } : {}),
+            })),
+          };
+        case "line":
+          return {
+            t: "line",
+            title: redact(block.title),
+            ...(block.sub !== undefined ? { sub: opt(block.sub) } : {}),
+            ...(block.unit !== undefined ? { unit: opt(block.unit) } : {}),
+            x: block.x.map(redact),
+            series: block.series.map((s) => ({
+              name: redact(s.name),
+              vals: [...s.vals],
+              ...(s.tone !== undefined ? { tone: s.tone } : {}),
+            })),
+          };
+        case "table":
+          return {
+            t: "table",
+            title: redact(block.title),
+            ...(block.sub !== undefined ? { sub: opt(block.sub) } : {}),
+            cols: block.cols.map(redact),
+            rows: block.rows.map((row) =>
+              row.map((cell) => (typeof cell === "string" ? redact(cell) : cell)),
+            ),
+          };
+        case "cards":
+          return {
+            t: "cards",
+            title: redact(block.title),
+            ...(block.sub !== undefined ? { sub: opt(block.sub) } : {}),
+            items: block.items.map((item) => ({
+              name: redact(item.name),
+              ...(item.badge !== undefined ? { badge: redact(item.badge) } : {}),
+              ...(item.tone !== undefined ? { tone: item.tone } : {}),
+              pts: item.pts.map(redact),
+            })),
+          };
+      }
+    }),
+  };
+}

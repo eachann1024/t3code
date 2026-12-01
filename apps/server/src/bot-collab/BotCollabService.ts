@@ -27,7 +27,9 @@ import {
   isProviderAvailable,
   normalizeBotTimeOfDay,
   normalizeBotWeekdays,
+  redactBotBoard,
   scheduledTaskThreadMode,
+  validateBotBoard,
   type BotWeekday,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
@@ -421,6 +423,7 @@ function buildWorkerPreamble(input: {
     `- Do not start subagents unless explicitly asked.`,
     `- To ask the coordinator, call \`bot_ask\` (if MCP tools are deferred, \`tool_search("bot")\` first), then end your turn.`,
     `- When finished, success or failure, call \`bot_worker_done\` once.`,
+    `- Optionally attach \`board\` in \`bot_worker_done\` for ≥3 metrics/comparisons/trends, and set \`needsCoordinator: true\` for important owner notices even when the task succeeded.`,
     ``,
     input.spec,
   ].join("\n");
@@ -1086,6 +1089,37 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const OPEN_ITEM_STATES = new Set<BotItemRecord["state"]>(["in_progress", "waiting", "stale"]);
 
+  const boardRejectCount = new Map<string, number>();
+
+  const resolveOptionalBoard = Effect.fn("BotCollabService.resolveOptionalBoard")(function* (
+    key: string,
+    rawBoard: unknown,
+    redact: (text: string) => string,
+  ) {
+    if (rawBoard === undefined) {
+      return { provided: false as const, board: undefined };
+    }
+    if (rawBoard === null) {
+      boardRejectCount.delete(key);
+      return { provided: true as const, board: null };
+    }
+    const validated = validateBotBoard(rawBoard);
+    if (validated.ok) {
+      boardRejectCount.delete(key);
+      return { provided: true as const, board: redactBotBoard(validated.board, redact) };
+    }
+    const prior = boardRejectCount.get(key) ?? 0;
+    if (prior === 0) {
+      boardRejectCount.set(key, 1);
+      return yield* makeBotCollabError(
+        "invalid_request",
+        `Invalid board: ${validated.error}. Fix the board JSON once and resubmit, or omit board.`,
+      );
+    }
+    boardRejectCount.delete(key);
+    return { provided: true as const, board: null };
+  });
+
   /** What an Item ends with: the newest worker summary on it, as the worker wrote it. */
   const latestItemConclusion = Effect.fn("BotCollabService.latestItemConclusion")(function* (
     item: BotItemRecord,
@@ -1097,6 +1131,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     const newest = tasks.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
     return newest?.summary?.trim().slice(0, 2000) ?? null;
+  });
+
+  const latestItemBoard = Effect.fn("BotCollabService.latestItemBoard")(function* (
+    item: BotItemRecord,
+  ) {
+    const tasks: Array<BotTaskRecord> = [];
+    for (const id of itemWorkerTaskIds(item)) {
+      const task = yield* store.getTask(id);
+      if (task?.status === "completed" && task.board) tasks.push(task);
+    }
+    const newest = tasks.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    return newest?.board ?? null;
   });
 
   /**
@@ -4278,6 +4324,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
       needsCoordinator && input.needsCoordinatorReason?.trim()
         ? redact(input.needsCoordinatorReason.trim()).slice(0, 500)
         : null;
+    const boardRes = yield* resolveOptionalBoard(
+      `worker:${task.id}:${task.dispatchId!}`,
+      input.board,
+      redact,
+    );
     const accepted = yield* store.submitWorkerDoneOnce({
       taskId: task.id,
       workerThreadId: input.callerThreadId,
@@ -4285,6 +4336,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       resultStatus: input.status,
       summary: safeSummary,
       result: safeResult,
+      board: boardRes.provided ? boardRes.board : null,
       changedFiles,
       holdForMerge: mergeInto !== null,
       needsCoordinator,
@@ -4325,7 +4377,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* publishSnapshot;
       return { task: updatedTask, runStatus };
     }
-    if (run) {
+    const quiet = run
+      ? yield* isQuietCompletion(updatedTask, run, { requireLinkedItems: true })
+      : false;
+    if (run && quiet) {
+      yield* recordQuiet({
+        threadId: run.coordinatorThreadId,
+        dedupeKey: `done:${task.id}:${task.dispatchId!}`,
+        line: `Worker "${task.title}" (${task.id}) finished: ${safeSummary.slice(0, 300)}`,
+      });
+    } else if (run) {
       const notify = (folder: ReadonlyArray<string>) =>
         enqueueWake({
           run,
@@ -4444,6 +4505,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           assigneeLabel: null,
           closeNote: note,
           conclusion: yield* latestItemConclusion(item),
+          board: item.board ?? (yield* latestItemBoard(item)),
           now: yield* nowIso,
         });
         if (updated && updated.state === "done") closed.push(updated);
@@ -5013,6 +5075,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const isQuietCompletion = Effect.fn("BotCollabService.isQuietCompletion")(function* (
     task: BotTaskRecord,
     run: BotRunRecord,
+    options?: { readonly requireLinkedItems?: boolean },
   ) {
     if (task.needsCoordinator === true || task.resultStatus !== "completed") return false;
     const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
@@ -5033,6 +5096,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
     }
     const items = yield* store.listOpenItemsForTask({ botId: bot.id, taskId: task.id });
+    if (options?.requireLinkedItems === true && items.length === 0) return false;
     return items.every((item) => item.autoClose === true);
   });
 
@@ -12013,6 +12077,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
         );
       }
     }
+    const redact =
+      input.board !== undefined
+        ? yield* Effect.promise(() => BotVault.secretRedactor())
+        : (s: string) => s;
+    const boardRes = yield* resolveOptionalBoard(`item:${existing.id}`, input.board, redact);
+    const nextBoard = boardRes.provided
+      ? boardRes.board
+      : nextState === "done" && existing.state !== "done" && !existing.board
+        ? yield* latestItemBoard(existing)
+        : undefined;
     const updated = yield* store.updateItem({
       itemId: existing.id,
       title: input.title?.trim(),
@@ -12035,6 +12109,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       ...(nextState === "done" && existing.state !== "done"
         ? { conclusion: yield* latestItemConclusion(existing) }
         : {}),
+      ...(nextBoard !== undefined ? { board: nextBoard } : {}),
       bumpMovedAt: true,
       now,
     });

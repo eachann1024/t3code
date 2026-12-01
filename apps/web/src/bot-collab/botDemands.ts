@@ -15,6 +15,7 @@ import { m, type MessageResolver } from "../i18n/messages";
 import { isCancelledTask } from "./botSelectors";
 import { readableWorkerReport } from "./botWorkerReport";
 import type {
+  BotBoard,
   BotCollabSnapshot,
   BotItemRecord,
   BotQuestionRecord,
@@ -71,6 +72,7 @@ export interface BotDemand {
   readonly decision: BotDecision | null;
   /** The newest outcome in plain words, or null while there is nothing to say yet. */
   readonly conclusion: string | null;
+  readonly board: BotBoard | null;
   /** The coordinator's own verification note; never the server's automatic one. */
   readonly review: string | null;
   /** When the owner first saw this finished demand. Drives the faded row, not how long it stays listed. */
@@ -270,6 +272,9 @@ export function selectBotDemands(
     const newestDone = liveSteps
       .filter((step) => step.state === "done")
       .toSorted((a, b) => b.task.createdAt.localeCompare(a.task.createdAt))[0];
+    const newestDoneWithBoard = liveSteps
+      .filter((step) => step.state === "done" && (step.task.board ?? null) !== null)
+      .toSorted((a, b) => b.task.createdAt.localeCompare(a.task.createdAt))[0];
     // A queue says where the demand stands only while nothing of it runs.
     const running = liveSteps.filter(
       (step) => (step.state === "run" || step.state === "stuck") && step.task.status !== "queued",
@@ -304,6 +309,7 @@ export function selectBotDemands(
       steps,
       decision,
       conclusion,
+      board: item.board ?? newestDoneWithBoard?.task.board ?? null,
       review:
         item.closeNote && !AUTO_CLOSE_NOTE.test(item.closeNote)
           ? item.closeNote.trim() || null
@@ -340,6 +346,7 @@ export function selectBotDemands(
       decision,
       conclusion:
         decision?.kind === "question" ? decision.question.question : (steps[0]?.line ?? null),
+      board: task.board ?? null,
       review: null,
       listedSeenAt: null,
       anchorAt: task.createdAt,

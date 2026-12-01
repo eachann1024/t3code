@@ -12,6 +12,7 @@ import { formatDayAwareTimestamp } from "../timestampFormat";
 import { BotAvatar } from "./BotAvatar";
 import { openBotChildThread } from "./BotChildThreads";
 import { BotDecisionOptions, BotStepIcon, botDemandConclusion } from "./BotDemandCard";
+import { BotGenUiBoard } from "./BotGenUiBoard";
 import { botRunInfoForTasks } from "./BotRunCard";
 import { useBotCollabState } from "./botCollabClient";
 import type { BotDemand, BotDemandStep } from "./botDemands";
@@ -195,6 +196,14 @@ function DemandDetailBody(props: {
                 : botDemandConclusion(gt, demand)}
             </p>
           </div>
+          {demand.board ? (
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-muted-foreground">
+                {gt("Summary board")}
+              </p>
+              <BotGenUiBoard board={demand.board} />
+            </div>
+          ) : null}
           {demand.decision ? (
             <BotDecisionOptions
               environmentId={props.environmentId}

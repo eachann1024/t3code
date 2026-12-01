@@ -175,13 +175,14 @@ const BotReplyTool = Tool.make("bot_reply", {
 
 const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   description:
-    "Worker only: submit your final report (`status`, `summary`, `result`, `changedFiles`), once per dispatch and again after T3 hands a merge back. `summary` goes to the owner as written: plain words, at most 3 lines, no commit ids, file paths or jargon. Commit everything in your folder first; when T3 merges for you, do not create a branch. Set `needsCoordinator: true` with a one-line `needsCoordinatorReason` only when the coordinator must act.",
+    "Worker only: submit your final report (`status`, `summary`, `result`, `changedFiles`, optional `board`), once per dispatch and again after T3 hands a merge back. `summary` goes to the owner as written: plain words, at most 3 lines, no commit ids, file paths or jargon. Attach `board` only when ≥3 metrics, comparison table, bars, trend, or structured cards help (blocks: `kpi`, `bars`, `line`, `table`, `cards`; omit for simple results). Commit everything in your folder first; when T3 merges for you, do not create a branch. Set `needsCoordinator: true` with a one-line `needsCoordinatorReason` when the coordinator must act or relay an important owner notice (e.g. app rebuilt, please restart).",
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
     status: Schema.Literals(["completed", "failed"]),
     summary: TrimmedNonEmptyString,
     result: Schema.optional(Schema.String),
+    board: Schema.optional(Schema.Unknown),
     changedFiles: Schema.optional(Schema.Array(Schema.String)),
     needsCoordinator: Schema.optional(Schema.Boolean),
     needsCoordinatorReason: Schema.optional(Schema.String),
@@ -369,7 +370,7 @@ const BotItemSchema = Schema.Struct({
 
 const BotItemTool = Tool.make("bot_item", {
   description:
-    "Numbered Items on your plate: `list`, `open`, `update`, `wait` (with `waitingReason`), or `close` as `done` or `dropped`. Close with a 1–2 line readable conclusion in `note`: it goes onto the result card.",
+    "Numbered Items on your plate: `list`, `open`, `update`, `wait` (with `waitingReason`), or `close` as `done` or `dropped`. Close with a 1–2 line readable conclusion in `note`: it goes onto the result card. Optionally attach `board` on `close`/`update` when a structured visual summary helps.",
   parameters: Schema.Struct({
     action: Schema.Literals(["list", "open", "update", "wait", "close"]),
     itemId: Schema.optional(TrimmedNonEmptyString),
@@ -382,6 +383,7 @@ const BotItemTool = Tool.make("bot_item", {
     state: Schema.optional(Schema.Literals(["in_progress", "waiting", "stale", "done", "dropped"])),
     waitingReason: Schema.optional(Schema.String),
     note: Schema.optional(Schema.String),
+    board: Schema.optional(Schema.Unknown),
   }),
   success: Schema.Struct({
     item: Schema.optional(BotItemSchema),
@@ -962,6 +964,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               status: input.status,
               summary: input.summary,
               result: input.result,
+              board: input.board,
               changedFiles: input.changedFiles,
               needsCoordinator: input.needsCoordinator,
               needsCoordinatorReason: input.needsCoordinatorReason,
@@ -1221,6 +1224,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               state: input.state,
               waitingReason: input.waitingReason,
               note: input.note,
+              board: input.board,
             })
             .pipe(Effect.mapError(mapCollabError));
           return {
