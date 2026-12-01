@@ -4907,40 +4907,44 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const maybeTriggerPostMergeForRepo = Effect.fn("BotCollabService.maybeTriggerPostMergeForRepo")(
     function* (repoPath: string | null): Effect.fn.Return<void> {
       if (!repoPath) return;
-      yield* withKeyedLock(postMergeTriggerLocks, repoPath, triggerPostMergeLocked(repoPath));
+      // Once claimed, an interrupted caller must not leave the batch reserved with nobody running it.
+      const dropped = yield* withKeyedLock(
+        postMergeTriggerLocks,
+        repoPath,
+        triggerPostMergeLocked(repoPath),
+      ).pipe(Effect.uninterruptible);
+      if (dropped !== null) yield* maybeRunPendingWrapUpByThread(dropped);
     },
   );
 
+  /** Returns the thread whose batch was dropped without a check, or null. */
   const triggerPostMergeLocked = Effect.fn("BotCollabService.triggerPostMergeLocked")(function* (
     repoPath: string,
-  ) {
+  ): Effect.fn.Return<string | null> {
     const pending = yield* store.getPostMergePending(repoPath);
-    if (!pending) return;
+    if (!pending) return null;
     const settings = yield* repoSettingsFor(repoPath);
     if (!settings.autoMerge || (settings.checkCommand === "" && settings.installCommand === "")) {
       yield* store.deletePostMergePending(repoPath);
-      if (!postMergeRunningThreadByRepo.has(repoPath)) {
-        yield* maybeRunPendingWrapUpByThread(pending.coordinatorThreadId);
-      }
-      return;
+      return pending.coordinatorThreadId;
     }
-    if (postMergeRunningThreadByRepo.has(repoPath)) return;
+    if (postMergeRunningThreadByRepo.has(repoPath)) return null;
     const active = yield* store.listActiveTasks();
-    if (active.some((task) => task.repoPath === repoPath)) return;
+    if (active.some((task) => task.repoPath === repoPath)) return null;
     // A row still marked running belongs to this process or to a command a restart left
     // behind. A live command must not be joined by a second check; a dead one stays until
     // sweep marks it interrupted, and that pass then starts whatever is still waiting.
     const running = (yield* store.listRunningPostMerge()).find((row) => row.repoPath === repoPath);
-    if (running) return;
+    if (running) return null;
     const run = yield* store.getRun(pending.runId);
     if (!run) {
       yield* store.deletePostMergePending(repoPath);
-      return;
+      return pending.coordinatorThreadId;
     }
-    const repoExists = yield* fs.exists(repoPath).pipe(Effect.orElseSucceed(() => false));
+    const repoExists = yield* fs.exists(repoPath).pipe(Effect.orElseSucceed(() => true));
     if (!repoExists) {
       yield* store.deletePostMergePending(repoPath);
-      return;
+      return pending.coordinatorThreadId;
     }
     const attemptId = yield* newId("botpm");
     const startedAt = yield* nowIso;
@@ -4969,7 +4973,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         postMergeProgressByRepo.delete(repoPath);
         postMergeRunningThreadByRepo.delete(repoPath);
       }
-      return;
+      return null;
     }
     const claimed = claimedExit.value;
     postMergeProgressByRepo.set(repoPath, {
@@ -4980,7 +4984,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       latestSha: claimed.latestSha,
       step: "starting",
     });
-    yield* runPostMergeForRepo(repoPath).pipe(Effect.forkIn(serviceScope));
+    yield* runPostMergeForRepo(repoPath).pipe(Effect.interruptible, Effect.forkIn(serviceScope));
+    return null;
   });
 
   /** Re-check every repo this run touched once a task may have left the active set. */
