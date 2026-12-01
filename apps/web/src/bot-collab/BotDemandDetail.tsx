@@ -68,7 +68,7 @@ function stepKeyOpensWorker(event: KeyboardEvent<HTMLElement>): boolean {
 }
 
 /**
- * One Bot item's detail inside a right-panel tab: where it ended up, the acceptance note, and
+ * One Bot item's detail inside a right-panel tab: where it ended up, the verification note, and
  * every step. A step opens that worker's conversation as another tab in the same bar.
  */
 export function BotDemandDetailPane(props: {
@@ -150,11 +150,7 @@ function DemandDetailBody(props: {
       : null,
   ].filter((metric) => metric !== null);
 
-  const review =
-    demand.status === "accepted"
-      ? (demand.review ??
-        (demand.autoAccepted ? gt("Every step finished and landed; nothing is left open.") : null))
-      : null;
+  const review = demand.status === "accepted" ? demand.review : null;
 
   const groups =
     demand.iterations.length > 1
@@ -204,7 +200,7 @@ function DemandDetailBody(props: {
         {review ? (
           <section className="px-4 py-3.5">
             <p className="mb-1.5 text-xs font-medium text-muted-foreground">
-              {gt("Acceptance note")}
+              {gt("Verification note")}
             </p>
             <div className="flex items-start gap-3 rounded-xl bg-muted/35 p-3.5">
               <BotAvatar

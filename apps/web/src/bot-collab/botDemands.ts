@@ -70,10 +70,8 @@ export interface BotDemand {
   readonly decision: BotDecision | null;
   /** The newest outcome in plain words, or null while there is nothing to say yet. */
   readonly conclusion: string | null;
-  /** The coordinator's own acceptance note; never the server's automatic one. */
+  /** The coordinator's own verification note; never the server's automatic one. */
   readonly review: string | null;
-  /** Accepted by the server once every step landed, with no note of the coordinator's own. */
-  readonly autoAccepted: boolean;
   /** When the owner first saw this finished demand. Drives the faded row, not how long it stays listed. */
   readonly listedSeenAt: string | null;
   /** When the card sits in the chat. */
@@ -298,8 +296,9 @@ export function selectBotDemands(
       decision,
       conclusion,
       review:
-        item.closeNote && !AUTO_CLOSE_NOTE.test(item.closeNote) ? item.closeNote.trim() : null,
-      autoAccepted: status === "accepted" && AUTO_CLOSE_NOTE.test(item.closeNote ?? ""),
+        item.closeNote && !AUTO_CLOSE_NOTE.test(item.closeNote)
+          ? item.closeNote.trim() || null
+          : null,
       listedSeenAt,
       anchorAt: tasks.at(-1)?.createdAt ?? item.createdAt,
       sortAt: Number.isFinite(closedMs) ? (item.closedAt ?? item.lastMovedAt) : item.lastMovedAt,
@@ -333,7 +332,6 @@ export function selectBotDemands(
       conclusion:
         decision?.kind === "question" ? decision.question.question : (steps[0]?.line ?? null),
       review: null,
-      autoAccepted: false,
       listedSeenAt: null,
       anchorAt: task.createdAt,
       sortAt: task.updatedAt,
