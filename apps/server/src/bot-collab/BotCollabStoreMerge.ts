@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { BotRepoSettings } from "./types.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
+import { enqueuePostMergePending } from "./BotCollabStorePostMerge.ts";
 import { type RawTaskRow, decodeTask, encodeJson, parseJson } from "./BotCollabStoreShared.ts";
 
 export const makeMergeOps = (ctx: StoreCtx) => {
@@ -105,6 +106,18 @@ export const makeMergeOps = (ctx: StoreCtx) => {
             });
           }
           if (input.outbox) yield* insertOutboxRow(input.outbox);
+          // Same transaction as the merge: a crash cannot leave the task merged and the check forgotten.
+          // A null commit merged nothing, so it does not join a batch.
+          if (row.repo_path && row.target_branch && input.mergedCommitSha) {
+            yield* enqueuePostMergePending(sql, {
+              repoPath: row.repo_path,
+              runId: row.run_id,
+              targetBranch: row.target_branch,
+              taskId: row.id,
+              sha: input.mergedCommitSha,
+              now: input.now,
+            });
+          }
           return decodeTask(row);
         }),
       )

@@ -138,6 +138,20 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
         updated_at TEXT NOT NULL
       )
     `;
+    // One row per repo for the batch that has not started. It stays out of
+    // bot_collab_post_merge so a merge during a running check cannot overwrite that row.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_collab_post_merge_pending (
+        repo_path TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        coordinator_thread_id TEXT NOT NULL,
+        target_branch TEXT NOT NULL,
+        task_ids_json TEXT NOT NULL,
+        latest_sha TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `;
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_tasks_run
       ON bot_collab_tasks (run_id, created_at ASC)

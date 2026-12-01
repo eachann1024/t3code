@@ -1,6 +1,10 @@
 import * as Effect from "effect/Effect";
-import type { PostMergeCommand, PostMergePhase } from "./BotCollabStore.ts";
-import type { BotCollabStore } from "./BotCollabStore.ts";
+import type {
+  BotCollabStore,
+  PostMergeCommand,
+  PostMergePending,
+  PostMergePhase,
+} from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import { encodeJson, parseJson } from "./BotCollabStoreShared.ts";
 
@@ -35,6 +39,96 @@ const decodeCommands = (raw: string | null): ReadonlyArray<PostMergeCommand> => 
   }
   return commands;
 };
+
+interface RawPostMergePendingRow {
+  readonly repo_path: string;
+  readonly run_id: string;
+  readonly project_id: string;
+  readonly coordinator_thread_id: string;
+  readonly target_branch: string;
+  readonly task_ids_json: string;
+  readonly latest_sha: string;
+}
+
+const decodeTaskIds = (raw: string): ReadonlyArray<string> => {
+  const parsed = parseJson<unknown>(raw, []);
+  return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+};
+
+const decodePending = (row: RawPostMergePendingRow): PostMergePending => ({
+  repoPath: row.repo_path,
+  runId: row.run_id,
+  projectId: row.project_id,
+  coordinatorThreadId: row.coordinator_thread_id,
+  targetBranch: row.target_branch,
+  taskIds: decodeTaskIds(row.task_ids_json),
+  latestSha: row.latest_sha,
+});
+
+/**
+ * Records one merged task on the repo's waiting batch, inside the caller's transaction.
+ * A second task keeps the batch's original run.
+ */
+export const enqueuePostMergePending = Effect.fn("BotCollabStore.enqueuePostMergePending")(
+  function* (
+    sql: StoreCtx["sql"],
+    input: {
+      readonly repoPath: string;
+      readonly runId: string;
+      readonly targetBranch: string;
+      readonly taskId: string;
+      readonly sha: string;
+      readonly now: string;
+    },
+  ) {
+    const runs = yield* sql<{
+      readonly project_id: string;
+      readonly coordinator_thread_id: string;
+    }>`
+      SELECT project_id, coordinator_thread_id
+      FROM bot_collab_runs
+      WHERE id = ${input.runId}
+      LIMIT 1
+    `;
+    const run = runs[0];
+    if (!run) return;
+    const existing = yield* sql<{ readonly task_ids_json: string }>`
+      SELECT task_ids_json
+      FROM bot_collab_post_merge_pending
+      WHERE repo_path = ${input.repoPath}
+      LIMIT 1
+    `;
+    const row = existing[0];
+    if (row) {
+      const ids = decodeTaskIds(row.task_ids_json);
+      const next = ids.includes(input.taskId) ? ids : [...ids, input.taskId];
+      yield* sql`
+        UPDATE bot_collab_post_merge_pending
+        SET
+          task_ids_json = ${encodeJson(next)},
+          latest_sha = ${input.sha},
+          updated_at = ${input.now}
+        WHERE repo_path = ${input.repoPath}
+      `;
+      return;
+    }
+    yield* sql`
+      INSERT INTO bot_collab_post_merge_pending (
+        repo_path, run_id, project_id, coordinator_thread_id, target_branch,
+        task_ids_json, latest_sha, updated_at
+      ) VALUES (
+        ${input.repoPath},
+        ${input.runId},
+        ${run.project_id},
+        ${run.coordinator_thread_id},
+        ${input.targetBranch},
+        ${encodeJson([input.taskId])},
+        ${input.sha},
+        ${input.now}
+      )
+    `;
+  },
+);
 
 const decodePhase = (row: RawPostMergeRow): PostMergePhase => ({
   attemptId: row.attempt_id,
@@ -167,6 +261,60 @@ export const makePostMergeOps = (ctx: StoreCtx) => {
         AND status = 'running'
     `.pipe(Effect.asVoid, Effect.orDie);
 
+  const getPostMergePending: BotCollabStore["Service"]["getPostMergePending"] = (repoPath) =>
+    sql<RawPostMergePendingRow>`
+      SELECT * FROM bot_collab_post_merge_pending WHERE repo_path = ${repoPath} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodePending(rows[0]) : null)),
+      Effect.orDie,
+    );
+
+  const listPostMergePending: BotCollabStore["Service"]["listPostMergePending"] = () =>
+    sql<RawPostMergePendingRow>`
+      SELECT * FROM bot_collab_post_merge_pending ORDER BY updated_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map(decodePending)),
+      Effect.orDie,
+    );
+
+  const deletePostMergePending: BotCollabStore["Service"]["deletePostMergePending"] = (repoPath) =>
+    sql`
+      DELETE FROM bot_collab_post_merge_pending WHERE repo_path = ${repoPath}
+    `.pipe(Effect.asVoid, Effect.orDie);
+
+  const claimPostMergePending: BotCollabStore["Service"]["claimPostMergePending"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawPostMergePendingRow>`
+            DELETE FROM bot_collab_post_merge_pending
+            WHERE repo_path = ${input.repoPath}
+              AND NOT EXISTS (
+                SELECT 1 FROM bot_collab_post_merge
+                WHERE repo_path = ${input.repoPath}
+                  AND status = 'running'
+              )
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (!row) return null;
+          yield* savePostMergePhase({
+            attemptId: input.attemptId,
+            repoPath: row.repo_path,
+            runId: row.run_id,
+            projectId: row.project_id,
+            coordinatorThreadId: row.coordinator_thread_id,
+            targetBranch: row.target_branch,
+            taskIds: decodeTaskIds(row.task_ids_json),
+            step: input.step,
+            startedAt: input.startedAt,
+            now: input.now,
+          });
+          return decodePending(row);
+        }),
+      )
+      .pipe(Effect.orDie);
+
   return {
     savePostMergePhase,
     updatePostMergeLive,
@@ -174,5 +322,9 @@ export const makePostMergeOps = (ctx: StoreCtx) => {
     claimPostMergeAlert,
     interruptPostMerge,
     finishPostMerge,
+    getPostMergePending,
+    listPostMergePending,
+    deletePostMergePending,
+    claimPostMergePending,
   };
 };

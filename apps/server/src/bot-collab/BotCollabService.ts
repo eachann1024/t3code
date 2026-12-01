@@ -3368,6 +3368,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (earliestCooldownWakeMs !== null) {
       yield* scheduleCooldownRetry(runId, earliestCooldownWakeMs);
     }
+    // Outside the run lock: a task that just left the active set may unblock a check.
+    yield* triggerPostMergeForRun(runId);
   });
 
   const sameModel = (
@@ -4540,21 +4542,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
-  const pendingPostMergeByRepo = new Map<
-    string,
-    {
-      readonly run: BotRunRecord;
-      readonly targetBranch: string;
-      readonly mergedTaskIds: Set<string>;
-      latestSha: string;
-    }
-  >();
   const postMergeRunningThreadByRepo = new Map<string, string>();
+  const postMergeTriggerLocks = new Map<string, Semaphore.Semaphore>();
   interface PostMergeProgress {
     readonly attemptId: string;
     readonly run: BotRunRecord;
     readonly targetBranch: string;
     readonly taskIds: ReadonlyArray<string>;
+    readonly latestSha: string;
     step: string;
   }
   const postMergeProgressByRepo = new Map<string, PostMergeProgress>();
@@ -4708,32 +4703,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const runPostMergeForRepo = Effect.fn("BotCollabService.runPostMergeForRepo")(
     function* (repoPath: string) {
-      const batch = pendingPostMergeByRepo.get(repoPath);
-      if (!batch) return;
-      pendingPostMergeByRepo.delete(repoPath);
-      const taskIds = [...batch.mergedTaskIds];
-      const attemptId = yield* newId("botpm");
-      const startedAt = yield* nowIso;
-      const progress: PostMergeProgress = {
-        attemptId,
-        run: batch.run,
-        targetBranch: batch.targetBranch,
-        taskIds,
-        step: "starting",
-      };
-      postMergeProgressByRepo.set(repoPath, progress);
-      yield* store.savePostMergePhase({
-        attemptId,
-        repoPath,
-        runId: batch.run.id,
-        projectId: batch.run.projectId,
-        coordinatorThreadId: batch.run.coordinatorThreadId,
-        targetBranch: batch.targetBranch,
-        taskIds,
-        step: "starting",
-        startedAt,
-        now: startedAt,
-      });
+      const progress = postMergeProgressByRepo.get(repoPath);
+      if (!progress) return;
+      const taskIds = progress.taskIds;
+      const attemptId = progress.attemptId;
       const commands: Array<{
         readonly pid: number;
         readonly command: string;
@@ -4848,15 +4821,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const shaLine = `Main SHA: ${headSha?.slice(0, 10) ?? "(unknown)"}`;
 
       const coordinatorIsBot =
-        (yield* store.getBotByHomeThread(batch.run.coordinatorThreadId))?.deletedAt === null;
+        (yield* store.getBotByHomeThread(progress.run.coordinatorThreadId))?.deletedAt === null;
       if (coordinatorIsBot) {
-        const sha = (headSha ?? batch.latestSha).slice(0, 10);
+        const sha = (headSha ?? progress.latestSha).slice(0, 10);
         if (failedStep === null) {
-          const zh = hasCjk(batch.run.objective);
+          const zh = hasCjk(progress.run.objective);
           const installed = settings.installCommand !== "";
           yield* recordQuiet({
-            threadId: batch.run.coordinatorThreadId,
-            dedupeKey: `post-merge:${repoPath}:${headSha ?? batch.latestSha}:${taskIds.join(",")}`,
+            threadId: progress.run.coordinatorThreadId,
+            dedupeKey: `post-merge:${repoPath}:${headSha ?? progress.latestSha}:${taskIds.join(",")}`,
             line: installed
               ? `Installed at ${sha}.`
               : `Post-merge checks passed at ${sha}; nothing to install.`,
@@ -4877,9 +4850,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
           return;
         }
         const fixing = yield* autoFixPostMerge({
-          run: batch.run,
+          run: progress.run,
           repoPath,
-          targetBranch: batch.targetBranch,
+          targetBranch: progress.targetBranch,
           taskIds,
           step: failedStep.step,
           log: failedStep.log,
@@ -4889,20 +4862,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
           return;
         }
         yield* markPostMergeFailed({
-          coordinatorThreadId: batch.run.coordinatorThreadId,
+          coordinatorThreadId: progress.run.coordinatorThreadId,
           taskIds,
           step: failedStep.step,
-          zh: hasCjk(batch.run.objective),
+          zh: hasCjk(progress.run.objective),
         });
       }
 
       yield* store.finishPostMerge(attemptId);
       yield* enqueueAndFlushWake({
-        run: batch.run,
+        run: progress.run,
         taskId: taskIds[0] ?? null,
         text: [
           `[Bot Post-Merge Check & Install]`,
-          `Repo: ${repoPath} (${batch.targetBranch})`,
+          `Repo: ${repoPath} (${progress.targetBranch})`,
           `Merged Tasks: ${taskIds.join(", ")}`,
           `Checks: ${checkSummary}`,
           `Install: ${installSummary}`,
@@ -4913,7 +4886,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               ]
             : []),
         ].join("\n"),
-        dedupeKey: `post-merge:${repoPath}:${headSha ?? batch.latestSha}:${taskIds.join(",")}`,
+        dedupeKey: `post-merge:${repoPath}:${headSha ?? progress.latestSha}:${taskIds.join(",")}`,
       });
     },
     (effect, repoPath) =>
@@ -4934,18 +4907,102 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const maybeTriggerPostMergeForRepo = Effect.fn("BotCollabService.maybeTriggerPostMergeForRepo")(
     function* (repoPath: string | null): Effect.fn.Return<void> {
       if (!repoPath) return;
-      const batch = pendingPostMergeByRepo.get(repoPath);
-      if (!batch || postMergeRunningThreadByRepo.has(repoPath)) return;
-      const active = yield* store.listActiveTasks();
-      if (active.some((t) => t.repoPath === repoPath)) return;
-      const settings = yield* repoSettingsFor(repoPath);
-      if (!settings.autoMerge || (settings.checkCommand === "" && settings.installCommand === "")) {
-        pendingPostMergeByRepo.delete(repoPath);
-        yield* maybeRunPendingWrapUpByThread(batch.run.coordinatorThreadId);
-        return;
+      yield* withKeyedLock(postMergeTriggerLocks, repoPath, triggerPostMergeLocked(repoPath));
+    },
+  );
+
+  const triggerPostMergeLocked = Effect.fn("BotCollabService.triggerPostMergeLocked")(function* (
+    repoPath: string,
+  ) {
+    const pending = yield* store.getPostMergePending(repoPath);
+    if (!pending) return;
+    const settings = yield* repoSettingsFor(repoPath);
+    if (!settings.autoMerge || (settings.checkCommand === "" && settings.installCommand === "")) {
+      yield* store.deletePostMergePending(repoPath);
+      if (!postMergeRunningThreadByRepo.has(repoPath)) {
+        yield* maybeRunPendingWrapUpByThread(pending.coordinatorThreadId);
       }
-      postMergeRunningThreadByRepo.set(repoPath, batch.run.coordinatorThreadId);
-      yield* runPostMergeForRepo(repoPath).pipe(Effect.forkIn(serviceScope));
+      return;
+    }
+    if (postMergeRunningThreadByRepo.has(repoPath)) return;
+    const active = yield* store.listActiveTasks();
+    if (active.some((task) => task.repoPath === repoPath)) return;
+    // A row still marked running belongs to this process or to a command a restart left
+    // behind. A live command must not be joined by a second check; a dead one stays until
+    // sweep marks it interrupted, and that pass then starts whatever is still waiting.
+    const running = (yield* store.listRunningPostMerge()).find((row) => row.repoPath === repoPath);
+    if (running) return;
+    const run = yield* store.getRun(pending.runId);
+    if (!run) {
+      yield* store.deletePostMergePending(repoPath);
+      return;
+    }
+    const repoExists = yield* fs.exists(repoPath).pipe(Effect.orElseSucceed(() => false));
+    if (!repoExists) {
+      yield* store.deletePostMergePending(repoPath);
+      return;
+    }
+    const attemptId = yield* newId("botpm");
+    const startedAt = yield* nowIso;
+    // Reserve this attempt before the write, so a sweep between the commit and the
+    // next tick sees the row as this process's and does not mark it interrupted.
+    postMergeProgressByRepo.set(repoPath, {
+      attemptId,
+      run,
+      targetBranch: pending.targetBranch,
+      taskIds: pending.taskIds,
+      latestSha: pending.latestSha,
+      step: "starting",
+    });
+    postMergeRunningThreadByRepo.set(repoPath, run.coordinatorThreadId);
+    const claimedExit = yield* Effect.exit(
+      store.claimPostMergePending({
+        repoPath,
+        attemptId,
+        step: "starting",
+        startedAt,
+        now: startedAt,
+      }),
+    );
+    if (claimedExit._tag !== "Success" || claimedExit.value === null) {
+      if (postMergeProgressByRepo.get(repoPath)?.attemptId === attemptId) {
+        postMergeProgressByRepo.delete(repoPath);
+        postMergeRunningThreadByRepo.delete(repoPath);
+      }
+      return;
+    }
+    const claimed = claimedExit.value;
+    postMergeProgressByRepo.set(repoPath, {
+      attemptId,
+      run,
+      targetBranch: claimed.targetBranch,
+      taskIds: claimed.taskIds,
+      latestSha: claimed.latestSha,
+      step: "starting",
+    });
+    yield* runPostMergeForRepo(repoPath).pipe(Effect.forkIn(serviceScope));
+  });
+
+  /** Re-check every repo this run touched once a task may have left the active set. */
+  const triggerPostMergeForRun = Effect.fn("BotCollabService.triggerPostMergeForRun")(function* (
+    runId: string,
+  ) {
+    const pending = yield* store.listPostMergePending();
+    if (pending.length === 0) return;
+    const waiting = new Set(pending.map((row) => row.repoPath));
+    const seen = new Set<string>();
+    for (const task of yield* store.listTasksByRun(runId)) {
+      if (!task.repoPath || !waiting.has(task.repoPath) || seen.has(task.repoPath)) continue;
+      seen.add(task.repoPath);
+      yield* maybeTriggerPostMergeForRepo(task.repoPath);
+    }
+  });
+
+  const triggerPendingPostMerges = Effect.fn("BotCollabService.triggerPendingPostMerges")(
+    function* () {
+      for (const row of yield* store.listPostMergePending()) {
+        yield* maybeTriggerPostMergeForRepo(row.repoPath);
+      }
     },
   );
 
@@ -5176,30 +5233,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return merged;
   });
 
-  /** After a merge is recorded: wake queued tasks, batch post-merge checks, deliver the notice. */
+  /** After a merge is recorded: wake queued tasks, start the post-merge check, deliver the notice. */
   const afterTaskMerged = Effect.fn("BotCollabService.afterTaskMerged")(function* (
     task: BotTaskRecord & { readonly repoPath: string; readonly targetBranch: string },
     run: BotRunRecord,
-    commit: string | null,
   ) {
     // First, while the merge notice is still undelivered, so a closed Item rides along in it.
     yield* maybeAutoCloseItemsForTask(task.id);
     yield* scheduleReadyTasks(task.runId);
     yield* recomputeRunStatus(task.runId);
-    if (commit !== null) {
-      const existing = pendingPostMergeByRepo.get(task.repoPath);
-      if (existing) {
-        existing.mergedTaskIds.add(task.id);
-        existing.latestSha = commit;
-      } else {
-        pendingPostMergeByRepo.set(task.repoPath, {
-          run,
-          targetBranch: task.targetBranch,
-          mergedTaskIds: new Set([task.id]),
-          latestSha: commit,
-        });
-      }
-    }
     yield* maybeTriggerPostMergeForRepo(task.repoPath);
     yield* flushOutbox;
     yield* publishSnapshot;
@@ -5329,7 +5371,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             });
           }),
         );
-        if (merged) yield* afterTaskMerged(task, run, verifiedSha);
+        if (merged) yield* afterTaskMerged(task, run);
         return;
       }
     }
@@ -5357,7 +5399,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             });
           }),
         );
-        if (merged) yield* afterTaskMerged(task, run, null);
+        if (merged) yield* afterTaskMerged(task, run);
         return;
       }
       if (prepared.kind !== "ready") {
@@ -5416,7 +5458,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* handBackMerge(task, run, landing);
         return;
       }
-      if (landing.merged) yield* afterTaskMerged(task, run, prepared.head);
+      if (landing.merged) yield* afterTaskMerged(task, run);
       return;
     }
     yield* handBackMerge(task, run, {
@@ -8191,8 +8233,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     for (const threadId of postMergeRunningThreadByRepo.values()) {
       if (threadId === bot.homeThreadId) return true;
     }
-    for (const pending of pendingPostMergeByRepo.values()) {
-      if (pending.run.coordinatorThreadId === bot.homeThreadId) return true;
+    for (const pending of yield* store.listPostMergePending()) {
+      if (pending.coordinatorThreadId === bot.homeThreadId) return true;
     }
 
     return false;
@@ -9409,7 +9451,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const sweepPostMergeClocks = Effect.fn("BotCollabService.sweepPostMergeClocks")(function* () {
     const rows = yield* store.listRunningPostMerge();
-    if (rows.length === 0) return false;
     const nowMs = yield* Clock.currentTimeMillis;
     const now = yield* nowIso;
     let flushed = false;
@@ -9484,6 +9525,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       });
       if (claimed) flushed = true;
     }
+    // A command left by the previous process blocks a new check until it exits. Once sweep
+    // has marked that attempt interrupted, a batch recorded before the restart can start.
+    yield* triggerPendingPostMerges();
     return flushed;
   });
 

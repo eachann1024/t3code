@@ -115,6 +115,17 @@ export interface PostMergePhase {
   readonly commands: ReadonlyArray<PostMergeCommand>;
 }
 
+/** Merged tasks waiting for one repository's next post-merge check. */
+export interface PostMergePending {
+  readonly repoPath: string;
+  readonly runId: string;
+  readonly projectId: string;
+  readonly coordinatorThreadId: string;
+  readonly targetBranch: string;
+  readonly taskIds: ReadonlyArray<string>;
+  readonly latestSha: string;
+}
+
 export class BotCollabStore extends Context.Service<
   BotCollabStore,
   {
@@ -704,6 +715,20 @@ export class BotCollabStore extends Context.Service<
     }) => Effect.Effect<boolean>;
     /** Drops a phase that finished in this process. Leaves an interrupted row in place. */
     readonly finishPostMerge: (attemptId: string) => Effect.Effect<void>;
+    readonly getPostMergePending: (repoPath: string) => Effect.Effect<PostMergePending | null>;
+    readonly listPostMergePending: () => Effect.Effect<ReadonlyArray<PostMergePending>>;
+    readonly deletePostMergePending: (repoPath: string) => Effect.Effect<void>;
+    /**
+     * Takes the waiting batch and writes the running row together. Null when there is
+     * nothing waiting, or a check for that repo is already marked running.
+     */
+    readonly claimPostMergePending: (input: {
+      readonly repoPath: string;
+      readonly attemptId: string;
+      readonly step: string;
+      readonly startedAt: string;
+      readonly now: string;
+    }) => Effect.Effect<PostMergePending | null>;
     readonly listMergingTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly getQuestion: (questionId: string) => Effect.Effect<BotQuestionRecord | null>;
     /** Questions this dispatch asked, newest first. */
