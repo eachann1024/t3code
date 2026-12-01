@@ -179,8 +179,15 @@ export const notifySecretUsed = (threadId: string, secretName: string) => {
   }
 };
 
-export const looksLikeSudo = (input: { readonly label: string; readonly reason?: string }) =>
-  /\bsudo\b/i.test(`${input.label} ${input.reason ?? ""}`);
+/** The label is the sudo password. A reason that only mentions sudo is not one. */
+export const looksLikeSudo = (input: { readonly label: string; readonly reason?: string }) => {
+  const label = input.label.trim();
+  return (
+    /^sudo$/i.test(label) ||
+    /\bsudo\s+password\b/i.test(label) ||
+    /\bpassword\s+for\s+sudo\b/i.test(label)
+  );
+};
 
 /** The saved sudo password's file while it still works; the vault drops one that stopped working. */
 export async function workingSudoFile(): Promise<string | null> {
@@ -200,18 +207,69 @@ export async function workingSudoFile(): Promise<string | null> {
   return works ? file : null;
 }
 
+const SUDO_CHECK_TIMEOUT_MS = 20_000;
+
+/**
+ * The vault's `sudo` helper deletes the saved password when sudo rejects it, so a candidate is
+ * checked on its own. `-k` ignores a cached authorization; the password goes to stdin only.
+ * No sudo on this machine (Windows, or it is not installed) is "absent", not an error.
+ */
+function sudoAcceptsPassword(password: Buffer): Promise<"yes" | "no" | "absent"> {
+  const payload =
+    password.length === 0 || password[password.length - 1] === 0x0a
+      ? password
+      : Buffer.concat([password, Buffer.from("\n")]);
+  const env = { ...process.env };
+  delete env.SUDO_ASKPASS;
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (result: "yes" | "no" | "absent") => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(result);
+    };
+    const child = NodeChildProcess.spawn("sudo", ["-k", "-S", "-p", "", "--", "true"], {
+      env,
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+    });
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish("no");
+    }, SUDO_CHECK_TIMEOUT_MS);
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      finish(error.code === "ENOENT" ? "absent" : "no");
+    });
+    child.on("close", (code) => {
+      finish(code === 0 ? "yes" : "no");
+    });
+    child.stdin?.on("error", () => {
+      // sudo can exit before it reads; the close handler decides.
+    });
+    child.stdin?.end(payload);
+  });
+}
+
 export async function rememberSudo(sourceFile: string): Promise<void> {
   const paths = configured;
   if (paths === null) return;
   const target = NodePath.join(paths.vaultDir, "sudo");
   if (NodePath.resolve(sourceFile) === target) return;
-  const value = await NodeFSP.readFile(sourceFile, "utf8").catch(() => "");
-  if (value.trim() === "") return;
+  const value = await NodeFSP.readFile(sourceFile).catch(() => null);
+  if (value === null || value.toString("utf8").trim() === "") return;
+  if ((await sudoAcceptsPassword(value)) !== "yes") return;
   await NodeFSP.mkdir(paths.vaultDir, { recursive: true, mode: 0o700 });
   partialCounter += 1;
   const partial = `${target}.${process.pid}.${partialCounter}.partial`;
-  await NodeFSP.writeFile(partial, value, { mode: 0o600 });
-  await NodeFSP.rename(partial, target);
+  try {
+    await NodeFSP.writeFile(partial, value, { mode: 0o600 });
+    await NodeFSP.rename(partial, target);
+  } catch (error) {
+    await NodeFSP.rm(partial, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Reads and clears shell vault usage entries written by the generated `vault` helper script. */
