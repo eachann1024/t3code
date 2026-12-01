@@ -2,6 +2,7 @@ import {
   botAcceptedListedUntilMs,
   botItemPublicStatus,
   botItemTaskIds,
+  botStuckNeedsOwner,
   botTasksNeedOwner,
   botTaskTrouble,
   isBotDemandListed,
@@ -30,8 +31,8 @@ export function botDemandTabTitle(snapshot: BotCollabSnapshot, demandKey: string
   return task && task.title.trim() !== "" ? task.title : null;
 }
 
-/** How one worker task reads inside a demand: done, working, or waiting on the owner. */
-export type BotStepState = "done" | "run" | "wait" | "retried";
+/** How one worker task reads inside a demand: done, working, stuck, or waiting on the owner. */
+export type BotStepState = "done" | "run" | "stuck" | "wait" | "retried";
 
 export interface BotDemandStep {
   readonly task: BotTaskRecord;
@@ -51,7 +52,7 @@ export interface BotDemandIteration {
 export type BotDecision =
   | { readonly kind: "question"; readonly question: BotQuestionRecord }
   /** The Bot ran out of ways to handle this one itself. */
-  | { readonly kind: "failed" | "conflict"; readonly task: BotTaskRecord }
+  | { readonly kind: "failed" | "conflict" | "stuck"; readonly task: BotTaskRecord }
   /** Nothing moved for a long while: let it continue or drop it. */
   | { readonly kind: "stale"; readonly item: BotItemRecord };
 
@@ -105,6 +106,9 @@ function stepLine(task: BotTaskRecord, resolve: MessageResolver): string | null 
       (task.summary ? KNOWN_TASK_FAILURE_MESSAGES[task.summary.trim()] : undefined);
     if (known !== undefined) return resolve(known);
     return firstSentences(task.errorMessage) ?? firstSentences(task.summary);
+  }
+  if (task.status === "stuck" && task.mergeState !== "conflict") {
+    return resolve(msg("This step is stuck.", { $context: "Bot step status" }));
   }
   if (task.status === "queued") {
     const waitingOn = task.queue?.waitingOn[0]?.title.trim();
@@ -171,6 +175,8 @@ export function selectBotDemands(
       const trouble = botTaskTrouble(task, tasks);
       if (trouble !== null) return { kind: trouble, task };
     }
+    const stuck = tasks.find((task) => botStuckNeedsOwner(task, tasks, nowMs));
+    if (stuck) return { kind: "stuck", task: stuck };
     return null;
   };
 
@@ -186,6 +192,7 @@ export function selectBotDemands(
             return decision.question.taskId === task.id;
           case "failed":
           case "conflict":
+          case "stuck":
             return decision.task.id === task.id;
           case "stale":
           case undefined:
@@ -208,7 +215,9 @@ export function selectBotDemands(
           ? "done"
           : retried
             ? "retried"
-            : "run";
+            : task.status === "stuck" && task.mergeState !== "conflict"
+              ? "stuck"
+              : "run";
       // A failure the Bot is still handling, or already replaced, is not the owner's to read.
       const hidden = task.status === "failed" && state !== "wait";
       return { task, state, line: hidden ? null : stepLine(task, resolve) };
@@ -263,7 +272,7 @@ export function selectBotDemands(
       .toSorted((a, b) => b.task.createdAt.localeCompare(a.task.createdAt))[0];
     // A queue says where the demand stands only while nothing of it runs.
     const running = liveSteps.filter(
-      (step) => step.state === "run" && step.task.status !== "queued",
+      (step) => (step.state === "run" || step.state === "stuck") && step.task.status !== "queued",
     );
     const liveLine =
       running.length > 0

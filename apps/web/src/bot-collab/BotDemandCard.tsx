@@ -8,6 +8,7 @@ import { cn } from "~/lib/utils";
 import { Input } from "../components/ui/input";
 import { useRightPanelStore } from "../rightPanelStore";
 import {
+  cancelBotTask,
   continueBotItem,
   dismissBotTask,
   dropBotItem,
@@ -15,6 +16,7 @@ import {
   replyBotQuestion,
   resolveBotConflictWithWorker,
   retryBotTask,
+  takeoverBotTask,
 } from "./botCollabClient";
 import type { BotDecision, BotDemand, BotStepState } from "./botDemands";
 import { BotStatusBadge } from "./BotStatusBadge";
@@ -68,6 +70,7 @@ export function BotStepIcon(props: {
           className={cn(
             "size-3 rounded-full border-2 bg-background",
             props.state === "run" && (props.queued ? "border-muted-foreground/40" : "border-info"),
+            props.state === "stuck" && "border-destructive",
             props.state === "wait" && "border-warning",
             props.state === "retried" && "border-muted-foreground/40",
           )}
@@ -81,6 +84,7 @@ export function BotStepIcon(props: {
 export function BotDecisionOptions(props: {
   readonly environmentId: EnvironmentId;
   readonly decision: BotDecision;
+  readonly coordinatorThreadId?: string | undefined;
 }) {
   const gt = useGT();
   const { busy, run } = useBotAction();
@@ -112,6 +116,23 @@ export function BotDecisionOptions(props: {
             act: () => resolveBotConflictWithWorker(environmentId, decision.task.id),
           },
         ];
+      case "stuck": {
+        const threadId = props.coordinatorThreadId;
+        return [
+          {
+            label: gt("Cancel it", { $context: "Bot demand: stop a stuck step" }),
+            act: () => cancelBotTask(environmentId, decision.task.id),
+          },
+          ...(threadId
+            ? [
+                {
+                  label: gt("Take it over", { $context: "Bot demand: replace a stuck worker" }),
+                  act: () => takeoverBotTask(environmentId, decision.task.id, threadId),
+                },
+              ]
+            : []),
+        ];
+      }
       case "stale":
         return [
           {
@@ -253,7 +274,11 @@ export function BotDemandCard(props: {
         {botDemandConclusion(gt, demand)}
       </button>
       {demand.decision ? (
-        <BotDecisionOptions environmentId={environmentId} decision={demand.decision} />
+        <BotDecisionOptions
+          environmentId={environmentId}
+          decision={demand.decision}
+          coordinatorThreadId={parseScopedThreadKey(props.homeThreadKey)?.threadId}
+        />
       ) : null}
       {demand.steps.length > 0 ? (
         <div className="flex flex-col">

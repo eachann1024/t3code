@@ -10,6 +10,13 @@ const BOT_OWNER_GRACE_MS = 60_000;
 const BOT_AUTO_HANDLING_MS = 3 * 60_000;
 /** A failed worker stops asking after this long if nobody retried or gave it up. */
 const FAILED_ASKS_MS = 24 * 3_600_000;
+/**
+ * A stuck worker is handed back to the Bot when it sticks, then again every 10 minutes,
+ * three times at most. The owner sees it once that run of notices is over.
+ */
+export const BOT_STUCK_REWAKE_MS = 10 * 60_000;
+export const BOT_STUCK_REWAKE_MAX = 3;
+const BOT_STUCK_OWNER_AFTER_MS = BOT_STUCK_REWAKE_MS * (BOT_STUCK_REWAKE_MAX + 1);
 /** A finished demand stays in the lists this long after it closed. Seeing it does not extend that. */
 const BOT_ACCEPTED_LISTED_MS = 30 * 60_000;
 
@@ -27,6 +34,7 @@ export interface BotStatusTaskLike {
   readonly errorMessage: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly stuckNotifiedAt?: string | null | undefined;
 }
 
 export interface BotStatusQuestionLike {
@@ -43,6 +51,37 @@ function isCancelled(task: BotStatusTaskLike): boolean {
   return task.status === "cancelled" || task.errorMessage === "Cancelled.";
 }
 
+function replacedByLaterTask(
+  task: BotStatusTaskLike,
+  tasks: ReadonlyArray<BotStatusTaskLike>,
+): boolean {
+  return tasks.some(
+    (other) =>
+      other.id !== task.id &&
+      other.title === task.title &&
+      other.createdAt > task.createdAt &&
+      !isCancelled(other),
+  );
+}
+
+/** When a plain stuck task becomes the owner's, or null when this reminder does not apply. */
+function botStuckEscalatesAtMs(task: BotStatusTaskLike): number | null {
+  if (task.status !== "stuck" || task.mergeState === "conflict") return null;
+  const started = Date.parse(task.stuckNotifiedAt ?? task.updatedAt);
+  if (!Number.isFinite(started)) return null;
+  return started + BOT_STUCK_OWNER_AFTER_MS;
+}
+
+export function botStuckNeedsOwner(
+  task: BotStatusTaskLike,
+  tasks: ReadonlyArray<BotStatusTaskLike>,
+  nowMs: number,
+): boolean {
+  if (replacedByLaterTask(task, tasks)) return false;
+  const at = botStuckEscalatesAtMs(task);
+  return at !== null && at <= nowMs;
+}
+
 /** How a task is stuck for good: failed or in conflict, and nobody started the same job again. */
 export function botTaskTrouble(
   task: BotStatusTaskLike,
@@ -55,14 +94,7 @@ export function botTaskTrouble(
         ? "failed"
         : null;
   if (trouble === null) return null;
-  const retried = tasks.some(
-    (other) =>
-      other.id !== task.id &&
-      other.title === task.title &&
-      other.createdAt > task.createdAt &&
-      !isCancelled(other),
-  );
-  return retried ? null : trouble;
+  return replacedByLaterTask(task, tasks) ? null : trouble;
 }
 
 /**
@@ -94,7 +126,13 @@ export function botTasksNeedOwner(input: {
   }
   for (const task of tasks) {
     const trouble = botTaskTrouble(task, tasks);
-    if (trouble === null) continue;
+    if (trouble === null) {
+      const escalatesAt = botStuckEscalatesAtMs(task);
+      if (escalatesAt === null || replacedByLaterTask(task, tasks)) continue;
+      if (escalatesAt <= nowMs) needsOwner = true;
+      else nextDueAtMs = nextDueAtMs === null ? escalatesAt : Math.min(nextDueAtMs, escalatesAt);
+      continue;
+    }
     const settledMs = Date.parse(task.updatedAt);
     if (trouble === "failed" && Number.isFinite(settledMs) && nowMs - settledMs > FAILED_ASKS_MS) {
       continue;

@@ -295,6 +295,29 @@ export async function replyBotQuestion(
   });
 }
 
+export async function cancelBotTask(
+  environmentId: EnvironmentId | null,
+  taskId: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/task/cancel", {
+    method: "POST",
+    body: JSON.stringify({ taskId }),
+  });
+  void refreshBotSnapshot(environmentId);
+}
+
+export async function takeoverBotTask(
+  environmentId: EnvironmentId | null,
+  taskId: string,
+  coordinatorThreadId: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/task/takeover", {
+    method: "POST",
+    body: JSON.stringify({ taskId, coordinatorThreadId }),
+  });
+  void refreshBotSnapshot(environmentId);
+}
+
 export async function retryBotTask(
   environmentId: EnvironmentId | null,
   taskId: string,

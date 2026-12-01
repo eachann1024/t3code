@@ -40,7 +40,11 @@ import {
   type ScheduledTask,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { botItemPublicStatus } from "@t3tools/shared/botItemStatus";
+import {
+  BOT_STUCK_REWAKE_MAX,
+  BOT_STUCK_REWAKE_MS,
+  botItemPublicStatus,
+} from "@t3tools/shared/botItemStatus";
 import { modelSelectionsEqual, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { LEADING_ORDER_TIER, pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -9715,6 +9719,32 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* flushOutbox;
         yield* publishSnapshot;
       }
+    }
+
+    // The first notice goes out when the task is marked stuck. Later ones reuse that timestamp,
+    // so a restart does not send the earlier notices again and does not forget the last one.
+    for (const task of activeTasks) {
+      if (task.status !== "stuck" || task.mergeState === "conflict") continue;
+      if (task.takeoverState === "stopping" || task.dispatchId === null) continue;
+      const notifiedMs = Date.parse(task.stuckNotifiedAt ?? "");
+      if (!Number.isFinite(notifiedMs)) continue;
+      const bucket = Math.floor((nowMs - notifiedMs) / BOT_STUCK_REWAKE_MS);
+      if (bucket < 1 || bucket > BOT_STUCK_REWAKE_MAX) continue;
+      const run = yield* store.getRun(task.runId);
+      if (!run) continue;
+      const stuckBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+      if (!stuckBot || stuckBot.deletedAt !== null || stuckBot.paused) continue;
+      yield* enqueueAndFlushWake({
+        run,
+        taskId: task.id,
+        dedupeKey: `stuck-rewake:${task.id}:${task.dispatchId}:${bucket}`,
+        senderThreadId: task.workerThreadId,
+        text: [
+          `[Bot Watchdog Alert]`,
+          `Worker task ${task.id} (${task.title}) is still stuck (notice ${bucket} of ${BOT_STUCK_REWAKE_MAX}).`,
+          `Nothing has moved since it was marked stuck. Read thread ${workerThreadLink(task.workerThreadId, task.title)}, then take it over with \`bot_task\` takeover or narrow it with \`bot_task\` amend. Do not dispatch a second copy.`,
+        ].join("\n"),
+      });
     }
 
     let flushedLimit = false;

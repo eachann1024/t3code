@@ -29,6 +29,8 @@ function stepStateLabel(gt: Gt, step: BotDemandStep): string {
     case "run":
       if (step.task.status === "queued") return gt("Queued", { $context: "Bot step status" });
       return gt("Working", { $context: "Bot step status" });
+    case "stuck":
+      return gt("Stuck", { $context: "Bot step status" });
     case "wait":
       return gt("Waiting for you", { $context: "Bot step status" });
     case "retried":
@@ -194,7 +196,11 @@ function DemandDetailBody(props: {
             </p>
           </div>
           {demand.decision ? (
-            <BotDecisionOptions environmentId={props.environmentId} decision={demand.decision} />
+            <BotDecisionOptions
+              environmentId={props.environmentId}
+              decision={demand.decision}
+              coordinatorThreadId={props.bot.homeThreadId}
+            />
           ) : null}
         </section>
         {review ? (
