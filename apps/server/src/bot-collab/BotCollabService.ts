@@ -6481,14 +6481,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
         run.id,
         Effect.gen(function* () {
           const current = yield* store.getTask(initialTask.id);
-          if (!current || current.takeoverState !== "stopping" || current.dispatchId === null) {
+          const stoppedDispatchId = (began ?? initialTask).dispatchId;
+          if (!current || current.takeoverState !== "stopping" || stoppedDispatchId === null) {
             if (current?.takeoverState === "stopping") yield* store.clearTakeover(current.id);
             const latest = current ? ((yield* store.getTask(current.id)) ?? current) : null;
             return { kind: "unchanged" as const, task: latest };
           }
           const released = yield* store.releaseTakeoverForRelaunch({
             taskId: current.id,
-            expectedDispatchId: current.dispatchId,
+            expectedDispatchId: stoppedDispatchId,
             spec: withTakeoverSpec(current.spec, note || undefined),
             now: yield* nowIso,
           });
@@ -7051,6 +7052,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
         return;
       }
       if (liveTask.status !== "running" && liveTask.status !== "stuck") return;
+      // Waiting on the owner: the turn that reported the conflict always ends after this.
+      if (liveTask.status === "stuck" && liveTask.mergeState === "conflict") return;
 
       const now = yield* nowIso;
       if (input.runStatus === "failed" || input.runStatus === "interrupted") {
@@ -9737,7 +9740,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* enqueueAndFlushWake({
         run,
         taskId: task.id,
-        dedupeKey: `stuck-rewake:${task.id}:${task.dispatchId}:${bucket}`,
+        dedupeKey: `stuck-rewake:${task.id}:${task.dispatchId}:${task.stuckNotifiedAt}:${bucket}`,
         senderThreadId: task.workerThreadId,
         text: [
           `[Bot Watchdog Alert]`,

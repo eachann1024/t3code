@@ -205,6 +205,8 @@ export const makeTaskLifecycleOps = (
     return { updated: false, wasStuck: false };
   }, Effect.orDie);
 
+  // Stuck with a conflict means the owner decides. A worker gone quiet while fixing one is only
+  // idle, so the conflict is dropped: activity resumes it and `worker_done` merges it again.
   const markTaskStuckIfIdle: BotCollabStore["Service"]["markTaskStuckIfIdle"] = (input) =>
     sql
       .withTransaction(
@@ -214,6 +216,8 @@ export const makeTaskLifecycleOps = (
             SET
               status = 'stuck',
               stuck_notified_at = ${input.now},
+              worker_done_submitted_at = CASE WHEN merge_state = 'conflict' THEN NULL ELSE worker_done_submitted_at END,
+              merge_state = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_state END,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND dispatch_id = ${input.dispatchId}
