@@ -70,6 +70,7 @@ import {
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/shell";
 import type {
   BotMemoryBatchRecord,
+  BotMemoryLineRecord,
   BotPeerRequestRecord,
   BotRecord,
   BotTimelineRecord,
@@ -1738,6 +1739,7 @@ export function deriveMessagesTimelineRows(
     botName?: string | undefined;
     botTimelineRecords?: ReadonlyArray<BotTimelineRecord> | undefined;
     botMemoryBatches?: ReadonlyArray<BotMemoryBatchRecord> | undefined;
+    botMemoryLines?: ReadonlyArray<BotMemoryLineRecord> | undefined;
     botPeerRequests?: ReadonlyArray<BotPeerRequestRecord> | undefined;
     bots?: ReadonlyArray<BotRecord> | undefined;
     botDemandAnchors?: ReadonlyArray<BotDemandAnchor> | undefined;
@@ -2672,6 +2674,28 @@ type PendingBotSlotItem =
       readonly row: MessagesTimelineRow;
     };
 
+/** A memory line gets one card, its latest; a forgotten line gets none. */
+function currentMemoryNotes(
+  batches: ReadonlyArray<BotMemoryBatchRecord>,
+  lines: ReadonlyArray<BotMemoryLineRecord> | undefined,
+): BotMemoryBatchRecord[] {
+  const lineById = lines ? new Map(lines.map((line) => [line.id, line])) : null;
+  const seenLineIds = new Set<string>();
+  const kept = new Set<BotMemoryBatchRecord>();
+  const newestFirst = batches.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
+  for (const batch of newestFirst) {
+    for (const change of batch.changes) {
+      if (change.op === "archive" || change.op === "forget") continue;
+      if (seenLineIds.has(change.lineId)) continue;
+      seenLineIds.add(change.lineId);
+      const line = lineById?.get(change.lineId);
+      if (lineById && (!line || line.archiveReason === "Forgotten")) continue;
+      kept.add(batch);
+    }
+  }
+  return batches.filter((batch) => kept.has(batch));
+}
+
 function attachBotTimelineRows(
   timelineRows: MessagesTimelineRow[],
   input: Pick<
@@ -2680,6 +2704,7 @@ function attachBotTimelineRows(
     | "botName"
     | "botTimelineRecords"
     | "botMemoryBatches"
+    | "botMemoryLines"
     | "botPeerRequests"
     | "bots"
     | "botDemandAnchors"
@@ -2701,13 +2726,15 @@ function attachBotTimelineRows(
     (row) =>
       row.kind !== "message" || row.message.role !== "user" || !isBotNoticeText(row.message.text),
   );
-  const chatBatches = (input.botMemoryBatches ?? []).filter(
-    (batch) =>
-      batch.botId === botId &&
-      batch.threadId === homeThreadId &&
-      batch.source === "chat" &&
-      batch.undoneByBatchId === null &&
-      batch.changes.length > 0,
+  const chatBatches = currentMemoryNotes(
+    (input.botMemoryBatches ?? []).filter(
+      (batch) =>
+        batch.botId === botId &&
+        batch.threadId === homeThreadId &&
+        batch.source === "chat" &&
+        batch.undoneByBatchId === null,
+    ),
+    input.botMemoryLines,
   );
   if (records.length === 0 && chatBatches.length === 0 && demandAnchors.length === 0) return rows;
 

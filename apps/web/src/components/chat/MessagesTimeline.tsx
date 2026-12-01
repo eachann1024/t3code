@@ -869,6 +869,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     botName,
     botTimelineRecords,
     botMemoryBatches,
+    botMemoryLines,
     botPeerRequests,
     bots,
     botDemandAnchors,
