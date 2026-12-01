@@ -277,6 +277,29 @@ export function looksLikeSecretText(text: string): boolean {
   return SECRET_TEXT_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+/** From a BEGIN line through its matching END, or through the end of the text when END was cut off. */
+function redactPrivateKeys(text: string): string {
+  const begin = /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----/g;
+  let out = "";
+  let cursor = 0;
+  for (const match of text.matchAll(begin)) {
+    const start = match.index;
+    const type = match[1];
+    if (start < cursor || type === undefined) continue;
+    out += text.slice(cursor, start);
+    const endToken = `-----END ${type}-----`;
+    const endAt = text.indexOf(endToken, start + match[0].length);
+    out += "[hidden]";
+    if (endAt === -1) {
+      cursor = text.length;
+      break;
+    }
+    cursor = endAt + endToken.length;
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
 /** Builds a function that blanks out saved secrets and secret-looking text before it is stored or shown. */
 export async function secretRedactor(): Promise<(text: string) => string> {
   const savedValues = await listSavedSecretValues();
@@ -284,8 +307,13 @@ export async function secretRedactor(): Promise<(text: string) => string> {
     (pattern) => new RegExp(pattern.source, `${pattern.flags.replace("g", "")}g`),
   );
   return (text) => {
-    let safe = text;
-    for (const secret of savedValues) safe = safe.split(secret).join("[hidden]");
+    // Whole keys before saved values: a saved value that is part of a BEGIN/END line would
+    // split the marker and leave the key body in place.
+    let safe = redactPrivateKeys(text);
+    for (const secret of savedValues) {
+      if (secret === "") continue;
+      safe = safe.split(secret).join("[hidden]");
+    }
     for (const pattern of patterns) safe = safe.replace(pattern, "[hidden]");
     return safe;
   };
