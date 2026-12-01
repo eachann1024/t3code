@@ -23,6 +23,7 @@ import {
   applyBotTidyPatch,
   computePatrolTimesOfDay,
   decodeBotStaleItemsSettings,
+  isLiveSubagentShell,
   isProviderAvailable,
   normalizeBotTimeOfDay,
   normalizeBotWeekdays,
@@ -183,6 +184,8 @@ const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
 /** A command, tool or subagent still running earns this much silence before the worker counts as stuck. */
 const RUNNING_TOOL_WATCHDOG_MIN_MS = 45 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
+/** A finished worker or upkeep thread stays listed this long, then is archived. */
+const FINISHED_THREAD_ARCHIVE_MS = 30 * 60_000;
 const DEFAULT_MAX_PARALLEL_TASKS = 8;
 // A finished worker's folder that could not be reclaimed is retried after 1, 2, 4, 8 minutes,
 // then left to bot_cleanup and wrap-up.
@@ -9368,8 +9371,34 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return flushed;
   });
 
+  // Clients that know nothing of Bots, like the phone app, only leave archived threads out.
+  const archiveFinishedThreads = Effect.gen(function* () {
+    const cutoffMs = (yield* Clock.currentTimeMillis) - FINISHED_THREAD_ARCHIVE_MS;
+    const before = DateTime.formatIso(DateTime.makeUnsafe(cutoffMs));
+    for (const id of yield* store.listArchivableThreadIds(before)) {
+      const threadId = ThreadId.make(id);
+      yield* Effect.gen(function* () {
+        const shell = yield* threadManagement.getThreadShell(threadId);
+        if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return;
+        if (isLiveSubagentShell(shell) || shell.activeRunId !== null) return;
+        const lastRunAt = shell.latestRunCompletedAt ?? shell.latestRunRequestedAt ?? null;
+        if (lastRunAt !== null && DateTime.toEpochMillis(lastRunAt) > cutoffMs) return;
+        yield* threadManagement.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make(`bot:archive:${id}:${yield* random.uuidV4()}`),
+          threadId,
+        });
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not archive a finished Bot thread", { threadId, cause }),
+        ),
+      );
+    }
+  }).pipe(Effect.ignoreCause({ log: true }));
+
   const runWatchdogPass = Effect.gen(function* () {
     yield* drainVaultLogPass;
+    yield* archiveFinishedThreads;
     let totalMarkedStale = 0;
     for (const bot of yield* store.listBots()) {
       if (!bot.paused) {
@@ -10545,6 +10574,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
             skip: true,
             skipReason: "No new owner messages or memory lines to tidy.",
           };
+        }
+
+        // The last run's thread was archived once it finished, and an archived thread takes no message.
+        if (task.threadId !== null) {
+          const threadId = ThreadId.make(task.threadId);
+          const shell = yield* threadManagement.getThreadShell(threadId);
+          if (shell !== null && shell.deletedAt === null && shell.archivedAt !== null) {
+            yield* threadManagement.dispatch({
+              type: "thread.unarchive",
+              commandId: CommandId.make(`bot:unarchive:${bot.id}:${yield* random.uuidV4()}`),
+              threadId,
+            });
+          }
         }
 
         const today = yield* todayYmd;

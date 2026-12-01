@@ -110,6 +110,47 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
+  const listArchivableThreadIds: BotCollabStore["Service"]["listArchivableThreadIds"] = (before) =>
+    sql<{ readonly thread_id: string }>`
+      SELECT t.thread_id FROM orchestration_v2_projection_threads t
+      WHERE t.archived_at IS NULL
+        AND t.deleted_at IS NULL
+        AND t.updated_at <= ${before}
+        AND (
+          (
+            substr(t.title, 1, 6) = '[Bot] '
+            AND json_extract(t.payload_json, '$.createdBy') = 'agent'
+            AND json_extract(t.payload_json, '$.creationSource') = 'mcp'
+          )
+          OR t.thread_id IN (
+            SELECT worker_thread_id FROM bot_collab_tasks WHERE worker_thread_id IS NOT NULL
+          )
+          OR t.thread_id IN (
+            SELECT related_thread_id FROM bot_collab_timeline
+            WHERE kind = 'upkeep_run' AND related_thread_id IS NOT NULL
+          )
+          -- Upkeep threads from before the run rows existed.
+          OR (
+            t.title LIKE '% · Memory upkeep'
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_messages m
+              WHERE m.thread_id = t.thread_id
+                AND json_extract(m.payload_json, '$.scheduledTaskId') LIKE 'bot-tidy:%'
+            )
+          )
+        )
+        AND t.thread_id NOT IN (SELECT home_thread_id FROM bot_collab_bots)
+        AND NOT EXISTS (
+          SELECT 1 FROM bot_collab_tasks active
+          WHERE active.worker_thread_id = t.thread_id
+            AND active.status NOT IN ('completed', 'failed', 'cancelled')
+        )
+      ORDER BY t.updated_at ASC
+    `.pipe(
+      Effect.map((rows) => rows.map((row) => row.thread_id)),
+      Effect.orDie,
+    );
+
   const listInterruptedLaunches: BotCollabStore["Service"]["listInterruptedLaunches"] = () =>
     sql<RawTaskRow>`
       SELECT * FROM bot_collab_tasks
@@ -348,6 +389,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
     listTasksByRun,
     listActiveTasks,
     listUncleanedFinishedTasks,
+    listArchivableThreadIds,
     listInterruptedLaunches,
     createDispatchBatch,
     claimTaskForLaunch,
