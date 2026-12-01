@@ -155,13 +155,20 @@ function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2T
   return item.type === "checkpoint" ? capCheckpointFiles(item) : item;
 }
 
+/**
+ * The official clients' schema lacks this fork's `bot_wrap_up`, and one unknown strategy fails the
+ * whole thread. No client reads the strategy, so every client gets a value upstream knows.
+ */
+const wireHandoffStrategy = (strategy: OrchestrationV2ContextHandoff["strategy"]) =>
+  strategy === "bot_wrap_up" ? "manual_context" : strategy;
+
 export function projectTurnItemForWire(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
     case "checkpoint":
       return capCheckpointFiles(item);
     case "handoff": {
       const { summary: _summary, ...projected } = item;
-      return projected;
+      return { ...projected, strategy: wireHandoffStrategy(item.strategy) };
     }
     case "command_execution": {
       const { output, ...projected } = item;
@@ -298,7 +305,7 @@ export function projectContextHandoffForWire(
   handoff: OrchestrationV2ContextHandoff,
 ): OrchestrationV2ContextHandoff {
   const { history: _history, delivery: _delivery, ...projected } = handoff;
-  return { ...projected, summaryText: "" };
+  return { ...projected, strategy: wireHandoffStrategy(handoff.strategy), summaryText: "" };
 }
 
 export function projectThreadProjectionForWire(
