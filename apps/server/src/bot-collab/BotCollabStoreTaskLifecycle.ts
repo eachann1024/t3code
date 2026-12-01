@@ -217,6 +217,7 @@ export const makeTaskLifecycleOps = (
               status = 'stuck',
               stuck_notified_at = ${input.now},
               worker_done_submitted_at = CASE WHEN merge_state = 'conflict' THEN NULL ELSE worker_done_submitted_at END,
+              result_status = CASE WHEN merge_state = 'conflict' THEN NULL ELSE result_status END,
               merge_state = CASE WHEN merge_state = 'conflict' THEN NULL ELSE merge_state END,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
@@ -393,6 +394,7 @@ export const makeTaskLifecycleOps = (
               stuck_notified_at = NULL,
               queue_json = NULL,
               worker_done_submitted_at = NULL,
+              result_status = NULL,
               error_message = NULL,
               work_counting_since = NULL,
               spec = ${input.spec},
