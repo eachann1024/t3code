@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { BotAvatarColor } from "../../bot-collab/types";
 import { ScrollArea } from "../ui/scroll-area";
 import { cn } from "../../lib/utils";
 import { Popover, PopoverPopup, PopoverCreateHandle } from "../ui/popover";
@@ -25,6 +26,7 @@ export function ThreadDetailsCard({
   anchor,
   handle,
   contentKey,
+  accentColor,
   onContextMenu,
   children,
 }: {
@@ -33,6 +35,7 @@ export function ThreadDetailsCard({
   handle: ReturnType<typeof PopoverCreateHandle>;
   /** Changes when the set of rendered items changes, so cached heights are measured again. */
   contentKey: string;
+  readonly accentColor?: BotAvatarColor | undefined;
   onContextMenu?: MouseEventHandler<HTMLDivElement>;
   children: (density: "full" | "compact" | "essential") => ReactNode;
 }) {
@@ -186,6 +189,7 @@ export function ThreadDetailsCard({
       <PopoverPopup
         {...(mode === "popover" ? detailsArea : {})}
         role="dialog"
+        data-bot-accent={accentColor}
         data-workspace-focus-key={`details:${threadRef.environmentId}:${threadRef.threadId}`}
         initialFocus={(interactionType) => {
           if (interactionType === "keyboard") requestWorkspaceFocus({ area: "details" });

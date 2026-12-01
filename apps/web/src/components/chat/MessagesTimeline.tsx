@@ -1687,6 +1687,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       <BotMemoryDiffDialog
         environmentId={activeThreadEnvironmentId}
         batch={activeBotMemoryDiffBatch}
+        accentColor={bots?.find((bot) => bot.id === botId)?.avatar.color}
         onOpenChange={(open) => {
           if (!open) setBotMemoryDiffBatch(null);
         }}

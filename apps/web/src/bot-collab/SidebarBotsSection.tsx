@@ -338,6 +338,7 @@ function SidebarBotEntry({
     <div
       ref={setNodeRef}
       data-bot-entry={bot.id}
+      data-bot-accent={bot.avatar.color}
       style={{ transform: CSS.Translate.toString(transform), transition }}
       className={cn("flex flex-col", isDragging && "relative z-10")}
     >

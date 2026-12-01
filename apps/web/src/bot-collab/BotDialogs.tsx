@@ -239,7 +239,7 @@ function BotIdentityFields({
           </div>
 
           <div className="flex items-center gap-2.5">
-            <span className="text-xs text-muted-foreground">{gt("Avatar color")}</span>
+            <span className="text-xs text-muted-foreground">{gt("Accent color")}</span>
             <AvatarColorDots value={color} onChange={onColorChange} />
           </div>
         </div>
@@ -442,7 +442,7 @@ export function NewBotDialog({
         onOpenChange(nextOpen);
       }}
     >
-      <DialogPopup className="max-w-lg">
+      <DialogPopup className="max-w-lg" data-bot-accent={selectedColor}>
         <DialogHeader>
           <div className="flex items-center gap-3">
             <BotAvatar color={selectedColor} size="header" />
@@ -457,7 +457,7 @@ export function NewBotDialog({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
-                <span className="text-xs text-muted-foreground">{gt("Avatar color")}</span>
+                <span className="text-xs text-muted-foreground">{gt("Accent color")}</span>
                 <AvatarColorDots value={selectedColor} onChange={setSelectedColor} />
               </div>
               {initialProjectName ? (
@@ -636,11 +636,13 @@ function BotSettingsForm({
   bot,
   botModelSelection,
   environmentId,
+  onColorPreviewChange,
   onClose,
 }: {
   readonly bot: BotRecord;
   readonly botModelSelection: ModelSelection | null;
   readonly environmentId: EnvironmentId;
+  readonly onColorPreviewChange?: (color: BotAvatarColor) => void;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
@@ -1154,7 +1156,10 @@ function BotSettingsForm({
                       name={name}
                       onNameChange={setName}
                       color={color}
-                      onColorChange={setColor}
+                      onColorChange={(nextColor) => {
+                        setColor(nextColor);
+                        onColorPreviewChange?.(nextColor);
+                      }}
                       image={image}
                       onImageChange={setImage}
                     />
@@ -1375,6 +1380,7 @@ function BotSettingsForm({
       <BotMemoryDiffDialog
         environmentId={environmentId}
         batch={liveDiffBatch}
+        accentColor={color}
         onOpenChange={(open) => {
           if (!open) setDiffBatch(null);
         }}
@@ -1396,16 +1402,39 @@ export function BotSettingsDialog({
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId: EnvironmentId;
 }) {
+  const [colorPreview, setColorPreview] = useState<{
+    readonly botId: string;
+    readonly baseColor: BotAvatarColor;
+    readonly color: BotAvatarColor;
+  } | null>(null);
+
   if (!bot) return null;
+
+  const previewColor =
+    colorPreview && colorPreview.botId === bot.id && colorPreview.baseColor === bot.avatar.color
+      ? colorPreview.color
+      : bot.avatar.color;
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) setColorPreview(null);
+    onOpenChange(nextOpen);
+  };
+
   return (
-    <Dialog open onOpenChange={onOpenChange}>
-      <DialogPopup className="h-[min(42rem,calc(100dvh-2rem))] max-w-4xl overflow-hidden">
+    <Dialog open onOpenChange={handleOpenChange}>
+      <DialogPopup
+        data-bot-accent={previewColor}
+        className="h-[min(42rem,calc(100dvh-2rem))] max-w-4xl overflow-hidden"
+      >
         <BotSettingsForm
           key={bot.id}
           bot={bot}
           botModelSelection={botModelSelection}
           environmentId={environmentId}
-          onClose={() => onOpenChange(false)}
+          onColorPreviewChange={(nextColor) =>
+            setColorPreview({ botId: bot.id, baseColor: bot.avatar.color, color: nextColor })
+          }
+          onClose={() => handleOpenChange(false)}
         />
       </DialogPopup>
     </Dialog>

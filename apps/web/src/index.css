@@ -1421,6 +1421,80 @@ html[data-theme-id]:not([data-theme-id=""]) {
   --terminal-selection-background: var(--app-theme-terminal-selection-background);
 }
 
+/* Local Bot accent scope: re-declare derived tokens here because :root evaluates
+   var() before inheritance. Neutral hover (--accent) stays untouched. */
+[data-bot-accent] {
+  --ring: var(--primary);
+  --message-action: var(--primary);
+  --message-action-foreground: var(--primary-foreground);
+  --message-action-hover: color-mix(in srgb, var(--primary) 90%, var(--background));
+  --bot-accent-soft: color-mix(in oklab, var(--primary) 12%, transparent);
+
+  @variant dark {
+    --bot-accent-soft: color-mix(in oklab, var(--primary) 18%, transparent);
+  }
+}
+
+[data-bot-accent="indigo"] {
+  --primary: oklch(0.511 0.222 264);
+  --primary-foreground: #ffffff;
+
+  @variant dark {
+    --primary: oklch(0.623 0.214 264);
+    --primary-foreground: #ffffff;
+  }
+}
+
+[data-bot-accent="amber"] {
+  --primary: oklch(0.555 0.163 48.998);
+  --primary-foreground: #ffffff;
+
+  @variant dark {
+    --primary: oklch(0.769 0.188 70.08);
+    --primary-foreground: oklch(0.18 0.03 55);
+  }
+}
+
+[data-bot-accent="rose"] {
+  --primary: oklch(0.514 0.222 16.935);
+  --primary-foreground: #ffffff;
+
+  @variant dark {
+    --primary: oklch(0.645 0.226 16.439);
+    --primary-foreground: #ffffff;
+  }
+}
+
+[data-bot-accent="slate"] {
+  --primary: oklch(0.446 0.043 257.281);
+  --primary-foreground: #ffffff;
+
+  @variant dark {
+    --primary: oklch(0.78 0.03 256);
+    --primary-foreground: oklch(0.16 0.02 260);
+  }
+}
+
+[data-bot-accent="emerald"] {
+  --primary: oklch(0.508 0.148 165.612);
+  --primary-foreground: #ffffff;
+
+  @variant dark {
+    --primary: oklch(0.696 0.17 162.48);
+    --primary-foreground: oklch(0.16 0.03 165);
+  }
+}
+
+[data-bot-accent="violet"] {
+  --primary: oklch(0.541 0.241 293.009);
+  --primary-foreground: #ffffff;
+
+  @variant dark {
+    --primary: oklch(0.66 0.22 293);
+    --primary-foreground: #ffffff;
+  }
+}
+
 /* Theme-token dependency probes are restored synchronously, before paint. Keep
    transitions from observing the temporary sentinel color in between. */
 html[data-theme-token-probe],

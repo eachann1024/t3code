@@ -22,6 +22,7 @@ import {
 } from "../components/ui/dialog";
 import { BotAvatar } from "./BotAvatar";
 import type {
+  BotAvatarColor,
   BotMemoryBatchRecord,
   BotMemoryChangeItem,
   BotMemoryLineRecord,
@@ -653,12 +654,14 @@ function changeOpClass(op: BotMemoryChangeItem["op"]): string {
 export function BotMemoryDiffDialog({
   environmentId,
   batch,
+  accentColor,
   onOpenChange,
   onUndo,
   undoing = false,
 }: {
   readonly environmentId: EnvironmentId;
   readonly batch: BotMemoryBatchRecord | null;
+  readonly accentColor?: BotAvatarColor | undefined;
   readonly onOpenChange: (open: boolean) => void;
   readonly onUndo?: ((batchId: string) => void) | undefined;
   readonly undoing?: boolean;
@@ -681,7 +684,7 @@ export function BotMemoryDiffDialog({
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogPopup className="max-w-xl">
+      <DialogPopup className="max-w-xl" data-bot-accent={accentColor}>
         <DialogHeader>
           <DialogTitle>{gt("Memory changes")}</DialogTitle>
           <DialogDescription>

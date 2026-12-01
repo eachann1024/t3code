@@ -38,7 +38,7 @@ import { openBotDemand } from "./BotDemandCard";
 import type { BotDemand } from "./botDemands";
 import { getBotItems } from "./botSelectors";
 import { botLiveStateLabel, botPublicStatusLabel } from "./botStatusWords";
-import type { BotItemRecord, BotRecord } from "./types";
+import type { BotAvatarColor, BotItemRecord, BotRecord } from "./types";
 
 const OPEN_PREVIEW_LIMIT = 8;
 
@@ -290,6 +290,7 @@ export function BotItemsSection({
         onOpenChange={setAllClosedOpen}
         environmentId={environmentId}
         botName={bot.name}
+        accentColor={bot.avatar.color}
         items={closed}
       />
     </>
@@ -308,12 +309,14 @@ function ClosedItemsDialog({
   onOpenChange,
   environmentId,
   botName,
+  accentColor,
   items,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId: EnvironmentId;
   readonly botName: string;
+  readonly accentColor: BotAvatarColor;
   readonly items: ReadonlyArray<BotItemRecord>;
 }) {
   const gt = useGT();
@@ -369,7 +372,7 @@ function ClosedItemsDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogPopup className="max-w-2xl">
+      <DialogPopup className="max-w-2xl" data-bot-accent={accentColor}>
         <DialogHeader>
           <DialogTitle>{gt("Completed and dropped items")}</DialogTitle>
           <DialogDescription>{summary}</DialogDescription>

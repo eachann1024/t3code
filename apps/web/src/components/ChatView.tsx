@@ -3752,6 +3752,7 @@ export default function ChatView(props: ChatViewProps) {
   const content = (
     <div
       ref={setWorkspaceLayoutElement}
+      data-bot-accent={activeBot?.avatar.color}
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
     >
       {embedded ? null : (
@@ -3868,6 +3869,7 @@ export default function ChatView(props: ChatViewProps) {
             {activeBot && botHomeThreadKey ? (
               <BotStatusBar
                 demands={botDemands.all}
+                accentColor={activeBot.avatar.color}
                 onOpenDemand={(demand) => openBotDemand(environmentId, botHomeThreadKey, demand)}
               />
             ) : null}

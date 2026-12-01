@@ -204,6 +204,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       threadRef={{ environmentId: props.environmentId, threadId: props.threadId }}
       anchor={props.anchor}
       handle={props.handle}
+      accentColor={bot?.record.avatar.color}
       contentKey={
         bot
           ? `bot:${order.join()}:${BOT_DETAILS_ITEMS.filter((item) => botVisible[item.id])

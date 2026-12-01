@@ -1,33 +1,41 @@
 import { cn } from "~/lib/utils";
 import type { BotAvatarColor } from "./types";
 
-const AVATAR_COLOR_STYLES: Record<BotAvatarColor, { readonly box: string; readonly dot: string }> =
-  {
-    indigo: {
-      box: "bg-indigo-500/14 text-indigo-600 dark:bg-indigo-400/18 dark:text-indigo-300",
-      dot: "bg-indigo-500 dark:bg-indigo-400",
-    },
-    amber: {
-      box: "bg-amber-500/14 text-amber-700 dark:bg-amber-400/18 dark:text-amber-300",
-      dot: "bg-amber-500 dark:bg-amber-400",
-    },
-    rose: {
-      box: "bg-rose-500/14 text-rose-600 dark:bg-rose-400/18 dark:text-rose-300",
-      dot: "bg-rose-500 dark:bg-rose-400",
-    },
-    slate: {
-      box: "bg-slate-500/14 text-slate-600 dark:bg-slate-400/18 dark:text-slate-300",
-      dot: "bg-slate-500 dark:bg-slate-400",
-    },
-    emerald: {
-      box: "bg-emerald-500/14 text-emerald-700 dark:bg-emerald-400/18 dark:text-emerald-300",
-      dot: "bg-emerald-500 dark:bg-emerald-400",
-    },
-    violet: {
-      box: "bg-violet-500/14 text-violet-700 dark:bg-violet-400/18 dark:text-violet-300",
-      dot: "bg-violet-500 dark:bg-violet-400",
-    },
-  };
+const AVATAR_COLOR_STYLES: Record<
+  BotAvatarColor,
+  { readonly box: string; readonly dot: string; readonly ring: string }
+> = {
+  indigo: {
+    box: "bg-indigo-500/14 text-indigo-600 dark:bg-indigo-400/18 dark:text-indigo-300",
+    dot: "bg-indigo-500 dark:bg-indigo-400",
+    ring: "ring-indigo-500/55 dark:ring-indigo-400/60",
+  },
+  amber: {
+    box: "bg-amber-500/14 text-amber-700 dark:bg-amber-400/18 dark:text-amber-300",
+    dot: "bg-amber-500 dark:bg-amber-400",
+    ring: "ring-amber-600/55 dark:ring-amber-400/60",
+  },
+  rose: {
+    box: "bg-rose-500/14 text-rose-600 dark:bg-rose-400/18 dark:text-rose-300",
+    dot: "bg-rose-500 dark:bg-rose-400",
+    ring: "ring-rose-500/55 dark:ring-rose-400/60",
+  },
+  slate: {
+    box: "bg-slate-500/14 text-slate-600 dark:bg-slate-400/18 dark:text-slate-300",
+    dot: "bg-slate-500 dark:bg-slate-400",
+    ring: "ring-slate-500/55 dark:ring-slate-300/60",
+  },
+  emerald: {
+    box: "bg-emerald-500/14 text-emerald-700 dark:bg-emerald-400/18 dark:text-emerald-300",
+    dot: "bg-emerald-500 dark:bg-emerald-400",
+    ring: "ring-emerald-600/55 dark:ring-emerald-400/60",
+  },
+  violet: {
+    box: "bg-violet-500/14 text-violet-700 dark:bg-violet-400/18 dark:text-violet-300",
+    dot: "bg-violet-500 dark:bg-violet-400",
+    ring: "ring-violet-500/55 dark:ring-violet-400/60",
+  },
+};
 
 export const BOT_AVATAR_COLORS: ReadonlyArray<BotAvatarColor> = [
   "indigo",
@@ -122,7 +130,7 @@ export function BotAvatar({
       className={cn(
         "relative inline-flex shrink-0 items-center justify-center rounded-full",
         sizeClass,
-        !image && palette.box,
+        image ? [size === "lg" || size === "xl" ? "ring-2" : "ring-1", palette.ring] : palette.box,
         status === "paused" && "opacity-60",
         className,
       )}

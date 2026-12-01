@@ -7,6 +7,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../components/ui/popover"
 import type { BotDemand } from "./botDemands";
 import { BotStatusText } from "./BotStatusBadge";
 import { botPublicStatusLabel } from "./botStatusWords";
+import type { BotAvatarColor } from "./types";
 
 /**
  * One line over the chat: how many demands are in progress and how many need the owner. It is
@@ -15,6 +16,7 @@ import { botPublicStatusLabel } from "./botStatusWords";
 export function BotStatusBar(props: {
   readonly demands: ReadonlyArray<BotDemand>;
   readonly onOpenDemand: (demand: BotDemand) => void;
+  readonly accentColor?: BotAvatarColor | undefined;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
@@ -54,7 +56,7 @@ export function BotStatusBar(props: {
             )}
           />
         </PopoverTrigger>
-        <PopoverPopup align="center" padding="none" width="md">
+        <PopoverPopup align="center" padding="none" width="md" data-bot-accent={props.accentColor}>
           <ul className="m-0 flex list-none flex-col p-1">
             {openDemands.map((demand) => (
               <li key={demand.key}>
