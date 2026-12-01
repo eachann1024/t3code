@@ -170,13 +170,25 @@ export const makeTaskLifecycleOps = (
     if (input.dispatchId !== null && current.dispatchId !== input.dispatchId) {
       return { updated: false, wasStuck: false };
     }
+    // A conflict the owner has to settle stays put. A trailing worker message is not a decision.
+    if (current.status === "stuck" && current.mergeState === "conflict") {
+      return { updated: false, wasStuck: false };
+    }
     const resumeStuck = input.allowResumeStuck && current.status === "stuck";
     const rows = yield* sql<RawTaskRow>`
       UPDATE bot_collab_tasks
       SET
-        status = CASE WHEN ${resumeStuck ? 1 : 0} = 1 AND status = 'stuck' THEN 'running' ELSE status END,
+        status = CASE
+          WHEN ${resumeStuck ? 1 : 0} = 1 AND status = 'stuck' AND COALESCE(merge_state, '') != 'conflict'
+          THEN 'running'
+          ELSE status
+        END,
         last_activity_at = ${input.now},
-        stuck_notified_at = CASE WHEN ${resumeStuck ? 1 : 0} = 1 AND status = 'stuck' THEN NULL ELSE stuck_notified_at END,
+        stuck_notified_at = CASE
+          WHEN ${resumeStuck ? 1 : 0} = 1 AND status = 'stuck' AND COALESCE(merge_state, '') != 'conflict'
+          THEN NULL
+          ELSE stuck_notified_at
+        END,
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
         AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
@@ -185,7 +197,10 @@ export const makeTaskLifecycleOps = (
     `;
     if (rows[0]) {
       bumpVersion();
-      return { updated: true, wasStuck: resumeStuck };
+      return {
+        updated: true,
+        wasStuck: resumeStuck && rows[0].status === "running",
+      };
     }
     return { updated: false, wasStuck: false };
   }, Effect.orDie);

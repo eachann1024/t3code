@@ -564,6 +564,17 @@ export interface BotRepoSettings {
   readonly prebuildCommand: string;
 }
 
+/**
+ * The worker still has this task. A submitted report hands it off, unless a merge conflict
+ * handed the same dispatch back for another try.
+ */
+export function workIsWithWorker(task: {
+  readonly workerDoneSubmittedAt: string | null;
+  readonly mergeState?: string | null | undefined;
+}): boolean {
+  return task.workerDoneSubmittedAt === null || task.mergeState === "conflict";
+}
+
 export const defaultRepoSettings = (repoPath: string): BotRepoSettings => ({
   repoPath,
   autoMerge: false,

@@ -114,6 +114,7 @@ import {
   BOT_DESCRIPTION_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
   defaultRepoSettings,
+  workIsWithWorker,
   type BotRepoSettings,
 } from "./types.ts";
 import type {
@@ -1931,7 +1932,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               task.status === "completed" ||
               task.status === "failed" ||
               task.status === "cancelled" ||
-              (task.workerDoneSubmittedAt !== null && task.mergeState !== "conflict")
+              !workIsWithWorker(task)
             ) {
               yield* store.markOutboxDead(item.id, "Worker task is already settled.");
               continue;
@@ -3892,7 +3893,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         dispatchId: input.dispatchId,
         allowedStatuses: ["running", "waiting_reply"],
       });
-      if (task.workerDoneSubmittedAt !== null) {
+      if (!workIsWithWorker(task)) {
         return yield* makeBotCollabError(
           "already_settled",
           "This worker already submitted worker_done.",
@@ -4198,7 +4199,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       allowedStatuses: ["running", "stuck"],
     });
     // A merge handed back to the worker takes a fresh report.
-    if (task.workerDoneSubmittedAt !== null && task.mergeState !== "conflict") {
+    if (!workIsWithWorker(task)) {
       return yield* makeBotCollabError(
         "already_submitted",
         task.mergeState === "merging"
@@ -7023,7 +7024,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       readonly runStatus: "failed" | "interrupted" | "completed";
     }) {
       const { task } = input;
-      if (task.workerDoneSubmittedAt !== null) {
+      if (!workIsWithWorker(task)) {
         if (
           task.status === "completed" ||
           task.status === "failed" ||
@@ -7038,7 +7039,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       // The copy on the event can predate a takeover. A replaced worker must not fail the new one.
       const liveTask = yield* store.getTask(task.id);
       if (!liveTask || liveTask.takeoverState === "stopping") return;
-      if (liveTask.workerDoneSubmittedAt !== null) return;
+      if (!workIsWithWorker(liveTask)) return;
       if (
         liveTask.workerThreadId !== task.workerThreadId ||
         liveTask.dispatchId !== task.dispatchId
@@ -7188,7 +7189,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (
         !current ||
         current.dispatchId !== task.dispatchId ||
-        current.workerDoneSubmittedAt !== null ||
+        !workIsWithWorker(current) ||
         (current.status !== "running" && current.status !== "stuck")
       ) {
         return;
@@ -9908,7 +9909,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           }
           continue;
         }
-        if (shell.activeRunId === null && task.workerDoneSubmittedAt === null) {
+        if (shell.activeRunId === null && workIsWithWorker(task)) {
           const records = yield* threadManagement
             .getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 3 })
             .pipe(Effect.orElseSucceed(() => null));

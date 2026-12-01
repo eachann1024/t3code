@@ -1,5 +1,5 @@
 import * as Effect from "effect/Effect";
-import { type BotTaskRecord } from "./types.ts";
+import { workIsWithWorker, type BotTaskRecord } from "./types.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import {
@@ -142,7 +142,7 @@ export const makeQuestionsGatesOps = (
               AND worker_thread_id = ${input.question.workerThreadId}
               AND dispatch_id = ${input.question.dispatchId}
               AND status IN ('running', 'waiting_reply')
-              AND worker_done_submitted_at IS NULL
+              AND (worker_done_submitted_at IS NULL OR merge_state = 'conflict')
             RETURNING *
           `;
           const taskRow = taskRows[0];
@@ -215,11 +215,7 @@ export const makeQuestionsGatesOps = (
 
           let resumed = false;
           let updatedTask: BotTaskRecord | null = yield* getTask(qRow.task_id);
-          if (
-            remainingPending === 0 &&
-            updatedTask !== null &&
-            updatedTask.workerDoneSubmittedAt === null
-          ) {
+          if (remainingPending === 0 && updatedTask !== null && workIsWithWorker(updatedTask)) {
             const batchRows = yield* sql<RawQuestionRow>`
               SELECT * FROM bot_collab_questions
               WHERE task_id = ${qRow.task_id}
@@ -239,7 +235,7 @@ export const makeQuestionsGatesOps = (
               WHERE id = ${qRow.task_id}
                 AND dispatch_id = ${qRow.dispatch_id}
                 AND status = 'waiting_reply'
-                AND worker_done_submitted_at IS NULL
+                AND (worker_done_submitted_at IS NULL OR merge_state = 'conflict')
               RETURNING *
             `;
             if (resumedRows[0]) {
