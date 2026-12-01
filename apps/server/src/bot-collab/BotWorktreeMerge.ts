@@ -130,12 +130,193 @@ const rebaseInProgress = Effect.fn("BotWorktreeMerge.rebaseInProgress")(function
   return null;
 });
 
+// The pre-commit check moves HEAD to the target tip. This ref and file live in the worktree's
+// own git dir: the ref keeps that commit from being collected after SIGKILL, and the file names
+// the tip, so the next start can put HEAD back before anyone reads status.
+const MERGE_HOLD_REF = "refs/worktree/t3-merge-hold";
+const MERGE_HOLD_FILE = "t3-merge-hold";
+
+const isCommitSha = (value: string) => /^[0-9a-f]{40,64}$/i.test(value);
+
+const mergeHoldFile = Effect.fn("BotWorktreeMerge.mergeHoldFile")(function* (
+  git: Git,
+  worktreePath: string,
+) {
+  const path = yield* run(git, worktreePath, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    MERGE_HOLD_FILE,
+  ]);
+  return path.ok && path.stdout !== "" ? path.stdout : null;
+});
+
+const readMergeHoldFile = Effect.fn("BotWorktreeMerge.readMergeHoldFile")(function* (
+  fs: FileSystem.FileSystem,
+  path: string,
+) {
+  const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
+  const [originalLine, tipLine] = text.split("\n");
+  const original = originalLine?.replace(/\r$/, "");
+  const tip = tipLine?.replace(/\r$/, "");
+  if (original === undefined || tip === undefined) return null;
+  if (!isCommitSha(original) || !isCommitSha(tip)) return null;
+  return { original, tip };
+});
+
+const dropMergeHold = Effect.fn("BotWorktreeMerge.dropMergeHold")(function* (
+  git: Git,
+  fs: FileSystem.FileSystem,
+  worktreePath: string,
+  filePath: string | null,
+) {
+  if (filePath !== null) yield* fs.remove(filePath).pipe(Effect.orElseSucceed(() => undefined));
+  yield* run(git, worktreePath, ["update-ref", "-d", MERGE_HOLD_REF]);
+});
+
+const writeMergeHoldFile = Effect.fn("BotWorktreeMerge.writeMergeHoldFile")(function* (
+  fs: FileSystem.FileSystem,
+  filePath: string,
+  original: string,
+  tip: string,
+) {
+  const temp = `${filePath}.tmp`;
+  const wrote = yield* fs.writeFileString(temp, `${original}\n${tip}\n`).pipe(
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
+  if (!wrote) return false;
+  const renamed = yield* fs.rename(temp, filePath).pipe(
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
+  if (renamed) return true;
+  yield* fs.remove(temp).pipe(Effect.orElseSucceed(() => undefined));
+  return false;
+});
+
+/** Writes the hold before HEAD moves. A crash after that still has the original commit on the ref. */
+const recordMergeHold = Effect.fn("BotWorktreeMerge.recordMergeHold")(function* (
+  git: Git,
+  fs: FileSystem.FileSystem,
+  worktreePath: string,
+  original: string,
+  tip: string,
+) {
+  const filePath = yield* mergeHoldFile(git, worktreePath);
+  if (filePath === null) {
+    return {
+      kind: "failed" as const,
+      detail: `Could not find the git dir of ${worktreePath} to record HEAD before the pre-commit hook.`,
+    };
+  }
+  const wroteRef = yield* run(git, worktreePath, ["update-ref", MERGE_HOLD_REF, original]);
+  if (!wroteRef.ok) {
+    return {
+      kind: "failed" as const,
+      detail: `Could not record the worktree HEAD before the pre-commit hook: ${tail(wroteRef.stderr)}`,
+    };
+  }
+  if (!(yield* writeMergeHoldFile(fs, filePath, original, tip))) {
+    yield* run(git, worktreePath, ["update-ref", "-d", MERGE_HOLD_REF]);
+    return {
+      kind: "failed" as const,
+      detail: `Could not record the pre-commit check in ${filePath}.`,
+    };
+  }
+  return { kind: "recorded" as const };
+});
+
+const commitIsAncestorOfHead = Effect.fn("BotWorktreeMerge.commitIsAncestorOfHead")(function* (
+  git: Git,
+  worktreePath: string,
+  commit: string,
+) {
+  const result = yield* run(git, worktreePath, ["merge-base", "--is-ancestor", commit, "HEAD"]);
+  return result.exitCode === 0;
+});
+
+const resetBackDetail = (worktreePath: string, original: string, stderr: string) =>
+  `Could not put the worktree HEAD back after the pre-commit hook (${tail(stderr)}); the commits are safe at ${original}: run \`git reset --soft ${original}\` in ${worktreePath}.`;
+
+const leftInPlaceDetail = (worktreePath: string, head: string, original: string) =>
+  `${worktreePath} HEAD is ${head} and was left there. The commits from before the pre-commit check are still at ${original}.`;
+
+type MergeHoldRestore =
+  | { readonly kind: "absent" }
+  | { readonly kind: "restored" }
+  | { readonly kind: "kept"; readonly detail: string }
+  | { readonly kind: "failed"; readonly detail: string };
+
+/**
+ * Puts HEAD back when a pre-commit check stopped after `reset --soft`. Only when HEAD is still
+ * the tip that check moved to; a commit the worker made afterwards stays. Doing it again is a no-op.
+ */
+const restoreMergeHold = Effect.fn("BotWorktreeMerge.restoreMergeHold")(function* (
+  git: Git,
+  fs: FileSystem.FileSystem,
+  worktreePath: string,
+) {
+  const filePath = yield* mergeHoldFile(git, worktreePath);
+  const refRead = yield* run(git, worktreePath, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    MERGE_HOLD_REF,
+  ]);
+  const refSha = refRead.ok && isCommitSha(refRead.stdout) ? refRead.stdout : null;
+  const recorded = filePath === null ? null : yield* readMergeHoldFile(fs, filePath);
+  if (refSha === null && recorded === null) return { kind: "absent" } satisfies MergeHoldRestore;
+
+  const headRead = yield* run(git, worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  const head = headRead.ok && isCommitSha(headRead.stdout) ? headRead.stdout : null;
+  const original = recorded?.original ?? refSha;
+  if (original === null) {
+    yield* dropMergeHold(git, fs, worktreePath, filePath);
+    return { kind: "absent" } satisfies MergeHoldRestore;
+  }
+  if (head === null) {
+    return {
+      kind: "failed",
+      detail: `Could not read HEAD in ${worktreePath} after a pre-commit check was interrupted. The commits from before it are at ${original}.`,
+    } satisfies MergeHoldRestore;
+  }
+
+  const tip = recorded?.tip ?? null;
+  if (tip !== null && head === tip) {
+    let reset = yield* run(git, worktreePath, ["reset", "--soft", original]);
+    if (!reset.ok) reset = yield* run(git, worktreePath, ["reset", "--soft", original]);
+    const headNow = yield* run(git, worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+    if (!reset.ok || headNow.stdout !== original) {
+      return {
+        kind: "failed",
+        detail: resetBackDetail(worktreePath, original, reset.stderr),
+      } satisfies MergeHoldRestore;
+    }
+    yield* dropMergeHold(git, fs, worktreePath, filePath);
+    return { kind: "restored" } satisfies MergeHoldRestore;
+  }
+
+  if (head === original || (yield* commitIsAncestorOfHead(git, worktreePath, original))) {
+    yield* dropMergeHold(git, fs, worktreePath, filePath);
+    return { kind: "absent" } satisfies MergeHoldRestore;
+  }
+  return {
+    kind: "kept",
+    detail: leftInPlaceDetail(worktreePath, head, original),
+  } satisfies MergeHoldRestore;
+});
+
 /** Uncommitted edits or an unfinished rebase block a merge; returns why, or null. */
 export const worktreeNotReady = Effect.fn("BotWorktreeMerge.worktreeNotReady")(function* (
   git: Git,
   fs: FileSystem.FileSystem,
   worktreePath: string,
 ) {
+  // A pre-commit check that died mid-reset looks like uncommitted work. Put the commits back
+  // before status, or the worker is told to discard them.
+  const held = yield* restoreMergeHold(git, fs, worktreePath);
+  if (held.kind === "failed" || held.kind === "kept") return held.detail;
   const status = yield* run(git, worktreePath, ["status", "--porcelain"]);
   if (!status.ok) return `Could not read git status in ${worktreePath}: ${tail(status.stderr)}`;
   const rebasing = yield* rebaseInProgress(git, fs, worktreePath);
@@ -218,6 +399,12 @@ export const prepareTaskMerge = Effect.fn("BotWorktreeMerge.prepareTaskMerge")(f
 ) {
   const { repoPath, targetBranch, worktreePath } = input;
   const targetRef = `refs/heads/${targetBranch}`;
+  // Before status: a check killed mid-hook leaves HEAD on the target tip and the commits
+  // looking uncommitted. Startup recovery enters here.
+  const held = yield* restoreMergeHold(git, input.fs, worktreePath);
+  if (held.kind === "failed" || held.kind === "kept") {
+    return { kind: "target", detail: held.detail } satisfies PrepareOutcome;
+  }
   // A rebase left behind by a restart would block everything below. Its directory is the
   // signal: `REBASE_HEAD` stays after a rebase that already finished.
   const rebaseDir = yield* rebaseInProgress(git, input.fs, worktreePath);
@@ -287,27 +474,57 @@ export const prepareTaskMerge = Effect.fn("BotWorktreeMerge.prepareTaskMerge")(f
     return { kind: "target", detail: "Could not read the worktree HEAD." } satisfies PrepareOutcome;
   }
 
-  // Stage the whole change against the tip so pre-commit checks what lands, then put HEAD back.
-  const staged = yield* run(git, worktreePath, ["reset", "--soft", tip.stdout]);
-  if (!staged.ok) {
+  // The hook diffs the index against HEAD, so HEAD has to be the tip while it runs. The hold is
+  // written first: an interrupt restores, and a SIGKILL is repaired the next time prepare runs.
+  const recorded = yield* recordMergeHold(git, input.fs, worktreePath, head.stdout, tip.stdout);
+  if (recorded.kind === "failed") {
+    return { kind: "target", detail: recorded.detail } satisfies PrepareOutcome;
+  }
+  let restoreFailure: string | null = null;
+  const ran = yield* Effect.gen(function* () {
+    const staged = yield* run(git, worktreePath, ["reset", "--soft", tip.stdout]);
+    if (!staged.ok) return { staged, hook: null as GitRun | null };
+    const hookRun = yield* run(
+      git,
+      worktreePath,
+      ["hook", "run", "--ignore-missing", "pre-commit"],
+      HOOK_TIMEOUT_MS,
+    );
+    return { staged, hook: hookRun };
+  }).pipe(
+    Effect.ensuring(
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          const restored = yield* restoreMergeHold(git, input.fs, worktreePath);
+          if (restored.kind === "failed") restoreFailure = restored.detail;
+        }),
+      ),
+    ),
+  );
+  if (restoreFailure !== null) {
+    return { kind: "target", detail: restoreFailure } satisfies PrepareOutcome;
+  }
+  if (!ran.staged.ok) {
     return {
       kind: "target",
-      detail: `Could not stage the change for the pre-commit hook: ${tail(staged.stderr)}`,
+      detail: `Could not stage the change for the pre-commit hook: ${tail(ran.staged.stderr)}`,
     } satisfies PrepareOutcome;
   }
-  const hook = yield* run(
-    git,
-    worktreePath,
-    ["hook", "run", "--ignore-missing", "pre-commit"],
-    HOOK_TIMEOUT_MS,
-  );
-  let restored = yield* run(git, worktreePath, ["reset", "--soft", head.stdout]);
-  if (!restored.ok) restored = yield* run(git, worktreePath, ["reset", "--soft", head.stdout]);
-  const headNow = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
-  if (!restored.ok || headNow.stdout !== head.stdout) {
+  const hook = ran.hook;
+  if (hook === null) {
     return {
       kind: "target",
-      detail: `Could not put the worktree HEAD back after the pre-commit hook (${tail(restored.stderr)}); the commits are safe at ${head.stdout}: run \`git reset --soft ${head.stdout}\` in ${worktreePath}.`,
+      detail: "Could not run the pre-commit hook.",
+    } satisfies PrepareOutcome;
+  }
+  const headNow = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
+  if (!headNow.ok || headNow.stdout !== head.stdout) {
+    return {
+      kind: "target",
+      detail:
+        headNow.ok && headNow.stdout !== tip.stdout
+          ? leftInPlaceDetail(worktreePath, headNow.stdout, head.stdout)
+          : resetBackDetail(worktreePath, head.stdout, headNow.stderr),
     } satisfies PrepareOutcome;
   }
   const after = yield* run(git, worktreePath, ["status", "--porcelain"]);
@@ -695,6 +912,8 @@ export const worktreeKeepReason = Effect.fn("BotWorktreeMerge.worktreeKeepReason
   },
 ) {
   const { fs, pathService } = input;
+  const held = yield* restoreMergeHold(git, fs, input.worktreePath);
+  if (held.kind === "failed" || held.kind === "kept") return held.detail;
   const realWorktree = yield* realPathOrSelf(fs, pathService, input.worktreePath);
   const listed = yield* run(git, realWorktree, ["worktree", "list", "--porcelain"]);
   if (!listed.ok) return `could not list its repository's worktrees (${tail(listed.stderr)})`;
