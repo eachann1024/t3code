@@ -34,3 +34,5 @@ evals
 .github/scripts/vercel-deployment-output.test.cjs
 .github/scripts/workflow-credentials.test.cjs
 .task-cache.json
+.agents/skills
+.claude/skills
