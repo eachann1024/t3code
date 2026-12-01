@@ -179,15 +179,8 @@ export const notifySecretUsed = (threadId: string, secretName: string) => {
   }
 };
 
-/** The label is the sudo password. A reason that only mentions sudo is not one. */
-export const looksLikeSudo = (input: { readonly label: string; readonly reason?: string }) => {
-  const label = input.label.trim();
-  return (
-    /^sudo$/i.test(label) ||
-    /\bsudo\s+password\b/i.test(label) ||
-    /\bpassword\s+for\s+sudo\b/i.test(label)
-  );
-};
+/** Only the label counts: a reason that mentions sudo is about another secret. */
+export const looksLikeSudo = (input: { readonly label: string }) => /\bsudo\b/i.test(input.label);
 
 /** The saved sudo password's file while it still works; the vault drops one that stopped working. */
 export async function workingSudoFile(): Promise<string | null> {
