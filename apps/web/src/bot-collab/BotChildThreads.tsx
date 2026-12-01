@@ -20,7 +20,7 @@ type UpkeepTone = "running" | "waiting" | "done" | "failed";
 
 /** Opens one of a Bot's own threads as a tab beside the Bot's chat, which stays on screen. */
 export function openBotChildThread(homeRef: ScopedThreadRef, childThreadId: string): void {
-  useRightPanelStore.getState().openThread(homeRef, ThreadId.make(childThreadId));
+  useRightPanelStore.getState().openThread(homeRef, ThreadId.make(childThreadId), true);
 }
 
 function upkeepRunStatus(

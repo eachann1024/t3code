@@ -176,6 +176,8 @@ export interface ThreadRightPanelState {
   activeSurfaceId: string | null;
   surfaces: RightPanelSurface[];
   dismissedDeviceSurfaceIds?: string[];
+  /** Tabs the next one of their kind replaces, until the user double-clicks to keep them. */
+  transientSurfaceIds?: string[];
   maximized?: true;
   proactiveDiffTurnId?: RunId;
 }
@@ -212,9 +214,16 @@ interface RightPanelStoreState {
     >,
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
-  openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
+  openThread: (ref: ScopedThreadRef, threadId: ThreadId, transient?: boolean) => void;
   /** Opens one Bot item's detail as a tab. An open tab for that item is activated, not duplicated. */
-  openBotDemand: (ref: ScopedThreadRef, demandKey: string, title: string) => void;
+  openBotDemand: (
+    ref: ScopedThreadRef,
+    demandKey: string,
+    title: string,
+    transient?: boolean,
+  ) => void;
+  /** Turns a transient tab into one that stays until closed. */
+  keepSurface: (ref: ScopedThreadRef, surfaceId: string) => void;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
   /** Records the title the linked environment gave, so the tab and a reopened one show it. */
   setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
@@ -458,13 +467,50 @@ const upsertSurface = (
   activeSurfaceId: activate ? surface.id : current.activeSurfaceId,
 });
 
+/** Reuses the slot of the transient tab of the same kind; an already open tab keeps its state. */
+const upsertTransientSurface = (
+  current: ThreadRightPanelState,
+  surface: RightPanelSurface,
+): ThreadRightPanelState => {
+  if (current.surfaces.some((entry) => entry.id === surface.id)) {
+    return upsertSurface(current, surface);
+  }
+  const transientIds = current.transientSurfaceIds ?? [];
+  const replaced = current.surfaces.find(
+    (entry) => entry.kind === surface.kind && transientIds.includes(entry.id),
+  );
+  return {
+    ...upsertSurface(
+      replaced
+        ? {
+            ...current,
+            surfaces: current.surfaces.map((entry) => (entry === replaced ? surface : entry)),
+          }
+        : current,
+      surface,
+    ),
+    transientSurfaceIds: [...transientIds.filter((id) => id !== replaced?.id), surface.id],
+  };
+};
+
+/** Forgets closed tabs, so one reopened on purpose is not transient again. */
+const pruneTransientSurfaces = (state: ThreadRightPanelState): ThreadRightPanelState => {
+  const { transientSurfaceIds, ...rest } = state;
+  if (transientSurfaceIds === undefined) return state;
+  const open = transientSurfaceIds.filter((id) =>
+    state.surfaces.some((surface) => surface.id === id),
+  );
+  if (open.length > 0 && open.length === transientSurfaceIds.length) return state;
+  return open.length > 0 ? { ...rest, transientSurfaceIds: open } : rest;
+};
+
 const updateThreadStateMap = (
   byThreadKey: Record<string, ThreadRightPanelState>,
   threadKey: string,
   updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
 ): Record<string, ThreadRightPanelState> => {
   const current = byThreadKey[threadKey] ?? EMPTY_THREAD_STATE;
-  const next = updater(current);
+  const next = pruneTransientSurfaces(updater(current));
   if (
     !next.isOpen &&
     next.activeSurfaceId === null &&
@@ -792,6 +838,13 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                           ),
                       }
                     : {}),
+                  ...(Array.isArray(validThreadState?.transientSurfaceIds)
+                    ? {
+                        transientSurfaceIds: validThreadState.transientSurfaceIds.filter((id) =>
+                          surfaces.some((surface) => surface.id === id),
+                        ),
+                      }
+                    : {}),
                   ...(validThreadState?.maximized === true ? { maximized: true as const } : {}),
                 },
               ];
@@ -918,20 +971,34 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             );
           }),
         ),
-      openThread: (ref, threadId) =>
+      openThread: (ref, threadId, transient = false) =>
         set((state) =>
           rightPanelHostRef(ref).threadId === threadId
             ? state
             : userAction(state, scopedThreadKey(ref), (current) =>
-                upsertSurface(current, threadSurface(threadId)),
+                (transient ? upsertTransientSurface : upsertSurface)(
+                  current,
+                  threadSurface(threadId),
+                ),
               ),
         ),
-      openBotDemand: (ref, demandKey, title) =>
+      keepSurface: (ref, surfaceId) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(ref);
+          if (!state.byThreadKey[threadKey]?.transientSurfaceIds?.includes(surfaceId)) return state;
+          return userAction(state, threadKey, (current) => ({
+            ...current,
+            transientSurfaceIds: (current.transientSurfaceIds ?? []).filter(
+              (id) => id !== surfaceId,
+            ),
+          }));
+        }),
+      openBotDemand: (ref, demandKey, title, transient = false) =>
         set((state) => {
           if (demandKey === "") return state;
           return userAction(state, scopedThreadKey(ref), (current) => {
             const surface = botDemandSurface(demandKey, title);
-            const next = upsertSurface(current, surface);
+            const next = (transient ? upsertTransientSurface : upsertSurface)(current, surface);
             const surfaces = next.surfaces.map((entry) =>
               entry.kind === "bot-demand" && entry.id === surface.id && entry.title !== title
                 ? { ...entry, title }

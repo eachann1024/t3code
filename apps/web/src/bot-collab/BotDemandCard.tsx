@@ -31,7 +31,7 @@ export function openBotDemand(
   demand: BotDemand,
 ): void {
   const ref = parseScopedThreadKey(homeThreadKey);
-  if (ref) useRightPanelStore.getState().openBotDemand(ref, demand.key, demand.title);
+  if (ref) useRightPanelStore.getState().openBotDemand(ref, demand.key, demand.title, true);
   markBotDemandSeen(environmentId, demand);
 }
 

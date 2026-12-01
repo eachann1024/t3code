@@ -150,6 +150,8 @@ export interface RightPanelTabsProps {
   environmentId: EnvironmentId | null;
   activeSurfaceId: string | null;
   pendingSurfaceIds: ReadonlySet<string>;
+  transientSurfaceIds?: readonly string[] | undefined;
+  onKeepSurface?: (surfaceId: string) => void;
   previewSessions: Readonly<Record<string, PreviewSessionSnapshot>>;
   desktopByTabId: Readonly<Record<string, DesktopPreviewOverlay>>;
   /** Maps server-local session ids to desktop runtime ids; session ids cannot address desktop operations. */
@@ -991,6 +993,7 @@ interface RightPanelTabHandlers {
   onClose: (surface: RightPanelSurface) => void;
   onAuxClick: (event: ReactMouseEvent, surface: RightPanelSurface) => void;
   onContextMenu: (event: ReactMouseEvent, surface: RightPanelSurface) => void;
+  onKeep: (surfaceId: string) => void;
   onStartRename: (surfaceId: string) => void;
   onFinishRename: (surfaceId: string, title: string) => void;
 }
@@ -1008,6 +1011,7 @@ function RightPanelTab(
     dragDisabled: boolean;
     active: boolean;
     selected: boolean;
+    transient: boolean;
     tabListRef: RefObject<HTMLDivElement | null>;
     pending: boolean;
     title: string;
@@ -1033,6 +1037,7 @@ function RightPanelTab(
     onClose,
     onAuxClick,
     onContextMenu,
+    onKeep,
     onStartRename,
     onFinishRename,
   } = props;
@@ -1146,6 +1151,7 @@ function RightPanelTab(
             <button
               type="button"
               onDoubleClick={(event) => {
+                if (props.transient && !event.shiftKey) onKeep(surface.id);
                 if (!event.shiftKey && surface.kind === "device" && props.canRename) {
                   onStartRename(surface.id);
                 }
@@ -1187,6 +1193,11 @@ function RightPanelTab(
       onClick={(event) => {
         if (event.target === event.currentTarget) onActivate(surface, event.shiftKey);
       }}
+      onDoubleClick={(event) => {
+        if (props.transient && !event.shiftKey && event.target === event.currentTarget) {
+          onKeep(surface.id);
+        }
+      }}
       onMouseDown={preventTabMiddleButtonDefault}
       onMouseUp={preventTabMiddleButtonDefault}
       onAuxClick={(event) => onAuxClick(event, surface)}
@@ -1200,6 +1211,7 @@ function RightPanelTab(
         props.active
           ? "bg-accent text-foreground"
           : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+        props.transient && "outline-1 -outline-offset-1 outline-dashed outline-muted-foreground/50",
         props.selected &&
           "bg-primary/15 text-foreground ring-1 ring-inset ring-primary/50 hover:bg-primary/20",
         props.selected &&
@@ -1545,6 +1557,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       void handleTabContextMenu(event, surface);
     },
   );
+  const onKeepTab = useStableCallback((surfaceId: string) => props.onKeepSurface?.(surfaceId));
   const onStartRenameTab = useStableCallback((surfaceId: string) => setRenamingDevice(surfaceId));
   const onFinishRenameTab = useStableCallback((surfaceId: string, title: string) => {
     props.onRenameDevice?.(surfaceId, title);
@@ -1672,6 +1685,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                     dragDisabled={!props.onMoveSurfaces || renamingDevice === surface.id}
                     active={surface.id === props.activeSurfaceId}
                     selected={selectedIds.includes(surface.id)}
+                    transient={props.transientSurfaceIds?.includes(surface.id) === true}
                     tabListRef={tabListRef}
                     pending={props.pendingSurfaceIds.has(surface.id)}
                     title={surfaceTitle(
@@ -1698,6 +1712,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                     onClose={onCloseTab}
                     onAuxClick={onTabAuxClick}
                     onContextMenu={onTabContextMenu}
+                    onKeep={onKeepTab}
                     onStartRename={onStartRenameTab}
                     onFinishRename={onFinishRenameTab}
                   />

@@ -1234,7 +1234,7 @@ export default function ChatView(props: ChatViewProps) {
     if (allowedChildThreadParam !== null) {
       useRightPanelStore
         .getState()
-        .openThread(activeThreadRef, ThreadId.make(allowedChildThreadParam));
+        .openThread(activeThreadRef, ThreadId.make(allowedChildThreadParam), true);
       return;
     }
     if (!botCollabSettled) return;
@@ -4537,6 +4537,10 @@ export default function ChatView(props: ChatViewProps) {
           desktopByTabId={activePreviewState.desktopByTabId}
           previewRuntimeTabId={resolvePreviewRuntimeTabId}
           terminalLabelsById={activeTerminalLabelsById}
+          transientSurfaceIds={rightPanelState.transientSurfaceIds}
+          onKeepSurface={(surfaceId) =>
+            useRightPanelStore.getState().keepSurface(activeThreadRef, surfaceId)
+          }
           onActivate={activateRightPanelSurfaceStable}
           onCloseSurface={closeRightPanelSurfaceStable}
           onCloseSelectedSurfaces={closeSelectedRightPanelSurfaces}
