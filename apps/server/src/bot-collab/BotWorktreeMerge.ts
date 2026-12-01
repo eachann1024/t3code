@@ -240,7 +240,7 @@ const resetBackDetail = (worktreePath: string, original: string, stderr: string)
   `Could not put the worktree HEAD back after the pre-commit hook (${tail(stderr)}); the commits are safe at ${original}: run \`git reset --soft ${original}\` in ${worktreePath}.`;
 
 const leftInPlaceDetail = (worktreePath: string, head: string, original: string) =>
-  `${worktreePath} HEAD is ${head} and was left there. The commits from before the pre-commit check are still at ${original}.`;
+  `${worktreePath} HEAD is ${head} and was left there. The commits from before the pre-commit check are still at ${original}. Make sure their work is in HEAD (cherry-pick what is missing), then run \`git update-ref -d ${MERGE_HOLD_REF}\` in ${worktreePath} and finish again.`;
 
 type MergeHoldRestore =
   | { readonly kind: "absent" }
@@ -265,6 +265,11 @@ const restoreMergeHold = Effect.fn("BotWorktreeMerge.restoreMergeHold")(function
     MERGE_HOLD_REF,
   ]);
   const refSha = refRead.ok && isCommitSha(refRead.stdout) ? refRead.stdout : null;
+  // The ref is written first and removed last, so a file without it is stale.
+  if (refRead.exitCode === 1) {
+    if (filePath !== null) yield* fs.remove(filePath).pipe(Effect.orElseSucceed(() => undefined));
+    return { kind: "absent" } satisfies MergeHoldRestore;
+  }
   const recorded = filePath === null ? null : yield* readMergeHoldFile(fs, filePath);
   if (refSha === null && recorded === null) return { kind: "absent" } satisfies MergeHoldRestore;
 
