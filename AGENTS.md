@@ -8,6 +8,8 @@
 - 不做验收：不打开 App、浏览器或窗口，不启动开发服务，不截图、录屏、实测；主人明说才做。下文英文部分的 Verifying、前后对比图、逐入口走查等要求与此冲突的，一律不执行。
 - 翻译：英文写在源码里，只手改 `zh.json`；改文案后在受影响的 `apps/web`、`apps/mobile`、`apps/desktop` 各跑 `vp run i18n:generate`，生成器会给其他语言的新 key 填英文。
 - 改了代码的任务结束前，在仓库根目录跑一次 `node fork/fast-build.mjs --target desktop-install`：不会退出正在运行的 App，运行中会先暂存、等 App 退出后替换。只汇报结果（已安装 / 已是最新 / 已暂存 / 失败）。
+- **强制：只在 `main` 分支开发，禁止创建新分支**。不得用 `git branch`、`git checkout -b`、`git switch -c`、`git worktree add` 或 `isolation:"worktree"` / `workspaceStrategy` 等任何方式新建分支或工作树，也不得把新分支推到任何远端；下文英文部分关于 worktree、分支的说明与此冲突的，一律不执行。唯一例外：T3 程序自动给 Bot 工人分配的目录，工人留在原分支提交，不自己再建、不切换。
+- `upstream` 只跟踪 `main`，不得改回拉取全部分支。
 - 同步上游：在干净的 `main` 上跑 `./fork/sync-upstream.sh`（默认 rebase，要合并加 `--merge`），用户明确要求推送才加 `--push`。
 - 每次做完就提交，并推送到 `origin` 的 `main`（不强推、不推 `upstream`）。Bot 工人只在自己的目录提交，合入后由协调者推送；同步上游的推送仍按上一条。
 - 只在用户明确要求时开 PR。
