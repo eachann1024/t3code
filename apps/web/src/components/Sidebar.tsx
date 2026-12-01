@@ -1980,7 +1980,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         return (
           thread !== undefined &&
           sectionByThreadKeyRef.current.get(key) === originSection &&
-          serverConfigs.has(thread.environmentId)
+          serverConfigs.has(thread.environmentId) &&
+          (action !== "settle" || !isThreadWorking(thread))
         );
       };
       let targetKey: string | null = null;
@@ -3703,6 +3704,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         : isCard
                           ? "card"
                           : "slim";
+                      const rowTriageSupported =
+                        serverConfigs.has(thread.environmentId) &&
+                        (section === "snoozed" ||
+                          section === "settled" ||
+                          (section !== "working" && !isThreadWorking(thread)));
                       return (
                         <SortableThreadRow
                           key={threadKey}
@@ -3729,8 +3735,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 ? "unsettle"
                                 : "settle"
                           }
-                          settlementSupported={serverConfigs.has(thread.environmentId)}
-                          snoozeSupported={serverConfigs.has(thread.environmentId)}
+                          settlementSupported={rowTriageSupported}
+                          snoozeSupported={rowTriageSupported}
                           pinningSupported={serverConfigs.has(thread.environmentId)}
                           isPinned={thread.pinnedAt != null}
                           dropVerb={
