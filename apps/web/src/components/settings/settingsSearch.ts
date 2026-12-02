@@ -1159,7 +1159,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Bot model routing"),
     to: "/settings/providers",
     searchTerms: [
-      msg("bot model routing fallback implement fix investigate chore review web design hard"),
+      msg(
+        "bot model routing fallback implement fix investigate chore review web design hard gate semantic gate",
+      ),
     ],
     providerSettingsOnly: true,
   },

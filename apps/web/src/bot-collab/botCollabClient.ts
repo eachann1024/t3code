@@ -505,7 +505,8 @@ export type BotTaskKind =
   | "review"
   | "web"
   | "design"
-  | "hard";
+  | "hard"
+  | "gate";
 
 export interface BotModelRoutingRule {
   readonly kind: BotTaskKind;

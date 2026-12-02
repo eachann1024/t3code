@@ -51,6 +51,7 @@ const UI_TASK_KIND_ORDER: ReadonlyArray<BotTaskKind> = [
   "web",
   "design",
   "hard",
+  "gate",
 ];
 
 function taskKindLabel(gt: ReturnType<typeof useGT>, kind: BotTaskKind): string {
@@ -71,6 +72,8 @@ function taskKindLabel(gt: ReturnType<typeof useGT>, kind: BotTaskKind): string 
       return gt("Design", { $context: "bot task kind" });
     case "hard":
       return gt("Hard problem", { $context: "bot task kind" });
+    case "gate":
+      return gt("Semantic gate", { $context: "bot task kind" });
   }
 }
 
