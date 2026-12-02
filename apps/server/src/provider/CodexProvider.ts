@@ -973,9 +973,12 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
   readonly helper: Effect.Success<ReturnType<typeof makeCodexAppServerHelper>>;
   readonly codexSettings: CodexSettings;
   readonly environment?: NodeJS.ProcessEnv;
+  readonly allowDisabled?: Effect.Effect<boolean>;
 }) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  if (!input.codexSettings.enabled) return undefined;
+  if (!input.codexSettings.enabled && !(yield* input.allowDisabled ?? Effect.succeed(false))) {
+    return undefined;
+  }
   const resolvedEnvironment = providerProbeEnvironment(input.environment ?? process.env);
   const probeTimeoutMs = resolveProviderProbeTimeoutMs(
     "codex",

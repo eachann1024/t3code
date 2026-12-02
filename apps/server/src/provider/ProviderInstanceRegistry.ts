@@ -336,7 +336,8 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
 
   const typedConfig = decodeResult.success;
   const enabled = resolveEntryEnabled(entry, typedConfig);
-  if (deferSecrets && enabled && secretReferencesOf(driversById, entry).length > 0) {
+  const needsSecrets = enabled || entry.usageAccess === "allowed";
+  if (deferSecrets && needsSecrets && secretReferencesOf(driversById, entry).length > 0) {
     return {
       kind: "unavailable" as const,
       snapshot: yield* buildUnavailableProviderSnapshot({
@@ -350,7 +351,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
   const { secrets, unreadable } = carriedSecrets
     ? { secrets: carriedSecrets, unreadable: [] }
-    : enabled
+    : needsSecrets
       ? yield* readInstanceSecrets(driver, entry)
       : {
           secrets: { environment: withoutSecretReferences(entry.environment ?? []), config: [] },
@@ -456,7 +457,12 @@ const makeReconcile = <R>(input: {
         const nextEntry = configMap[instanceId];
         if (
           rebuild.has(instanceId) ||
-          (nextEntry !== undefined && !runtimeEqual(live.entry, nextEntry))
+          (nextEntry !== undefined &&
+            (!runtimeEqual(live.entry, nextEntry) ||
+              (!live.instance.enabled &&
+                live.entry.usageAccess !== nextEntry.usageAccess &&
+                nextEntry.usageAccess === "allowed" &&
+                secretReferencesOf(driversById, nextEntry).length > 0)))
         ) {
           replacedIds.add(instanceId);
         }
@@ -489,7 +495,7 @@ const makeReconcile = <R>(input: {
           return kept ||
             carried.has(instanceId) ||
             parkedSnapshot(instanceId, entry) !== undefined ||
-            !(yield* isEntryEnabled(driversById, entry))
+            (!(yield* isEntryEnabled(driversById, entry)) && entry.usageAccess !== "allowed")
             ? []
             : secretReferencesOf(driversById, entry);
         }),

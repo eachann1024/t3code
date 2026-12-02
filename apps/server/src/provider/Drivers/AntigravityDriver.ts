@@ -142,6 +142,7 @@ export const AntigravityDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
     config,
   }) {
     const digest = yield* Digest.Digest;
@@ -814,6 +815,7 @@ export const AntigravityDriver: ProviderDriver<
       authMethod: auth.authMethod,
       environment: processEnvironment,
       showQuota: settings.showQuota,
+      usageAccess,
       instance,
     });
   }),

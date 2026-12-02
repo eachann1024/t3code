@@ -369,7 +369,7 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  // Only enabled instances, and only those the user allowed; the rest are never read.
+  // Allowed instances are read even when disabled; unasked prompts only appear for enabled ones.
   const usageInstances = Effect.fn("UsageService.usageInstances")(function* <Config>(
     driver: ProviderDriver<Config, unknown, unknown>,
     settings: ServerSettingsValue,
@@ -387,12 +387,10 @@ export const make = Effect.gen(function* () {
     }
     const decodeConfig = Schema.decodeUnknownOption(driver.configSchema);
     return yield* Effect.forEach(
-      entries.filter(
-        ([, instance]) =>
-          resolveProviderInstanceEnabled(instance) &&
-          (access === "allowed"
-            ? instance.usageAccess === "allowed"
-            : instance.usageAccess === undefined),
+      entries.filter(([, instance]) =>
+        access === "allowed"
+          ? instance.usageAccess === "allowed"
+          : resolveProviderInstanceEnabled(instance) && instance.usageAccess === undefined,
       ),
       Effect.fnUntraced(function* ([id, instance]) {
         const instanceConfig: ProviderUsageInstance<Config> = {

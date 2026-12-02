@@ -152,10 +152,9 @@ export function providersWithLimits(
 ): readonly ServerProvider[] {
   return providers.filter(
     (provider) =>
-      provider.enabled &&
-      provider.installed &&
       isProviderAvailable(provider) &&
-      provider.usageLimits !== undefined,
+      provider.usageLimits !== undefined &&
+      (provider.enabled ? provider.installed : true),
   );
 }
 
@@ -253,7 +252,7 @@ function limitAccountKeyResolver(presentations: LimitPresentations) {
   return accountKeyResolver(
     [...presentations.values()].flatMap((presentation) => [
       ...(presentation.serverConfig?.providers ?? [])
-        .filter((provider) => provider.enabled)
+        .filter((provider) => provider.enabled || provider.usageLimits !== undefined)
         .map(nativeReport),
       ...(presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) => source.accounts),
     ]),
@@ -964,7 +963,9 @@ export function collectProviderUsageLimits(
     return null;
   }
   const resolveKey = accountKeyResolver([
-    ...providers.filter((provider) => provider.enabled).map(nativeReport),
+    ...providers
+      .filter((provider) => provider.enabled || provider.usageLimits !== undefined)
+      .map(nativeReport),
     ...sources.flatMap((source) => source.accounts),
   ]);
   // Behind a hub, a local login counts only when it is one of the accounts the hub routes to.

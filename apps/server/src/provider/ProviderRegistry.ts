@@ -1436,7 +1436,7 @@ export const layer = Layer.effect(
     });
 
     const refreshOneUsage = Effect.fn("refreshOneUsage")(function* (instance: ProviderInstance) {
-      if (!instance.enabled || !instance.snapshot.refreshUsage) return;
+      if (!instance.snapshot.refreshUsage) return;
       const providerSource = buildSnapshotSource(instance);
       const result = yield* instance.snapshot.refreshUsage.pipe(
         Effect.andThen(providerSource.getSnapshot),

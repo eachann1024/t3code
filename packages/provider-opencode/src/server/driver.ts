@@ -572,7 +572,7 @@ export const OpenCodeDriver: ProviderDriver<
     const legacyUsageLimits = withUsageAccess(
       usageAccess,
       readOpenCodeGoUsageLimits({
-        enabled: effectiveConfig.enabled,
+        enabled: true,
         serverUrl: effectiveConfig.serverUrl,
         environment: processEnv,
       }),
@@ -584,7 +584,9 @@ export const OpenCodeDriver: ProviderDriver<
     );
     let unsupportedUsageVersion: string | undefined;
     const checkUsageLimits = Effect.gen(function* () {
-      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
+      if (!effectiveConfig.enabled) {
+        return (yield* usageAccess) ? yield* legacyUsageLimits : undefined;
+      }
       const runtime = yield* runtimeProbe.get;
       if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
         return yield* legacyUsageLimits;
@@ -641,7 +643,7 @@ export const OpenCodeDriver: ProviderDriver<
     ).pipe(
       Effect.map(({ provider, usageLimits, installedVersion }) => ({
         ...provider,
-        usageLimits,
+        ...(usageLimits === undefined ? {} : { usageLimits }),
         ...(installedVersion === undefined ? {} : { installedVersion }),
       })),
       Effect.map(stampIdentity),
@@ -767,6 +769,7 @@ export const OpenCodeDriver: ProviderDriver<
         makePendingOpenCodeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
       checkUsageLimits,
+      usageAccess,
       recoverUsageOnInterval: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) => {
         let enriched = snapshot;

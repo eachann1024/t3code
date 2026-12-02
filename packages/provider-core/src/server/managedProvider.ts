@@ -95,6 +95,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
   readonly checkUsageLimits?: Effect.Effect<UsageLimitsProbeResult>;
+  /** Allows disabled instances to probe and publish usage limits when usage access is granted. */
+  readonly usageAccess?: Effect.Effect<boolean>;
   /** While usage reads probeFailed, the interval reruns only `checkUsageLimits`, not the full check. */
   readonly recoverUsageOnInterval?: boolean;
   readonly invalidateUsageCache?: Effect.Effect<void>;
@@ -350,8 +352,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     return yield* applySnapshot(nextSettings, { forceRefresh: true });
   });
 
-  const canRefreshUsage = (snapshot: ServerProvider) => {
-    if (!snapshot.enabled) return false;
+  const isDisabledUsageAllowed = input.usageAccess ?? Effect.succeed(false);
+
+  const canRefreshUsage = (snapshot: ServerProvider, allowDisabled: boolean) => {
+    if (!snapshot.enabled) {
+      return allowDisabled && input.checkUsageLimits !== undefined;
+    }
     if (input.checkUsageLimits !== undefined) {
       return snapshot.installed && snapshot.auth.status !== "unauthenticated";
     }
@@ -361,17 +367,40 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     );
   };
 
+  const clearDisabledUsageLimits = Effect.fn("ManagedServerProvider.clearDisabledUsageLimits")(
+    function* () {
+      const next = yield* Ref.modify(snapshotStateRef, (state) => {
+        if (state.snapshot.enabled || state.snapshot.usageLimits === undefined) {
+          return [null, state] as const;
+        }
+        const snapshot = withUsageLimits(state.snapshot, undefined);
+        return [snapshot, { ...state, snapshot, usageAuthLabel: undefined }] as const;
+      });
+      if (next !== null) {
+        yield* PubSub.publish(changesPubSub, next);
+      }
+    },
+  );
+
   const applyUsageLimitsProbe = Effect.fn("ManagedServerProvider.applyUsageLimitsProbe")(function* (
     checkUsageLimits: Effect.Effect<UsageLimitsProbeResult>,
   ) {
     const { snapshot: before } = yield* Ref.get(snapshotStateRef);
-    if (!canRefreshUsage(before)) return;
+    const allowDisabled = before.enabled ? false : yield* isDisabledUsageAllowed;
+    if (!canRefreshUsage(before, allowDisabled)) {
+      if (!before.enabled) yield* clearDisabledUsageLimits();
+      return;
+    }
     const { usageLimits: probed, auth: probedAuth } = unpackUsageLimitsProbe(
       yield* checkUsageLimits,
     );
     if (probed === undefined) return;
+    const stillAllowed = before.enabled ? false : yield* isDisabledUsageAllowed;
     const next = yield* Ref.modify(snapshotStateRef, (state) => {
-      if (!state.snapshot.enabled || state.snapshot.auth.status === "unauthenticated") {
+      if (
+        (!state.snapshot.enabled && !stillAllowed) ||
+        state.snapshot.auth.status === "unauthenticated"
+      ) {
         return [null, state] as const;
       }
       const differs = (a: string | undefined, b: string | undefined) =>
@@ -438,7 +467,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
   const refreshUsage = Effect.fn("ManagedServerProvider.refreshUsage")(function* () {
     const { snapshot } = yield* Ref.get(snapshotStateRef);
-    if (!canRefreshUsage(snapshot)) return;
+    const allowDisabled = snapshot.enabled ? false : yield* isDisabledUsageAllowed;
+    if (!canRefreshUsage(snapshot, allowDisabled)) {
+      if (!snapshot.enabled) yield* clearDisabledUsageLimits();
+      return;
+    }
     // An in-flight refresh may have read cached usage, so one refresh waits behind it.
     const claim = Symbol();
     const release = Ref.update(usageRefreshQueued, (queued) => (queued === claim ? null : queued));
@@ -588,6 +621,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           Effect.flatMap((settings) => applySnapshotBase(settings, { forceRefresh: true })),
         ),
       ),
+    ),
+    Effect.flatMap((snapshot) =>
+      !snapshot.enabled && input.checkUsageLimits !== undefined
+        ? isDisabledUsageAllowed.pipe(
+            Effect.flatMap((allowed) => (allowed ? refreshUsage() : Effect.void)),
+          )
+        : Effect.void,
     ),
     Effect.ignoreCause({ log: true }),
     Effect.forkScoped,

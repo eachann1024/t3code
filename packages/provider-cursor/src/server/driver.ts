@@ -93,6 +93,7 @@ export const CursorDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
     config,
   }) {
     const host = yield* ProviderHost.ProviderHost;
@@ -303,6 +304,7 @@ export const CursorDriver: ProviderDriver<
         buildInitialCursorProviderSnapshot(settings.provider).pipe(Effect.map(stampSnapshot)),
       checkProvider,
       checkUsageLimits,
+      usageAccess,
       retryCheckSoon: (provider) =>
         provider.enabled &&
         provider.status === "error" &&

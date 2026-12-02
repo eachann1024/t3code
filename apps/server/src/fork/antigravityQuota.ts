@@ -660,18 +660,22 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
   readonly authMethod: AntigravitySettings["authMethod"];
   readonly environment?: NodeJS.ProcessEnv;
   readonly showQuota?: boolean;
+  readonly usageAccess?: Effect.Effect<boolean>;
 }): Effect.fn.Return<
   ProviderInstance,
   never,
   Scope.Scope | FileSystem.FileSystem | Path.Path | Digest.Digest
 > {
-  if (
-    input.showQuota === false ||
-    !isAntigravityQuotaEnabled(input.environment) ||
-    !input.instance.enabled
-  ) {
+  if (input.showQuota === false || !isAntigravityQuotaEnabled(input.environment)) {
     return input.instance;
   }
+  const allowDisabledUsage = input.usageAccess ?? Effect.succeed(false);
+  const canProbeFor = Effect.fn("AntigravityQuota.canProbeFor")(function* (
+    snapshot: ServerProvider,
+  ) {
+    if (snapshot.auth.status === "unauthenticated") return false;
+    return snapshot.enabled || (yield* allowDisabledUsage);
+  });
   const quota = yield* makeAntigravityQuotaProbe({
     profileDirectory: input.profileDirectory,
     authMethod: input.authMethod,
@@ -683,15 +687,18 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
 
   const probeAndStore = Effect.fn("AntigravityQuota.probeAndStore")(
     function* (force: boolean) {
+      const beforeSnapshot = yield* input.instance.snapshot.getSnapshot;
+      if (!(yield* canProbeFor(beforeSnapshot))) {
+        authEpoch++;
+        yield* quota.clear;
+        yield* SubscriptionRef.set(usageRef, undefined);
+        return;
+      }
       const epochBefore = authEpoch;
       const current = yield* SubscriptionRef.get(usageRef);
       const next = yield* quota.probe(force);
       const latestSnapshot = yield* input.instance.snapshot.getSnapshot;
-      if (
-        epochBefore !== authEpoch ||
-        !latestSnapshot.enabled ||
-        latestSnapshot.auth.status === "unauthenticated"
-      ) {
+      if (epochBefore !== authEpoch || !(yield* canProbeFor(latestSnapshot))) {
         return;
       }
       if (next.unavailable?.reason === "unsupported") {
@@ -713,31 +720,34 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
   );
 
   yield* input.instance.snapshot.streamChanges.pipe(
-    Stream.runForEach((snapshot) => {
-      const nextKey = authKeyFor(snapshot);
-      const authChanged = nextKey !== lastAuthKey;
-      lastAuthKey = nextKey;
-      if (!snapshot.enabled || snapshot.auth.status === "unauthenticated") {
-        authEpoch++;
-        return quota.clear.pipe(Effect.andThen(SubscriptionRef.set(usageRef, undefined)));
-      }
-      if (snapshot.auth.status === "authenticated") {
-        if (authChanged) {
+    Stream.runForEach((snapshot) =>
+      Effect.gen(function* () {
+        const nextKey = authKeyFor(snapshot);
+        const authChanged = nextKey !== lastAuthKey;
+        lastAuthKey = nextKey;
+        if (!(yield* canProbeFor(snapshot))) {
           authEpoch++;
-          return quota.clear.pipe(
-            Effect.andThen(SubscriptionRef.set(usageRef, undefined)),
-            Effect.andThen(probeAndStore(true).pipe(Effect.forkScoped, Effect.asVoid)),
-          );
+          yield* quota.clear;
+          yield* SubscriptionRef.set(usageRef, undefined);
+          return;
         }
-        return probeAndStore(false).pipe(Effect.forkScoped, Effect.asVoid);
-      }
-      return Effect.void;
-    }),
+        if (snapshot.auth.status === "authenticated" || !snapshot.enabled) {
+          if (authChanged) {
+            authEpoch++;
+            yield* quota.clear;
+            yield* SubscriptionRef.set(usageRef, undefined);
+            yield* probeAndStore(true).pipe(Effect.forkScoped, Effect.asVoid);
+            return;
+          }
+          yield* probeAndStore(false).pipe(Effect.forkScoped, Effect.asVoid);
+        }
+      }),
+    ),
     Effect.ignoreCause({ log: true }),
     Effect.forkScoped,
   );
 
-  if (initialSnapshot.enabled && initialSnapshot.auth.status !== "unauthenticated") {
+  if (yield* canProbeFor(initialSnapshot)) {
     yield* probeAndStore(false).pipe(Effect.forkScoped);
   }
 
