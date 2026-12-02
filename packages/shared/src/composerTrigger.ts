@@ -189,15 +189,17 @@ export type BotSlashCommand =
   | { readonly kind: "items" }
   | { readonly kind: "workers" }
   | { readonly kind: "wrapup" }
+  | { readonly kind: "help" }
   | { readonly kind: "ask"; readonly prompt: string };
 
-/** Bot main-thread local slash commands (`/status`, `/items`, `/workers`, `/wrapup`, `/ask [prompt]`). */
+/** Bot main-thread local slash commands (`/status`, `/items`, `/workers`, `/wrapup`, `/help`, `/ask [prompt]`). */
 export function parseBotSlashCommand(text: string): BotSlashCommand | null {
   const trimmed = text.trim();
   if (/^\/status$/i.test(trimmed)) return { kind: "status" };
   if (/^\/items$/i.test(trimmed)) return { kind: "items" };
   if (/^\/workers$/i.test(trimmed)) return { kind: "workers" };
   if (/^\/wrapup$/i.test(trimmed)) return { kind: "wrapup" };
+  if (/^\/help$/i.test(trimmed)) return { kind: "help" };
   const askMatch = /^\/ask(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (askMatch) return { kind: "ask", prompt: askMatch[1]?.trim() ?? "" };
   return null;

@@ -2717,7 +2717,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
-  it.effect("steers a run held open by a detached subagent without stopping it", () =>
+  it.effect("releases a run with a detached subagent early without stopping it", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -2741,29 +2741,27 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         agentVersion: "1.5.11",
         holdsFirstPrompt: false,
       });
-      const { session, providerThread, usage, send, startTurn, until, throughPromptSettled } =
-        opened;
+      const { usage, send, startTurn, until } = opened;
       yield* startTurn(1, false);
-      const prompt = yield* throughPromptSettled;
-      const providerTurnId = prompt.flatMap((event) =>
-        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
-      )[0]!;
-      yield* TestClock.adjust("10 minutes");
+      const firstRun = yield* until((event) => event.type === "turn.terminal");
+      const firstTerminal = firstRun.at(-1);
+      assert.equal(firstTerminal?.type === "turn.terminal" && firstTerminal.status, "completed");
+      assert.equal(
+        firstTerminal?.type === "turn.terminal" && firstTerminal.childTurnsContinue,
+        true,
+      );
+      assert.equal(opened.cancels(), 0, "early release must not cancel the agent's subagents");
+      const firstStatuses = firstRun.flatMap((event) =>
+        event.type === "subagent.updated" ? [event.subagent.status] : [],
+      );
+      assert.notInclude(firstStatuses, "interrupted");
+      assert.equal(firstStatuses.at(-1), "running");
 
-      yield* session.steerTurn({
-        threadId: ThreadId.make("thread-antigravity-wake"),
-        runId: RunId.make("run-antigravity-wake-1"),
-        providerThread,
-        providerTurnId,
-        message: {
-          messageId: MessageId.make("message-antigravity-steer"),
-          text: "Also check the footnotes",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        },
-      });
-      assert.equal(opened.cancels(), 0, "a steer must not cancel the agent's subagents");
+      yield* TestClock.adjust("10 minutes");
+      yield* startTurn(2, false);
+      yield* until((event) => event.type === "provider_turn.updated");
+      yield* Effect.yieldNow;
+      assert.equal(opened.cancels(), 0, "a follow-up turn must not cancel the agent's subagents");
       assert.lengthOf(opened.prompts, 2);
       yield* write(records("mock-session-1", "messages"), "report.json", { sender: "child-1" });
       yield* send({
@@ -2772,11 +2770,11 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       });
       yield* send(usage);
       yield* opened.releaseSteer;
-      const run = [...prompt, ...(yield* until((event) => event.type === "turn.terminal"))];
-      const terminal = run.at(-1);
-      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
-      assert.include(JSON.stringify(run), "I'll have the footnotes checked too.");
-      const subagentStatuses = run.flatMap((event) =>
+      const secondRun = yield* until((event) => event.type === "turn.terminal");
+      const secondTerminal = secondRun.at(-1);
+      assert.equal(secondTerminal?.type === "turn.terminal" && secondTerminal.status, "completed");
+      assert.include(JSON.stringify(secondRun), "I'll have the footnotes checked too.");
+      const subagentStatuses = [...firstRun, ...secondRun].flatMap((event) =>
         event.type === "subagent.updated" ? [event.subagent.status] : [],
       );
       assert.notInclude(subagentStatuses, "interrupted");
@@ -2784,9 +2782,9 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
-  // agy answers a steered prompt only when the next one arrives, so a steered turn can stay open
-  // for hours; a child that reported meanwhile must not keep showing as running.
-  it.effect("idles a detached subagent that reports while a steered prompt is still open", () =>
+  // When a follow-up prompt is open while a detached subagent reports and exits, the subagent must
+  // leave running on usage update rather than staying stuck as running.
+  it.effect("idles a detached subagent that reports while a follow-up prompt is still open", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -2810,30 +2808,16 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         agentVersion: "1.5.11",
         holdsFirstPrompt: false,
       });
-      const { session, providerThread, usage, send, startTurn, until, throughPromptSettled } =
-        opened;
+      const { usage, send, startTurn, until } = opened;
       yield* startTurn(1, false);
-      const prompt = yield* throughPromptSettled;
-      const providerTurnId = prompt.flatMap((event) =>
-        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
-      )[0]!;
-      const launched = prompt.findLast((event) => event.type === "subagent.updated");
+      const firstRun = yield* until((event) => event.type === "turn.terminal");
+      const launched = firstRun.findLast((event) => event.type === "subagent.updated");
       assert.equal(launched?.type === "subagent.updated" && launched.subagent.status, "running");
       yield* TestClock.adjust("10 minutes");
 
-      yield* session.steerTurn({
-        threadId: ThreadId.make("thread-antigravity-wake"),
-        runId: RunId.make("run-antigravity-wake-1"),
-        providerThread,
-        providerTurnId,
-        message: {
-          messageId: MessageId.make("message-antigravity-steer"),
-          text: "Also check the footnotes",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        },
-      });
+      yield* startTurn(2, false);
+      yield* until((event) => event.type === "provider_turn.updated");
+      yield* Effect.yieldNow;
       assert.lengthOf(opened.prompts, 2);
       yield* write(records("mock-session-1", "messages"), "report.json", { sender: "child-1" });
       yield* write(records("mock-session-1", "subagents"), "child-1.json", {
@@ -2853,7 +2837,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           event.type === "subagent.updated" ? [event.subagent.status] : [],
         ),
         "idle",
-        "a reported, killed subagent must leave running before the steered prompt settles",
+        "a reported, killed subagent must leave running before the follow-up prompt settles",
       );
       yield* opened.releaseSteer;
     }).pipe(Effect.provide(layerSession)),

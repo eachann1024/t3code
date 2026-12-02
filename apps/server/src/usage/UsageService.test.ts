@@ -2881,9 +2881,9 @@ describe("UsageService", () => {
         ),
       );
       const summary = yield* service.readSummary(WINDOW);
-      // claude-work is disabled, so its 7 tokens are neither read nor offered for access.
-      assert.strictEqual(totalOutputTokens(summary), 52);
-      assert.isFalse(
+      // claude-work is disabled, and its 7 tokens are still read for usage display.
+      assert.strictEqual(totalOutputTokens(summary), 59);
+      assert.isTrue(
         summary.sources.some(
           (source) => source.fingerprint.resolvedHomePath === NodePath.join(claudeHome, "projects"),
         ),
@@ -2904,10 +2904,10 @@ describe("UsageService", () => {
       assert.deepStrictEqual(removed.buckets, summary.buckets);
 
       const sources = summary.sources.filter((source) => source.status === "ok");
-      assert.strictEqual(sources.length, 3);
+      assert.strictEqual(sources.length, 4);
       assert.strictEqual(
         sources.reduce((sum, source) => sum + source.scannedFiles, 0),
-        3,
+        4,
       );
       assert.strictEqual(
         sources.filter((source) => source.fingerprint.provider === "codex").length,

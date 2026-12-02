@@ -3331,6 +3331,16 @@ export default function ChatView(props: ChatViewProps) {
       }
       return;
     }
+    if (command.kind === "help") {
+      toastManager.add({
+        type: "info",
+        title: gt("Bot local commands"),
+        description: gt(
+          "/status · /items · /workers · /wrapup · /ask [question] · /help (handled locally without interrupting the main chat)",
+        ),
+      });
+      return;
+    }
     if (command.kind === "wrapup") {
       void triggerBotWrapUp(environmentId, { botId: activeBot.id })
         .then((result) => {

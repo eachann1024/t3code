@@ -35,7 +35,8 @@ export type ComposerSlashCommand =
   | "status"
   | "items"
   | "workers"
-  | "wrapup";
+  | "wrapup"
+  | "help";
 export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
 
 export interface ComposerTrigger {

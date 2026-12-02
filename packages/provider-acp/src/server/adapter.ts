@@ -10770,6 +10770,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     }
                     const hasSurvivingBackground =
                       hasSurvivingBackgroundWork(context) || context.unawaitedToolCallIds.size > 0;
+                    yield* Effect.logInfo(
+                      "acp.turn.released_early_for_detached_background_work",
+                    ).pipe(
+                      Effect.annotateLogs({
+                        driver,
+                        nativeThreadId: context.nativeThreadId,
+                        providerTurnId: context.providerTurnId,
+                        childTurnsContinue: hasSurvivingBackground,
+                        unawaitedToolCalls: context.unawaitedToolCallIds.size,
+                      }),
+                    );
                     yield* finalizeTurn(context, "completed", undefined, {
                       childTurnsContinue: hasSurvivingBackground,
                     });

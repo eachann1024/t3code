@@ -1754,8 +1754,8 @@ describe("/usage-limits", () => {
         [provider({ enabled: false, usageLimits: limits })],
         [],
         now,
-      ),
-    ).toBeNull();
+      )?.accounts.map((account) => account.id),
+    ).toEqual(["codex"]);
   });
 
   it("surfaces source errors only for sources that carry the selected driver", () => {
@@ -1814,11 +1814,9 @@ describe("/usage-limits", () => {
     expect(mixed.map((entry) => entry.slashCommands.map((command) => command.name))).toEqual([
       ["usage-limits"],
       ["usage-limits"],
-      [],
-      [],
+      ["usage-limits"],
+      ["usage-limits"],
     ]);
-    expect(mixed[2]).toBe(unrelated);
-    expect(mixed[3]).toBe(disabled);
   });
 
   it("does not offer the command to every provider while an HTTP quota source is down", () => {

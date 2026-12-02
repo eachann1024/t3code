@@ -182,6 +182,8 @@ function makeTestLayer(serviceOptions?: BotCollabService.BotCollabServiceTestOpt
       upsert: ((input: unknown) => Effect.succeed({ task: input })) as never,
       delete: ((input: { id: string }) => Effect.succeed({ id: input.id })) as never,
       registerPromptResolver: () => Effect.void,
+      registerBotEventRouter: () => Effect.void,
+      registerGateModelResolver: () => Effect.void,
     }),
   ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 

@@ -330,6 +330,13 @@ export function useComposerMenuItems({
                 label: "/wrapup",
                 description: gt("Trigger Bot wrap-up"),
               },
+              {
+                id: "slash-command:help",
+                type: "slash-command",
+                command: "help",
+                label: "/help",
+                description: gt("Show available Bot local commands"),
+              },
             ] as const)
           : []),
       ] satisfies ReadonlyArray<Extract<ComposerCommandItem, { type: "slash-command" }>>;

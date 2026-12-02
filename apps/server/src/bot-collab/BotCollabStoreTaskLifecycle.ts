@@ -108,10 +108,38 @@ export const makeTaskLifecycleOps = (
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
+  const settleWorkElapsedMs = (
+    currentElapsedMs: number | null,
+    countingSince: string | null,
+    now: string,
+  ): number => {
+    let elapsed = currentElapsedMs ?? 0;
+    const sinceMs = countingSince ? Date.parse(countingSince) : Number.NaN;
+    const nowMs = Date.parse(now);
+    if (Number.isFinite(sinceMs) && Number.isFinite(nowMs) && nowMs > sinceMs) {
+      elapsed += nowMs - sinceMs;
+    }
+    return elapsed;
+  };
+
   const failTaskFromNonTerminal: BotCollabStore["Service"]["failTaskFromNonTerminal"] = (input) =>
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const clockRows = yield* sql<{
+            readonly work_elapsed_ms: number | null;
+            readonly work_counting_since: string | null;
+          }>`
+            SELECT work_elapsed_ms, work_counting_since
+            FROM bot_collab_tasks
+            WHERE id = ${input.taskId}
+            LIMIT 1
+          `;
+          const settledElapsedMs = settleWorkElapsedMs(
+            clockRows[0]?.work_elapsed_ms ?? null,
+            clockRows[0]?.work_counting_since ?? null,
+            input.now,
+          );
           const rows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET
@@ -120,6 +148,8 @@ export const makeTaskLifecycleOps = (
               summary = ${input.summary},
               error_message = ${input.errorMessage},
               stuck_notified_at = NULL,
+              work_elapsed_ms = ${settledElapsedMs},
+              work_counting_since = NULL,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND ${sql.in("status", [...input.expectedStatuses])}
@@ -461,6 +491,20 @@ export const makeTaskLifecycleOps = (
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const clockRows = yield* sql<{
+            readonly work_elapsed_ms: number | null;
+            readonly work_counting_since: string | null;
+          }>`
+            SELECT work_elapsed_ms, work_counting_since
+            FROM bot_collab_tasks
+            WHERE id = ${input.taskId}
+            LIMIT 1
+          `;
+          const settledElapsedMs = settleWorkElapsedMs(
+            clockRows[0]?.work_elapsed_ms ?? null,
+            clockRows[0]?.work_counting_since ?? null,
+            input.now,
+          );
           const rows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET
@@ -469,6 +513,8 @@ export const makeTaskLifecycleOps = (
               summary = 'Cancelled.',
               error_message = 'Cancelled.',
               stuck_notified_at = NULL,
+              work_elapsed_ms = ${settledElapsedMs},
+              work_counting_since = NULL,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND status IN ('queued', 'waiting_gate', 'running', 'waiting_reply', 'stuck')
@@ -576,6 +622,7 @@ export const makeTaskLifecycleOps = (
               error_message = ${input.note},
               queue_json = NULL,
               stuck_notified_at = NULL,
+              work_counting_since = NULL,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND run_id = ${input.runId}
@@ -675,6 +722,7 @@ export const makeTaskLifecycleOps = (
               error_message = ${input.sourceSummary},
               queue_json = NULL,
               stuck_notified_at = NULL,
+              work_counting_since = NULL,
               updated_at = ${input.now}
             WHERE id = ${input.sourceTaskId}
               AND run_id = ${input.runId}
@@ -841,6 +889,20 @@ export const makeTaskLifecycleOps = (
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const clockRows = yield* sql<{
+            readonly work_elapsed_ms: number | null;
+            readonly work_counting_since: string | null;
+          }>`
+            SELECT work_elapsed_ms, work_counting_since
+            FROM bot_collab_tasks
+            WHERE id = ${input.taskId}
+            LIMIT 1
+          `;
+          const settledElapsedMs = settleWorkElapsedMs(
+            clockRows[0]?.work_elapsed_ms ?? null,
+            clockRows[0]?.work_counting_since ?? null,
+            input.now,
+          );
           const rows = yield* sql<{ readonly id: string; readonly run_id: string }>`
             UPDATE bot_collab_tasks
             SET
@@ -854,6 +916,7 @@ export const makeTaskLifecycleOps = (
               error_message = ${input.resultStatus === "failed" ? input.summary : null},
               last_activity_at = ${input.now},
               stuck_notified_at = NULL,
+              work_elapsed_ms = ${settledElapsedMs},
               work_counting_since = NULL,
               merge_started_at = NULL,
               merge_alerts_sent = 0,

@@ -5603,7 +5603,6 @@ describe("Bot timeline records and memory batches", () => {
       "message",
       "bot-quiet-group",
       "bot-peer-request",
-      "bot-quiet-group",
       "message",
       "message",
       "bot-memory-note",
@@ -5613,19 +5612,19 @@ describe("Bot timeline records and memory batches", () => {
     const firstGroup = rows[1];
     expect(
       firstGroup?.kind === "bot-quiet-group" ? firstGroup.records.map((r) => r.id) : [],
-    ).toEqual(["rec-qa", "rec-secret"]);
+    ).toEqual(["rec-secret"]);
     const peerRow = rows[2];
     expect(peerRow).toMatchObject({
       kind: "bot-peer-request",
       peerRequest,
       peerBot,
     });
-    const memoryRow = rows[6];
+    const memoryRow = rows[5];
     expect(memoryRow).toMatchObject({
       kind: "bot-memory-note",
       batch: chatBatch,
     });
-    const upkeepRow = rows[7];
+    const upkeepRow = rows[6];
     expect(upkeepRow).toMatchObject({
       kind: "bot-upkeep-summary",
       batch: upkeepBatch,

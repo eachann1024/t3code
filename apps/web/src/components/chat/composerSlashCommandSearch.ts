@@ -31,7 +31,8 @@ export function slashCommandItemsForPromptPosition(
         item.command !== "status" &&
         item.command !== "items" &&
         item.command !== "workers" &&
-        item.command !== "wrapup"),
+        item.command !== "wrapup" &&
+        item.command !== "help"),
   );
 }
 
