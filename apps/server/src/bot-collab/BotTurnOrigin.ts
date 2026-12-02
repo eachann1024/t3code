@@ -15,11 +15,12 @@ const isOwnerTyped = (message: TurnMessage) =>
   message.senderThreadId === undefined;
 
 /**
- * Whether the owner started the running turn: every user message in that turn (its first prompt
- * and any message steered into it) is owner-typed. Messages are read by the turn's run, never by
- * list position, because the projection does not return a thread's messages in time order.
+ * Whether the owner participated in the running turn: at least one user message in that turn
+ * (its first prompt or a message steered into it) is owner-typed. Messages are read by the turn's
+ * run, never by list position, because the projection does not return a thread's messages in time
+ * order.
  */
 export const ownerStartedTurn = (turnUserMessages: ReadonlyArray<TurnMessage>) => {
   const userMessages = turnUserMessages.filter((message) => message.role === "user");
-  return userMessages.length > 0 && userMessages.every(isOwnerTyped);
+  return userMessages.length > 0 && userMessages.some(isOwnerTyped);
 };

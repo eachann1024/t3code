@@ -12882,10 +12882,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const reordered = [
-      ...automaticRuns,
       ...withoutMoving.slice(0, beforeIndex),
       moving,
       ...withoutMoving.slice(beforeIndex),
+      ...automaticRuns,
     ];
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);

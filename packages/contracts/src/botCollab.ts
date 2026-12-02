@@ -825,3 +825,38 @@ export function redactBotBoard(board: BotBoard, redact: (text: string) => string
     }),
   };
 }
+
+export const BotQuickAskInput = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  prompt: TrimmedNonEmptyString,
+});
+export type BotQuickAskInput = typeof BotQuickAskInput.Type;
+
+export const BotQuickAskResult = Schema.Struct({
+  askId: Schema.String,
+  snapshotAt: Schema.String,
+  answer: Schema.String,
+  summarySynced: Schema.Boolean,
+  modelLabel: Schema.NullOr(Schema.String),
+});
+export type BotQuickAskResult = typeof BotQuickAskResult.Type;
+
+export const BotWrapUpTriggerInput = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+});
+export type BotWrapUpTriggerInput = typeof BotWrapUpTriggerInput.Type;
+
+export const BotWrapUpTriggerStatus = Schema.Literals([
+  "busy",
+  "already_ready",
+  "nothing_to_wrap",
+  "triggered",
+]);
+export type BotWrapUpTriggerStatus = typeof BotWrapUpTriggerStatus.Type;
+
+export const BotWrapUpTriggerResult = Schema.Struct({
+  status: BotWrapUpTriggerStatus,
+  detail: Schema.String,
+  recordId: Schema.NullOr(Schema.String),
+});
+export type BotWrapUpTriggerResult = typeof BotWrapUpTriggerResult.Type;

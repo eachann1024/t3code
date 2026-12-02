@@ -2,9 +2,11 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   BotPatrolUpdatePatch,
+  BotQuickAskInput,
   BotStaleAfterDays,
   BotStaleItemsUpdatePatch,
   BotTidyUpdatePatch,
+  BotWrapUpTriggerInput,
   BotWrapUpUpdatePatch,
   EnvironmentAuthInvalidError,
   EnvironmentInternalError,
@@ -776,6 +778,35 @@ const layerResetModelRoutingRoute = HttpRouter.add(
   ),
 );
 
+const decodeQuickAskBody = Schema.decodeUnknownEffect(BotQuickAskInput);
+const decodeWrapUpTriggerBody = Schema.decodeUnknownEffect(BotWrapUpTriggerInput);
+
+const layerQuickAskRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/quick-ask",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeQuickAskBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.quickAsk(body));
+    }),
+  ),
+);
+
+const layerWrapUpTriggerRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/wrap-up",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeWrapUpTriggerBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.triggerDeterministicWrapUp(body));
+    }),
+  ),
+);
+
 export const httpRoutesLayer = Layer.mergeAll(
   layerStateRoute,
   layerEventsRoute,
@@ -810,6 +841,8 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerGetModelRoutingRoute,
   layerUpdateModelRoutingRoute,
   layerResetModelRoutingRoute,
+  layerQuickAskRoute,
+  layerWrapUpTriggerRoute,
 );
 
 export const layer = BotCollabServiceModule.layer.pipe(

@@ -817,6 +817,14 @@ export class BotCollabStore extends Context.Service<
       readonly now: string;
     }) => Effect.Effect<void>;
     /**
+     * Absorbs unsent pending coordinator wakes for a thread into quiet events so an owner turn
+     * sees them under "Since your last turn" instead of spending another wake turn.
+     */
+    readonly absorbPendingCoordinatorWakes: (input: {
+      readonly threadId: string;
+      readonly now: string;
+    }) => Effect.Effect<number>;
+    /**
      * Adds a line to the first pending wake that carries one of these keys and has not been sent
      * yet. False when none can still be changed.
      */

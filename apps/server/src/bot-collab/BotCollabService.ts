@@ -30,6 +30,10 @@ import {
   redactBotBoard,
   scheduledTaskThreadMode,
   validateBotBoard,
+  type BotQuickAskInput,
+  type BotQuickAskResult,
+  type BotWrapUpTriggerInput,
+  type BotWrapUpTriggerResult,
   type BotWeekday,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
@@ -804,6 +808,12 @@ export class BotCollabService extends Context.Service<
       input: unknown,
     ) => Effect.Effect<BotModelRoutingReadResult, BotCollabError>;
     readonly resetModelRouting: () => Effect.Effect<BotModelRoutingReadResult, BotCollabError>;
+    readonly quickAsk: (
+      input: BotQuickAskInput,
+    ) => Effect.Effect<BotQuickAskResult, BotCollabError>;
+    readonly triggerDeterministicWrapUp: (
+      input: BotWrapUpTriggerInput,
+    ) => Effect.Effect<BotWrapUpTriggerResult, BotCollabError>;
     readonly tidyNow: (botId: string) => Effect.Effect<BotRecord, BotCollabError>;
     readonly patrolNow: (botId: string) => Effect.Effect<BotRecord, BotCollabError>;
     readonly patrolReport: (
@@ -3939,7 +3949,41 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* linkItemToActiveRun(link.botId, link.itemId);
       }
 
-      yield* scheduleReadyTasks(runId);
+      if (coordinatorIsBot) {
+        const readyWrapUp = yield* store.getReadyWrapUpForThread(coordinatorBot.homeThreadId);
+        if (readyWrapUp !== null) {
+          yield* store.discardReadyWrapUp({
+            recordId: readyWrapUp.id,
+            reason: "Superseded by a new dispatch.",
+            now,
+          });
+        }
+      }
+
+      const botIdForCounter = coordinatorIsBot ? coordinatorBot.id : null;
+      if (botIdForCounter !== null) {
+        pendingDispatchStartByBotId.set(
+          botIdForCounter,
+          (pendingDispatchStartByBotId.get(botIdForCounter) ?? 0) + 1,
+        );
+      }
+      yield* scheduleReadyTasks(runId).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("async scheduleReadyTasks after dispatch failed", {
+            runId,
+            cause,
+          }),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (botIdForCounter === null) return;
+            const next = (pendingDispatchStartByBotId.get(botIdForCounter) ?? 1) - 1;
+            if (next <= 0) pendingDispatchStartByBotId.delete(botIdForCounter);
+            else pendingDispatchStartByBotId.set(botIdForCounter, next);
+          }),
+        ),
+        Effect.forkIn(serviceScope),
+      );
       const updatedRun = (yield* store.getRun(runId)) ?? createRunRecord ?? existingRun!;
       if (coordinatorIsBot && gatesToCreate.length > 0) {
         for (const gate of gatesToCreate) {
@@ -7590,7 +7634,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* dispatchPendingRebuildUnlocked(bot, null);
   });
 
+  const pendingDispatchStartByBotId = new Map<string, number>();
+
   const hasActiveWork = Effect.fn("BotCollabService.hasActiveWork")(function* (bot: BotRecord) {
+    if ((pendingDispatchStartByBotId.get(bot.id) ?? 0) > 0) {
+      return true;
+    }
     const threadId = ThreadId.make(bot.homeThreadId);
     const [records, shell] = yield* Effect.all([
       threadManagement
@@ -8518,6 +8567,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const homeBot = yield* store.getBotByHomeThread(event.threadId);
       if (homeBot && homeBot.deletedAt === null) {
+        if (
+          (event.payload.status === "queued" || event.payload.status === "starting") &&
+          !isWrapUpMessageId(String(event.payload.userMessageId))
+        ) {
+          const runMessages = yield* threadManagement
+            .getThreadRecords(ThreadId.make(event.threadId), ["messages"], {
+              messageRunIds: [event.payload.id],
+              messageRoles: ["user"],
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (ownerStartedTurn(runMessages?.messages ?? [])) {
+            yield* store.absorbPendingCoordinatorWakes({
+              threadId: homeBot.homeThreadId,
+              now,
+            });
+          }
+        }
         if (event.payload.status === "starting" || event.payload.status === "running") {
           const runningPatrol = yield* store.getLatestRunningPatrolTimeline(homeBot.id);
           if (
@@ -12985,6 +13051,315 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
   });
 
+  const quickAsk: BotCollabService["Service"]["quickAsk"] = Effect.fn("BotCollabService.quickAsk")(
+    function* (input) {
+      const bot = yield* store.getBot(input.botId);
+      if (!bot || bot.deletedAt !== null) {
+        return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
+      }
+      if (Option.isNone(textGenerationOption)) {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          "Text generation is unavailable for quick ask.",
+        );
+      }
+      const homeThreadId = ThreadId.make(bot.homeThreadId);
+      const shell = yield* threadManagement
+        .getThreadShell(homeThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (shell === null) {
+        return yield* makeBotCollabError(
+          "thread_not_found",
+          `Bot home thread ${bot.homeThreadId} was not found.`,
+        );
+      }
+      const ensured = yield* ensureHome(bot);
+      const files = yield* Effect.tryPromise({
+        try: () => BotHome.readBotFiles(ensured.homeDir),
+        catch: fileFailure("read"),
+      });
+      const [memoryLines, items, tasks, records, unreadQuietEvents] = yield* Effect.all([
+        store.listMemoryLines(bot.id),
+        store.listItemsByBot(bot.id),
+        store.listTasksByCoordinator(bot.homeThreadId),
+        threadManagement
+          .getThreadRecords(homeThreadId, ["runs", "messages"], { latestRunLimit: 24 })
+          .pipe(Effect.orElseSucceed(() => null)),
+        store.listUndeliveredQuietEvents(bot.homeThreadId),
+      ]);
+
+      const activeItems = items
+        .filter((item) => item.state !== "done" && item.state !== "dropped")
+        .map((item) => ({
+          number: item.number,
+          state: item.state,
+          title: item.title,
+          workerLabel: item.assigneeLabel,
+        }));
+      const itemNumberByTaskId = new Map<string, number>();
+      for (const item of items) {
+        for (const taskId of itemWorkerTaskIds(item)) {
+          itemNumberByTaskId.set(taskId, item.number);
+        }
+      }
+      const activeTasks = tasks
+        .filter((task) => ACTIVE_TASK_STATUSES.has(task.status))
+        .map((task) => ({
+          title: task.title,
+          status: task.status,
+          itemNumber: itemNumberByTaskId.get(task.id) ?? null,
+        }));
+
+      const completedRuns = (records?.runs ?? [])
+        .filter(
+          (run) =>
+            run.status === "completed" &&
+            !isWrapUpMessageId(String(run.userMessageId)) &&
+            !String(run.userMessageId).startsWith(BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX),
+        )
+        .toSorted((a, b) => a.ordinal - b.ordinal)
+        .slice(-6);
+      const messagesByRunId = new Map<
+        string,
+        Array<{ readonly role: string; readonly text: string }>
+      >();
+      for (const msg of records?.messages ?? []) {
+        if (msg.runId === null) continue;
+        const key = String(msg.runId);
+        const list = messagesByRunId.get(key) ?? [];
+        list.push({ role: msg.role, text: msg.text });
+        messagesByRunId.set(key, list);
+      }
+      const recentTurns = completedRuns.map((run) => {
+        const msgs = messagesByRunId.get(String(run.id)) ?? [];
+        const userText = msgs
+          .filter((m) => m.role === "user")
+          .map((m) => m.text)
+          .join("\n");
+        const assistantText = msgs
+          .filter((m) => m.role === "assistant")
+          .map((m) => m.text)
+          .join("\n");
+        return { userText, assistantText };
+      });
+
+      const snapshotAt = yield* nowIso;
+      const snapshot = BotHome.buildQuickAskContextSnapshot({
+        botName: bot.name,
+        snapshotAt,
+        mainSessionRunning: shell.activeRunId !== null,
+        soul: files.soul,
+        memoryLines,
+        activeItems,
+        activeTasks,
+        recentTurns,
+        unreadQuietEvents,
+      });
+
+      const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
+      const routed = bot.workerModelSelection ? routedModelsFor(table, "chore") : [];
+      const candidates: Array<WorkerCandidate> = fallbackModelQueue(
+        bot.workerModelSelection,
+        routed,
+        shell.modelSelection,
+      ).map((selection) => ({ kind: "queue", key: workerModelKey(selection), selection }));
+      const cwd = yield* fs
+        .makeTempDirectoryScoped({ prefix: "t3-bot-quick-ask-" })
+        .pipe(Effect.mapError(fileFailure("create")));
+      const fullPrompt = [
+        snapshot,
+        "",
+        "Owner's quick question:",
+        input.prompt,
+        "",
+        'Answer concisely in the language of the owner\'s question using only the snapshot above. Return only a JSON object with a single "transcription" string containing your answer. Do not include Markdown fences or commentary.',
+      ].join("\n");
+
+      let activeCandidate: ModelSelection | null = null;
+      const triedKeys: Array<string> = [];
+
+      const runCandidates = Effect.gen(function* () {
+        while (true) {
+          const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
+          const cooldowns = yield* activeCooldownMap;
+          const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
+          if (picked.kind === "exhausted") {
+            return null;
+          }
+          if (picked.kind === "wait_cooldown") {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const delayMs = Math.max(1, picked.wakeAtMs - nowMs);
+            yield* Effect.sleep(Duration.millis(delayMs));
+            continue;
+          }
+          const candidateSelection = picked.candidate.selection!;
+          if (picked.candidate.key !== workerModelKey(shell.modelSelection)) {
+            const availability = yield* pickWorkerDefault({
+              projectId: ProjectId.make(bot.projectId),
+              saved: candidateSelection,
+              session: shell.modelSelection,
+            });
+            if (
+              availability.fallback !== null &&
+              candidates.some((c) => c.key === workerModelKey(shell.modelSelection))
+            ) {
+              yield* recordWorkerModelCooldown({
+                instanceId: candidateSelection.instanceId,
+                model: candidateSelection.model,
+                reason: `model_not_found: ${availability.fallback.reason}`,
+              });
+              triedKeys.push(picked.candidate.key);
+              continue;
+            }
+          }
+          activeCandidate = candidateSelection;
+          const attempt = yield* textGenerationOption.value
+            .generateTranscriptionPostProcessing({
+              cwd,
+              prompt: fullPrompt,
+              modelSelection: candidateSelection,
+            })
+            .pipe(Effect.result);
+          activeCandidate = null;
+          if (Result.isSuccess(attempt)) {
+            const text = attempt.success.transcription.trim();
+            if (text.length > 0) {
+              return {
+                answer: text,
+                modelLabel: candidateSelection.model,
+              };
+            }
+            return null;
+          }
+          const errText =
+            attempt.failure instanceof Error ? attempt.failure.message : String(attempt.failure);
+          const classified = classifyRetryableModelError(errText);
+          triedKeys.push(picked.candidate.key);
+          if (classified === null) {
+            return null;
+          }
+          yield* recordWorkerModelCooldown({
+            instanceId: candidateSelection.instanceId,
+            model: candidateSelection.model,
+            reason: `${classified.category}: ${classified.detail}`,
+          });
+        }
+      });
+
+      const generated = yield* runCandidates.pipe(
+        Effect.timeout(Duration.seconds(60)),
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            if (
+              activeCandidate !== null &&
+              (Cause.isTimeoutError(cause) || /timeout/i.test(String(cause)))
+            ) {
+              yield* recordWorkerModelCooldown({
+                instanceId: activeCandidate.instanceId,
+                model: activeCandidate.model,
+                reason: "timeout: quick ask timed out",
+              });
+            }
+            yield* Effect.logWarning("bot quick ask failed", { botId: bot.id, cause });
+            return null;
+          }),
+        ),
+      );
+
+      if (generated === null) {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          "Quick ask could not generate an answer right now.",
+        );
+      }
+
+      const askId = yield* newId("botqa");
+      const summarySynced = yield* recordQuiet({
+        threadId: bot.homeThreadId,
+        dedupeKey: `quick-ask:${askId}`,
+        line: BotHome.formatQuickAskDigestLine({
+          question: input.prompt,
+          answer: generated.answer,
+        }),
+      }).pipe(
+        Effect.as(true),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("failed to record quick ask quiet digest", {
+            botId: bot.id,
+            askId,
+            cause,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+
+      return {
+        askId,
+        snapshotAt,
+        answer: generated.answer,
+        summarySynced,
+        modelLabel: generated.modelLabel,
+      };
+    },
+    Effect.scoped,
+  );
+
+  const triggerDeterministicWrapUp: BotCollabService["Service"]["triggerDeterministicWrapUp"] =
+    Effect.fn("BotCollabService.triggerDeterministicWrapUp")(function* (input) {
+      const bot = yield* store.getBot(input.botId);
+      if (!bot || bot.deletedAt !== null) {
+        return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
+      }
+      if (yield* hasActiveWork(bot)) {
+        return {
+          status: "busy" as const,
+          detail: "Bot currently has active work in progress.",
+          recordId: null,
+        };
+      }
+      const existingReady = yield* store.getReadyWrapUpForThread(bot.homeThreadId);
+      if (existingReady !== null) {
+        return {
+          status: "already_ready" as const,
+          detail: "A wrap-up is already ready for the next turn.",
+          recordId: existingReady.id,
+        };
+      }
+      const requestId = yield* store.requestPendingWrapUp(bot.id);
+      if (requestId === null) {
+        const recheckedReady = yield* store.getReadyWrapUpForThread(bot.homeThreadId);
+        if (recheckedReady !== null) {
+          return {
+            status: "already_ready" as const,
+            detail: "A wrap-up is already ready for the next turn.",
+            recordId: recheckedReady.id,
+          };
+        }
+        return {
+          status: "busy" as const,
+          detail: "Another wrap-up check is already in progress.",
+          recordId: null,
+        };
+      }
+      const outcome = yield* withKeyedLock(
+        wrapUpLocks,
+        bot.id,
+        autoFoldUnlocked(bot, requestId, "idle"),
+      );
+      if (outcome === "folded") {
+        const ready = yield* store.getReadyWrapUpForThread(bot.homeThreadId);
+        return {
+          status: "triggered" as const,
+          detail: "Deterministic wrap-up is ready for the next turn.",
+          recordId: ready?.id ?? null,
+        };
+      }
+      return {
+        status: "nothing_to_wrap" as const,
+        detail: "Not enough completed conversation to wrap up yet.",
+        recordId: null,
+      };
+    });
+
   /** While a takeover call runs, the watchdog leaves that task to it. */
   const taskAction: BotCollabService["Service"]["taskAction"] = Effect.fn(
     "BotCollabService.guardTaskAction",
@@ -13032,6 +13407,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     getModelRouting,
     updateModelRouting,
     resetModelRouting,
+    quickAsk,
+    triggerDeterministicWrapUp,
     tidyNow,
     patrolNow,
     patrolReport,

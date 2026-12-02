@@ -1260,3 +1260,141 @@ export function validateUpkeepDraft(input: {
   const rejected = skippedReasons.some((reason) => !reason.startsWith("add: duplicate"));
   return { changes: rejected ? [] : changes, skippedReasons, rejected };
 }
+
+export interface QuickAskCompletedTurn {
+  readonly userText: string;
+  readonly assistantText: string;
+}
+
+export interface QuickAskSnapshotInput {
+  readonly botName: string;
+  readonly snapshotAt: string;
+  readonly mainSessionRunning: boolean;
+  readonly soul: string;
+  readonly memoryLines: ReadonlyArray<{
+    readonly kind: string;
+    readonly text: string;
+    readonly createdAt: string;
+  }>;
+  readonly activeItems: ReadonlyArray<{
+    readonly number: number;
+    readonly state: string;
+    readonly title: string;
+    readonly workerLabel: string | null;
+  }>;
+  readonly activeTasks: ReadonlyArray<{
+    readonly title: string;
+    readonly status: string;
+    readonly itemNumber: number | null;
+  }>;
+  readonly recentTurns: ReadonlyArray<QuickAskCompletedTurn>;
+  readonly unreadQuietEvents: ReadonlyArray<{
+    readonly text: string;
+    readonly createdAt: string;
+  }>;
+}
+
+const clipText = (text: string, maxChars: number): string => {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 1) return trimmed.slice(0, maxChars);
+  return `${trimmed.slice(0, maxChars - 1).trimEnd()}…`;
+};
+
+const collapseSpaces = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+export function buildQuickAskContextSnapshot(input: QuickAskSnapshotInput): string {
+  const header = clipText(
+    [
+      `# Quick Ask Read-Only Context Snapshot (${input.botName})`,
+      `Generated at: ${input.snapshotAt} | Source: live DB + completed main turns.`,
+      `Mode: STRICTLY READ-ONLY. Do not edit files, change memory, or dispatch tasks.`,
+      input.mainSessionRunning
+        ? `Note: Main session is currently running; its in-progress reasoning is not included.`
+        : `Note: Main session is idle.`,
+    ].join("\n"),
+    300,
+  );
+
+  const soulSection = clipText(`## SOUL\n${input.soul.trim() || "(empty)"}`, 2500);
+
+  const activeMemory = input.memoryLines.filter((line) => line.kind !== "archived");
+  const rules = activeMemory.filter((line) => line.kind === "rule");
+  const notes = activeMemory
+    .filter((line) => line.kind === "note")
+    .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const memoryBudgetLines: Array<string> = ["## Memory"];
+  let memLen = memoryBudgetLines[0]!.length;
+  for (const line of [...rules, ...notes]) {
+    const entry = `- [${line.kind}] ${collapseSpaces(line.text)}`;
+    if (memLen + entry.length + 1 > 3500) break;
+    memoryBudgetLines.push(entry);
+    memLen += entry.length + 1;
+  }
+  if (memoryBudgetLines.length === 1) memoryBudgetLines.push("(none)");
+  const memorySection = clipText(memoryBudgetLines.join("\n"), 3500);
+
+  const workLines: Array<string> = ["## Active Items & Tasks"];
+  let workCount = 0;
+  for (const item of input.activeItems) {
+    if (workCount >= 15) break;
+    const workerPart = item.workerLabel ? ` | worker: ${collapseSpaces(item.workerLabel)}` : "";
+    workLines.push(`- #${item.number} [${item.state}] ${collapseSpaces(item.title)}${workerPart}`);
+    workCount += 1;
+  }
+  for (const task of input.activeTasks) {
+    if (workCount >= 15) break;
+    const itemTag = task.itemNumber !== null ? `#${task.itemNumber} ` : "";
+    workLines.push(`- ${itemTag}[${task.status}] ${collapseSpaces(task.title)} | worker: active`);
+    workCount += 1;
+  }
+  if (workLines.length === 1) workLines.push("(none)");
+  const workSection = clipText(workLines.join("\n"), 3200);
+
+  const turnBlocks: Array<string> = ["## Recent Completed Main Turns"];
+  let turnsLen = turnBlocks[0]!.length;
+  const shownTurns = input.recentTurns.slice(-6);
+  for (let i = 0; i < shownTurns.length; i += 1) {
+    const turn = shownTurns[i]!;
+    const u = clipText(collapseSpaces(turn.userText), 800);
+    const a = clipText(collapseSpaces(turn.assistantText), 800);
+    const block = `Turn ${i + 1}:\nUser: ${u || "(empty)"}\nAssistant: ${a || "(empty)"}`;
+    if (turnsLen + block.length + 2 > 6000) break;
+    turnBlocks.push(block);
+    turnsLen += block.length + 2;
+  }
+  if (turnBlocks.length === 1) turnBlocks.push("(none)");
+  const turnsSection = clipText(turnBlocks.join("\n\n"), 6000);
+
+  const quietPreview = input.unreadQuietEvents.slice(-5);
+  const quietLines = [
+    "## Unread Quiet Events (Preview)",
+    ...(quietPreview.length === 0
+      ? ["(none)"]
+      : quietPreview.map((row) => `- ${row.createdAt.slice(11, 16)} ${collapseSpaces(row.text)}`)),
+  ];
+  const quietSection = clipText(quietLines.join("\n"), 500);
+
+  const combined = [
+    header,
+    soulSection,
+    memorySection,
+    workSection,
+    turnsSection,
+    quietSection,
+  ].join("\n\n");
+  return clipText(combined, 16000);
+}
+
+export function formatQuickAskDigestLine(input: {
+  readonly question: string;
+  readonly answer: string;
+}): string {
+  const prefix = "[Quick ask] Q: ";
+  const sep = " -> A: ";
+  const maxLen = 180;
+  const q = clipText(collapseSpaces(input.question), 60);
+  const aBudget = Math.max(20, maxLen - prefix.length - q.length - sep.length);
+  const a = clipText(collapseSpaces(input.answer), aBudget);
+  return clipText(`${prefix}${q}${sep}${a}`, maxLen);
+}
