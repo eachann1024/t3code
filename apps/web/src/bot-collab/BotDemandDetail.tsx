@@ -192,10 +192,13 @@ function DemandDetailBody(props: {
             ))}
           </div>
           <div>
-            <p className="mb-1.5 text-xs font-medium text-muted-foreground">
-              {demand.status === "needs_you" && item?.state === "waiting"
-                ? gt("Waiting for you")
-                : gt("Conclusion")}
+            <p
+              className={cn(
+                "mb-1.5 text-xs font-medium",
+                demand.status === "needs_you" ? "text-warning-foreground" : "text-muted-foreground",
+              )}
+            >
+              {demand.status === "needs_you" ? gt("Why this needs you") : gt("Conclusion")}
             </p>
             <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
               {demand.status === "accepted" && item?.conclusion
@@ -212,11 +215,14 @@ function DemandDetailBody(props: {
             </div>
           ) : null}
           {demand.decision ? (
-            <BotDecisionOptions
-              environmentId={props.environmentId}
-              decision={demand.decision}
-              coordinatorThreadId={props.bot.homeThreadId}
-            />
+            <div>
+              <p className="text-xs font-medium text-muted-foreground">{gt("Choose an option")}</p>
+              <BotDecisionOptions
+                environmentId={props.environmentId}
+                decision={demand.decision}
+                coordinatorThreadId={props.bot.homeThreadId}
+              />
+            </div>
           ) : item &&
             demand.status !== "accepted" &&
             demand.steps.every((step) => step.state !== "run") ? (

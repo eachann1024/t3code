@@ -38,6 +38,7 @@ import { openBotDemand } from "./BotDemandCard";
 import type { BotDemand } from "./botDemands";
 import { getBotItems } from "./botSelectors";
 import { botLiveStateLabel, botPublicStatusLabel } from "./botStatusWords";
+import { BotTakeoverBeacon } from "./BotTakeoverBeacon";
 import type { BotAvatarColor, BotItemRecord, BotRecord } from "./types";
 
 const OPEN_PREVIEW_LIMIT = 8;
@@ -67,13 +68,6 @@ function useTimeFormatting(environmentId: EnvironmentId) {
       formatUpcomingTimestamp(iso, timestampFormat, nowMs, undefined, messages),
   };
 }
-
-const STATE_DOT_CLASS = {
-  needs_you: "bg-warning",
-  working: "bg-info",
-  idle: "bg-muted-foreground/40",
-  paused: "bg-muted-foreground/40",
-} as const;
 
 const STATE_WORD_CLASS = {
   needs_you: "text-warning-foreground",
@@ -189,9 +183,9 @@ export function BotStatusSection({
           THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
         )}
       >
-        <span
-          aria-hidden
-          className={cn("size-1.5 shrink-0 rounded-full", STATE_DOT_CLASS[state])}
+        <BotTakeoverBeacon
+          tone={state === "needs_you" ? "needs_you" : state === "working" ? "working" : "idle"}
+          size="sm"
         />
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/85">
           {patrolLine ?? lastPatrolLine}

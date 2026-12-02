@@ -174,6 +174,13 @@ export function resolveChatCanvasModel({
     overlapsDetailsCard: layout.overlapsDetailsCard,
     topInset: detailsCardTopInset,
   });
+  const detailsCardContentHeight =
+    detailsCardMeasured &&
+    preferredDetailsCard &&
+    detailsCardMeasured.width === preferredDetailsCard.width &&
+    detailsCardMeasured.fullContentHeight > 0
+      ? detailsCardMeasured.fullContentHeight
+      : null;
   const detailsCardMode: ThreadPanelPresentation = detailsCardPlacement ? "inline" : "popover";
   return {
     container,
@@ -183,5 +190,7 @@ export function resolveChatCanvasModel({
     preferredDetailsCard,
     detailsCardPlacement,
     detailsCardMode,
+    detailsCardInlineOpen,
+    detailsCardContentHeight,
   };
 }

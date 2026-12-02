@@ -50,6 +50,7 @@ import { BotAvatar } from "./BotAvatar";
 import { openBotDemand } from "./BotDemandCard";
 import { BotDemandRow } from "./BotDemandRow";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
+import { BotTakeoverBeacon } from "./BotTakeoverBeacon";
 import { botLiveStateLabel } from "./botStatusWords";
 import { deleteBot, reorderBots, useBotCollabState } from "./botCollabClient";
 import { orderBots } from "./botSidebarOrder";
@@ -189,30 +190,35 @@ function BotStatusDot({
   if (status === "paused") {
     return <span className="shrink-0 text-2xs text-sidebar-muted-foreground">{label}</span>;
   }
+  if (status === "needs_you") {
+    return (
+      <SharedTooltipTrigger
+        render={
+          <span
+            role="img"
+            aria-label={label}
+            className="flex shrink-0 items-center gap-1 rounded-full border border-warning/45 bg-warning/20 px-1.5 py-0.5 text-3xs leading-none font-semibold tabular-nums text-warning-foreground"
+          />
+        }
+        label={label}
+      >
+        <BotTakeoverBeacon tone="needs_you" size="sm" />
+        <span>{count > 0 ? gt("{count} needs you", { count }) : gt("Needs you")}</span>
+      </SharedTooltipTrigger>
+    );
+  }
   return (
     <SharedTooltipTrigger
       render={
         <span
           role="img"
           aria-label={label}
-          className={cn(
-            "flex shrink-0 items-center gap-1 text-3xs leading-4 font-semibold tabular-nums",
-            status === "needs_you" &&
-              "rounded-full bg-warning/18 py-px pr-1.5 pl-1 text-warning-foreground",
-            status === "working" && "text-info-foreground",
-          )}
+          className="flex shrink-0 items-center gap-1 text-3xs leading-4 font-semibold tabular-nums text-info-foreground"
         />
       }
       label={label}
     >
-      <span
-        aria-hidden="true"
-        className={cn(
-          "shrink-0 rounded-full",
-          status === "needs_you" && "size-1.5 bg-warning",
-          status === "working" && "size-1.5 bg-info",
-        )}
-      />
+      <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-info" />
       {count > 0 ? <span>{count}</span> : null}
     </SharedTooltipTrigger>
   );
@@ -342,18 +348,33 @@ function SidebarBotEntry({
         {...listeners}
         className={cn(
           "group/bot-row flex items-center gap-1.5 rounded-lg py-1.5 pr-1.5 pl-1.5 transition-colors select-none",
-          isHomeActive ? "bg-sidebar-row-active text-foreground" : "hover:bg-sidebar-row-hover",
+          statusWord === "needs_you"
+            ? cn(
+                "relative overflow-hidden ring-1 ring-inset ring-warning/35",
+                isHomeActive
+                  ? "bg-warning/14 text-foreground"
+                  : "bg-warning/10 hover:bg-warning/15",
+              )
+            : isHomeActive
+              ? "bg-sidebar-row-active text-foreground"
+              : "hover:bg-sidebar-row-hover",
           isDragging && "bg-sidebar shadow-lg",
         )}
         onContextMenu={onContextMenu}
       >
+        {statusWord === "needs_you" ? (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 left-0 w-1/2 animate-bot-takeover-sheen bg-gradient-to-r from-transparent via-warning/18 to-transparent motion-reduce:animate-none"
+          />
+        ) : null}
         <button
           type="button"
           aria-current={isHomeActive ? "page" : undefined}
           aria-expanded={hasChildRows ? !isFolded : undefined}
           onClick={activateFromRow}
           onKeyDown={activateFromKey}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left outline-none"
+          className="relative z-10 flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left outline-none"
         >
           <BotAvatar
             color={bot.avatar.color}
@@ -381,7 +402,10 @@ function SidebarBotEntry({
         </button>
 
         {statusWord !== "idle" ? (
-          <span className="flex shrink-0 cursor-pointer items-center" onClick={activateFromRow}>
+          <span
+            className="relative z-10 flex shrink-0 cursor-pointer items-center"
+            onClick={activateFromRow}
+          >
             <BotStatusDot status={statusWord} count={statusCount} />
           </span>
         ) : null}
@@ -397,7 +421,7 @@ function SidebarBotEntry({
             }}
             onClick={toggleFromChevron}
             onKeyDown={toggleChevronFromKey}
-            className="-mx-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground hover:text-foreground"
+            className="relative z-10 -mx-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground hover:text-foreground"
           >
             <ChevronDownIcon
               aria-hidden="true"

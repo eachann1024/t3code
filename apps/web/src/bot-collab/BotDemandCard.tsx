@@ -86,11 +86,13 @@ export function BotDecisionOptions(props: {
   readonly environmentId: EnvironmentId;
   readonly decision: BotDecision;
   readonly coordinatorThreadId?: string | undefined;
+  readonly layout?: "default" | "compact" | undefined;
 }) {
   const gt = useGT();
   const { busy, run } = useBotAction();
   const [draft, setDraft] = useState("");
   const { decision, environmentId } = props;
+  const compact = props.layout === "compact";
 
   const options = ((): ReadonlyArray<{
     readonly label: string;
@@ -145,8 +147,11 @@ export function BotDecisionOptions(props: {
   return (
     <div
       className={cn(
-        "mt-3",
-        options.length === 2 ? "grid grid-cols-1 gap-2 sm:grid-cols-2" : "flex flex-col gap-1.5",
+        compact ? "mt-2 flex flex-col gap-1.5" : "mt-3",
+        !compact &&
+          (options.length === 2
+            ? "grid grid-cols-1 gap-2 sm:grid-cols-2"
+            : "flex flex-col gap-1.5"),
       )}
     >
       {options.map((option) => (
@@ -155,7 +160,12 @@ export function BotDecisionOptions(props: {
           type="button"
           disabled={busy}
           onClick={() => void run(async () => void (await option.act()))}
-          className="group/opt flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-border/70 bg-muted/35 px-3.5 py-2.5 text-left text-sm leading-snug outline-none transition-colors hover:border-primary/50 hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-60"
+          className={cn(
+            "group/opt flex w-full cursor-pointer items-center border border-border/70 bg-muted/35 text-left leading-snug outline-none transition-colors hover:border-primary/50 hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-60",
+            compact
+              ? "gap-2 rounded-lg px-2.5 py-2 text-xs"
+              : "gap-2.5 rounded-xl px-3.5 py-2.5 text-sm",
+          )}
         >
           <span
             aria-hidden="true"
@@ -166,7 +176,7 @@ export function BotDecisionOptions(props: {
       ))}
       {freeText ? (
         <form
-          className={options.length === 2 ? "sm:col-span-2" : undefined}
+          className={!compact && options.length === 2 ? "sm:col-span-2" : undefined}
           onSubmit={(event) => {
             event.preventDefault();
             const answer = draft.trim();

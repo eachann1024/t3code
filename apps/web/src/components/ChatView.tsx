@@ -7,6 +7,7 @@ import { BotSettingsDialog } from "../bot-collab/BotDialogs";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { openBotDemand } from "../bot-collab/BotDemandCard";
 import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
+import { BotComposerTakeoverNotice, BotTakeoverRailCard } from "../bot-collab/BotTakeoverSurface";
 import { useBotDemands } from "../bot-collab/useBotDemands";
 import { undoBotMemoryBatch, useBotCollabState } from "../bot-collab/botCollabClient";
 import {
@@ -4071,6 +4072,13 @@ export default function ChatView(props: ChatViewProps) {
                         <BotThreadApprovals threadRef={activeThreadRef} />
                       </>
                     )}
+                    {activeBot && botHomeThreadKey ? (
+                      <BotComposerTakeoverNotice
+                        environmentId={activeThread.environmentId}
+                        demands={botDemands.listed}
+                        homeThreadKey={botHomeThreadKey}
+                      />
+                    ) : null}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
@@ -4476,6 +4484,14 @@ export default function ChatView(props: ChatViewProps) {
                       }
                     : {})}
                 />
+                {activeBot && botHomeThreadKey ? (
+                  <BotTakeoverRailCard
+                    environmentId={activeThread.environmentId}
+                    bot={activeBot}
+                    demands={botDemands.listed}
+                    homeThreadKey={botHomeThreadKey}
+                  />
+                ) : null}
 
                 <PullRequestThreadDialogHost
                   threadKey={activeThreadKey}

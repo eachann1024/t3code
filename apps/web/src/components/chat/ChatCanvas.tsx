@@ -169,6 +169,8 @@ export function ChatCanvas({
     detailsCardTopInset: model.detailsCardTopInset,
     preferredDetailsCard: model.preferredDetailsCard,
     detailsCardPlacement: model.detailsCardPlacement,
+    detailsCardInlineOpen: model.detailsCardInlineOpen,
+    detailsCardContentHeight: model.detailsCardContentHeight,
   };
   const { layout } = context;
   const htmlPreviewLane =

@@ -7,6 +7,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../components/ui/popover"
 import type { BotDemand } from "./botDemands";
 import { BotStatusText } from "./BotStatusBadge";
 import { botPublicStatusLabel } from "./botStatusWords";
+import { BotTakeoverBeacon } from "./BotTakeoverBeacon";
 import type { BotAvatarColor } from "./types";
 
 /**
@@ -36,17 +37,20 @@ export function BotStatusBar(props: {
           render={
             <button
               type="button"
-              className="group/status flex h-7.5 max-w-full cursor-pointer items-center gap-2 rounded-full border border-border/60 bg-card/90 px-3.5 text-xs font-medium text-foreground shadow-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className={cn(
+                "group/status flex h-7.5 max-w-full cursor-pointer items-center gap-2 rounded-full border px-3.5 text-xs font-medium shadow-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                needsYou > 0
+                  ? "border-warning/45 bg-warning/12 text-warning-foreground hover:bg-warning/18"
+                  : "border-border/60 bg-card/90 text-foreground hover:bg-accent",
+              )}
             />
           }
         >
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              needsYou > 0 ? "bg-warning" : "bg-info",
-            )}
-          />
+          {needsYou > 0 ? (
+            <BotTakeoverBeacon tone="needs_you" size="sm" />
+          ) : (
+            <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-info" />
+          )}
           <span className="truncate">{parts.join(" · ")}</span>
           <ChevronDownIcon
             aria-hidden="true"

@@ -227,6 +227,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
      compositor updates discrete frames instead of every vsync. */
   --animate-status-pulse: status-pulse 2s infinite;
   --animate-status-ping: status-ping 2s infinite;
+  --animate-bot-takeover-ping: bot-takeover-ping 2.4s cubic-bezier(0.2, 0.7, 0.2, 1) infinite;
+  --animate-bot-takeover-sheen: bot-takeover-sheen 3.8s ease-in-out infinite;
+  --animate-bot-takeover-glow: bot-takeover-glow 3.2s ease-in-out infinite;
   /* Stash pulses hold a highlight for 1.2s; the row then eases back over 200ms, the count snaps.
      The row alternates two identical keyframes so each stash restarts it without a remount. */
   --animate-stash-pulse-row: stash-pulse-row 1400ms;
@@ -237,6 +240,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --animate-step-ping: step-ping 520ms ease-out;
   --animate-check-draw: check-draw 200ms ease-out;
   --color-warning-foreground: var(--warning-foreground);
+  --color-warning-on-solid: oklch(14.1% 0.005 285.823);
   --color-warning: var(--warning);
   --color-warning-surface: var(--warning-surface);
   --color-error-foreground: var(--error-foreground);
@@ -384,6 +388,40 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     100% {
       opacity: 0;
       scale: 2;
+    }
+  }
+  @keyframes bot-takeover-ping {
+    0% {
+      opacity: 0.85;
+      scale: 0.85;
+    }
+    42%,
+    100% {
+      opacity: 0;
+      scale: 2.3;
+    }
+  }
+  @keyframes bot-takeover-sheen {
+    0% {
+      transform: translateX(-120%);
+      opacity: 0;
+    }
+    16% {
+      opacity: 0.55;
+    }
+    44%,
+    100% {
+      transform: translateX(220%);
+      opacity: 0;
+    }
+  }
+  @keyframes bot-takeover-glow {
+    0%,
+    100% {
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent);
+    }
+    50% {
+      box-shadow: 0 0 10px 0 color-mix(in srgb, var(--warning) 58%, transparent);
     }
   }
 }
