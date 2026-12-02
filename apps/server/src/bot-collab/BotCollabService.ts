@@ -25,6 +25,7 @@ import {
   decodeBotStaleItemsSettings,
   isLiveSubagentShell,
   isProviderAvailable,
+  isProviderTextGenerationCapable,
   normalizeBotTimeOfDay,
   normalizeBotWeekdays,
   redactBotBoard,
@@ -489,6 +490,47 @@ interface RetryableModelError {
   readonly detail: string;
 }
 
+function extractErrorMessageChain(error: unknown, maxLength = 600): string {
+  const parts: Array<string> = [];
+  const seenObjects = new Set<unknown>();
+  const pushText = (raw: string) => {
+    const normalized = raw.replace(/\s+/g, " ").trim();
+    if (!normalized) return;
+    if (parts.some((existing) => existing === normalized || existing.includes(normalized))) {
+      return;
+    }
+    parts.push(normalized);
+  };
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current === "string") {
+      pushText(current);
+      break;
+    }
+    if (typeof current !== "object") {
+      pushText(String(current));
+      break;
+    }
+    if (seenObjects.has(current)) break;
+    seenObjects.add(current);
+    const record = current as { message?: unknown; detail?: unknown; cause?: unknown };
+    if (typeof record.message === "string") {
+      pushText(record.message);
+    }
+    if (typeof record.detail === "string") {
+      pushText(record.detail);
+    }
+    if (record.cause === undefined) {
+      if (parts.length === 0) {
+        pushText(String(current));
+      }
+      break;
+    }
+    current = record.cause;
+  }
+  return parts.join(" | ").slice(0, maxLength);
+}
+
 function classifyRetryableModelError(rawError: string): RetryableModelError | null {
   const detail = rawError.replace(/\s+/g, " ").trim().slice(0, 300);
   if (!detail) return null;
@@ -510,7 +552,7 @@ function classifyRetryableModelError(rawError: string): RetryableModelError | nu
     return { category: "auth", detail };
   }
   if (
-    /model_unavailable|model[\s_-]?not[\s_-]?found|not[\s_-]?advertised|no longer offers|unknown[\s_-]?model|unsupported[\s_-]?model|invalid[\s_-]?model|model.*does not exist|model.*unavailable|provider_unavailable|provider.*(?:unavailable|not enabled|not found|turned off|not installed|signed out)|no available provider/i.test(
+    /model_unavailable|model[\s_-]?not[\s_-]?found|not[\s_-]?advertised|no longer offers|unknown[\s_-]?model|unsupported[\s_-]?model|invalid[\s_-]?model|model.*does not exist|model.*unavailable|retired|deprecated|decommissioned|no longer supported|provider_unavailable|provider.*(?:unavailable|not enabled|not found|turned off|not installed|signed out)|no available provider/i.test(
       detail,
     )
   ) {
@@ -7471,8 +7513,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             const text = BotWrapUp.clipSummary(attempt.success.transcription);
             return text.length > 0 ? text : (null as string | null);
           }
-          const errText =
-            attempt.failure instanceof Error ? attempt.failure.message : String(attempt.failure);
+          const errText = extractErrorMessageChain(attempt.failure);
           const classified = classifyRetryableModelError(errText);
           triedKeys.push(picked.candidate.key);
           if (classified === null) {
@@ -13333,11 +13374,32 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
       const routed = bot.workerModelSelection ? routedModelsFor(table, "chore") : [];
-      const candidates: Array<WorkerCandidate> = fallbackModelQueue(
+      const providers = yield* providersRegistry.getProviders;
+      const supportsNativeTextGen = (selection: ModelSelection): boolean => {
+        const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
+        return (
+          provider?.enabled === true &&
+          provider.installed &&
+          provider.auth.status !== "unauthenticated" &&
+          isProviderAvailable(provider) &&
+          isProviderTextGenerationCapable(provider) &&
+          provider.models.find((m) => m.slug === selection.model)?.supportsTextGeneration !== false
+        );
+      };
+      const queuedSelections = fallbackModelQueue(
         bot.workerModelSelection,
         routed,
         shell.modelSelection,
-      ).map((selection) => ({ kind: "queue", key: workerModelKey(selection), selection }));
+      );
+      const orderedSelections = [
+        ...queuedSelections.filter(supportsNativeTextGen),
+        ...queuedSelections.filter((selection) => !supportsNativeTextGen(selection)),
+      ];
+      const candidates: Array<WorkerCandidate> = orderedSelections.map((selection) => ({
+        kind: "queue",
+        key: workerModelKey(selection),
+        selection,
+      }));
       const cwd = yield* fs
         .makeTempDirectoryScoped({ prefix: "t3-bot-quick-ask-" })
         .pipe(Effect.mapError(fileFailure("create")));
@@ -13351,6 +13413,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       ].join("\n");
 
       let activeCandidate: ModelSelection | null = null;
+      let lastErrorSummary: string | null = null;
       const triedKeys: Array<string> = [];
 
       const runCandidates = Effect.gen(function* () {
@@ -13404,20 +13467,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 modelLabel: candidateSelection.model,
               };
             }
-            return null;
+            triedKeys.push(picked.candidate.key);
+            lastErrorSummary = "model returned an empty answer";
+            continue;
           }
-          const errText =
-            attempt.failure instanceof Error ? attempt.failure.message : String(attempt.failure);
+          const errText = extractErrorMessageChain(attempt.failure);
           const classified = classifyRetryableModelError(errText);
           triedKeys.push(picked.candidate.key);
-          if (classified === null) {
-            return null;
+          if (errText.length > 0) {
+            lastErrorSummary = errText.slice(0, 200);
           }
-          yield* recordWorkerModelCooldown({
-            instanceId: candidateSelection.instanceId,
-            model: candidateSelection.model,
-            reason: `${classified.category}: ${classified.detail}`,
-          });
+          if (classified !== null) {
+            yield* recordWorkerModelCooldown({
+              instanceId: candidateSelection.instanceId,
+              model: candidateSelection.model,
+              reason: `${classified.category}: ${classified.detail}`,
+            });
+          }
         }
       });
 
@@ -13444,7 +13510,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (generated === null) {
         return yield* makeBotCollabError(
           "invalid_state",
-          "Quick ask could not generate an answer right now.",
+          lastErrorSummary
+            ? `Quick ask could not generate an answer right now: ${lastErrorSummary}`
+            : "Quick ask could not generate an answer right now.",
         );
       }
 
