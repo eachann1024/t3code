@@ -2843,12 +2843,15 @@ function attachBotTimelineRows(
       });
       continue;
     }
-    // Patrols, upkeep runs, wrap-ups and merge or install notices are the Bot's own business.
+    // Patrols, upkeep runs, wrap-ups, merge/install notices, and Bot-handled worker Q&A/gates
+    // are the Bot's own business.
     if (
       record.kind === "patrol_divider" ||
       record.kind === "upkeep_run" ||
       record.kind === "wrap_up" ||
-      record.kind === "notice"
+      record.kind === "notice" ||
+      record.kind === "worker_qa" ||
+      record.kind === "worker_gate"
     ) {
       continue;
     }
@@ -2868,11 +2871,7 @@ function attachBotTimelineRows(
       slot = slotAfterTimestamp(record.createdAt);
     }
 
-    if (
-      record.kind === "worker_qa" ||
-      record.kind === "worker_gate" ||
-      record.kind === "vault_secret"
-    ) {
+    if (record.kind === "vault_secret") {
       pending.push({
         slot,
         priority: 1,
