@@ -270,12 +270,20 @@ function UserVideoAttachment({
 export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const item = row.projectedItem?.item;
+  const freshContext = item?.type === "user_message" && item.freshContext;
   const modelSwitch = item?.type === "user_message" ? item.modelSwitch : undefined;
   return (
     <>
-      {item?.type === "user_message" && item.freshContext ? <FreshSessionRow /> : null}
-      {modelSwitch ? (
-        <ModelSwitchRow environmentId={ctx.activeThreadEnvironmentId} modelSwitch={modelSwitch} />
+      {freshContext || modelSwitch ? (
+        <div className="space-y-1.5 pt-1 pb-2.5">
+          {freshContext ? <FreshSessionRow /> : null}
+          {modelSwitch ? (
+            <ModelSwitchRow
+              environmentId={ctx.activeThreadEnvironmentId}
+              modelSwitch={modelSwitch}
+            />
+          ) : null}
+        </div>
       ) : null}
       <UserMessageContent row={row} />
     </>
@@ -912,9 +920,8 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       </div>
     ) : null;
 
-  // Touch shows actions all the time, and narrow lanes have no room beside the
-  // bubble, so both keep the actions on their own line.
-  const floatActions = row.groupedWithNext === true && !coarsePointer;
+  // Touch and folded rows keep actions on their own line; wide pointer lanes float them beside the bubble.
+  const floatActions = !coarsePointer && !folded;
   const messageActions = (
     <div
       className={cn(

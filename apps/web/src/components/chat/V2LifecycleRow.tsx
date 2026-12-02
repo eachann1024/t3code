@@ -694,36 +694,45 @@ export function HandoffRow(props: {
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const derived = deriveProviderInstanceEntries(props.providers);
   const entries = settings ? applyProviderInstanceSettings(derived, settings, null) : derived;
+  const singleFrom = fromEndpoints.length === 1 ? fromEndpoints[0] : undefined;
+  const sameEndpoint =
+    singleFrom !== undefined &&
+    singleFrom.instanceId === to.instanceId &&
+    (singleFrom.model?.trim() ?? "") === (to.model?.trim() ?? "");
   return (
     <TimelineSystemDivider
       label={props.pending ? gt("Context handoff pending") : gt("Context handoff")}
       icon={ArrowRightLeftIcon}
-      showDetailSeparator={false}
+      showDetailSeparator={sameEndpoint}
       tone={props.failed ? "danger" : "neutral"}
       detail={
-        <span className="inline-flex min-w-0 flex-wrap items-center justify-center gap-1.5">
-          {fromEndpoints.map((endpoint, index) => (
-            <span
-              key={`${endpoint.instanceId}:${endpoint.model ?? ""}`}
-              className="inline-flex min-w-0 items-center"
-            >
-              <HandoffEndpoint
-                entries={entries}
-                instanceId={endpoint.instanceId}
-                model={endpoint.model}
-              />
-              {index < fromEndpoints.length - 1 ? (
-                <span aria-hidden="true" className="ml-0.5">
-                  ,
-                </span>
-              ) : null}
-            </span>
-          ))}
-          {fromEndpoints.length > 0 ? (
-            <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0" />
-          ) : null}
+        sameEndpoint ? (
           <HandoffEndpoint entries={entries} instanceId={to.instanceId} model={to.model} />
-        </span>
+        ) : (
+          <span className="inline-flex min-w-0 flex-wrap items-center justify-center gap-1.5">
+            {fromEndpoints.map((endpoint, index) => (
+              <span
+                key={`${endpoint.instanceId}:${endpoint.model ?? ""}`}
+                className="inline-flex min-w-0 items-center"
+              >
+                <HandoffEndpoint
+                  entries={entries}
+                  instanceId={endpoint.instanceId}
+                  model={endpoint.model}
+                />
+                {index < fromEndpoints.length - 1 ? (
+                  <span aria-hidden="true" className="ml-0.5">
+                    ,
+                  </span>
+                ) : null}
+              </span>
+            ))}
+            {fromEndpoints.length > 0 ? (
+              <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0" />
+            ) : null}
+            <HandoffEndpoint entries={entries} instanceId={to.instanceId} model={to.model} />
+          </span>
+        )
       }
     />
   );

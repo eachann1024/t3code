@@ -2019,24 +2019,24 @@ function ContextCompactionTimelineRow({
         : row.title
       : row.label;
   const content = (
-    <span className="flex min-w-0 items-center gap-1.5">
+    <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
       {row.failed ? (
         <CircleAlertIcon aria-hidden="true" className="size-3 shrink-0" />
       ) : (
-        <Minimize2Icon aria-hidden="true" className="size-3" />
+        <Minimize2Icon aria-hidden="true" className="size-3 shrink-0" />
       )}
       {row.tokenCounts ? (
         <>
           {row.title ? (
             <T>
               <Var>{row.title}</Var> <Var>{row.tokenCounts.before}</Var>
-              <ArrowRightIcon aria-hidden="true" className="size-3" />
+              <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0" />
               <Var>{row.tokenCounts.after}</Var> tokens
             </T>
           ) : (
             <T>
               Context compacted <Var>{row.tokenCounts.before}</Var>
-              <ArrowRightIcon aria-hidden="true" className="size-3" />
+              <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0" />
               <Var>{row.tokenCounts.after}</Var> tokens
             </T>
           )}
@@ -2055,19 +2055,36 @@ function ContextCompactionTimelineRow({
       role="separator"
       aria-label={row.failure ? `${label}: ${row.failure}` : label}
       className={cn(
-        "mx-auto flex w-full max-w-(--chat-content-max-width) items-center gap-3 py-1 text-xs",
+        "mx-auto flex w-full max-w-(--chat-content-max-width) items-center gap-2 py-2.5 text-xs leading-4",
         row.failed ? "text-destructive" : "text-muted-foreground",
       )}
     >
-      <span className={cn("h-px flex-1", row.failed ? "bg-destructive/30" : "bg-border/70")} />
+      <span
+        aria-hidden="true"
+        className={cn(
+          "h-px flex-1 bg-gradient-to-r from-transparent",
+          row.failed ? "via-destructive/30 to-destructive/30" : "via-border/55 to-border/55",
+        )}
+      />
       <span
         ref={row.active ? observeVisibleAnimation : undefined}
-        className="relative min-w-0 overflow-hidden"
+        className={cn(
+          "relative inline-flex min-w-0 items-center overflow-hidden rounded-full bg-muted/35 px-2.5 py-0.5 ring-1 ring-inset",
+          row.failed
+            ? "text-destructive ring-destructive/30"
+            : "text-muted-foreground/90 ring-border/45",
+        )}
       >
         {content}
         {row.active ? <ActivityShimmerOverlay>{content}</ActivityShimmerOverlay> : null}
       </span>
-      <span className={cn("h-px flex-1", row.failed ? "bg-destructive/30" : "bg-border/70")} />
+      <span
+        aria-hidden="true"
+        className={cn(
+          "h-px flex-1 bg-gradient-to-l from-transparent",
+          row.failed ? "via-destructive/30 to-destructive/30" : "via-border/55 to-border/55",
+        )}
+      />
     </div>
   );
 }
@@ -2136,7 +2153,7 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
   );
 
   return (
-    <div className="group/timeline-row border-b border-border/60 pb-2 pe-0.5 pt-1">
+    <div className="group/timeline-row py-0.5 pe-0.5">
       <div className="relative flex items-center gap-1">
         <button
           type="button"
@@ -2144,16 +2161,16 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
           data-scroll-anchor-ignore
           onClick={toggle}
           aria-busy={loading}
-          className="flex cursor-pointer select-none items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+          className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-full px-2 py-0.5 -ms-2 text-xs leading-5 text-muted-foreground/85 tabular-nums transition-colors hover:bg-muted/45 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
         >
           <span>
             {row.label}
             {error ? ` · ${error}` : ""}
           </span>
           {row.expanded ? (
-            <ChevronDownIcon className="size-3.5" />
+            <ChevronDownIcon className="size-3 text-muted-foreground/65 transition-transform" />
           ) : (
-            <ChevronRightIcon className="size-3.5" />
+            <ChevronRightIcon className="size-3 text-muted-foreground/65 transition-transform" />
           )}
         </button>
         <TimelineRowTimestamp
