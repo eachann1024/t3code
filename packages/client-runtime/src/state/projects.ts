@@ -1,3 +1,4 @@
+import { legacyOfficialScratchWorkspaceRoot } from "@t3tools/shared/forkBrand";
 import {
   isExplicitRelativePath,
   isUncPath,
@@ -139,10 +140,12 @@ export function isScratchProject(
   project: { readonly workspaceRoot: string; readonly isScratch?: true },
   scratchWorkspaceRoot: string | null | undefined,
 ): boolean {
+  if (project.isScratch === true) return true;
+  if (scratchWorkspaceRoot == null) return false;
+  if (findProjectByPath([project], scratchWorkspaceRoot) !== undefined) return true;
+  const legacyScratchRoot = legacyOfficialScratchWorkspaceRoot(scratchWorkspaceRoot);
   return (
-    project.isScratch === true ||
-    (scratchWorkspaceRoot != null &&
-      findProjectByPath([project], scratchWorkspaceRoot) !== undefined)
+    legacyScratchRoot !== null && findProjectByPath([project], legacyScratchRoot) !== undefined
   );
 }
 

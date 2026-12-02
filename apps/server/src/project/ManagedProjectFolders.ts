@@ -7,6 +7,7 @@ import {
   type ThreadId,
   VcsProcessSpawnError,
 } from "@t3tools/contracts";
+import { legacyOfficialScratchWorkspaceRoot } from "@t3tools/shared/forkBrand";
 import { foldLatinDiacritics, newProjectFolderName } from "@t3tools/shared/path";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -349,13 +350,21 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const isScratchRoot = (projectId: ProjectId, root: string) =>
-    projects.getById(projectId).pipe(
+  const isScratchRoot = (projectId: ProjectId, root: string) => {
+    const legacyRoot = legacyOfficialScratchWorkspaceRoot(root);
+    return projects.getById(projectId).pipe(
       Effect.map(
-        Option.exists((project) => path.resolve(project.workspaceRoot) === path.resolve(root)),
+        Option.exists((project) => {
+          const resolvedProject = path.resolve(project.workspaceRoot);
+          return (
+            resolvedProject === path.resolve(root) ||
+            (legacyRoot !== null && resolvedProject === path.resolve(legacyRoot))
+          );
+        }),
       ),
       Effect.orElseSucceed(() => false),
     );
+  };
 
   const isScratchProject: ManagedProjectFolders["Service"]["isScratchProject"] = (projectId) =>
     scratchRoot.pipe(

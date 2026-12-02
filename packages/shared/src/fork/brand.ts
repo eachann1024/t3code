@@ -158,6 +158,25 @@ export function assertSafeForkBaseDir(candidatePath: string, helpers: ForkPathHe
   return normalized;
 }
 
+/**
+ * Databases migrated from official T3 Code may still carry the legacy `~/.t3/scratch` project
+ * alongside the fork's `~/.t3-cooool-agent/scratch` project.
+ */
+export function legacyOfficialScratchWorkspaceRoot(scratchWorkspaceRoot: string): string | null {
+  const cleaned = stripTrailingSeparators(scratchWorkspaceRoot.trim());
+  if (cleaned.length === 0 || FORK_DEFAULT_BASE_DIR_NAME === FORK_OFFICIAL_HOME_DIR_NAME) {
+    return null;
+  }
+  const suffixPattern = new RegExp(
+    `([\\\\/])${escapeRegExp(FORK_DEFAULT_BASE_DIR_NAME)}([\\\\/]scratch)$`,
+    /^[A-Za-z]:\\/.test(cleaned) || cleaned.includes("\\") ? "i" : "",
+  );
+  if (!suffixPattern.test(cleaned)) {
+    return null;
+  }
+  return cleaned.replace(suffixPattern, `$1${FORK_OFFICIAL_HOME_DIR_NAME}$2`);
+}
+
 function normalizeTemplateWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
