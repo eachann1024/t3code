@@ -197,7 +197,7 @@ const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
 const RUNNING_TOOL_WATCHDOG_MIN_MS = 45 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
 /** A finished worker or upkeep thread stays listed this long, then is archived. */
-const FINISHED_THREAD_ARCHIVE_MS = 30 * 60_000;
+const FINISHED_THREAD_ARCHIVE_MS = 0;
 const DEFAULT_MAX_PARALLEL_TASKS = 8;
 // A finished worker's folder that could not be reclaimed is retried after 1, 2, 4, 8 minutes,
 // then left to bot_cleanup and wrap-up.
@@ -2950,6 +2950,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             workspaceStrategy: workspace.workspaceStrategy,
             createdBy: "agent",
             creationSource: "mcp",
+            hiddenSubagent: true,
             initialMessage: {
               senderThreadId: coordinatorThreadId,
               text: buildWorkerPreamble({
@@ -9692,6 +9693,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     const modelChanged =
       existingTask !== null && !modelSelectionsEqual(existingTask.modelSelection, modelSelection);
+    const legacyBoundThread =
+      existingTask?.threadId != null
+        ? yield* threadManagement.getThreadShell(ThreadId.make(existingTask.threadId)).pipe(
+            Effect.map(
+              (bound) => bound !== null && bound.lineage.relationshipToParent !== "subagent",
+            ),
+            Effect.orElseSucceed(() => false),
+          )
+        : false;
     const decoded = yield* decodeScheduledTaskInput({
       id: targetId,
       title: `${live.name} · Memory upkeep`,
@@ -9707,7 +9717,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         ...(tidyDays.length > 0 && tidyDays.length < 7 ? { weekdays: [...tidyDays] } : {}),
       },
       projectId: live.projectId,
-      ...(modelChanged ? { unbindThread: true } : {}),
+      ...(modelChanged || legacyBoundThread ? { unbindThread: true } : {}),
       threadMode: "fresh_session",
       workspaceStrategy: { type: "root" },
       modelSelection,
@@ -9723,7 +9733,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         ),
       ),
     );
-    if (!modelChanged && scheduledTaskMatchesSpec(existingTask, decoded)) {
+    if (!modelChanged && !legacyBoundThread && scheduledTaskMatchesSpec(existingTask, decoded)) {
       if (live.tidy.taskId === targetId) return live;
       const stored = yield* store.setRoutineTaskId({
         botId: live.id,

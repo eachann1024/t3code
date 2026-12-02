@@ -626,9 +626,10 @@ export const isDelegatedAppThread = (
 export const isBotWorkerThread = (
   thread: Pick<OrchestrationV2AppThread, "createdBy" | "creationSource" | "title">,
 ): boolean =>
-  thread.createdBy === "agent" &&
-  thread.creationSource === "mcp" &&
-  thread.title.startsWith("[Bot] ");
+  (thread.createdBy === "agent" &&
+    thread.creationSource === "mcp" &&
+    thread.title.startsWith("[Bot] ")) ||
+  thread.title.endsWith(" · Memory upkeep");
 
 /** Provider-native children cannot receive messages; T3 delegate_task children can. */
 export function isProviderNativeSubagentThread(
@@ -3380,6 +3381,8 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    /** Only the server sets this, to hide internal Bot worker/upkeep threads from top-level lists on all clients. */
+    hiddenSubagent: Schema.optional(Schema.Boolean),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({

@@ -1762,6 +1762,7 @@ export const layer = Layer.effect(
                       },
                       createdBy: active.createdBy,
                       creationSource: active.creationSource,
+                      ...(isBotOwnedScheduledTaskId(active.id) ? { hiddenSubagent: true } : {}),
                     }),
                   ),
                   Effect.map((launched) => launched.threadId),
