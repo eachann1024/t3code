@@ -17,10 +17,12 @@ import {
 } from "lucide-react";
 import { Fragment, type ReactNode, useRef, useState } from "react";
 import type {
+  BotEventActionTier,
   EnvironmentId,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProjectId,
   ScheduledTask,
+  ScheduledTaskFilterCombinator,
   ScheduledTaskId,
   ScheduledTaskThreadMode,
   ScheduledTaskUpsertInput,
@@ -97,6 +99,7 @@ import { settingsScopeEnvironmentLabel, settingsScopeEnvironmentLabels } from ".
 import {
   WEBHOOK_SIGNATURE_DEFAULTS,
   changeDraftProject,
+  eventTriggerFieldsFromDraft,
   moveDraftToThread,
   scheduleDraftErrors,
   scheduledTaskDestinationThreads,
@@ -110,7 +113,9 @@ import {
   scheduledTaskDefaultModel,
   groupScheduledTasksByBot,
   botTaskDisplay,
+  type EventSourceMode,
   type ScheduledTaskBotGroup,
+  type WebhookCoalesceMode,
   weekdayShortLabel,
   taskToDraft,
   unbindDraftFromThread,
@@ -222,8 +227,30 @@ const EMPTY_DRAFT: DraftState = {
   replayKey: "",
   coalesceKey: "",
   coalesceWindowSeconds: "",
+  coalesceMode: "latest",
   filters: [],
   savedFilters: [],
+  eventSourceMode: "none",
+  mcpServerName: "",
+  mcpTool: "",
+  mcpArgumentsJson: "",
+  mcpItemsPath: "",
+  mcpIdPath: "",
+  mcpCursorPath: "",
+  mcpCursorArg: "",
+  httpUrl: "",
+  httpMethod: "GET",
+  httpItemsPath: "",
+  httpIdPath: "",
+  eventFilters: [],
+  savedEventFilters: [],
+  eventFilterCombinator: "and",
+  cooldownSeconds: "",
+  semanticGateEnabled: false,
+  semanticGateCondition: "",
+  semanticGateThreshold: "0.8",
+  targetBotId: "",
+  botActionTier: "quiet_absorb",
 };
 
 function WebhookFiltersField({
@@ -409,6 +436,7 @@ function statusVariant(status: ScheduledTask["lastRunStatus"]) {
 export function ScheduledTasksSettings(target: {
   readonly environmentId?: EnvironmentId;
   readonly taskId?: ScheduledTaskId | undefined;
+  readonly targetBotId?: string | undefined;
 }) {
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -416,6 +444,7 @@ export function ScheduledTasksSettings(target: {
   const [editor, setEditor] = useState<{
     environmentId: EnvironmentId;
     task: ScheduledTask | null;
+    targetBotId?: string | undefined;
   } | null>(null);
   const openForEdit = (environmentId: EnvironmentId, task: ScheduledTask) => {
     setEditor({ environmentId, task });
@@ -450,13 +479,33 @@ export function ScheduledTasksSettings(target: {
     setOpenedLinkTaskId(target.taskId);
     if (editor === null) setEditor({ environmentId: linkedEnvironmentId, task: linkedTask });
   }
+  const [openedTargetBotId, setOpenedTargetBotId] = useState<string | undefined>();
+  if (target.targetBotId === undefined && openedTargetBotId !== undefined) {
+    setOpenedTargetBotId(undefined);
+  }
+  if (
+    target.targetBotId !== undefined &&
+    target.taskId === undefined &&
+    linkedEnvironmentId !== undefined &&
+    linkedEnvironmentConnected &&
+    openedTargetBotId !== target.targetBotId
+  ) {
+    setOpenedTargetBotId(target.targetBotId);
+    if (editor === null) {
+      setEditor({
+        environmentId: linkedEnvironmentId,
+        task: null,
+        targetBotId: target.targetBotId,
+      });
+    }
+  }
   const navigate = useNavigate({ from: "/settings/scheduled-tasks" });
   const closeEditor = () => {
     setEditor(null);
-    if (target.taskId === undefined) return;
+    if (target.taskId === undefined && target.targetBotId === undefined) return;
     void navigate({
       to: "/settings/scheduled-tasks",
-      search: ({ taskId: _closed, ...rest }) => rest,
+      search: ({ taskId: _closed, targetBotId: _closedBot, ...rest }) => rest,
       replace: true,
     });
   };
@@ -531,9 +580,10 @@ export function ScheduledTasksSettings(target: {
       </SettingsSection>
       {editor ? (
         <ScheduledTaskEditorDialog
-          key={`${editor.environmentId}:${editor.task?.id ?? "new"}`}
+          key={`${editor.environmentId}:${editor.task?.id ?? "new"}:${editor.targetBotId ?? ""}`}
           initialEnvironmentId={editor.environmentId}
           task={editor.task}
+          initialTargetBotId={editor.targetBotId}
           onClose={closeEditor}
         />
       ) : null}
@@ -1445,10 +1495,12 @@ function WebhookDeliveryMode({ environmentId }: { readonly environmentId: Enviro
 function ScheduledTaskEditorDialog({
   initialEnvironmentId,
   task,
+  initialTargetBotId,
   onClose,
 }: {
   readonly initialEnvironmentId: EnvironmentId;
   readonly task: ScheduledTask | null;
+  readonly initialTargetBotId?: string | undefined;
   readonly onClose: () => void;
 }) {
   const [saving, setSaving] = useState(false);
@@ -1466,6 +1518,7 @@ function ScheduledTaskEditorDialog({
         <ScheduledTaskEditorForm
           initialEnvironmentId={initialEnvironmentId}
           task={task}
+          initialTargetBotId={initialTargetBotId}
           saving={saving}
           onSavingChange={setSaving}
           onClose={onClose}
@@ -1652,12 +1705,14 @@ function ScheduledTaskDestination({
 function ScheduledTaskEditorForm({
   initialEnvironmentId,
   task,
+  initialTargetBotId,
   saving,
   onSavingChange: setSaving,
   onClose,
 }: {
   readonly initialEnvironmentId: EnvironmentId;
   readonly task: ScheduledTask | null;
+  readonly initialTargetBotId?: string | undefined;
   readonly saving: boolean;
   readonly onSavingChange: (saving: boolean) => void;
   readonly onClose: () => void;
@@ -1667,6 +1722,7 @@ function ScheduledTaskEditorForm({
   const gt = useGT();
   const { scope, connectedEnvironments } = useSettingsScope();
   const [environmentId, setEnvironmentId] = useState(initialEnvironmentId);
+  const botCollab = useBotCollabState(environmentId);
   const environment = useEnvironment(environmentId);
   // Older servers reject one-time schedules, so offer Once only where it can save.
   const offersOnce =
@@ -1706,6 +1762,7 @@ function ScheduledTaskEditorForm({
       : {
           ...EMPTY_DRAFT,
           projectId: defaultScheduledTaskProjectId(scopedProjects, scope),
+          ...(initialTargetBotId ? { targetBotId: initialTargetBotId } : {}),
         },
   );
   // Pinned first. The chosen project stays listed after it is archived.
@@ -1864,6 +1921,13 @@ function ScheduledTaskEditorForm({
               baseRef: worktreeBaseRef,
               startFromOrigin: draft.startFromOrigin,
             };
+    if (draft.eventFilters.length > 0) {
+      const parsedEventFilters = parseWebhookFilterDrafts(draft.eventFilters, messages);
+      if ("error" in parsedEventFilters) {
+        reportFailure(gt("Invalid event filters"), parsedEventFilters.error);
+        return;
+      }
+    }
     const input: ScheduledTaskUpsertInput = {
       ...(draft.editingId ? { id: draft.editingId as ScheduledTaskId, requireExisting: true } : {}),
       title: draft.title.trim(),
@@ -1882,6 +1946,7 @@ function ScheduledTaskEditorForm({
         draft.runtimeMode,
       interactionMode: draft.interactionMode,
       creationSource: "web",
+      ...eventTriggerFieldsFromDraft(draft),
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
     submissionPending.current = true;
@@ -2347,6 +2412,30 @@ function ScheduledTaskEditorForm({
                     }
                   />
                 </Field>
+                <Field label={gt("Coalesce mode")} htmlFor="scheduled-task-coalesce-mode">
+                  <Select
+                    value={draft.coalesceMode}
+                    onValueChange={(value) =>
+                      setDraft((current) => ({
+                        ...current,
+                        coalesceMode:
+                          value === "collect" ? "collect" : ("latest" as WebhookCoalesceMode),
+                      }))
+                    }
+                  >
+                    <SelectTrigger size="sm" id="scheduled-task-coalesce-mode">
+                      <SelectValue>
+                        {draft.coalesceMode === "collect"
+                          ? gt("Collect all items")
+                          : gt("Keep latest only")}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="latest">{gt("Keep latest only")}</SelectItem>
+                      <SelectItem value="collect">{gt("Collect all items")}</SelectItem>
+                    </SelectPopup>
+                  </Select>
+                </Field>
                 <p className="text-xs text-muted-foreground">
                   <T>
                     Coalescing runs the latest payload once when the window from the first delivery
@@ -2525,6 +2614,354 @@ function ScheduledTaskEditorForm({
                 </span>
               </div>
             )}
+          </div>
+
+          <div className="space-y-4 rounded-xl border border-border/60 p-4">
+            <Field label={gt("Event source")} htmlFor="scheduled-task-event-source">
+              <Select
+                value={draft.eventSourceMode}
+                onValueChange={(value) =>
+                  setDraft((current) => ({
+                    ...current,
+                    eventSourceMode:
+                      value === "mcp_poll" || value === "http_poll"
+                        ? value
+                        : ("none" as EventSourceMode),
+                  }))
+                }
+              >
+                <SelectTrigger size="sm" id="scheduled-task-event-source">
+                  <SelectValue>
+                    {draft.eventSourceMode === "mcp_poll"
+                      ? gt("MCP poll")
+                      : draft.eventSourceMode === "http_poll"
+                        ? gt("HTTP poll")
+                        : gt("None")}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value="none">{gt("None")}</SelectItem>
+                  <SelectItem value="mcp_poll">{gt("MCP poll")}</SelectItem>
+                  <SelectItem value="http_poll">{gt("HTTP poll")}</SelectItem>
+                </SelectPopup>
+              </Select>
+            </Field>
+
+            {draft.eventSourceMode === "mcp_poll" ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label={gt("MCP server")} htmlFor="scheduled-task-mcp-server">
+                  <Input
+                    id="scheduled-task-mcp-server"
+                    placeholder="github"
+                    value={draft.mcpServerName}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, mcpServerName: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label={gt("MCP tool")} htmlFor="scheduled-task-mcp-tool">
+                  <Input
+                    id="scheduled-task-mcp-tool"
+                    placeholder="list_issues"
+                    value={draft.mcpTool}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, mcpTool: event.target.value }))
+                    }
+                  />
+                </Field>
+                <div className="sm:col-span-2">
+                  <Field
+                    label={gt("Arguments JSON")}
+                    hint={gt("optional")}
+                    htmlFor="scheduled-task-mcp-args"
+                  >
+                    <Textarea
+                      id="scheduled-task-mcp-args"
+                      rows={2}
+                      placeholder="{}"
+                      value={draft.mcpArgumentsJson}
+                      onChange={(event) =>
+                        setDraft((current) => ({
+                          ...current,
+                          mcpArgumentsJson: event.target.value,
+                        }))
+                      }
+                    />
+                  </Field>
+                </div>
+                <Field label={gt("Items path")} htmlFor="scheduled-task-mcp-items-path">
+                  <Input
+                    id="scheduled-task-mcp-items-path"
+                    placeholder="items"
+                    value={draft.mcpItemsPath}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, mcpItemsPath: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label={gt("ID path")} htmlFor="scheduled-task-mcp-id-path">
+                  <Input
+                    id="scheduled-task-mcp-id-path"
+                    placeholder="id"
+                    value={draft.mcpIdPath}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, mcpIdPath: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label={gt("Cursor path")} htmlFor="scheduled-task-mcp-cursor-path">
+                  <Input
+                    id="scheduled-task-mcp-cursor-path"
+                    placeholder="nextCursor"
+                    value={draft.mcpCursorPath}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, mcpCursorPath: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label={gt("Cursor argument")} htmlFor="scheduled-task-mcp-cursor-arg">
+                  <Input
+                    id="scheduled-task-mcp-cursor-arg"
+                    placeholder="cursor"
+                    value={draft.mcpCursorArg}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, mcpCursorArg: event.target.value }))
+                    }
+                  />
+                </Field>
+              </div>
+            ) : draft.eventSourceMode === "http_poll" ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <Field label={gt("URL")} htmlFor="scheduled-task-http-url">
+                    <Input
+                      id="scheduled-task-http-url"
+                      placeholder="https://api.example.com/events"
+                      value={draft.httpUrl}
+                      onChange={(event) =>
+                        setDraft((current) => ({ ...current, httpUrl: event.target.value }))
+                      }
+                    />
+                  </Field>
+                </div>
+                <Field label={gt("Method")} htmlFor="scheduled-task-http-method">
+                  <Select
+                    value={draft.httpMethod}
+                    onValueChange={(value) =>
+                      setDraft((current) => ({
+                        ...current,
+                        httpMethod: value === "POST" ? "POST" : "GET",
+                      }))
+                    }
+                  >
+                    <SelectTrigger size="sm" id="scheduled-task-http-method">
+                      <SelectValue>{draft.httpMethod}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="GET">GET</SelectItem>
+                      <SelectItem value="POST">POST</SelectItem>
+                    </SelectPopup>
+                  </Select>
+                </Field>
+                <Field label={gt("Items path")} htmlFor="scheduled-task-http-items-path">
+                  <Input
+                    id="scheduled-task-http-items-path"
+                    placeholder="data"
+                    value={draft.httpItemsPath}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, httpItemsPath: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label={gt("ID path")} htmlFor="scheduled-task-http-id-path">
+                  <Input
+                    id="scheduled-task-http-id-path"
+                    placeholder="id"
+                    value={draft.httpIdPath}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, httpIdPath: event.target.value }))
+                    }
+                  />
+                </Field>
+              </div>
+            ) : null}
+
+            {draft.scheduleMode !== "webhook" && draft.eventSourceMode !== "none" ? (
+              <WebhookFiltersField
+                filters={draft.eventFilters}
+                onChange={(eventFilters) => setDraft((current) => ({ ...current, eventFilters }))}
+              />
+            ) : null}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={gt("Filter combinator")} htmlFor="scheduled-task-filter-combinator">
+                <Select
+                  value={draft.eventFilterCombinator}
+                  onValueChange={(value) =>
+                    setDraft((current) => ({
+                      ...current,
+                      eventFilterCombinator:
+                        value === "or" ? "or" : ("and" as ScheduledTaskFilterCombinator),
+                    }))
+                  }
+                >
+                  <SelectTrigger size="sm" id="scheduled-task-filter-combinator">
+                    <SelectValue>
+                      {draft.eventFilterCombinator === "or"
+                        ? gt("Match any (OR)")
+                        : gt("Match all (AND)")}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="and">{gt("Match all (AND)")}</SelectItem>
+                    <SelectItem value="or">{gt("Match any (OR)")}</SelectItem>
+                  </SelectPopup>
+                </Select>
+              </Field>
+              <Field
+                label={gt("Cooldown")}
+                hint={gt("seconds, 5–86400")}
+                htmlFor="scheduled-task-cooldown"
+              >
+                <Input
+                  id="scheduled-task-cooldown"
+                  type="number"
+                  nativeInput
+                  min={5}
+                  max={86400}
+                  placeholder={gt("None")}
+                  value={draft.cooldownSeconds}
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, cooldownSeconds: event.target.value }))
+                  }
+                />
+              </Field>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="scheduled-task-semantic-gate">
+                <T>Semantic gate</T>
+              </Label>
+              <Switch
+                id="scheduled-task-semantic-gate"
+                checked={draft.semanticGateEnabled}
+                onCheckedChange={(semanticGateEnabled) =>
+                  setDraft((current) => ({ ...current, semanticGateEnabled }))
+                }
+              />
+            </div>
+
+            {draft.semanticGateEnabled ? (
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <Field label={gt("Condition")} htmlFor="scheduled-task-semantic-condition">
+                    <Input
+                      id="scheduled-task-semantic-condition"
+                      placeholder={gt("Only pass urgent production alerts")}
+                      value={draft.semanticGateCondition}
+                      onChange={(event) =>
+                        setDraft((current) => ({
+                          ...current,
+                          semanticGateCondition: event.target.value,
+                        }))
+                      }
+                    />
+                  </Field>
+                </div>
+                <Field
+                  label={gt("Drop threshold")}
+                  hint="0.5–0.99"
+                  htmlFor="scheduled-task-semantic-threshold"
+                >
+                  <Input
+                    id="scheduled-task-semantic-threshold"
+                    type="number"
+                    nativeInput
+                    min={0.5}
+                    max={0.99}
+                    step={0.05}
+                    placeholder="0.8"
+                    value={draft.semanticGateThreshold}
+                    onChange={(event) =>
+                      setDraft((current) => ({
+                        ...current,
+                        semanticGateThreshold: event.target.value,
+                      }))
+                    }
+                  />
+                </Field>
+              </div>
+            ) : null}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={gt("Target Bot")} htmlFor="scheduled-task-target-bot">
+                <Select
+                  value={draft.targetBotId || "__none__"}
+                  onValueChange={(value) =>
+                    setDraft((current) => ({
+                      ...current,
+                      targetBotId: value === "__none__" || !value ? "" : value,
+                    }))
+                  }
+                >
+                  <SelectTrigger size="sm" id="scheduled-task-target-bot">
+                    <SelectValue>
+                      {draft.targetBotId
+                        ? ((botCollab.snapshot.bots ?? []).find((b) => b.id === draft.targetBotId)
+                            ?.name ?? draft.targetBotId)
+                        : gt("None")}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="__none__">{gt("None")}</SelectItem>
+                    {(botCollab.snapshot.bots ?? []).map((bot) => (
+                      <SelectItem key={bot.id} value={bot.id}>
+                        {bot.name}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </Field>
+              {draft.targetBotId ? (
+                <Field label={gt("Action tier")} htmlFor="scheduled-task-bot-tier">
+                  <Select
+                    value={draft.botActionTier}
+                    onValueChange={(value) =>
+                      setDraft((current) => ({
+                        ...current,
+                        botActionTier:
+                          value === "archive" ||
+                          value === "quiet_absorb" ||
+                          value === "dispatch_worker" ||
+                          value === "wake_coordinator"
+                            ? value
+                            : ("quiet_absorb" as BotEventActionTier),
+                      }))
+                    }
+                  >
+                    <SelectTrigger size="sm" id="scheduled-task-bot-tier">
+                      <SelectValue>
+                        {draft.botActionTier === "archive"
+                          ? gt("Tier 0 · Archive")
+                          : draft.botActionTier === "quiet_absorb"
+                            ? gt("Tier 1 · Quiet absorb")
+                            : draft.botActionTier === "dispatch_worker"
+                              ? gt("Tier 2 · Dispatch worker")
+                              : gt("Tier 3 · Wake Bot")}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="archive">{gt("Tier 0 · Archive")}</SelectItem>
+                      <SelectItem value="quiet_absorb">{gt("Tier 1 · Quiet absorb")}</SelectItem>
+                      <SelectItem value="dispatch_worker">
+                        {gt("Tier 2 · Dispatch worker")}
+                      </SelectItem>
+                      <SelectItem value="wake_coordinator">{gt("Tier 3 · Wake Bot")}</SelectItem>
+                    </SelectPopup>
+                  </Select>
+                </Field>
+              ) : null}
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-4">

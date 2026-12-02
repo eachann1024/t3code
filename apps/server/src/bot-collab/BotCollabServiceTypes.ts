@@ -1,5 +1,6 @@
 import {
   ThreadId,
+  type BotEventActionTier,
   type BotWrapUpUpdatePatch,
   type BotPatrolUpdatePatch,
   type BotStaleItemsUpdatePatch,
@@ -349,4 +350,22 @@ export interface BotStatusExtras {
     readonly contextPercent: number | null;
     readonly contextEstimated: boolean;
   } | null;
+}
+
+export interface BotEventRouteInput {
+  readonly botId: string;
+  readonly tier: BotEventActionTier;
+  readonly dedupeKey: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly payloadText: string;
+  readonly gateDegradedOrGray: boolean;
+  readonly gateNotice?: string | undefined;
+  readonly dryRun?: boolean | undefined;
+}
+
+export interface BotEventRouteResult {
+  readonly tier: BotEventActionTier;
+  readonly wouldWakeCoordinator: boolean;
+  readonly previewText?: string | undefined;
 }

@@ -332,6 +332,7 @@ function createTextGeneration(
     generateReviewGuide: () => Effect.succeed({ stops: [] }),
     generateTranscriptionPostProcessing: () =>
       Effect.succeed({ transcription: "processed transcript" }),
+    generateStructured: () => Effect.die("unused in GitManager test"),
     ...overrides,
   };
 
@@ -383,6 +384,7 @@ function createTextGeneration(
     generateReviewGuide: (input) => implementation.generateReviewGuide(input),
     generateTranscriptionPostProcessing: (input) =>
       implementation.generateTranscriptionPostProcessing(input),
+    generateStructured: (input) => implementation.generateStructured(input),
   };
 }
 

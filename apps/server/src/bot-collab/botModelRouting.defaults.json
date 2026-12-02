@@ -48,6 +48,12 @@
       "label": "Hard problem",
       "keywords": [],
       "models": []
+    },
+    {
+      "kind": "gate",
+      "label": "Semantic gate",
+      "keywords": [],
+      "models": []
     }
   ]
 }

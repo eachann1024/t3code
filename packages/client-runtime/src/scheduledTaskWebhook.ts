@@ -40,8 +40,18 @@ export const WEBHOOK_FILTER_OPS: ReadonlyArray<{
   { op: "notEquals", label: msg("does not equal") },
   { op: "in", label: msg("is one of") },
   { op: "startsWith", label: msg("starts with") },
+  { op: "endsWith", label: msg("ends with") },
+  { op: "contains", label: msg("contains") },
+  { op: "notContains", label: msg("does not contain") },
+  { op: "regex", label: msg("matches regex") },
+  { op: "gt", label: msg("greater than") },
+  { op: "gte", label: msg("at least") },
+  { op: "lt", label: msg("less than") },
+  { op: "lte", label: msg("at most") },
   { op: "exists", label: msg("exists") },
 ];
+
+const NUMERIC_FILTER_OPS = new Set<ScheduledTaskWebhookFilterOp>(["gt", "gte", "lt", "lte"]);
 
 let lastWebhookFilterDraftId = 0;
 const nextWebhookFilterDraftId = () => `filter-${++lastWebhookFilterDraftId}`;
@@ -66,7 +76,11 @@ export function webhookFilterDrafts(
     path: filter.path,
     op: filter.op,
     value:
-      filter.op === "exists" ? "" : filter.op === "in" ? filter.value.join(", ") : filter.value,
+      filter.op === "exists"
+        ? ""
+        : filter.op === "in"
+          ? filter.value.join(", ")
+          : String(filter.value),
   }));
 }
 
@@ -98,29 +112,46 @@ export function parseWebhookFilterDrafts(
                 .map((item) => item.trim())
                 .filter((item) => item !== ""),
             }
-          : { path, op: draft.op, value: draft.value },
+          : NUMERIC_FILTER_OPS.has(draft.op)
+            ? {
+                path,
+                op: draft.op,
+                value: draft.value.trim() === "" ? Number.NaN : Number(draft.value.trim()),
+              }
+            : { path, op: draft.op, value: draft.value },
     );
     if (Option.isNone(filter)) {
       return {
         error:
           draft.op === "exists"
             ? resolve(
-                msg("Filter {number} needs a path under body, headers or query.", {
-                  number: index + 1,
-                }),
+                msg(
+                  "Filter {number} needs a path under body, headers, query, event, diff or prev.",
+                  {
+                    number: index + 1,
+                  },
+                ),
               )
             : draft.op === "in"
               ? resolve(
                   msg(
-                    "Filter {number} needs a path under body, headers or query, and at least one value.",
+                    "Filter {number} needs a path under body, headers, query, event, diff or prev, and at least one value.",
                     { number: index + 1 },
                   ),
                 )
-              : resolve(
-                  msg("Filter {number} needs a path under body, headers or query, and a value.", {
-                    number: index + 1,
-                  }),
-                ),
+              : NUMERIC_FILTER_OPS.has(draft.op)
+                ? resolve(
+                    msg(
+                      "Filter {number} needs a path under body, headers, query, event, diff or prev, and a number.",
+                      { number: index + 1 },
+                    ),
+                  )
+                : resolve(
+                    msg(
+                      "Filter {number} needs a path under body, headers, query, event, diff or prev, and a value.",
+                      { number: index + 1 },
+                    ),
+                  ),
       };
     }
     filters.push(filter.value);

@@ -16,6 +16,7 @@ export const BOT_TASK_KINDS = [
   "web",
   "design",
   "hard",
+  "gate",
 ] as const;
 export type BotTaskKind = (typeof BOT_TASK_KINDS)[number];
 

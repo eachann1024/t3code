@@ -2,6 +2,8 @@ import {
   CommandId,
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type BotEventActionTier,
+  type ModelSelection,
   type ProjectId,
   ScheduledTask,
   ScheduledTaskError,
@@ -10,11 +12,18 @@ import {
   ScheduledTaskWebhookDeliveryId,
   type ScheduledTaskDeleteInput,
   type ScheduledTaskDeleteResult,
+  type ScheduledTaskEventSource,
+  type ScheduledTaskFilterCombinator,
+  type ScheduledTaskGetHealthInput,
   type ScheduledTaskGetWebhookDeliveryInput,
   type ScheduledTaskGetWebhookDeliveryResult,
   type ScheduledTaskListWebhookDeliveriesInput,
   type ScheduledTaskListWebhookDeliveriesResult,
+  type ScheduledTaskReplayInput,
+  type ScheduledTaskReplayResult,
   type ScheduledTaskRotateWebhookTokenInput,
+  type ScheduledTaskSemanticGate,
+  type ScheduledTaskSourceHealth,
   type ScheduledTaskWebhookDeliveryOutcome,
   type ScheduledTaskWebhookFilter,
   type ScheduledTaskListResult,
@@ -75,9 +84,22 @@ import {
   decodePendingTask,
   encodePendingTask,
   decodePendingRequest,
+  materializePendingWebhookRequest,
   dedupeError,
 } from "./webhookDedupe.ts";
-import { describeFailedWebhookFilter, findFailedWebhookFilter } from "./webhookFilter.ts";
+import {
+  describeFailedWebhookFilter,
+  findFailedWebhookFilter,
+  type EventFilterPayload,
+  type FilterableEventInput,
+} from "./webhookFilter.ts";
+import { EventSourcePoller, type EventSourcePollConfig } from "./EventSourcePoller.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import {
+  evaluateSemanticGate,
+  isSemanticGateDegraded,
+  shouldPassSemanticGate,
+} from "../textGeneration/SemanticGate.ts";
 import { constantTimeEquals, verifyWebhookSignature } from "./webhookVerification.ts";
 import { withLocalTracing } from "@t3tools/shared/relayTracing";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -248,6 +270,116 @@ interface ScheduledTaskRow {
   readonly run_count: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
+  readonly event_pipeline_json?: string | null;
+  readonly last_triggered_at?: string | null;
+}
+
+interface EventPipelineStored {
+  readonly eventSource?: ScheduledTaskEventSource | null | undefined;
+  readonly eventFilters?: ReadonlyArray<ScheduledTaskWebhookFilter> | undefined;
+  readonly eventFilterCombinator?: ScheduledTaskFilterCombinator | undefined;
+  readonly cooldownSeconds?: number | null | undefined;
+  readonly semanticGate?: ScheduledTaskSemanticGate | null | undefined;
+  readonly targetBotId?: string | null | undefined;
+  readonly botActionTier?: BotEventActionTier | null | undefined;
+}
+
+function parseEventPipelineJson(raw: string | null | undefined): EventPipelineStored {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as EventPipelineStored;
+  } catch {
+    return {};
+  }
+}
+
+function safeJsonStringify(value: unknown, indent?: number): string {
+  try {
+    return JSON.stringify(value, null, indent) ?? "";
+  } catch {
+    return String(value);
+  }
+}
+
+function parseReplaySnapshotPayload(snap: string): EventFilterPayload {
+  try {
+    const parsed = JSON.parse(snap) as unknown;
+    return { event: parsed, diff: { added: parsed } };
+  } catch {
+    return { event: snap };
+  }
+}
+
+function encodeEventPipelineJson(task: EventPipelineStored): string | null {
+  const payload: Record<string, unknown> = {};
+  if (task.eventSource !== undefined && task.eventSource !== null) {
+    payload.eventSource = task.eventSource;
+  }
+  if (task.eventFilters !== undefined && task.eventFilters.length > 0) {
+    payload.eventFilters = task.eventFilters;
+  }
+  if (task.eventFilterCombinator !== undefined) {
+    payload.eventFilterCombinator = task.eventFilterCombinator;
+  }
+  if (task.cooldownSeconds !== undefined && task.cooldownSeconds !== null) {
+    payload.cooldownSeconds = task.cooldownSeconds;
+  }
+  if (task.semanticGate !== undefined && task.semanticGate !== null) {
+    payload.semanticGate = task.semanticGate;
+  }
+  if (task.targetBotId !== undefined && task.targetBotId !== null) {
+    payload.targetBotId = task.targetBotId;
+  }
+  if (task.botActionTier !== undefined && task.botActionTier !== null) {
+    payload.botActionTier = task.botActionTier;
+  }
+  return Object.keys(payload).length === 0 ? null : JSON.stringify(payload);
+}
+
+function toPollConfig(source: ScheduledTaskEventSource): EventSourcePollConfig {
+  if (source.type === "mcp_poll") {
+    return {
+      kind: "mcp_poll",
+      serverName: source.serverName,
+      toolName: source.tool,
+      ...(source.arguments !== undefined ? { arguments: source.arguments } : {}),
+      ...(source.cursorArg !== undefined ? { cursorArg: source.cursorArg } : {}),
+      ...(source.itemsPath !== undefined ? { itemsPath: source.itemsPath } : {}),
+      ...(source.idPath !== undefined ? { idPath: source.idPath } : {}),
+      ...(source.cursorPath !== undefined ? { cursorPath: source.cursorPath } : {}),
+      ...(source.hasMorePath !== undefined ? { hasMorePath: source.hasMorePath } : {}),
+      ...(source.watermarkPath !== undefined ? { watermarkPath: source.watermarkPath } : {}),
+      ...(source.maxItems !== undefined ? { maxItems: source.maxItems } : {}),
+    };
+  }
+  return {
+    kind: "http_poll",
+    url: source.url,
+    ...(source.method !== undefined ? { method: source.method } : {}),
+    ...(source.headers !== undefined ? { headers: source.headers } : {}),
+    ...(source.body !== undefined ? { body: source.body } : {}),
+    ...(source.itemsPath !== undefined ? { itemsPath: source.itemsPath } : {}),
+    ...(source.idPath !== undefined ? { idPath: source.idPath } : {}),
+    ...(source.cursorPath !== undefined ? { cursorPath: source.cursorPath } : {}),
+    ...(source.hasMorePath !== undefined ? { hasMorePath: source.hasMorePath } : {}),
+    ...(source.watermarkPath !== undefined ? { watermarkPath: source.watermarkPath } : {}),
+    ...(source.maxItems !== undefined ? { maxItems: source.maxItems } : {}),
+  };
+}
+
+function botTierToDeliveryOutcome(tier: BotEventActionTier): ScheduledTaskWebhookDeliveryOutcome {
+  switch (tier) {
+    case "archive":
+      return "routed_archive";
+    case "quiet_absorb":
+      return "routed_quiet";
+    case "dispatch_worker":
+      return "routed_worker";
+    case "wake_coordinator":
+      return "routed_wake";
+  }
 }
 
 interface WebhookDeliveryRow {
@@ -300,6 +432,24 @@ function isBotOwnedScheduledTaskId(taskId: string): boolean {
   return BOT_OWNED_TASK_PREFIXES.some((prefix) => taskId.startsWith(prefix));
 }
 
+export interface BotEventRouteInput {
+  readonly botId: string;
+  readonly tier: BotEventActionTier;
+  readonly dedupeKey: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly payloadText: string;
+  readonly gateDegradedOrGray: boolean;
+  readonly gateNotice?: string | undefined;
+  readonly dryRun?: boolean | undefined;
+}
+
+export interface BotEventRouteResult {
+  readonly tier: BotEventActionTier;
+  readonly wouldWakeCoordinator: boolean;
+  readonly previewText: string;
+}
+
 export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
@@ -340,6 +490,12 @@ export class ScheduledTaskService extends Context.Service<
     readonly getWebhookDelivery: (
       input: ScheduledTaskGetWebhookDeliveryInput,
     ) => Effect.Effect<ScheduledTaskGetWebhookDeliveryResult, ScheduledTaskError>;
+    readonly getHealth: (
+      input: ScheduledTaskGetHealthInput,
+    ) => Effect.Effect<ScheduledTaskSourceHealth, ScheduledTaskError>;
+    readonly replay: (
+      input: ScheduledTaskReplayInput,
+    ) => Effect.Effect<ScheduledTaskReplayResult, ScheduledTaskError>;
     /** Verifies, logs and dispatches; returns after logging while the run continues in the background. */
     readonly triggerWebhook: (
       request: WebhookTriggerRequest,
@@ -348,6 +504,12 @@ export class ScheduledTaskService extends Context.Service<
     readonly registerPromptResolver?: (
       taskIdPrefix: string,
       resolver: ScheduledTaskPromptResolver,
+    ) => Effect.Effect<void>;
+    readonly registerBotEventRouter?: (
+      router: (input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult, never>,
+    ) => Effect.Effect<void>;
+    readonly registerGateModelResolver?: (
+      resolver: (botId: string) => Effect.Effect<ModelSelection | null, never>,
     ) => Effect.Effect<void>;
   }
 >()("t3/scheduledTasks/ScheduledTaskService") {}
@@ -455,6 +617,7 @@ const decodeRow = Effect.fnUntraced(
     const webhook = schedule.type === "webhook" ? webhookEndpoint(row, origin) : undefined;
     const workspaceStrategy = yield* decodeWorkspaceStrategyJson(row.workspace_strategy_json);
     const modelSelection = yield* decodeModelSelectionJson(row.model_selection_json);
+    const pipeline = parseEventPipelineJson(row.event_pipeline_json);
     return yield* decodeTask({
       id: row.task_id,
       title: row.title,
@@ -478,6 +641,17 @@ const decodeRow = Effect.fnUntraced(
       lastRunError: row.last_run_error,
       runCount: row.run_count,
       ...(webhook === undefined ? {} : { webhook }),
+      ...(pipeline.eventSource !== undefined ? { eventSource: pipeline.eventSource } : {}),
+      ...(pipeline.eventFilters !== undefined ? { eventFilters: pipeline.eventFilters } : {}),
+      ...(pipeline.eventFilterCombinator !== undefined
+        ? { eventFilterCombinator: pipeline.eventFilterCombinator }
+        : {}),
+      ...(pipeline.cooldownSeconds !== undefined
+        ? { cooldownSeconds: pipeline.cooldownSeconds }
+        : {}),
+      ...(pipeline.semanticGate !== undefined ? { semanticGate: pipeline.semanticGate } : {}),
+      ...(pipeline.targetBotId !== undefined ? { targetBotId: pipeline.targetBotId } : {}),
+      ...(pipeline.botActionTier !== undefined ? { botActionTier: pipeline.botActionTier } : {}),
     });
   },
   (effect, row, _origin?) =>
@@ -540,6 +714,8 @@ export const layer = Layer.effect(
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const eventSourcePollerOpt = yield* Effect.serviceOption(EventSourcePoller);
+    const textGenerationOpt = yield* Effect.serviceOption(TextGeneration.TextGeneration);
     // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
     // Checked at fire time too: rows saved before this fallback, or whose folder has
     // since stopped being a repository, still carry a worktree strategy.
@@ -584,6 +760,23 @@ export const layer = Layer.effect(
       Effect.sync(() => {
         promptResolvers.set(taskIdPrefix, resolver);
       });
+    let botEventRouter:
+      | ((input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult, never>)
+      | null = null;
+    const registerBotEventRouter = (
+      router: (input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult, never>,
+    ) =>
+      Effect.sync(() => {
+        botEventRouter = router;
+      });
+    let gateModelResolver: ((botId: string) => Effect.Effect<ModelSelection | null, never>) | null =
+      null;
+    const registerGateModelResolver = (
+      resolver: (botId: string) => Effect.Effect<ModelSelection | null, never>,
+    ) =>
+      Effect.sync(() => {
+        gateModelResolver = resolver;
+      });
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
@@ -619,7 +812,9 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        event_pipeline_json,
+        last_triggered_at
       FROM scheduled_tasks
       -- Not updated_at: toggles, runs and edits rewrite it, and clients render
       -- this order as-is, so rows would move under the pointer.
@@ -661,7 +856,9 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        event_pipeline_json,
+        last_triggered_at
       FROM scheduled_tasks
       WHERE task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
@@ -741,7 +938,8 @@ export const layer = Layer.effect(
           last_run_error,
           run_count,
           webhook_token,
-          webhook_secret
+          webhook_secret,
+          event_pipeline_json
         )
         SELECT
           ${task.id},
@@ -766,7 +964,8 @@ export const layer = Layer.effect(
           ${task.lastRunError},
           ${task.runCount},
           ${webhook.token},
-          ${webhook.secret}
+          ${webhook.secret},
+          ${encodeEventPipelineJson(task)}
         WHERE ${requireExisting ? 0 : 1} = 1
            OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
         ON CONFLICT (task_id)
@@ -810,7 +1009,8 @@ export const layer = Layer.effect(
           webhook_secret = CASE
             WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
             ELSE scheduled_tasks.webhook_secret
-          END
+          END,
+          event_pipeline_json = excluded.event_pipeline_json
         RETURNING task_id
       `.pipe(
         Effect.mapError((cause) =>
@@ -1030,6 +1230,82 @@ export const layer = Layer.effect(
       if (updated.length > 0) yield* notifyChanged;
     });
 
+    const recordPipelineAudit = Effect.fn("ScheduledTaskService.recordPipelineAudit")(
+      function* (input: {
+        readonly taskId: ScheduledTaskId;
+        readonly receivedAt: string;
+        readonly outcome: ScheduledTaskWebhookDeliveryOutcome;
+        readonly body?: string;
+        readonly renderedPrompt?: string | null;
+        readonly error?: string | null;
+        readonly method?: string;
+      }) {
+        yield* Effect.gen(function* () {
+          const uuid = yield* random.uuidV4();
+          const deliveryId = `event:${uuid}`;
+          const bodyText = input.body ?? "";
+          const bodyBytes = Buffer.byteLength(bodyText, "utf8");
+          const truncated = bodyBytes > WEBHOOK_DELIVERY_LOG_BODY_LIMIT;
+          const loggedBody = truncated
+            ? bodyText.slice(0, WEBHOOK_DELIVERY_LOG_BODY_LIMIT)
+            : bodyText;
+          yield* sql`
+          INSERT INTO scheduled_task_webhook_deliveries (
+            delivery_id, task_id, received_at, method, query, headers_json, body,
+            body_bytes, body_truncated, outcome, signature_verified,
+            missing_fields_json, rendered_prompt, error
+          )
+          SELECT
+            ${deliveryId}, ${input.taskId}, ${input.receivedAt}, ${input.method ?? "EVENT"},
+            '', '{}', ${loggedBody},
+            ${bodyBytes}, ${truncated ? 1 : 0}, ${input.outcome},
+            0, '[]',
+            ${input.renderedPrompt == null ? null : loggedWebhookPrompt(input.renderedPrompt)},
+            ${input.error ?? null}
+          WHERE EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${input.taskId})
+        `;
+        }).pipe(Effect.ignore);
+      },
+    );
+
+    const updateDeliveryOutcome = (
+      deliveryId: string,
+      outcome: ScheduledTaskWebhookDeliveryOutcome,
+      error?: string | null,
+    ) =>
+      sql`
+        UPDATE scheduled_task_webhook_deliveries
+        SET outcome = ${outcome}, error = ${error ?? null}
+        WHERE delivery_id = ${deliveryId}
+      `.pipe(Effect.ignore);
+
+    const resolveGateModel = Effect.fn("ScheduledTaskService.resolveGateModel")(function* (
+      task: ScheduledTask,
+    ) {
+      if (task.semanticGate?.modelSelection != null) {
+        return task.semanticGate.modelSelection;
+      }
+      if (task.targetBotId != null && gateModelResolver !== null) {
+        const botModel = yield* gateModelResolver(task.targetBotId);
+        if (botModel !== null) return botModel;
+      }
+      return task.modelSelection;
+    });
+
+    const getLastTriggeredAt = (taskId: ScheduledTaskId) =>
+      sql<{ last_triggered_at: string | null }>`
+        SELECT last_triggered_at FROM scheduled_tasks WHERE task_id = ${taskId} LIMIT 1
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.map((rows) => rows[0]?.last_triggered_at ?? null),
+        Effect.orElseSucceed(() => null),
+      );
+
+    const touchLastTriggeredAt = (taskId: ScheduledTaskId, triggeredAtIso: string) =>
+      sql`
+        UPDATE scheduled_tasks SET last_triggered_at = ${triggeredAtIso} WHERE task_id = ${taskId}
+      `.pipe(Effect.ignore);
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
       trigger: "scheduled" | "manual" | "webhook",
@@ -1167,7 +1443,262 @@ export const layer = Layer.effect(
 
         yield* notifyChanged;
 
-        const prompt = resolved?.prompt ?? webhook?.prompt ?? active.prompt;
+        const finishWithoutThread = Effect.fn("ScheduledTaskService.finishWithoutThread")(
+          function* (
+            status: "succeeded" | "failed",
+            error: string | null,
+            options?: { readonly markTriggered?: boolean },
+          ) {
+            const completedAt = yield* localNow;
+            const origin = yield* readWebhookOrigin;
+            if (options?.markTriggered === true) {
+              yield* touchLastTriggeredAt(active.id, startedAtIso);
+            }
+            const next = nextRunAt(
+              active,
+              active.schedule.type === "once" ? startedAt : completedAt,
+            );
+            yield* markCompleted({
+              id: active.id,
+              completedAtIso: iso(completedAt),
+              nextRunAtIso: next,
+              status,
+              error,
+              startedAtIso,
+            });
+            if (webhook !== undefined) {
+              yield* sql`UPDATE scheduled_task_webhook_pending SET state = ${status === "succeeded" ? "completed" : "failed"}
+                WHERE delivery_id = ${webhook.deliveryId} AND state NOT IN ('completed', 'failed')`.pipe(
+                Effect.ignore,
+              );
+            }
+            yield* notifyChanged;
+            const latest = (yield* findTask(active.id).pipe(Effect.orElseSucceed(() => null))) ?? {
+              ...active,
+              updatedAt: iso(completedAt),
+              lastRunAt: startedAtIso,
+              nextRunAt: next,
+              lastRunStatus: status,
+              lastRunError: error,
+              runCount: active.runCount + 1,
+            };
+            void origin;
+            return {
+              task: latest,
+              threadId: null as ThreadId | null,
+              dispatchFailed: status === "failed",
+            };
+          },
+        );
+
+        let resolvedPrompt = resolved?.prompt ?? webhook?.prompt ?? active.prompt;
+
+        // Stage 1: Active polling & diff (for non-webhook tasks with eventSource).
+        if (webhook === undefined && active.eventSource != null) {
+          if (Option.isNone(eventSourcePollerOpt)) {
+            const msg = "EventSourcePoller service is not available.";
+            yield* recordPipelineAudit({
+              taskId: active.id,
+              receivedAt: startedAtIso,
+              outcome: "poll_error",
+              method: "POLL",
+              error: msg,
+            });
+            return yield* finishWithoutThread("failed", msg);
+          }
+          const pollRes = yield* eventSourcePollerOpt.value.poll({
+            sourceId: `task:${active.id}`,
+            projectId: active.projectId,
+            source: toPollConfig(active.eventSource),
+          });
+          if (!pollRes.ok) {
+            yield* recordPipelineAudit({
+              taskId: active.id,
+              receivedAt: startedAtIso,
+              outcome: "poll_error",
+              method: "POLL",
+              error: pollRes.error,
+            });
+            return yield* finishWithoutThread("failed", pollRes.error);
+          }
+          if (pollRes.isBaseline) {
+            yield* recordPipelineAudit({
+              taskId: active.id,
+              receivedAt: startedAtIso,
+              outcome: "baseline",
+              method: "POLL",
+            });
+            return yield* finishWithoutThread("succeeded", null);
+          }
+          if (pollRes.added.length === 0 && pollRes.updated.length === 0) {
+            yield* recordPipelineAudit({
+              taskId: active.id,
+              receivedAt: startedAtIso,
+              outcome: "poll_unchanged",
+              method: "POLL",
+            });
+            return yield* finishWithoutThread("succeeded", null);
+          }
+          const pollPayload: EventFilterPayload = {
+            event: {
+              added: pollRes.added,
+              updated: pollRes.updated,
+              truncated: pollRes.truncated,
+              cursor: pollRes.cursor,
+              watermark: pollRes.watermark,
+              count: pollRes.added.length + pollRes.updated.length,
+            },
+            diff: {
+              added: pollRes.added,
+              updated: pollRes.updated,
+              unchangedCount: pollRes.unchangedCount,
+              truncated: pollRes.truncated,
+            },
+          };
+          const failedPollFilter = findFailedWebhookFilter(
+            active.eventFilters ?? [],
+            pollPayload,
+            active.eventFilterCombinator ?? "and",
+          );
+          if (failedPollFilter !== null) {
+            yield* recordPipelineAudit({
+              taskId: active.id,
+              receivedAt: startedAtIso,
+              outcome: "filtered",
+              method: "POLL",
+              body: safeJsonStringify(pollPayload),
+              error: describeFailedWebhookFilter(failedPollFilter),
+            });
+            return yield* finishWithoutThread("succeeded", null);
+          }
+          const diffLines: string[] = [];
+          if (pollRes.truncated) {
+            diffLines.push("[Truncated: more events exist]");
+          }
+          if (pollRes.added.length > 0) {
+            diffLines.push(
+              `Added (${pollRes.added.length}):\n${safeJsonStringify(pollRes.added, 2)}`,
+            );
+          }
+          if (pollRes.updated.length > 0) {
+            diffLines.push(
+              `Updated (${pollRes.updated.length}):\n${safeJsonStringify(pollRes.updated, 2)}`,
+            );
+          }
+          resolvedPrompt = `${resolvedPrompt}\n\n${diffLines.join("\n\n")}`;
+        }
+
+        // Stage 2: Cooldown check across webhook and polled/scheduled triggers.
+        const effectiveCooldownSeconds =
+          active.schedule.type === "webhook"
+            ? (active.schedule.dedupe?.cooldownSeconds ?? active.cooldownSeconds ?? null)
+            : (active.cooldownSeconds ?? null);
+        if (effectiveCooldownSeconds !== null && effectiveCooldownSeconds > 0) {
+          const lastTriggeredAt = yield* getLastTriggeredAt(active.id);
+          if (lastTriggeredAt !== null) {
+            const elapsedMs = DateTime.toEpochMillis(startedAt) - Date.parse(lastTriggeredAt);
+            if (Number.isFinite(elapsedMs) && elapsedMs < effectiveCooldownSeconds * 1000) {
+              const cooldownMsg = `Skipped due to cooldown (${effectiveCooldownSeconds}s).`;
+              if (webhook !== undefined) {
+                yield* updateDeliveryOutcome(webhook.deliveryId, "cooldown", cooldownMsg);
+              } else {
+                yield* recordPipelineAudit({
+                  taskId: active.id,
+                  receivedAt: startedAtIso,
+                  outcome: "cooldown",
+                  error: cooldownMsg,
+                });
+              }
+              return yield* finishWithoutThread("succeeded", null);
+            }
+          }
+        }
+
+        // Stage 3: Lightweight 3-state semantic gate (all sources).
+        let gateDegradedOrGray = false;
+        let gateNotice: string | undefined = undefined;
+        if (active.semanticGate?.enabled === true && Option.isSome(textGenerationOpt)) {
+          const gateModelSelection = yield* resolveGateModel(active);
+          const gateRes = yield* evaluateSemanticGate({
+            cwd: process.cwd(),
+            modelSelection: gateModelSelection,
+            projectId: active.projectId,
+            policy: active.semanticGate.condition,
+            eventSummary: resolvedPrompt,
+            ...(active.semanticGate.dropConfidenceThreshold !== undefined
+              ? { dropConfidenceThreshold: active.semanticGate.dropConfidenceThreshold }
+              : {}),
+            ...(active.semanticGate.timeoutMs !== undefined
+              ? { timeoutMs: active.semanticGate.timeoutMs }
+              : {}),
+          }).pipe(Effect.provideService(TextGeneration.TextGeneration, textGenerationOpt.value));
+
+          if (!shouldPassSemanticGate(gateRes)) {
+            if (webhook !== undefined) {
+              yield* updateDeliveryOutcome(webhook.deliveryId, "gated_out", gateRes.reason);
+            } else {
+              yield* recordPipelineAudit({
+                taskId: active.id,
+                receivedAt: startedAtIso,
+                outcome: "gated_out",
+                renderedPrompt: resolvedPrompt,
+                error: gateRes.reason,
+              });
+            }
+            return yield* finishWithoutThread("succeeded", null);
+          }
+
+          if (isSemanticGateDegraded(gateRes)) {
+            gateDegradedOrGray = true;
+            gateNotice = `[Gate ${gateRes.outcome}: ${gateRes.degradedReason ?? ""}, ${gateRes.reason}]`;
+            const degradedOutcome: ScheduledTaskWebhookDeliveryOutcome =
+              gateRes.outcome === "gray_pass" ? "gray_passed" : "gate_error_passed";
+            if (webhook !== undefined) {
+              yield* updateDeliveryOutcome(webhook.deliveryId, degradedOutcome, gateRes.reason);
+            } else {
+              yield* recordPipelineAudit({
+                taskId: active.id,
+                receivedAt: startedAtIso,
+                outcome: degradedOutcome,
+                renderedPrompt: resolvedPrompt,
+                error: gateRes.reason,
+              });
+            }
+          }
+        }
+
+        // Stage 4: Bot 4-tier deterministic routing (replaces generic thread dispatch when bound).
+        if (active.targetBotId != null && botEventRouter !== null) {
+          const tier: BotEventActionTier = active.botActionTier ?? "wake_coordinator";
+          const payloadText =
+            gateNotice !== undefined ? `${gateNotice}\n\n${resolvedPrompt}` : resolvedPrompt;
+          const routeRes = yield* botEventRouter({
+            botId: active.targetBotId,
+            tier,
+            dedupeKey: `st:${active.id}:${webhook?.deliveryId ?? startedAtIso}`,
+            title: active.title,
+            summary: resolvedPrompt.slice(0, 240),
+            payloadText,
+            gateDegradedOrGray,
+            ...(gateNotice !== undefined ? { gateNotice } : {}),
+          });
+          const routedOutcome = botTierToDeliveryOutcome(routeRes.tier);
+          if (webhook !== undefined) {
+            yield* updateDeliveryOutcome(webhook.deliveryId, routedOutcome, null);
+            yield* Ref.set(webhook.dispatched, true);
+          } else {
+            yield* recordPipelineAudit({
+              taskId: active.id,
+              receivedAt: startedAtIso,
+              outcome: routedOutcome,
+              renderedPrompt: payloadText,
+            });
+          }
+          return yield* finishWithoutThread("succeeded", null, { markTriggered: true });
+        }
+
+        const prompt =
+          gateNotice !== undefined ? `${gateNotice}\n\n${resolvedPrompt}` : resolvedPrompt;
         const threadMode = scheduledTaskThreadMode(active);
 
         // A bound thread can move to another project (No project to a project) while
@@ -1247,6 +1778,9 @@ export const layer = Layer.effect(
               );
 
         const runSucceeded = result._tag === "Success";
+        if (runSucceeded) {
+          yield* touchLastTriggeredAt(active.id, startedAtIso);
+        }
         if (webhook !== undefined && runSucceeded) yield* Ref.set(webhook.dispatched, true);
         const completedAt = yield* localNow;
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
@@ -1722,6 +2256,41 @@ export const layer = Layer.effect(
         lastRunStatus: existingTask?.lastRunStatus ?? "never",
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
+        ...(input.eventSource !== undefined
+          ? { eventSource: input.eventSource }
+          : existingTask?.eventSource !== undefined
+            ? { eventSource: existingTask.eventSource }
+            : {}),
+        ...(input.eventFilters !== undefined
+          ? { eventFilters: input.eventFilters }
+          : existingTask?.eventFilters !== undefined
+            ? { eventFilters: existingTask.eventFilters }
+            : {}),
+        ...(input.eventFilterCombinator !== undefined
+          ? { eventFilterCombinator: input.eventFilterCombinator }
+          : existingTask?.eventFilterCombinator !== undefined
+            ? { eventFilterCombinator: existingTask.eventFilterCombinator }
+            : {}),
+        ...(input.cooldownSeconds !== undefined
+          ? { cooldownSeconds: input.cooldownSeconds }
+          : existingTask?.cooldownSeconds !== undefined
+            ? { cooldownSeconds: existingTask.cooldownSeconds }
+            : {}),
+        ...(input.semanticGate !== undefined
+          ? { semanticGate: input.semanticGate }
+          : existingTask?.semanticGate !== undefined
+            ? { semanticGate: existingTask.semanticGate }
+            : {}),
+        ...(input.targetBotId !== undefined
+          ? { targetBotId: input.targetBotId }
+          : existingTask?.targetBotId !== undefined
+            ? { targetBotId: existingTask.targetBotId }
+            : {}),
+        ...(input.botActionTier !== undefined
+          ? { botActionTier: input.botActionTier }
+          : existingTask?.botActionTier !== undefined
+            ? { botActionTier: existingTask.botActionTier }
+            : {}),
       };
       yield* saveTask(
         task,
@@ -2465,7 +3034,11 @@ export const layer = Layer.effect(
             });
           });
 
-          const failedFilter = findFailedWebhookFilter(schedule.filters ?? [], request);
+          const failedFilter = findFailedWebhookFilter(
+            schedule.filters ?? [],
+            request,
+            task.eventFilterCombinator ?? "and",
+          );
           if (failedFilter !== null) {
             if (yield* takeFilteredLogSlot(task.id, DateTime.toEpochMillis(now))) {
               yield* log("filtered", {
@@ -2712,9 +3285,10 @@ export const layer = Layer.effect(
                 delivery_id: string;
                 task_json: string;
                 request_json: string;
+                collected_requests_json: string | null;
                 state: string;
               }>`
-              SELECT delivery_id, task_json, request_json, state FROM scheduled_task_webhook_pending
+              SELECT delivery_id, task_json, request_json, collected_requests_json, state FROM scheduled_task_webhook_pending
               WHERE task_id = ${taskId} AND state IN ('dispatching', 'running', 'completed', 'failed') ORDER BY due_at, rowid LIMIT 1
             `.pipe(NodeSqliteClient.readOnly);
               if (entry === undefined) return;
@@ -2736,7 +3310,11 @@ export const layer = Layer.effect(
                   current?.createdAt === snapshot.createdAt && current.prompt !== snapshot.prompt
                     ? { ...snapshot, prompt: current.prompt }
                     : snapshot;
-                const request = yield* decodePendingRequest(entry.request_json);
+                const decodedRequest = yield* decodePendingRequest(entry.request_json);
+                const request = materializePendingWebhookRequest(
+                  decodedRequest,
+                  entry.collected_requests_json,
+                );
                 const frameId = Buffer.from(yield* random.randomBytes(6)).toString("hex");
                 return {
                   task,
@@ -2802,6 +3380,285 @@ export const layer = Layer.effect(
     });
     yield* scheduler.register("webhook-coalescing", dispatchPending());
 
+    const getHealth: ScheduledTaskService["Service"]["getHealth"] = Effect.fn(
+      "ScheduledTaskService.getHealth",
+    )(function* (input) {
+      const task = yield* loadTask(input.id);
+      const sourceId = `task:${task.id}`;
+      const pollerState = Option.isSome(eventSourcePollerOpt)
+        ? yield* eventSourcePollerOpt.value.getState(sourceId)
+        : yield* sql<{
+            cursor: string | null;
+            consecutive_errors: number;
+            last_healthy_at: string | null;
+            truncated: number;
+          }>`
+            SELECT cursor, consecutive_errors, last_healthy_at, truncated
+            FROM event_source_state
+            WHERE source_id = ${sourceId}
+            LIMIT 1
+          `.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.map((rows) =>
+              rows[0] === undefined
+                ? null
+                : {
+                    cursor: rows[0].cursor,
+                    consecutiveErrors: Number(rows[0].consecutive_errors ?? 0),
+                    lastHealthyAt: rows[0].last_healthy_at,
+                    truncated: Number(rows[0].truncated ?? 0) !== 0,
+                  },
+            ),
+            Effect.orElseSucceed(() => null),
+          );
+
+      const deliveries = yield* sql<{ outcome: string }>`
+        SELECT outcome FROM scheduled_task_webhook_deliveries
+        WHERE task_id = ${task.id}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError((cause) =>
+          taskError("Could not read scheduled task health.", { taskId: task.id, cause }),
+        ),
+      );
+
+      let filteredCount = 0;
+      let gatedOutCount = 0;
+      let degradedPassCount = 0;
+      let cooldownCount = 0;
+      let dispatchedCount = 0;
+      for (const row of deliveries) {
+        switch (row.outcome) {
+          case "filtered":
+            filteredCount += 1;
+            break;
+          case "gated_out":
+            gatedOutCount += 1;
+            break;
+          case "gray_passed":
+          case "gate_error_passed":
+            degradedPassCount += 1;
+            break;
+          case "cooldown":
+            cooldownCount += 1;
+            break;
+          case "accepted":
+          case "routed_archive":
+          case "routed_quiet":
+          case "routed_worker":
+          case "routed_wake":
+            dispatchedCount += 1;
+            break;
+        }
+      }
+
+      const consecutiveErrors = pollerState?.consecutiveErrors ?? 0;
+      const truncated = pollerState?.truncated ?? false;
+      const status = !task.enabled
+        ? ("paused" as const)
+        : consecutiveErrors >= 3
+          ? ("disconnected" as const)
+          : consecutiveErrors > 0 || task.lastRunStatus === "failed" || truncated
+            ? ("degraded" as const)
+            : ("healthy" as const);
+
+      return {
+        taskId: task.id,
+        status,
+        consecutiveErrors,
+        lastHealthyAt: pollerState?.lastHealthyAt ?? task.lastRunAt,
+        truncated,
+        cursor: pollerState?.cursor ?? null,
+        totalDeliveries: deliveries.length,
+        filteredCount,
+        gatedOutCount,
+        degradedPassCount,
+        cooldownCount,
+        dispatchedCount,
+      } satisfies ScheduledTaskSourceHealth;
+    });
+
+    const replay: ScheduledTaskService["Service"]["replay"] = Effect.fn(
+      "ScheduledTaskService.replay",
+    )(function* (input) {
+      const task = yield* loadTask(input.id);
+
+      let filterInput: FilterableEventInput = {};
+      let sampleWebhookReq: WebhookRequest | null = null;
+      let sampleSummaryText = "";
+
+      if (input.samplePayload !== undefined) {
+        const raw = input.samplePayload;
+        if (
+          raw !== null &&
+          typeof raw === "object" &&
+          !Array.isArray(raw) &&
+          ("body" in raw ||
+            "headers" in raw ||
+            "query" in raw ||
+            "event" in raw ||
+            "diff" in raw ||
+            "prev" in raw)
+        ) {
+          filterInput = raw as EventFilterPayload;
+        } else {
+          filterInput = { body: raw, event: raw };
+        }
+        sampleSummaryText = typeof raw === "string" ? raw : safeJsonStringify(raw, 2);
+      } else {
+        const deliveryRows = yield* (
+          input.deliveryId !== undefined
+            ? sql<WebhookDeliveryRow>`
+                SELECT d.*, 0 AS pending_window
+                FROM scheduled_task_webhook_deliveries d
+                WHERE task_id = ${task.id} AND delivery_id = ${input.deliveryId}
+                LIMIT 1
+              `
+            : sql<WebhookDeliveryRow>`
+                SELECT d.*, 0 AS pending_window
+                FROM scheduled_task_webhook_deliveries d
+                WHERE task_id = ${task.id}
+                ORDER BY received_at DESC, rowid DESC
+                LIMIT 1
+              `
+        ).pipe(
+          NodeSqliteClient.readOnly,
+          Effect.orElseSucceed(() => [] as ReadonlyArray<WebhookDeliveryRow>),
+        );
+        const deliveryRow = deliveryRows[0];
+        if (deliveryRow !== undefined) {
+          const req: WebhookRequest = {
+            method: deliveryRow.method,
+            path: `/api/hooks/${task.id}`,
+            query: deliveryRow.query,
+            headers: deliveryHeaders(deliveryRow),
+            bodyText: deliveryRow.body,
+          };
+          sampleWebhookReq = req;
+          filterInput = req;
+          sampleSummaryText = deliveryRow.body;
+        } else {
+          const snapshotRows = yield* sql<{ last_snapshot_json: string | null }>`
+            SELECT last_snapshot_json FROM event_source_state
+            WHERE source_id = ${`task:${task.id}`}
+            LIMIT 1
+          `.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.orElseSucceed(() => [] as ReadonlyArray<{ last_snapshot_json: string | null }>),
+          );
+          const snap = snapshotRows[0]?.last_snapshot_json ?? null;
+          if (snap !== null) {
+            filterInput = parseReplaySnapshotPayload(snap);
+            sampleSummaryText = snap;
+          }
+        }
+      }
+
+      const filters =
+        task.schedule.type === "webhook"
+          ? (task.schedule.filters ?? task.eventFilters ?? [])
+          : (task.eventFilters ?? []);
+      const combinator = task.eventFilterCombinator ?? "and";
+      const failedFilter = findFailedWebhookFilter(filters, filterInput, combinator);
+      const matchedFilters = failedFilter === null;
+      const failedFilterDescription =
+        failedFilter === null ? null : describeFailedWebhookFilter(failedFilter);
+
+      const resolvedPrompt =
+        sampleWebhookReq !== null
+          ? renderWebhookPrompt(task.prompt, sampleWebhookReq, "replay").prompt
+          : sampleSummaryText !== ""
+            ? `${task.prompt}\n\n${sampleSummaryText}`
+            : task.prompt;
+
+      let gateOutcome: ScheduledTaskReplayResult["gateOutcome"] = null;
+      let gateConfidence: number | null = null;
+      let gateReason: string | null = null;
+      let gateDegradedReason: string | null = null;
+      let gateLatencyMs: number | null = null;
+      let gateModelLabel: string | null = null;
+      let gateDegradedOrGray = false;
+      let gateNotice: string | undefined = undefined;
+
+      if (
+        matchedFilters &&
+        input.runSemanticGate !== false &&
+        task.semanticGate?.enabled === true &&
+        Option.isSome(textGenerationOpt)
+      ) {
+        const gateModelSelection = yield* resolveGateModel(task);
+        const gateRes = yield* evaluateSemanticGate({
+          cwd: process.cwd(),
+          modelSelection: gateModelSelection,
+          projectId: task.projectId,
+          policy: task.semanticGate.condition,
+          eventSummary: resolvedPrompt,
+          ...(task.semanticGate.dropConfidenceThreshold !== undefined
+            ? { dropConfidenceThreshold: task.semanticGate.dropConfidenceThreshold }
+            : {}),
+          ...(task.semanticGate.timeoutMs !== undefined
+            ? { timeoutMs: task.semanticGate.timeoutMs }
+            : {}),
+        }).pipe(Effect.provideService(TextGeneration.TextGeneration, textGenerationOpt.value));
+
+        gateOutcome = gateRes.outcome;
+        gateConfidence = gateRes.confidence;
+        gateReason = gateRes.reason;
+        gateDegradedReason = gateRes.degradedReason ?? null;
+        gateLatencyMs = gateRes.latencyMs;
+        gateModelLabel = gateRes.modelLabel;
+        if (isSemanticGateDegraded(gateRes)) {
+          gateDegradedOrGray = true;
+          gateNotice = `[Gate ${gateRes.outcome}: ${gateRes.degradedReason ?? ""}, ${gateRes.reason}]`;
+        }
+      }
+
+      const blockedByPipeline = !matchedFilters || gateOutcome === "drop";
+      let resolvedTier: BotEventActionTier | null =
+        task.botActionTier ?? (task.targetBotId != null ? "wake_coordinator" : null);
+      let wouldWakeCoordinator = false;
+      let previewText: string | null = null;
+
+      if (!blockedByPipeline) {
+        const payloadText =
+          gateNotice !== undefined ? `${gateNotice}\n\n${resolvedPrompt}` : resolvedPrompt;
+        if (task.targetBotId != null && botEventRouter !== null) {
+          const routeRes = yield* botEventRouter({
+            botId: task.targetBotId,
+            tier: resolvedTier ?? "wake_coordinator",
+            dedupeKey: `st:${task.id}:replay`,
+            title: task.title,
+            summary: resolvedPrompt.slice(0, 240),
+            payloadText,
+            gateDegradedOrGray,
+            ...(gateNotice !== undefined ? { gateNotice } : {}),
+            dryRun: true,
+          });
+          resolvedTier = routeRes.tier;
+          wouldWakeCoordinator = routeRes.wouldWakeCoordinator;
+          previewText = routeRes.previewText;
+        } else {
+          wouldWakeCoordinator = resolvedTier === null || resolvedTier === "wake_coordinator";
+          previewText = payloadText.slice(0, 500);
+        }
+      }
+
+      return {
+        taskId: task.id,
+        matchedFilters,
+        failedFilterDescription,
+        gateOutcome,
+        gateConfidence,
+        gateReason,
+        gateDegradedReason,
+        gateLatencyMs,
+        gateModelLabel,
+        resolvedTier,
+        wouldWakeCoordinator,
+        previewText,
+      } satisfies ScheduledTaskReplayResult;
+    });
+
     return ScheduledTaskService.of({
       list,
       subscribeList,
@@ -2814,8 +3671,12 @@ export const layer = Layer.effect(
       rotateWebhookToken,
       listWebhookDeliveries,
       getWebhookDelivery,
+      getHealth,
+      replay,
       triggerWebhook,
       registerPromptResolver,
+      registerBotEventRouter,
+      registerGateModelResolver,
     });
   }),
 );

@@ -126,6 +126,13 @@ const ScheduledTaskWebhookDedupe = Schema.Struct({
   coalesceWindowSeconds: Schema.optional(
     Schema.Int.check(Schema.isBetween({ minimum: 10, maximum: 3600 })),
   ),
+  coalesceMode: Schema.optional(Schema.Literals(["latest", "collect"])),
+  coalesceMaxItems: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: 50 })),
+  ),
+  cooldownSeconds: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 5, maximum: 86_400 })),
+  ),
 }).annotate({
   description: "Replay and coalesce key templates. Window in seconds, default 120.",
 });
@@ -133,7 +140,7 @@ const ScheduledTaskWebhookDedupe = Schema.Struct({
 export const MAX_WEBHOOK_FILTERS = 16;
 
 const WebhookFilterPath = TrimmedNonEmptyString.check(
-  Schema.isPattern(/^(body|headers|query)(\.|$)/),
+  Schema.isPattern(/^(body|headers|query|event|diff|prev)(\.|$)/),
 );
 
 /**
@@ -147,8 +154,21 @@ const WebhookFilterListValue = Schema.String.check(
 export const ScheduledTaskWebhookFilter = Schema.Union([
   Schema.Struct({
     path: WebhookFilterPath,
-    op: Schema.Literals(["equals", "notEquals", "startsWith"]),
+    op: Schema.Literals([
+      "equals",
+      "notEquals",
+      "startsWith",
+      "endsWith",
+      "contains",
+      "notContains",
+      "regex",
+    ]),
     value: Schema.String,
+  }),
+  Schema.Struct({
+    path: WebhookFilterPath,
+    op: Schema.Literals(["gt", "gte", "lt", "lte"]),
+    value: Schema.Number,
   }),
   Schema.Struct({
     path: WebhookFilterPath,
@@ -158,10 +178,70 @@ export const ScheduledTaskWebhookFilter = Schema.Union([
   Schema.Struct({ path: WebhookFilterPath, op: Schema.Literal("exists") }),
 ]).annotate({
   description:
-    "Path: `headers.x-event` or `body.action`. String compare. Objects pass only 'exists'. A `[]` segment matches any array item. `notEquals` passes only if no item equals.",
+    "Path: `headers.x-event`, `body.action`, or `event.status`. String or numeric compare. Objects pass only 'exists'. A `[]` segment matches any array item. `notEquals` passes only if no item equals.",
 });
 export type ScheduledTaskWebhookFilter = typeof ScheduledTaskWebhookFilter.Type;
 export type ScheduledTaskWebhookFilterOp = ScheduledTaskWebhookFilter["op"];
+
+export const ScheduledTaskFilterCombinator = Schema.Literals(["and", "or"]);
+export type ScheduledTaskFilterCombinator = typeof ScheduledTaskFilterCombinator.Type;
+
+export const BotEventActionTier = Schema.Literals([
+  "archive",
+  "quiet_absorb",
+  "dispatch_worker",
+  "wake_coordinator",
+]);
+export type BotEventActionTier = typeof BotEventActionTier.Type;
+
+export const ScheduledTaskMcpPollSource = Schema.Struct({
+  type: Schema.Literal("mcp_poll"),
+  serverName: TrimmedNonEmptyString,
+  tool: TrimmedNonEmptyString,
+  arguments: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  itemsPath: Schema.optional(TrimmedNonEmptyString),
+  idPath: Schema.optional(TrimmedNonEmptyString),
+  cursorPath: Schema.optional(TrimmedNonEmptyString),
+  cursorArg: Schema.optional(TrimmedNonEmptyString),
+  hasMorePath: Schema.optional(TrimmedNonEmptyString),
+  watermarkPath: Schema.optional(TrimmedNonEmptyString),
+  maxItems: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+});
+export type ScheduledTaskMcpPollSource = typeof ScheduledTaskMcpPollSource.Type;
+
+export const ScheduledTaskHttpPollSource = Schema.Struct({
+  type: Schema.Literal("http_poll"),
+  url: TrimmedNonEmptyString,
+  method: Schema.optional(Schema.Literals(["GET", "POST"])),
+  headers: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  body: Schema.optional(Schema.String),
+  itemsPath: Schema.optional(TrimmedNonEmptyString),
+  idPath: Schema.optional(TrimmedNonEmptyString),
+  cursorPath: Schema.optional(TrimmedNonEmptyString),
+  hasMorePath: Schema.optional(TrimmedNonEmptyString),
+  watermarkPath: Schema.optional(TrimmedNonEmptyString),
+  maxItems: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+});
+export type ScheduledTaskHttpPollSource = typeof ScheduledTaskHttpPollSource.Type;
+
+export const ScheduledTaskEventSource = Schema.Union([
+  ScheduledTaskMcpPollSource,
+  ScheduledTaskHttpPollSource,
+]);
+export type ScheduledTaskEventSource = typeof ScheduledTaskEventSource.Type;
+
+export const ScheduledTaskSemanticGate = Schema.Struct({
+  enabled: Schema.Boolean,
+  condition: TrimmedNonEmptyString,
+  dropConfidenceThreshold: Schema.optional(
+    Schema.Number.check(Schema.isBetween({ minimum: 0.5, maximum: 0.99 })),
+  ),
+  timeoutMs: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 1000, maximum: 60_000 })),
+  ),
+  modelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+});
+export type ScheduledTaskSemanticGate = typeof ScheduledTaskSemanticGate.Type;
 
 const ScheduledTaskWebhookFilters = Schema.Array(ScheduledTaskWebhookFilter)
   .check(Schema.isMaxLength(MAX_WEBHOOK_FILTERS))
@@ -279,6 +359,15 @@ export const ScheduledTask = Schema.Struct({
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   /** Why the task cannot run regardless of `enabled`, such as a managed policy refusing webhooks. */
   blockedByPolicy: Schema.optionalKey(Schema.String),
+  eventSource: Schema.optional(Schema.NullOr(ScheduledTaskEventSource)),
+  eventFilters: Schema.optional(ScheduledTaskWebhookFilters),
+  eventFilterCombinator: Schema.optional(ScheduledTaskFilterCombinator),
+  cooldownSeconds: Schema.optional(
+    Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 5, maximum: 86_400 }))),
+  ),
+  semanticGate: Schema.optional(Schema.NullOr(ScheduledTaskSemanticGate)),
+  targetBotId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  botActionTier: Schema.optional(Schema.NullOr(BotEventActionTier)),
 });
 export type ScheduledTask = typeof ScheduledTask.Type;
 
@@ -316,6 +405,15 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
+  eventSource: Schema.optional(Schema.NullOr(ScheduledTaskEventSource)),
+  eventFilters: Schema.optional(ScheduledTaskWebhookFilters),
+  eventFilterCombinator: Schema.optional(ScheduledTaskFilterCombinator),
+  cooldownSeconds: Schema.optional(
+    Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 5, maximum: 86_400 }))),
+  ),
+  semanticGate: Schema.optional(Schema.NullOr(ScheduledTaskSemanticGate)),
+  targetBotId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  botActionTier: Schema.optional(Schema.NullOr(BotEventActionTier)),
 });
 export type ScheduledTaskUpsertInput = typeof ScheduledTaskUpsertInput.Type;
 
@@ -355,6 +453,17 @@ export const ScheduledTaskWebhookDeliveryOutcome = Schema.Literals([
   "rate_limited",
   "expired",
   "filtered",
+  "gated_out",
+  "gray_passed",
+  "gate_error_passed",
+  "cooldown",
+  "baseline",
+  "poll_unchanged",
+  "poll_error",
+  "routed_archive",
+  "routed_quiet",
+  "routed_worker",
+  "routed_wake",
 ]);
 export type ScheduledTaskWebhookDeliveryOutcome = typeof ScheduledTaskWebhookDeliveryOutcome.Type;
 
@@ -429,6 +538,59 @@ export const ScheduledTaskRunNowResult = Schema.Struct({
   task: ScheduledTask,
 });
 export type ScheduledTaskRunNowResult = typeof ScheduledTaskRunNowResult.Type;
+
+export const ScheduledTaskHealthStatus = Schema.Literals([
+  "healthy",
+  "degraded",
+  "disconnected",
+  "paused",
+]);
+export type ScheduledTaskHealthStatus = typeof ScheduledTaskHealthStatus.Type;
+
+export const ScheduledTaskSourceHealth = Schema.Struct({
+  taskId: ScheduledTaskId,
+  status: ScheduledTaskHealthStatus,
+  consecutiveErrors: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  lastHealthyAt: Schema.NullOr(IsoDateTime),
+  truncated: Schema.Boolean,
+  cursor: Schema.NullOr(Schema.String),
+  totalDeliveries: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  filteredCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  gatedOutCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  degradedPassCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  cooldownCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  dispatchedCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type ScheduledTaskSourceHealth = typeof ScheduledTaskSourceHealth.Type;
+
+export const ScheduledTaskGetHealthInput = Schema.Struct({
+  id: ScheduledTaskId,
+});
+export type ScheduledTaskGetHealthInput = typeof ScheduledTaskGetHealthInput.Type;
+
+export const ScheduledTaskReplayInput = Schema.Struct({
+  id: ScheduledTaskId,
+  deliveryId: Schema.optional(ScheduledTaskWebhookDeliveryId),
+  samplePayload: Schema.optional(Schema.Unknown),
+  runSemanticGate: Schema.optional(Schema.Boolean),
+});
+export type ScheduledTaskReplayInput = typeof ScheduledTaskReplayInput.Type;
+
+export const ScheduledTaskReplayResult = Schema.Struct({
+  taskId: ScheduledTaskId,
+  matchedFilters: Schema.Boolean,
+  failedFilterDescription: Schema.NullOr(Schema.String),
+  gateOutcome: Schema.NullOr(Schema.Literals(["pass", "drop", "gray_pass", "error_pass"])),
+  gateConfidence: Schema.NullOr(Schema.Number),
+  gateReason: Schema.NullOr(Schema.String),
+  gateDegradedReason: Schema.NullOr(Schema.String),
+  gateLatencyMs: Schema.NullOr(Schema.Number),
+  gateModelLabel: Schema.NullOr(Schema.String),
+  resolvedTier: Schema.NullOr(BotEventActionTier),
+  wouldWakeCoordinator: Schema.Boolean,
+  previewText: Schema.NullOr(Schema.String),
+});
+export type ScheduledTaskReplayResult = typeof ScheduledTaskReplayResult.Type;
 
 export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()(
   "ScheduledTaskError",

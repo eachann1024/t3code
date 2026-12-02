@@ -65,6 +65,8 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { EventSourcePoller } from "../scheduledTasks/EventSourcePoller.ts";
+import { ExternalMcpClient } from "../mcp/ExternalMcpClient.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
@@ -340,6 +342,9 @@ const layerSecretRequestsProvided = SecretRequests.layer.pipe(
 const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
+const layerEventSourcePollerProvided = EventSourcePoller.layer.pipe(
+  Layer.provide(ExternalMcpClient.layer),
+);
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -347,6 +352,9 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
       layerThreadManagementProvided,
       layerManagedProjectFoldersProvided,
       layerSecretRequestsProvided,
+      layerEventSourcePollerProvided,
+    ).pipe(
+      Layer.provideMerge(TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer))),
     ),
   ),
 );

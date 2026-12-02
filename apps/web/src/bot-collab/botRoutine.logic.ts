@@ -1,5 +1,13 @@
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
-import { type BotWeekday, formatBotMinutesOfDay, normalizeBotWeekdays } from "@t3tools/contracts";
+import {
+  type BotEventActionTier,
+  type BotWeekday,
+  type ScheduledTask,
+  type ScheduledTaskHealthStatus,
+  type ScheduledTaskReplayResult,
+  formatBotMinutesOfDay,
+  normalizeBotWeekdays,
+} from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { msg } from "gt-react";
 
@@ -233,4 +241,73 @@ export function formatNextRoutineRunLabel(
 export function timelinePercent(minutes: number): string {
   const clamped = Math.max(0, Math.min(1440, minutes));
   return `${((clamped / 1440) * 100).toFixed(2)}%`;
+}
+
+export function filterBotEventTriggers(
+  tasks: ReadonlyArray<ScheduledTask>,
+  botId: string,
+): ReadonlyArray<ScheduledTask> {
+  return tasks.filter((task) => task.targetBotId === botId);
+}
+
+export function botActionTierLabel(
+  tier: BotEventActionTier | null | undefined,
+  resolve: MessageResolver = m,
+): string {
+  switch (tier) {
+    case "archive":
+      return resolve(msg("Tier 0 · Archive"));
+    case "quiet_absorb":
+      return resolve(msg("Tier 1 · Quiet absorb"));
+    case "dispatch_worker":
+      return resolve(msg("Tier 2 · Dispatch worker"));
+    case "wake_coordinator":
+      return resolve(msg("Tier 3 · Wake Bot"));
+    default:
+      return resolve(msg("Default"));
+  }
+}
+
+export function scheduledTaskHealthLabel(
+  status: ScheduledTaskHealthStatus,
+  resolve: MessageResolver = m,
+): string {
+  switch (status) {
+    case "healthy":
+      return resolve(msg("Healthy"));
+    case "degraded":
+      return resolve(msg("Degraded"));
+    case "disconnected":
+      return resolve(msg("Disconnected"));
+    case "paused":
+      return resolve(msg("Paused"));
+  }
+}
+
+export function scheduledTaskTriggerTypeLabel(
+  task: Pick<ScheduledTask, "schedule" | "eventSource">,
+  resolve: MessageResolver = m,
+): string {
+  if (task.eventSource?.type === "mcp_poll") return resolve(msg("MCP poll"));
+  if (task.eventSource?.type === "http_poll") return resolve(msg("HTTP poll"));
+  if (task.schedule.type === "webhook") return resolve(msg("Webhook"));
+  return resolve(msg("Schedule"));
+}
+
+export function replayGateOutcomeLabel(
+  outcome: ScheduledTaskReplayResult["gateOutcome"],
+  resolve: MessageResolver = m,
+): string {
+  switch (outcome) {
+    case "pass":
+      return resolve(msg("Passed"));
+    case "drop":
+      return resolve(msg("Dropped"));
+    case "gray_pass":
+      return resolve(msg("Gray pass"));
+    case "error_pass":
+      return resolve(msg("Error pass"));
+    default:
+      return resolve(msg("Skipped"));
+  }
 }

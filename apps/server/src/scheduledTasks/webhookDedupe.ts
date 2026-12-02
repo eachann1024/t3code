@@ -61,7 +61,8 @@ export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhook
   if (coalesceKey === "") return "run" as const;
   const pending = yield* sql<{
     delivery_id: string;
-  }>`SELECT delivery_id FROM scheduled_task_webhook_pending
+    collected_requests_json: string | null;
+  }>`SELECT delivery_id, collected_requests_json FROM scheduled_task_webhook_pending
     WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at > ${now}`;
   const logCoalesced = pending.length > 0 ? yield* reserveCoalescedLog : true;
   if (pending.length === 0) {
@@ -70,24 +71,40 @@ export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhook
   }
   // Coalesced requests retain their validation slot, bounding writes without dropping accepted payloads.
   yield* claimReplayKey(task.id, replayKey, pending[0]?.delivery_id ?? deliveryId, now);
-  const requestJson = yield* encodePendingRequest({
+  const requestPayload: PendingWebhookRequest = {
     method: request.method,
     path: request.path,
     query: request.query,
     headers: request.headers,
     bodyText: request.bodyText,
-  });
+  };
+  const requestJson = yield* encodePendingRequest(requestPayload);
+  const isCollectMode = dedupe.coalesceMode === "collect";
+  const maxItems = dedupe.coalesceMaxItems ?? 20;
   if (pending.length > 0) {
-    yield* sql`UPDATE scheduled_task_webhook_pending SET request_json = ${requestJson},
-      delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ${deliveryId}) WHERE delivery_id = ${pending[0]!.delivery_id}`;
-    yield* replaceDeliveryRequest(pending[0]!.delivery_id);
+    const existingRow = pending[0]!;
+    if (isCollectMode) {
+      const collected = parseCollectedRequests(existingRow.collected_requests_json);
+      if (collected.length < maxItems) {
+        collected.push(requestPayload);
+      }
+      const nextCollectedJson = encodeCollectedRequests(collected);
+      yield* sql`UPDATE scheduled_task_webhook_pending SET request_json = ${requestJson},
+        collected_requests_json = ${nextCollectedJson},
+        delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ${deliveryId}) WHERE delivery_id = ${existingRow.delivery_id}`;
+    } else {
+      yield* sql`UPDATE scheduled_task_webhook_pending SET request_json = ${requestJson},
+        delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ${deliveryId}) WHERE delivery_id = ${existingRow.delivery_id}`;
+    }
+    yield* replaceDeliveryRequest(existingRow.delivery_id);
     return logCoalesced ? ("coalesced" as const) : ("coalesced_unlogged" as const);
   }
   // Expired windows are immutable, even if the scheduler has not dispatched them yet.
   yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching'
     WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at <= ${now}`;
-  yield* sql`INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json)
-    VALUES (${deliveryId}, ${task.id}, ${coalesceKey}, ${now + (dedupe.coalesceWindowSeconds ?? 120) * 1000}, ${yield* encodePendingTask(task)}, ${requestJson}, json_array(${deliveryId}))`;
+  const initialCollectedJson = isCollectMode ? encodeCollectedRequests([requestPayload]) : null;
+  yield* sql`INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json, collected_requests_json)
+    VALUES (${deliveryId}, ${task.id}, ${coalesceKey}, ${now + (dedupe.coalesceWindowSeconds ?? 120) * 1000}, ${yield* encodePendingTask(task)}, ${requestJson}, json_array(${deliveryId}), ${initialCollectedJson})`;
   return "pending" as const;
 });
 
@@ -113,16 +130,79 @@ export const acceptImmediateWebhookDedupe = Effect.fn(
 const PendingTaskJson = Schema.fromJsonString(ScheduledTask);
 export const encodePendingTask = Schema.encodeEffect(PendingTaskJson);
 export const decodePendingTask = Schema.decodeUnknownEffect(PendingTaskJson);
-const PendingRequestJson = Schema.fromJsonString(
-  Schema.Struct({
-    method: Schema.String,
-    path: Schema.String,
-    query: Schema.String,
-    headers: Schema.Record(Schema.String, Schema.String),
-    bodyText: Schema.String,
-  }),
-);
+const PendingRequestSchema = Schema.Struct({
+  method: Schema.String,
+  path: Schema.String,
+  query: Schema.String,
+  headers: Schema.Record(Schema.String, Schema.String),
+  bodyText: Schema.String,
+});
+type PendingWebhookRequest = typeof PendingRequestSchema.Type;
+const PendingRequestJson = Schema.fromJsonString(PendingRequestSchema);
 const encodePendingRequest = Schema.encodeEffect(PendingRequestJson);
 export const decodePendingRequest = Schema.decodeUnknownEffect(PendingRequestJson);
+
+function encodeCollectedRequests(requests: ReadonlyArray<PendingWebhookRequest>): string {
+  return JSON.stringify(requests);
+}
+
+function parseCollectedRequests(raw: string | null | undefined): PendingWebhookRequest[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const results: PendingWebhookRequest[] = [];
+    for (const item of parsed) {
+      if (
+        item !== null &&
+        typeof item === "object" &&
+        typeof (item as Record<string, unknown>).method === "string" &&
+        typeof (item as Record<string, unknown>).path === "string" &&
+        typeof (item as Record<string, unknown>).query === "string" &&
+        typeof (item as Record<string, unknown>).bodyText === "string" &&
+        typeof (item as Record<string, unknown>).headers === "object" &&
+        (item as Record<string, unknown>).headers !== null
+      ) {
+        results.push(item as PendingWebhookRequest);
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function tryParseJsonBody(bodyText: string): unknown {
+  try {
+    return JSON.parse(bodyText) as unknown;
+  } catch {
+    return bodyText;
+  }
+}
+
+/**
+ * When `coalesceMode === "collect"` gathered multiple events in a window,
+ * synthesize a single request whose JSON body is `{ collectedCount, events }`
+ * while preserving the latest request's headers and query.
+ */
+export function materializePendingWebhookRequest(
+  latest: WebhookRequest,
+  collectedRequestsJson: string | null | undefined,
+): WebhookRequest {
+  const collected = parseCollectedRequests(collectedRequestsJson);
+  if (collected.length <= 1) return latest;
+  const last = collected[collected.length - 1]!;
+  return {
+    method: last.method,
+    path: last.path,
+    query: last.query,
+    headers: { ...last.headers, "content-type": "application/json" },
+    bodyText: JSON.stringify({
+      collectedCount: collected.length,
+      events: collected.map((item) => tryParseJsonBody(item.bodyText)),
+    }),
+  };
+}
+
 export const dedupeError = (cause: unknown) =>
   new ScheduledTaskError({ message: "Could not persist webhook dedupe state.", cause });

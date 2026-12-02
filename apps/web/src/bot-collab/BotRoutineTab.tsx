@@ -13,6 +13,9 @@ import {
   type ModelSelection,
   ProjectId,
   type ProviderInstanceId,
+  type ScheduledTask,
+  type ScheduledTaskHealthStatus,
+  type ScheduledTaskReplayResult,
   clampBotPatrolIntervalHours,
   computePatrolRunMinutes,
   formatBotMinutesOfDay,
@@ -22,8 +25,9 @@ import {
   parseBotTimeOfDayMinutes,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
+import { useNavigate } from "@tanstack/react-router";
 import { T, Var, useGT, useLocale, useMessages } from "gt-react";
-import { XIcon } from "lucide-react";
+import { PlayIcon, PlusIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
 import { ProviderModelPicker } from "../components/chat/ProviderModelPicker";
@@ -32,6 +36,7 @@ import {
   SETTINGS_PICKER_TRIGGER_CLASSNAME,
   SettingResetButton,
 } from "../components/settings/settingsLayout";
+import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { TimeField } from "../components/ui/date-time-picker";
@@ -43,17 +48,24 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../modelSelection";
 import { providerInstanceEntriesFor } from "../providerInstances";
+import { useEnvironmentQuery } from "../state/query";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../state/server";
+import { useAtomCommand } from "../state/use-atom-command";
 import { formatDayAwareTimestamp, formatTimeOfDay } from "../timestampFormat";
 import { cn } from "~/lib/utils";
 import {
+  botActionTierLabel,
   computeNextRoutineRun,
+  filterBotEventTriggers,
   formatBotDaysSummary,
   formatNextRoutineRunLabel,
   formatShortCalendarWeekday,
   fullWeekdayLabel,
   getWallClockInTimeZone,
+  replayGateOutcomeLabel,
   resolveBotTimeZoneInfo,
+  scheduledTaskHealthLabel,
+  scheduledTaskTriggerTypeLabel,
   shortWeekdayToggleLabel,
   timelinePercent,
 } from "./botRoutine.logic";
@@ -214,6 +226,188 @@ function WeekdayToggleRow({
         );
       })}
     </div>
+  );
+}
+
+function healthBadgeVariant(status: ScheduledTaskHealthStatus) {
+  if (status === "healthy") return "success";
+  if (status === "degraded") return "warning";
+  if (status === "disconnected") return "error";
+  return "outline";
+}
+
+function BotEventTriggerRow({
+  environmentId,
+  task,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly task: ScheduledTask;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const healthQuery = useEnvironmentQuery(
+    serverEnvironment.scheduledTaskHealth({ environmentId, input: { id: task.id } }),
+  );
+  const setEnabled = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
+    label: "toggle bot event trigger",
+  });
+  const replayTask = useAtomCommand(serverEnvironment.replayScheduledTask, {
+    label: "shadow replay bot event trigger",
+  });
+  const [toggling, setToggling] = useState(false);
+  const [replaying, setReplaying] = useState(false);
+  const [replayResult, setReplayResult] = useState<ScheduledTaskReplayResult | null>(null);
+  const [replayError, setReplayError] = useState<string | null>(null);
+
+  const health = healthQuery.data;
+  const blockedCount = health
+    ? health.filteredCount + health.gatedOutCount + health.cooldownCount
+    : 0;
+
+  const handleToggle = async (enabled: boolean) => {
+    setToggling(true);
+    await setEnabled({ environmentId, input: { id: task.id, enabled } });
+    setToggling(false);
+  };
+
+  const handleShadowReplay = async () => {
+    setReplaying(true);
+    setReplayError(null);
+    const result = await replayTask({
+      environmentId,
+      input: { id: task.id, runSemanticGate: true },
+    });
+    setReplaying(false);
+    if (result._tag === "Success") {
+      setReplayResult(result.value);
+    } else {
+      setReplayError(gt("Shadow replay failed."));
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2 py-2.5 first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+          <span className="truncate text-xs font-medium text-foreground">{task.title}</span>
+          <Badge variant="outline" size="sm">
+            {scheduledTaskTriggerTypeLabel(task, messages)}
+          </Badge>
+          <Badge variant="outline" size="sm">
+            {botActionTierLabel(task.botActionTier, messages)}
+          </Badge>
+          {health ? (
+            <Badge variant={healthBadgeVariant(health.status)} size="sm">
+              {scheduledTaskHealthLabel(health.status, messages)}
+            </Badge>
+          ) : null}
+          {health ? (
+            <span className="text-2xs text-muted-foreground tabular-nums">
+              {gt("Passed {passed} · Blocked {blocked}", {
+                passed: health.dispatchedCount,
+                blocked: blockedCount,
+              })}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={replaying}
+            onClick={() => void handleShadowReplay()}
+          >
+            <PlayIcon className="size-3" />
+            {replaying ? gt("Replaying...") : gt("Shadow replay")}
+          </Button>
+          <Switch
+            aria-label={gt("Toggle {title}", { title: task.title })}
+            checked={task.enabled}
+            disabled={toggling}
+            onCheckedChange={(checked) => void handleToggle(checked)}
+          />
+        </div>
+      </div>
+      {replayError ? <p className="m-0 text-xs text-destructive">{replayError}</p> : null}
+      {replayResult ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg bg-background/70 px-2.5 py-1.5 text-xs text-muted-foreground">
+          <span>
+            {replayResult.matchedFilters
+              ? gt("Filters: matched")
+              : gt("Filters: blocked ({reason})", {
+                  reason: replayResult.failedFilterDescription ?? "-",
+                })}
+          </span>
+          {replayResult.gateOutcome ? (
+            <span>
+              {gt("Gate: {outcome}", {
+                outcome: replayGateOutcomeLabel(replayResult.gateOutcome, messages),
+              })}
+              {replayResult.gateConfidence !== null
+                ? ` (${Math.round(replayResult.gateConfidence * 100)}%)`
+                : ""}
+            </span>
+          ) : null}
+          <span>
+            {gt("Tier: {tier}", {
+              tier: botActionTierLabel(replayResult.resolvedTier, messages),
+            })}
+          </span>
+          <Badge variant={replayResult.wouldWakeCoordinator ? "warning" : "outline"} size="sm">
+            {replayResult.wouldWakeCoordinator ? gt("Would wake Bot") : gt("No Bot wake")}
+          </Badge>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function BotEventTriggersSection({
+  environmentId,
+  botId,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly botId: string;
+}) {
+  const gt = useGT();
+  const navigate = useNavigate();
+  const tasksQuery = useEnvironmentQuery(
+    serverEnvironment.scheduledTasksLive({ environmentId, input: {} }),
+  );
+  const triggers = filterBotEventTriggers(tasksQuery.data?.tasks ?? [], botId);
+
+  return (
+    <section className="flex flex-col gap-2.5 rounded-xl bg-muted/35 p-4">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sm font-medium text-foreground">{gt("Event triggers")}</span>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          onClick={() =>
+            void navigate({
+              to: "/settings/scheduled-tasks",
+              search: { environmentId, targetBotId: botId },
+            })
+          }
+        >
+          <PlusIcon className="size-3" />
+          {gt("New trigger")}
+        </Button>
+      </div>
+      {triggers.length === 0 ? (
+        <p className="m-0 text-xs text-muted-foreground">
+          {gt("No event triggers bound to this Bot.")}
+        </p>
+      ) : (
+        <div className="divide-y divide-border/50">
+          {triggers.map((task) => (
+            <BotEventTriggerRow key={task.id} environmentId={environmentId} task={task} />
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -876,6 +1070,8 @@ export function BotRoutineTab({
             {gt("Patrol now")}
           </Button>
         </div>
+
+        <BotEventTriggersSection environmentId={environmentId} botId={bot.id} />
       </div>
     );
   }

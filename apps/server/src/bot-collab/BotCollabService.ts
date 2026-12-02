@@ -94,6 +94,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerConfig from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { isSameSchedule } from "../scheduledTasks/Schedule.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -185,6 +186,8 @@ import {
   type BotRepoStatus,
   type BotDemandStatus,
   type BotStatusExtras,
+  type BotEventRouteInput,
+  type BotEventRouteResult,
 } from "./BotCollabServiceTypes.ts";
 
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 5 * 60_000;
@@ -938,6 +941,7 @@ export class BotCollabService extends Context.Service<
       },
       BotCollabError
     >;
+    readonly routeEventToBot: (input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult>;
   }
 >()("t3/bot-collab/BotCollabService") {}
 
@@ -979,6 +983,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const usageServiceOption = yield* Effect.serviceOption(UsageService.UsageService);
   const textGenerationOption = yield* Effect.serviceOption(TextGeneration.TextGeneration);
+  const serverSettingsOption = yield* Effect.serviceOption(ServerSettingsService);
   const botPaths = BotHome.botPaths({
     stateDir: serverConfig.stateDir,
     secretsDir: serverConfig.secretsDir,
@@ -2251,7 +2256,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       | {
           readonly title: string;
           readonly detail?: string | null | undefined;
-          readonly status: "info" | "failed";
+          readonly status: "info" | "warn" | "failed";
           readonly taskId?: string | null | undefined;
           readonly kind?: "renamed" | undefined;
           readonly secondaryDetail?: string | null | undefined;
@@ -10024,6 +10029,161 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* parkPatrolIfIdle(bot.id).pipe(Effect.ignoreCause({ log: true }));
   });
 
+  const routeEventToBot: BotCollabService["Service"]["routeEventToBot"] = Effect.fn(
+    "BotCollabService.routeEventToBot",
+  )(
+    function* (input) {
+      const bot = yield* store.getBot(input.botId);
+      if (!bot || bot.deletedAt !== null || bot.paused || deletedBotIds.has(input.botId)) {
+        return {
+          tier: "archive" as const,
+          wouldWakeCoordinator: false,
+          ...(input.dryRun ? { previewText: "" } : {}),
+        };
+      }
+
+      const notice = input.gateNotice?.trim();
+      const gatePrefix = input.gateDegradedOrGray
+        ? notice
+          ? `[Gate Degraded / Gray: ${notice}] `
+          : "[Gate Degraded / Gray] "
+        : "";
+      const effectiveSummary = `${gatePrefix}${input.summary}`;
+      const effectivePayload = gatePrefix
+        ? `${gatePrefix.trimEnd()}\n${input.payloadText}`
+        : input.payloadText;
+
+      if (input.dryRun) {
+        return {
+          tier: input.tier,
+          wouldWakeCoordinator: input.tier === "wake_coordinator",
+          previewText: effectivePayload.slice(0, 600),
+        };
+      }
+
+      if (input.tier === "archive") {
+        const now = yield* nowIso;
+        const activeRun = yield* store.getActiveRunByCoordinator(bot.homeThreadId);
+        yield* store.appendEvent({
+          runId: activeRun?.id ?? `event:${bot.id}`,
+          taskId: null,
+          eventType: "bot.event.archived",
+          payload: {
+            botId: bot.id,
+            dedupeKey: input.dedupeKey,
+            title: input.title,
+            summary: effectiveSummary,
+            gateDegradedOrGray: input.gateDegradedOrGray,
+            gateNotice: notice ?? null,
+          },
+          createdAt: now,
+        });
+        return { tier: "archive" as const, wouldWakeCoordinator: false };
+      }
+
+      if (input.tier === "quiet_absorb") {
+        yield* recordQuiet({
+          threadId: bot.homeThreadId,
+          dedupeKey: input.dedupeKey,
+          line: effectiveSummary,
+          notice: {
+            title: input.title,
+            detail: effectiveSummary,
+            status: input.gateDegradedOrGray ? "warn" : "info",
+          },
+        });
+        return { tier: "quiet_absorb" as const, wouldWakeCoordinator: false };
+      }
+
+      if (input.tier === "dispatch_worker") {
+        yield* dispatch({
+          coordinatorThreadId: ThreadId.make(bot.homeThreadId),
+          newRun: true,
+          objective: input.title,
+          tasks: [{ title: input.title, spec: effectivePayload }],
+        });
+        yield* wakePatrol(bot.id).pipe(Effect.ignoreCause({ log: true }));
+        return { tier: "dispatch_worker" as const, wouldWakeCoordinator: false };
+      }
+
+      const now = yield* nowIso;
+      const activeRun = yield* store.getActiveRunByCoordinator(bot.homeThreadId);
+      const outbox = yield* makeOutboxInput({
+        dedupeKey: input.dedupeKey,
+        kind: "coordinator_wake",
+        runId: activeRun?.id ?? `event:${bot.id}`,
+        taskId: null,
+        projectId: bot.projectId,
+        targetThreadId: bot.homeThreadId,
+        senderThreadId: null,
+        text: `[Event: ${input.title}]\n${effectivePayload}`,
+        mode: "queue",
+        createdAt: now,
+      });
+      yield* store.enqueueWakeMerging(outbox);
+      yield* flushOutbox;
+      return { tier: "wake_coordinator" as const, wouldWakeCoordinator: true };
+    },
+    (effect, input) =>
+      Effect.catch(effect, (error) =>
+        Effect.logWarning("BotCollabService.routeEventToBot failed; falling back to archive", {
+          botId: input.botId,
+          tier: input.tier,
+          dedupeKey: input.dedupeKey,
+          error: String(error),
+        }).pipe(
+          Effect.as({
+            tier: "archive" as const,
+            wouldWakeCoordinator: false,
+            ...(input.dryRun ? { previewText: "" } : {}),
+          }),
+        ),
+      ),
+  );
+
+  const resolveGateModelSelection = Effect.fn("BotCollabService.resolveGateModelSelection")(
+    function* (botId: string) {
+      const cooldowns = yield* activeCooldownMap;
+      const isCooling = (selection: ModelSelection) => cooldowns.has(workerModelKey(selection));
+
+      const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (table !== null) {
+        const gateCandidate = routedModelsFor(table, "gate").find((s) => !isCooling(s));
+        if (gateCandidate) return gateCandidate;
+        const choreCandidate = routedModelsFor(table, "chore").find((s) => !isCooling(s));
+        if (choreCandidate) return choreCandidate;
+      }
+
+      if (Option.isSome(serverSettingsOption)) {
+        const settings = yield* serverSettingsOption.value.getSettings.pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        const writerSelection = settings?.sourceControlWriterModelSelection ?? null;
+        if (writerSelection !== null && !isCooling(writerSelection)) {
+          return writerSelection;
+        }
+      }
+
+      const bot = yield* store.getBot(botId);
+      if (bot && bot.deletedAt === null) {
+        const shell = yield* threadManagement
+          .getThreadShell(ThreadId.make(bot.homeThreadId))
+          .pipe(Effect.orElseSucceed(() => null));
+        if (shell && shell.deletedAt === null) {
+          return shell.modelSelection;
+        }
+        if (bot.workerModelSelection !== null) {
+          return bot.workerModelSelection;
+        }
+      }
+
+      return null;
+    },
+    Effect.orElseSucceed(() => null),
+  );
+
   // Register live prompt resolvers on ScheduledTaskService BEFORE scheduler loop starts.
   if (scheduledTasks.registerPromptResolver) {
     yield* scheduledTasks.registerPromptResolver("bot-patrol:", (task, context) =>
@@ -10330,6 +10490,21 @@ const make = Effect.fn("BotCollabService.make")(function* (
         })),
       ),
     );
+  }
+
+  const eventHookTarget = scheduledTasks as typeof scheduledTasks & {
+    readonly registerBotEventRouter?: (
+      router: (input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult>,
+    ) => Effect.Effect<void>;
+    readonly registerGateModelResolver?: (
+      resolver: (botId: string) => Effect.Effect<ModelSelection | null>,
+    ) => Effect.Effect<void>;
+  };
+  if (eventHookTarget.registerBotEventRouter) {
+    yield* eventHookTarget.registerBotEventRouter(routeEventToBot);
+  }
+  if (eventHookTarget.registerGateModelResolver) {
+    yield* eventHookTarget.registerGateModelResolver(resolveGateModelSelection);
   }
 
   const ensureAllBotsPinnedAtTop = pinSemaphore.withPermits(1)(
@@ -13423,6 +13598,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     restoreMemoryLine,
     undoMemoryBatch,
     peerAction,
+    routeEventToBot,
   });
 });
 
