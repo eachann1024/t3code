@@ -11,6 +11,7 @@ import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
+import { BUILT_IN_SECRET_PROVIDER_DRIVER_LIST } from "./secrets/secretProviderDefinitions.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
@@ -1971,7 +1972,7 @@ export const layerWsRpc = (
           threadSnapshotPagination: true,
           threadFind: true,
           threadFindProgressive: true,
-          secretProviderSettings: true,
+          secretProviderSettings: BUILT_IN_SECRET_PROVIDER_DRIVER_LIST.length > 0,
           secretReferences: true,
           secretRequestReferences: true,
           featureFlags: {

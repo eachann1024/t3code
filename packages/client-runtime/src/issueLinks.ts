@@ -1,15 +1,9 @@
 import {
   IssueTrackerKind,
-  issueTrackerBindingScopes,
   type IssueRef,
   type IssueTrackerConnectionList,
   type RepositoryIdentity,
 } from "@t3tools/contracts";
-import {
-  LINEAR_HOST,
-  LINEAR_KIND,
-  parseLinearIssueUrl,
-} from "@t3tools/issue-tracker-linear/shared/issueUrl";
 
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";
@@ -61,13 +55,8 @@ function parseIssueLink(
   return null;
 }
 
-function parseStandaloneIssueLink(url: string) {
-  try {
-    const link = parseLinearIssueUrl(new URL(url));
-    return link === null ? null : { tracker: LINEAR_KIND, link };
-  } catch {
-    return null;
-  }
+function parseStandaloneIssueLink(_url: string) {
+  return null;
 }
 
 /** Whether `url` is a standalone tracker's issue link, which only bindings can resolve. */
@@ -75,14 +64,9 @@ export function isStandaloneIssueLink(url: string): boolean {
   return parseStandaloneIssueLink(url) !== null;
 }
 
-const LINEAR_LINK_HINT_PATTERN = new RegExp(
-  `${LINEAR_HOST.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?::\\d*)?/`,
-  "i",
-);
-
 /** A cheap pre-check, so text without such a link never asks for the bindings. */
-export function mayContainStandaloneIssueLink(text: string): boolean {
-  return LINEAR_LINK_HINT_PATTERN.test(text);
+export function mayContainStandaloneIssueLink(_text: string): boolean {
+  return false;
 }
 
 /**
@@ -91,50 +75,12 @@ export function mayContainStandaloneIssueLink(text: string): boolean {
  * keys repeat across workspaces, so a link elsewhere stays an ordinary link.
  */
 function resolveStandaloneIssueLink<Project extends LinkProject>(
-  url: string,
-  projects: ReadonlyArray<Project>,
-  trackers: IssueTrackerConnectionList | undefined,
-  preferredProjectId: string | undefined,
+  _url: string,
+  _projects: ReadonlyArray<Project>,
+  _trackers: IssueTrackerConnectionList | undefined,
+  _preferredProjectId: string | undefined,
 ): { readonly project: Project; readonly ref: IssueRef } | null {
-  const parsed = trackers === undefined ? null : parseStandaloneIssueLink(url);
-  if (parsed === null || trackers === undefined) return null;
-  const { tracker, link } = parsed;
-  const accounts = new Set(
-    [...trackers.trackers, ...(trackers.accounts ?? [])]
-      .filter(
-        (connection) =>
-          connection.tracker === tracker &&
-          connection.account !== null &&
-          connection.workspace?.toLowerCase() === link.workspace.toLowerCase(),
-      )
-      .map((connection) => connection.accountId ?? null),
-  );
-  if (accounts.size === 0) return null;
-  const bindings = { ...trackers.bindings, ...trackers.accountBindings };
-  const onTracker = projects.flatMap((project) => {
-    const binding = bindings[project.id];
-    return binding?.tracker === tracker && accounts.has(binding.accountId ?? null)
-      ? [{ project, binding }]
-      : [];
-  });
-  const preferFirst = (candidates: typeof onTracker) =>
-    candidates.find((candidate) => candidate.project.id === preferredProjectId) ?? candidates[0];
-  const scope = link.scope.toLowerCase();
-  const boundScope = (candidate: (typeof onTracker)[number]) =>
-    issueTrackerBindingScopes(candidate.binding).find((key) => key.toLowerCase() === scope);
-  const own = preferFirst(onTracker.filter((candidate) => boundScope(candidate) !== undefined));
-  const lender = own ?? preferFirst(onTracker);
-  if (lender === undefined) return null;
-  return {
-    project: lender.project,
-    ref: {
-      projectId: lender.project.id,
-      tracker: lender.binding.tracker,
-      host: link.host,
-      scope: (own && boundScope(own)) ?? link.scope,
-      key: link.key,
-    },
-  };
+  return null;
 }
 
 /**

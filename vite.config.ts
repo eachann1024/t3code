@@ -168,11 +168,7 @@ export default defineConfig({
               extends: true,
               test: {
                 name: "root",
-                exclude: [
-                  ...TEST_EXCLUDE,
-                  ...TEST_CONFIG_PACKAGES.map((dir) => `${dir}/**`),
-                  "native/kde-snap-shot/**",
-                ],
+                exclude: [...TEST_EXCLUDE, ...TEST_CONFIG_PACKAGES.map((dir) => `${dir}/**`)],
               },
             },
           ],

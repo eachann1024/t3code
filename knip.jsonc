@@ -10,35 +10,12 @@
       "project": ["*.{js,mjs,cjs,ts,mts,cts}", ".github/scripts/ci-changes.cjs"],
     },
     "scripts": {
-      // Knip loads its preprocessor through a CLI option; native verification and
-      // worktree setup (from t3.json) run directly. release-desktop.yml bundles the
-      // Windows verify script with esbuild through a path knip does not trace,
-      // electron-builder loads the macOS signer and the Linux afterPack hook by path.
-      // release-desktop.yml runs the desktop launch check through xvfb-run, which knip
-      // does not trace.
-      "entry": [
-        // These fixture scripts are injected into a browser page by path.
-        "fixtures/*/*.js",
-        "knip-schemas.ts",
-        "linux-after-pack.ts",
-        // e2e loads its config and the scenarios by path, and starts the app script.
-        "e2e.config.ts",
-        "prove-scenario.ts",
-        "scenarios/*.ts",
-        "setup-worktree.ts",
-        "sign-macos.ts",
-        "prepare-server-compile-cache.cjs",
-        "smoke-desktop-app.ts",
-        "verify-windows-desktop-artifact.ts",
-        // Fork: only the deleted upstream CI workflows ran these.
-        "resolve-nightly-release.ts",
-        "smoke-cli-archive.ts",
-      ],
-      "ignoreDependencies": ["esbuild"],
-      // The `t3` npm package's files: copied into the package, never imported.
+      // Knip loads its preprocessor through a CLI option; electron-builder loads
+      // the macOS signer by path.
+      "entry": ["knip-schemas.ts", "sign-macos.ts", "prepare-server-compile-cache.cjs"],
       // knip-schemas.test.ts writes a throwaway project to .knip-test-*, which a
       // knip run beside it in check:changed must not report.
-      "ignore": ["npm-launcher/**", ".knip-test-*/**"],
+      "ignore": [".knip-test-*/**"],
     },
     "apps/server": {
       // Vite+ pack entries and the launcher used by installed background services.
@@ -47,9 +24,6 @@
         "src/claude-history-worker.ts!",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
-        "scripts/probe-claude-fork-local-rollback-replay.ts",
-        "scripts/update-test-shard-weights.ts",
-        "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
         // graphqlgen reads its config.
         "graphql.config.ts",
@@ -74,7 +48,6 @@
     "apps/desktop": {
       // Electron loads these bundles by filename rather than importing them.
       "entry": [
-        "gnome-extension/extension.js!",
         "src/backend/DesktopBackendRecoveryWorker.ts!",
         "src/electron/WindowsForegroundFocusWorker.ts!",
         "src/snapShot/GlobalShiftShortcutWorker.ts!",
@@ -95,14 +68,11 @@
       "ignoreDependencies": ["playwright-core", "electron-builder"],
     },
     "apps/web": {
-      // Worktree setup (scripts/setup-worktree.ts) runs this directly, and evidence
-      // fixtures run under node.
+      // Evidence fixtures run under node.
       "entry": [
         "src/epubPreviewMain.tsx!",
         "src/fork/gtReactBrandShim.tsx!",
         "scripts/warm-dep-cache.ts",
-        // Fork: only the deleted upstream CI workflows ran this.
-        "scripts/verify-built-boot.ts",
         "test/fixtures/**/*.mjs",
       ],
       // UI component modules are copied and adapted as cohesive sets. Keep their
@@ -162,7 +132,6 @@
         "src/filePreview.ts": ["exports"],
         "src/htmlRender.ts": ["exports"],
         "src/markdownLinks.ts": ["exports"],
-        "src/mobileSourceMaps.ts": ["exports"],
         "src/relayJwt.ts": ["exports"],
         "src/remote.ts": ["exports"],
         "src/t3ProjectFile.ts": ["exports"],
@@ -173,8 +142,12 @@
     },
     "packages/source-control-core": {
       "includeEntryExports": true,
-      // Fork: the deleted apps/mobile package was the consumer of this export.
+      // Fork: the deleted apps/mobile and non-GitHub source control packages were the consumers of these exports.
       "ignoreIssues": {
+        "src/server/SourceControlProvider.ts": ["exports"],
+        "src/server/discovery.ts": ["exports"],
+        "src/server/pullRequestChecks.ts": ["exports"],
+        "src/server/pullRequestUtils.ts": ["exports"],
         "src/shared/definition.ts": ["exports"],
       },
     },
@@ -188,11 +161,6 @@
       "includeEntryExports": true,
       "entry": ["test/fixtures/*.ts"],
       "ignoreIssues": { "src/_generated/**": ["exports", "types"] },
-    },
-    "packages/issue-tracker-linear": {
-      // graphqlgen reads its config; the generated operations export every selection's class.
-      "entry": ["graphql.config.ts"],
-      "ignoreIssues": { "**/*.graphql.ts": ["exports", "types", "namespaceMembers"] },
     },
     "packages/source-control-github": {
       // graphqlgen reads its config; the generated operations export every selection's class.

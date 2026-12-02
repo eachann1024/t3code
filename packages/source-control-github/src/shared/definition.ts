@@ -100,7 +100,23 @@ export const definition = defineSourceControl({
   // A known project's host can be any GitHub Enterprise Server name.
   parseCommitUrl: (url, known) =>
     known || isGitHubHost(url.hostname) ? parseCommitPath(url, COMMIT_PATH) : null,
-  parseChangeRequestUrl: (url) => parseChangeRequestPath(url, CHANGE_REQUEST_PATH),
+  // Reject known non-GitHub public hosts now that their packages are removed, while still
+  // matching arbitrary self-hosted GitHub Enterprise Server domains.
+  parseChangeRequestUrl: (url) => {
+    const host = url.hostname.toLowerCase();
+    if (
+      host === "git.cafe" ||
+      host === "gitlab.com" ||
+      host === "altssh.gitlab.com" ||
+      host === "bitbucket.org" ||
+      host === "dev.azure.com" ||
+      host === "codeberg.org" ||
+      host === "source.tanstack.com"
+    ) {
+      return null;
+    }
+    return parseChangeRequestPath(url, CHANGE_REQUEST_PATH);
+  },
   // `/issues/` is too generic a path to believe from a host that is not GitHub's, unless a known
   // project's host vouches for it as a GitHub Enterprise Server.
   parseIssueUrl: (url, known) =>

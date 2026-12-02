@@ -320,7 +320,6 @@ function computeTargetInputHash({
         ...commonRootEntries,
         ...resolveTransitiveDirs(packages, "@t3tools/desktop"),
         "native/apple-speech",
-        "native/browser-secret",
       ];
       break;
   }
@@ -537,7 +536,6 @@ function computeDesktopBaseInputHash({
     "scripts/update-release-package-versions.ts",
     "scripts/sign-macos.ts",
     "native/apple-speech",
-    "native/browser-secret",
     "assets",
     "patches",
     "apps/desktop/resources",
@@ -696,14 +694,6 @@ async function runBuildUnit({
     case "desktop": {
       const desktopDir = NodePath.join(repoRoot, "apps/desktop");
       await Promise.all([
-        runCommand({
-          label: "desktop (browser-secret)",
-          command: process.execPath,
-          args: ["scripts/build-browser-secret.mjs"],
-          cwd: desktopDir,
-          baseEnv,
-          verbose,
-        }),
         runCommand({
           label: "desktop (apple-speech)",
           command: process.execPath,

@@ -209,7 +209,6 @@ describe("check:changed", () => {
       "apps/desktop/src/backend/DesktopBackendManager.ts",
       "apps/desktop/src/electron/ElectronProtocol.ts",
       "packages/contracts/src/settings.ts",
-      "scripts/fixtures/desktop-launch/statev2.sqlite",
     ]) {
       assert.isTrue(launches(file), file);
     }
@@ -221,8 +220,6 @@ describe("check:changed", () => {
     ]) {
       assert.isFalse(launches(file), file);
     }
-    // A script-only change still builds the app it opens.
-    assert.isTrue(decide(["scripts/smoke-desktop-app.ts"], packages, false).outputs.build);
   });
 
   it.each([

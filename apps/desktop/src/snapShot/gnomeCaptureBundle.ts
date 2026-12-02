@@ -1,4 +1,8 @@
-import bundle from "../../gnome-extension/bundle.json" with { type: "json" };
-
-export const GNOME_CAPTURE_UUID = bundle.uuid;
-export const GNOME_CAPTURE_FILES = bundle.files;
+export const GNOME_CAPTURE_UUID = "snap-shot@t3.codes";
+export const GNOME_CAPTURE_FILES = [
+  "metadata.json",
+  "extension.js",
+  "captureService.js",
+  "captureFeedback.js",
+  "feedbackGeometry.js",
+];

@@ -179,7 +179,8 @@ const make = Effect.gen(function* () {
     ),
   }).pipe(
     Effect.map(({ trackers, accounts, bindings: bound }) => {
-      const all = [...bound];
+      const activeTrackers = new Set(registry.standalone.map((api) => api.kind));
+      const all = [...bound].filter(([, binding]) => activeTrackers.has(binding.tracker));
       return {
         trackers,
         accounts,
@@ -192,17 +193,30 @@ const make = Effect.gen(function* () {
   );
 
   const disconnect = Effect.fn("IssueTrackerConnections.disconnect")(function* (
-    api: StandaloneIssueTrackerApi,
+    tracker: IssueTrackerKind,
+    api: StandaloneIssueTrackerApi | undefined,
     accountId: IssueTrackerAccountId | null,
   ) {
     yield* secrets
-      .remove(issueTrackerSecretName(api.kind, accountId))
-      .pipe(Effect.mapError(secretFailure(api.kind, "The credential could not be removed.")));
+      .remove(issueTrackerSecretName(tracker, accountId))
+      .pipe(Effect.mapError(secretFailure(tracker, "The credential could not be removed.")));
     // Bindings to an account nobody is signed into would only produce errors in every listing.
     yield* bindings
-      .removeAccount({ tracker: api.kind, accountId })
-      .pipe(Effect.mapError(secretFailure(api.kind, "The project bindings could not be cleared.")));
-    return disconnected(api, accountId);
+      .removeAccount({ tracker, accountId })
+      .pipe(Effect.mapError(secretFailure(tracker, "The project bindings could not be cleared.")));
+    if (api !== undefined) return disconnected(api, accountId);
+    return {
+      tracker,
+      displayName: tracker,
+      host: tracker,
+      scopeNoun: "project",
+      credential: { label: "API token", helpUrl: null },
+      ...accountFields(accountId),
+      connected: false,
+      account: null,
+      detail: null,
+      scopes: [],
+    } satisfies IssueTrackerConnection;
   });
 
   /** Whether another of the tracker's accounts already holds this exact credential. */
@@ -233,7 +247,6 @@ const make = Effect.gen(function* () {
   const connect: IssueTrackerConnections["Service"]["connect"] = Effect.fn(
     "IssueTrackerConnections.connect",
   )(function* (input) {
-    const api = yield* requireTracker(input.tracker);
     const addAccount = input.addAccount === true;
     const token = input.token;
     if (token === null) {
@@ -244,12 +257,14 @@ const make = Effect.gen(function* () {
           detail: "A new account needs a credential.",
         });
       }
+      const api = registry.standalone.find((candidate) => candidate.kind === input.tracker);
       return yield* accountLock.withPermits(1)(
-        Effect.flatMap(requireAccount(api.kind, input.accountId), (existing) =>
-          disconnect(api, existing),
+        Effect.flatMap(requireAccount(input.tracker, input.accountId), (existing) =>
+          disconnect(input.tracker, api, existing),
         ),
       );
     }
+    const api = yield* requireTracker(input.tracker);
     const wanted = api.standalone.credential.fields ?? [];
     const missing = wanted.find((field) => input.fields?.[field.key] === undefined);
     if (missing !== undefined) {

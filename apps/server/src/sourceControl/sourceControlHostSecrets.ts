@@ -1,24 +1,60 @@
 import {
   isSecretReference,
+  makeProviderSettingsSchema,
   secretReferencesInSettings,
   secretSettingsFields,
+  SettingsSecretValue,
   type SecretReference,
   type ServerSettings,
 } from "@t3tools/contracts";
 import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import { hostCredentialSettingsFields } from "@t3tools/source-control-core/shared/definition";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 
 import { sourceControlDefinitions } from "./sourceControlDefinitions.ts";
 
+const retiredSecretField = () =>
+  SettingsSecretValue.pipe(Schema.annotateKey({ providerSettingsForm: { control: "password" } }));
+
+type HostSettingsSchema = NonNullable<
+  (typeof sourceControlDefinitions.definitions)[number]["settings"]
+>;
+
+// Retired non-GitHub hosts keep their credential field schemas so legacy settings.json entries
+// and mobile clients still store secrets in ServerSecretStore, redact over WS, and clean up refs.
+const RETIRED_HOST_SETTINGS_SCHEMAS = new Map<string, HostSettingsSchema>([
+  [
+    "bitbucket",
+    makeProviderSettingsSchema({
+      accessToken: retiredSecretField(),
+      apiToken: retiredSecretField(),
+    }),
+  ],
+  ["gitcafe", makeProviderSettingsSchema({ token: retiredSecretField() })],
+  ["tanstack-source", makeProviderSettingsSchema(hostCredentialSettingsFields)],
+  ["gitlab", makeProviderSettingsSchema(hostCredentialSettingsFields)],
+  ["forgejo", makeProviderSettingsSchema(hostCredentialSettingsFields)],
+  ["azure-devops", makeProviderSettingsSchema(hostCredentialSettingsFields)],
+  ["cursor-origin", makeProviderSettingsSchema(hostCredentialSettingsFields)],
+]);
+
+const hostSettingsSchemas = new Map<string, HostSettingsSchema>([
+  ...RETIRED_HOST_SETTINGS_SCHEMAS,
+  ...sourceControlDefinitions.definitions.flatMap((definition) =>
+    definition.settings ? [[definition.kind as string, definition.settings] as const] : [],
+  ),
+]);
+
 export const SOURCE_CONTROL_HOST_SECRET_FIELDS: ReadonlyMap<
   string,
   ReadonlyArray<string>
 > = new Map(
-  sourceControlDefinitions.definitions.flatMap((definition) => {
-    const fields = definition.settings ? secretSettingsFields(definition.settings) : [];
-    return fields.length > 0 ? [[definition.kind, fields] as const] : [];
+  [...hostSettingsSchemas].flatMap(([kind, schema]) => {
+    const fields = secretSettingsFields(schema);
+    return fields.length > 0 ? [[kind, fields] as const] : [];
   }),
 );
 
@@ -66,12 +102,6 @@ export function writeSecretFieldValues(
 }
 
 type SourceControlHostsSettings = Readonly<Record<string, Readonly<Record<string, unknown>>>>;
-
-const hostSettingsSchemas = new Map(
-  sourceControlDefinitions.definitions.flatMap((definition) =>
-    definition.settings ? [[definition.kind as string, definition.settings] as const] : [],
-  ),
-);
 
 /** Every secret provider reference held in any host kind's credential fields. */
 export function collectSourceControlHostSecretReferences(
