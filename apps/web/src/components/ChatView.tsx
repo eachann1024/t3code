@@ -1735,7 +1735,6 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
-  // A ready wrap-up replaces the conversation when the next turn starts, so the size before it is stale.
   const botWrapUpReady =
     activeBot !== undefined &&
     activeBot !== null &&
@@ -1743,13 +1742,11 @@ export default function ChatView(props: ChatViewProps) {
       (record) =>
         record.kind === "wrap_up" && record.status === "ready" && record.botId === activeBot.id,
     );
-  const activeContextWindow = botWrapUpReady
-    ? null
-    : deriveLatestContextWindowSnapshot(
-        serverVisibleTurnItems ?? [],
-        activeThreadLiveTokenUsage,
-        activeProviderThread,
-      );
+  const activeContextWindow = deriveLatestContextWindowSnapshot(
+    serverVisibleTurnItems ?? [],
+    activeThreadLiveTokenUsage,
+    activeProviderThread,
+  );
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
@@ -2841,9 +2838,10 @@ export default function ChatView(props: ChatViewProps) {
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
   // The context window is the current conversation's, so neither a handoff destination nor
-  // the fresh session armed by /clear inherits it.
+  // a ready wrap-up / fresh session armed by /clear needs idle resume compaction.
   const resumeCompactionTokens =
     activeContextWindow &&
+    !botWrapUpReady &&
     pendingHandoff === null &&
     !freshSessionPending &&
     resolveIdleCompaction(
