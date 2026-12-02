@@ -1684,7 +1684,7 @@ export const layer = Layer.effect(
           });
           const routedOutcome = botTierToDeliveryOutcome(routeRes.tier);
           if (webhook !== undefined) {
-            yield* updateDeliveryOutcome(webhook.deliveryId, routedOutcome, null);
+            yield* updateDeliveryOutcome(webhook.deliveryId, routedOutcome, gateNotice ?? null);
             yield* Ref.set(webhook.dispatched, true);
           } else {
             yield* recordPipelineAudit({
@@ -1692,6 +1692,7 @@ export const layer = Layer.effect(
               receivedAt: startedAtIso,
               outcome: routedOutcome,
               renderedPrompt: payloadText,
+              ...(gateNotice !== undefined ? { error: gateNotice } : {}),
             });
           }
           return yield* finishWithoutThread("succeeded", null, { markTriggered: true });
