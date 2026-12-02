@@ -744,6 +744,7 @@ export interface AcpAdapterV2Flavor {
     notification: EffectAcpSchema.SessionNotification,
   ) => boolean;
   readonly deferFinalizeForBackgroundWork?: AcpNegotiatedFlag;
+  readonly releaseTurnOnDetachedBackgroundWork?: boolean;
   /**
    * Every model reply ends with `usage_update`, also the ones the agent starts with no prompt
    * open. A turn that ends on the deferred finalize waits for it instead of the short debounce.
@@ -9930,7 +9931,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
           }
           const directStopQuarantine = yield* Ref.get(stoppedRunQuarantine);
-          if (flavor.subagentsIdleOnTurnCompletion === true) {
+          if (
+            flavor.subagentsIdleOnTurnCompletion === true &&
+            options?.childTurnsContinue !== true
+          ) {
             for (const subagent of context.subagents.values()) {
               if (!acpSubagentStatusBlocksTurnSettlement(subagent.task.status)) continue;
               yield* emitSubagent(context, {
@@ -10058,11 +10062,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
           const rootSessionId = yield* Ref.get(activeSessionId);
           const childTurnsContinue =
-            settledStatus === "failed" &&
-            (options?.childTurnsContinue === true ||
-              (followsAgentWorkState &&
-                rootSessionId !== null &&
-                hasWorkingDescendant(rootSessionId)));
+            (settledStatus === "failed" &&
+              (options?.childTurnsContinue === true ||
+                (followsAgentWorkState &&
+                  rootSessionId !== null &&
+                  hasWorkingDescendant(rootSessionId)))) ||
+            (settledStatus === "completed" && options?.childTurnsContinue === true);
           yield* emitProviderEvent(
             settledStatus === "failed"
               ? {
@@ -10093,6 +10098,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   providerTurnId: context.providerTurnId,
                   runOrdinal: context.input.runOrdinal,
                   status: settledStatus,
+                  ...(childTurnsContinue ? { childTurnsContinue: true } : {}),
                   failure: null,
                   threadDisposition,
                 },
@@ -10731,7 +10737,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     !context.interrupted &&
                     hasDeferredBackgroundWork(context);
                   const pendingReply =
-                    !deferredBackgroundWork &&
                     defersFinalizeForBackgroundWork &&
                     status === "completed" &&
                     !context.interrupted &&
@@ -10739,6 +10744,37 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ? yield* flavor.hasPendingReply(context.nativeThreadId)
                       : false;
                   if (context.finalized) return;
+                  if (
+                    deferredBackgroundWork &&
+                    flavor.releaseTurnOnDetachedBackgroundWork === true &&
+                    steersWithPrompt &&
+                    status === "completed" &&
+                    !pendingReply &&
+                    agentRequests.size === 0 &&
+                    (yield* Ref.get(pendingRuntimeRequests)).size === 0 &&
+                    context.awaitingBackgroundHydration.size === 0 &&
+                    context.pendingInjectedReport.size === 0 &&
+                    [...context.tools.values()].every(
+                      (tool) =>
+                        toolStatus(tool.status) !== "running" ||
+                        flavor.toolOutlivesPrompt?.(tool) === true,
+                    )
+                  ) {
+                    for (const tool of context.tools.values()) {
+                      if (
+                        toolStatus(tool.status) === "running" &&
+                        flavor.toolOutlivesPrompt?.(tool) === true
+                      ) {
+                        context.unawaitedToolCallIds.add(tool.toolCallId);
+                      }
+                    }
+                    const hasSurvivingBackground =
+                      hasSurvivingBackgroundWork(context) || context.unawaitedToolCallIds.size > 0;
+                    yield* finalizeTurn(context, "completed", undefined, {
+                      childTurnsContinue: hasSurvivingBackground,
+                    });
+                    return;
+                  }
                   if (deferredBackgroundWork || pendingReply) {
                     yield* closeTextStreams(context);
                     yield* schedulePostSettleHoldExpiry(context);

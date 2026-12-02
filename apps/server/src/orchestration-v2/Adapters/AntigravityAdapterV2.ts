@@ -257,6 +257,7 @@ export function makeAntigravityAcpAdapterFlavor(
     // reply and asks for permissions, and no prompt response ever ends that reply.
     enablePostSettleContinuation: true,
     deferFinalizeForBackgroundWork: true,
+    releaseTurnOnDetachedBackgroundWork: true,
     wakeOnDetachedRequest: true,
     replyEndsWithUsageUpdate: true,
     toolOutlivesPrompt: antigravityToolOutlivesPrompt,
