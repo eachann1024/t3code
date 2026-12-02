@@ -252,9 +252,8 @@ export function BotQuickAskPane(props: {
         title: gt("Wrap-up failed"),
         description: error instanceof Error ? error.message : String(error),
       });
-    } finally {
-      setWrapUpBusy(false);
     }
+    setWrapUpBusy(false);
   };
 
   return (
