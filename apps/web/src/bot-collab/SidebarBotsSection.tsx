@@ -51,13 +51,7 @@ import { openBotDemand } from "./BotDemandCard";
 import { BotDemandRow } from "./BotDemandRow";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
 import { botLiveStateLabel } from "./botStatusWords";
-import {
-  deleteBot,
-  patrolBotNow,
-  reorderBots,
-  updateBot,
-  useBotCollabState,
-} from "./botCollabClient";
+import { deleteBot, reorderBots, useBotCollabState } from "./botCollabClient";
 import { orderBots } from "./botSidebarOrder";
 import type { BotRecord } from "./types";
 import { useBotDemands } from "./useBotDemands";
@@ -560,23 +554,14 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
         api.contextMenu.show(
           [
             {
-              id: "patrol-now",
-              label: gt("Patrol now"),
-              disabled: bot.paused,
-            },
-            {
               id: "edit-bot",
-              label: gt("Bot settings…"),
+              label: gt("Settings"),
               icon: "settings",
-              separatorBefore: true,
-            },
-            {
-              id: "toggle-pause",
-              label: bot.paused ? gt("Resume bot") : gt("Pause bot"),
             },
             {
               id: "delete-bot",
-              label: gt("Delete bot"),
+              label: gt("Delete"),
+              icon: "trash",
               destructive: true,
               separatorBefore: true,
             },
@@ -589,33 +574,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       switch (clicked.value) {
         case "edit-bot":
           setEditingBotId(bot.id);
-          return;
-        case "patrol-now":
-          if (bot.paused) return;
-          try {
-            await patrolBotNow(environmentId, bot.id);
-            toastManager.add({
-              type: "success",
-              title: gt("Patrol started"),
-            });
-          } catch (error) {
-            toastManager.add({
-              type: "error",
-              title: gt("Patrol did not start"),
-              description: error instanceof Error ? error.message : String(error),
-            });
-          }
-          return;
-        case "toggle-pause":
-          try {
-            await updateBot(environmentId, { botId: bot.id, paused: !bot.paused });
-          } catch (error) {
-            toastManager.add({
-              type: "error",
-              title: gt("Failed to update bot"),
-              description: error instanceof Error ? error.message : String(error),
-            });
-          }
           return;
         case "delete-bot": {
           const confirmed = await settlePromise(() =>
