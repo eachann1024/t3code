@@ -850,7 +850,6 @@ export function buildPatrolPrompt(input: {
         : "Current open items: (none)",
     "",
     "What to do:",
-    "0. If a `Handoff mismatch` Item is open, the last wrap-up handoff disagrees with your Items: settle it first.",
     "1. Review your Items plate (including waiting/stale items) and whatever your role looks after.",
     '2. Act on concrete issues you find: create an Item via `bot_item` (`action: "open"`, `origin: "patrol"`) for anything you decide to pursue or track, finish it yourself in this turn when it is small, hand it to a worker (`bot_dispatch`) when it needs a lot of code or takes long, or follow up with the existing active worker if one already owns it.',
     "3. Before ending your turn, call `bot_patrol_report` with `{ lookedAt: <integer count of places checked>, found: <integer count of findings/actions>, summary: <short summary> }`.",

@@ -820,6 +820,7 @@ export class BotCollabService extends Context.Service<
     >;
     readonly continueStaleItem: (input: {
       readonly itemId: string;
+      readonly note?: string | undefined;
     }) => Effect.Effect<BotItemRecord, BotCollabError>;
     readonly dropItem: (input: {
       readonly itemId: string;
@@ -7930,13 +7931,42 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
+  /** Drop legacy patrol-created "Handoff mismatch" items that have no worker behind them. */
+  const cleanupOrphanHandoffMismatchItems = Effect.fn(
+    "BotCollabService.cleanupOrphanHandoffMismatchItems",
+  )(function* (bot: BotRecord) {
+    const items = yield* store.listItemsByBot(bot.id);
+    const now = yield* nowIso;
+    let cleaned = 0;
+    for (const item of items) {
+      if (
+        item.state === "done" ||
+        item.state === "dropped" ||
+        item.origin !== "patrol" ||
+        !item.title.startsWith("Handoff mismatch") ||
+        itemWorkerTaskIds(item).length > 0
+      ) {
+        continue;
+      }
+      const updated = yield* store.updateItem({
+        itemId: item.id,
+        state: "dropped",
+        closeNote: "Closed automatically: handoff drift is now checked in patrol checkup.",
+        bumpMovedAt: true,
+        now,
+      });
+      if (updated) cleaned += 1;
+    }
+    return cleaned;
+  });
+
   /** Patrol re-check: the last handoff, the Items and the repositories must agree. */
   const checkLastHandoff = Effect.fn("BotCollabService.checkLastHandoff")(function* (
     bot: BotRecord,
-  ) {
+  ): Effect.fn.Return<ReadonlyArray<string>> {
     const record = yield* latestWrapUp(bot.id, "completed");
     const payload = record ? readWrapUpPayload(record) : null;
-    if (!record || !payload) return;
+    if (!record || !payload) return [];
     const items = yield* store.listItemsByBot(bot.id);
     const problems: Array<string> = [];
     for (const itemId of payload.openItemIds) {
@@ -7963,33 +7993,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       else if (onLine === null)
         problems.push(`${root}: could not check handoff commit ${head.slice(0, 10)} on ${ref}`);
     }
-    if (problems.length === 0) return;
-    const title = `Handoff mismatch: ${problems[0]}`;
-    if (
-      items.some(
-        (item) =>
-          item.state !== "done" &&
-          item.state !== "dropped" &&
-          item.title.startsWith("Handoff mismatch"),
-      )
-    )
-      return;
-    const now = yield* nowIso;
-    yield* store.openItem({
-      id: yield* newId("botitem"),
-      botId: bot.id,
-      title: title.slice(0, 200),
-      origin: "patrol",
-      originDetail: problems.join("; ").slice(0, 1000),
-      sourceBotId: null,
-      assigneeType: "bot",
-      assigneeLabel: null,
-      workerTaskId: null,
-      state: "in_progress",
-      waitingReason: null,
-      now,
-    });
-    yield* publishSnapshot;
+    return problems.map((problem) => `Handoff mismatch: ${problem}`);
   });
 
   const finalizeUpkeepRun = Effect.fn("BotCollabService.finalizeUpkeepRun")(function* (input: {
@@ -8970,13 +8974,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const runWatchdogPass = Effect.gen(function* () {
     yield* drainVaultLogPass;
     yield* archiveFinishedThreads;
-    let totalMarkedStale = 0;
+    let totalItemUpdates = 0;
     for (const bot of yield* store.listBots()) {
+      totalItemUpdates += yield* cleanupOrphanHandoffMismatchItems(bot);
       if (!bot.paused) {
-        totalMarkedStale += yield* sweepStaleItemsForBot(bot);
+        totalItemUpdates += yield* sweepStaleItemsForBot(bot);
       }
     }
-    if (totalMarkedStale > 0) {
+    if (totalItemUpdates > 0) {
       yield* publishSnapshot;
     }
 
@@ -10011,8 +10016,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* sweepStaleItemsForBot(bot);
         // A wrap-up left pending by a restart folds now that the Bot is between turns.
         yield* dispatchPendingRebuild(bot, null).pipe(Effect.ignoreCause({ log: true }));
-        yield* checkLastHandoff(bot).pipe(Effect.ignoreCause({ log: true }));
-        const checkup = yield* patrolCheckup(bot);
+        const cleanedOrphans = yield* cleanupOrphanHandoffMismatchItems(bot).pipe(
+          Effect.orElseSucceed(() => 0),
+        );
+        if (cleanedOrphans > 0) yield* publishSnapshot;
+        const handoffProblems = yield* checkLastHandoff(bot).pipe(Effect.orElseSucceed(() => []));
+        const checkup = [...handoffProblems, ...(yield* patrolCheckup(bot))];
         if (
           context.trigger === "scheduled" &&
           checkup.length === 0 &&
@@ -11601,14 +11610,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "This Bot is switched off. Switch it on before resuming this item.",
       );
     }
-    if (item.state !== "stale") {
+    if (item.state !== "stale" && item.state !== "waiting") {
       return yield* makeBotCollabError(
         "invalid_request",
-        `Item #${item.number} is no longer stale, so there is nothing to continue.`,
+        `Item #${item.number} is no longer waiting or stale, so there is nothing to continue.`,
       );
     }
     const now = yield* nowIso;
     const uuid = yield* random.uuidV4();
+    const note = input.note?.trim();
+    const promptText = note
+      ? `[Reply to Item #${item.number}] Owner replied to "#${item.number} ${item.title}": ${note}`
+      : `[Continue Item #${item.number}] Please pick up "#${item.number} ${item.title}" again: finish it, update its waiting status with a reason, or close it if already handled.`;
     // The item moves back only once the Bot has been told, so it never says "in progress" untruly.
     yield* threadManagement
       .sendToThread({
@@ -11616,7 +11629,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         commandId: CommandId.make(`bot:continue-item:${item.id}:${uuid}`),
         threadId: ThreadId.make(bot.homeThreadId),
         messageId: MessageId.make(`bot-msg:continue-item:${item.id}:${uuid}`),
-        text: `[Continue Item #${item.number}] Please pick up "#${item.number} ${item.title}" again: finish it, update its waiting status with a reason, or close it if already handled.`,
+        text: promptText,
         attachments: [],
         mode: "queue",
         createdBy: "user",

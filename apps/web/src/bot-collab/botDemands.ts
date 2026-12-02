@@ -54,6 +54,8 @@ export type BotDecision =
   | { readonly kind: "question"; readonly question: BotQuestionRecord }
   /** The Bot ran out of ways to handle this one itself. */
   | { readonly kind: "failed" | "stuck"; readonly task: BotTaskRecord }
+  /** The Bot paused this item waiting on the owner's decision. */
+  | { readonly kind: "waiting"; readonly item: BotItemRecord }
   /** Nothing moved for a long while: let it continue or drop it. */
   | { readonly kind: "stale"; readonly item: BotItemRecord };
 
@@ -199,6 +201,7 @@ export function selectBotDemands(
           case "failed":
           case "stuck":
             return decision.task.id === task.id;
+          case "waiting":
           case "stale":
           case undefined:
             return false;
@@ -249,9 +252,13 @@ export function selectBotDemands(
       })
       .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
     const inChat = tasks.some((task) => inChatTaskIds.has(task.id));
-    const staleDecision: BotDecision | null =
-      item.state === "stale" ? { kind: "stale", item } : null;
-    const decision = status === "needs_you" ? (decisionFor(tasks) ?? staleDecision) : null;
+    const itemDecision: BotDecision | null =
+      item.state === "waiting"
+        ? { kind: "waiting", item }
+        : item.state === "stale"
+          ? { kind: "stale", item }
+          : null;
+    const decision = status === "needs_you" ? (decisionFor(tasks) ?? itemDecision) : null;
     const steps = stepsFor(tasks, tasks, decision);
     const stepByTask = new Map(steps.map((step) => [step.task.id, step] as const));
     const iterations: ReadonlyArray<BotDemandIteration> =
@@ -295,7 +302,7 @@ export function selectBotDemands(
             : (item.waitingReason ??
               steps.find((step) => step.state === "wait" && step.line !== null)?.line ??
               null)
-          : (liveLine ?? newestDone?.line ?? null);
+          : (liveLine ?? newestDone?.line ?? item.originDetail?.trim() ?? null);
     const closedMs = Date.parse(item.closedAt ?? "");
     const listedSeenAt = status === "accepted" ? (item.seenAt ?? null) : null;
     if (status === "accepted") {

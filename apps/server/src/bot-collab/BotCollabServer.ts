@@ -613,7 +613,7 @@ const layerContinueItemRoute = HttpRouter.add(
       yield* authenticate(AuthOrchestrationOperateScope);
       const body = yield* readJsonBody(decodeItemActionBody);
       const service = yield* BotCollabService;
-      const item = yield* service.continueStaleItem({ itemId: body.itemId });
+      const item = yield* service.continueStaleItem({ itemId: body.itemId, note: body.note });
       return HttpServerResponse.jsonUnsafe({ item });
     }),
   ),

@@ -6,6 +6,7 @@ import { ArrowUpRightIcon } from "lucide-react";
 import type { KeyboardEvent, MouseEvent } from "react";
 
 import { cn } from "~/lib/utils";
+import { Button } from "../components/ui/button";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { formatDayAwareTimestamp } from "../timestampFormat";
@@ -14,11 +15,12 @@ import { openBotChildThread } from "./BotChildThreads";
 import { BotDecisionOptions, BotStepIcon, botDemandConclusion } from "./BotDemandCard";
 import { BotGenUiBoard } from "./BotGenUiBoard";
 import { botRunInfoForTasks } from "./BotRunCard";
-import { useBotCollabState } from "./botCollabClient";
+import { dropBotItem, useBotCollabState } from "./botCollabClient";
 import type { BotDemand, BotDemandStep } from "./botDemands";
 import { getBotForHomeThread } from "./botSelectors";
 import { BotStatusBadge } from "./BotStatusBadge";
 import type { BotRecord } from "./types";
+import { useBotAction } from "./useBotAction";
 import { useBotDemands } from "./useBotDemands";
 
 type Gt = ReturnType<typeof useGT>;
@@ -119,6 +121,7 @@ function DemandDetailBody(props: {
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const { busy, run } = useBotAction();
   const { demand } = props;
   const { snapshot } = useBotCollabState(props.environmentId);
   const { timestampFormat } = useEnvironmentSettings(props.environmentId);
@@ -189,7 +192,11 @@ function DemandDetailBody(props: {
             ))}
           </div>
           <div>
-            <p className="mb-1.5 text-xs font-medium text-muted-foreground">{gt("Conclusion")}</p>
+            <p className="mb-1.5 text-xs font-medium text-muted-foreground">
+              {demand.status === "needs_you" && item?.state === "waiting"
+                ? gt("Waiting for you")
+                : gt("Conclusion")}
+            </p>
             <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">
               {demand.status === "accepted" && item?.conclusion
                 ? item.conclusion
@@ -210,6 +217,23 @@ function DemandDetailBody(props: {
               decision={demand.decision}
               coordinatorThreadId={props.bot.homeThreadId}
             />
+          ) : item &&
+            demand.status !== "accepted" &&
+            demand.steps.every((step) => step.state !== "run") ? (
+            <div className="flex items-center gap-2 pt-1">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    await dropBotItem(props.environmentId, item.id);
+                  })
+                }
+              >
+                {gt("Drop it")}
+              </Button>
+            </div>
           ) : null}
         </section>
         {review ? (

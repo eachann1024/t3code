@@ -127,6 +127,7 @@ export function BotDecisionOptions(props: {
             : []),
         ];
       }
+      case "waiting":
       case "stale":
         return [
           {
@@ -138,7 +139,9 @@ export function BotDecisionOptions(props: {
     }
   })();
 
-  const freeText = decision.kind === "question" && decision.question.options.length === 0;
+  const freeText =
+    (decision.kind === "question" && decision.question.options.length === 0) ||
+    decision.kind === "waiting";
   return (
     <div
       className={cn(
@@ -167,19 +170,30 @@ export function BotDecisionOptions(props: {
           onSubmit={(event) => {
             event.preventDefault();
             const answer = draft.trim();
-            if (!answer || decision.kind !== "question") return;
-            void run(async () => {
-              await replyBotQuestion(environmentId, decision.question.id, answer);
-              setDraft("");
-            });
+            if (!answer) return;
+            if (decision.kind === "question") {
+              void run(async () => {
+                await replyBotQuestion(environmentId, decision.question.id, answer);
+                setDraft("");
+              });
+            } else if (decision.kind === "waiting") {
+              void run(async () => {
+                await continueBotItem(environmentId, decision.item.id, answer);
+                setDraft("");
+              });
+            }
           }}
         >
           <Input
             size="sm"
             value={draft}
             disabled={busy}
-            placeholder={gt("Type your answer and press Enter")}
-            aria-label={gt("Your answer")}
+            placeholder={
+              decision.kind === "waiting"
+                ? gt("Type your decision and press Enter")
+                : gt("Type your answer and press Enter")
+            }
+            aria-label={decision.kind === "waiting" ? gt("Your decision") : gt("Your answer")}
             onChange={(event) => setDraft(event.currentTarget.value)}
           />
         </form>

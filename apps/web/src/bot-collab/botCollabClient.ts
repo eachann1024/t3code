@@ -586,13 +586,14 @@ export async function patrolBotNow(
 export async function continueBotItem(
   environmentId: EnvironmentId | null,
   itemId: string,
+  note?: string,
 ): Promise<BotItemRecord> {
   const result = await requestJson<{ readonly item: BotItemRecord }>(
     environmentId,
     "/api/bot/items/continue",
     {
       method: "POST",
-      body: JSON.stringify({ itemId }),
+      body: JSON.stringify({ itemId, ...(note?.trim() ? { note: note.trim() } : {}) }),
     },
   );
   void refreshBotSnapshot(environmentId);
