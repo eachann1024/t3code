@@ -317,6 +317,7 @@ export type CommandPaletteRow =
       readonly key: string;
       readonly item: CommandPaletteActionItem | CommandPaletteSubmenuItem;
       readonly itemIndex: number | null;
+      readonly groupPinShortcutCommand?: KeybindingCommand;
     };
 
 export function buildCommandPaletteRows(groups: ReadonlyArray<CommandPaletteGroup>) {
@@ -332,13 +333,23 @@ export function buildCommandPaletteRows(groups: ReadonlyArray<CommandPaletteGrou
         first: rows.length === 0,
       });
     }
+    const groupPinShortcutCommand = group.items.find(
+      (item) =>
+        item.kind === "action" && item.pin !== undefined && item.shortcutCommand !== undefined,
+    )?.shortcutCommand;
     for (const item of group.items) {
       const itemIndex = item.disabled ? null : itemValues.length;
       if (itemIndex !== null) {
         itemValues.push(item.value);
         rowIndexByItemIndex.push(rows.length);
       }
-      rows.push({ kind: "item", key: `${group.value}:${item.value}`, item, itemIndex });
+      rows.push({
+        kind: "item",
+        key: `${group.value}:${item.value}`,
+        item,
+        itemIndex,
+        ...(groupPinShortcutCommand !== undefined ? { groupPinShortcutCommand } : {}),
+      });
     }
   }
   return { rows, itemValues, rowIndexByItemIndex };

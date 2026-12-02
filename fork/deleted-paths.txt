@@ -2,8 +2,15 @@
 # fork/sync-upstream.sh keeps these paths deleted automatically on rebase/merge.
 .repos
 apps/marketing
+apps/mobile
 infra
 evals
+.coderabbit.config.ts
+.devcontainer
+.cursor
+.macroscope
+packaging
+scripts/aur-release.test.ts
 .github/workflows
 .github/actions
 .github/ISSUE_TEMPLATE

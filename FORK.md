@@ -69,25 +69,27 @@
 
 - **版本更新禁用与入口隐藏**：`DesktopUpdatePolicy.ts`、`DesktopUpdates.ts`、`DesktopApplicationMenu.ts`、`appInit.tsx`、`SidebarChrome.tsx`、`SidebarProviderUpdatePill.tsx`、`SettingsPanels.tsx`、`ConnectionsSettings.tsx`、`settingsSearch.ts`。
 - **遥测 / OTLP / 中继追踪 / Feedback 彻底关闭与清零**：移除 `AnalyticsService.ts` 默认官方 key 与 `ingest.t3.codes`，并通过 `otelEnvironment.ts`、`apps/server/src/cloud/publicConfig.ts`、`apps/web/src/cloud/publicConfig.ts`、`scripts/lib/public-config.ts`、`clientTracing.ts`、`ServerEnvironment.ts`、`server.ts`、`McpHttpServer.ts` 在构建期与运行期关死；UI 隐藏见 `DiagnosticsSettings.tsx`、`LabsSettingsPanel.tsx`、`WelcomePage.tsx`、`SettingsPanels.tsx`。
-- **多语言精简**：`apps/web/src/i18n/locales.ts` 与 `apps/desktop/src/i18n/messages.ts` 仅保留 `en`/`zh` 并回落到 `en`，保留其余语言 `.json` 源文件不动以保持 `i18n:check` 与上游翻译合并零冲突。
+- **多语言精简**：全仓仅保留 `en` / `zh`（含 `apps/web`、`apps/desktop` 与 `packages/client-runtime/src/locales.ts`），其余语言文件与元数据已彻底删除。
 - **能力 / 提供方 / 托管平台可见性隐藏**：`providerInstances.ts`、`modelSelection.ts`、`ProviderSettingsPanel.tsx`、`AddProviderInstanceDialog.tsx`、`WelcomePage.tsx`、`packages/client-runtime/src/operations/projects.ts`、`SourceControlSettings.tsx`、`IssueTrackerSettings.tsx`、`GitActionsControl.tsx`、`CommandPalette.tsx`、`ConnectionsSettings.tsx`、`AddEnvironmentDialog.tsx`、`DeviceSourcesSettings.tsx`、`LabsSettingsPanel.tsx`、`SettingsSidebarNav.tsx`、`SecretSourceInput.tsx`、`SecretRequestCard.tsx`、`CloudVoiceConfiguration.tsx`、`useAvailableSettingsSearchItems.ts`、`settingsSearch.ts`。
-- **审查后补强**：`apps/server/src/fork/settingsLocks.ts` 经 `serverSettings.ts` 一处接入，自动更新关闭时强制关掉提供方版本检查与远程模型清单拉取（新模型随同步上游后的重新打包到达）；`server.ts` 与 `AgentAwarenessRelay.ts` 在隐藏官方账号/中继时不再恢复旧隧道、不再发布会话活动；`pairingUrls.ts` 让配对二维码始终直连本机、不经官方网页（请在手机 App 内扫码）；`modelSelection.ts` 只对回退选择应用提供方隐藏，已保存的文字生成模型照常解析。
-- **手机端（`apps/mobile`）兼容策略**：官方手机 App 通过局域网直连或 Tailscale Serve HTTPS 与本 Fork 桌面端配对及 WebSocket 通信均正常（仅官方中继 T3 Connect 不可用），因此完整保留 `apps/mobile` 及桌面端局域网配对、已授权客户端与 Tailscale HTTPS 入口。
+- **审查后补强**：`apps/server/src/fork/settingsLocks.ts` 经 `serverSettings.ts` 一处接入，自动更新关闭时强制关掉提供方版本检查与远程模型清单拉取；`server.ts` 与 `AgentAwarenessRelay.ts` 在隐藏官方账号/中继时不再恢复旧隧道、不再发布会话活动；`pairingUrls.ts` 让配对二维码始终直连本机、不经官方网页（请在手机 App 内扫码）；`modelSelection.ts` 只对回退选择应用提供方隐藏，已保存的文字生成模型照常解析。
+- **手机端（`apps/mobile`）策略**：本仓已移除 `apps/mobile` 源码、移动端专属脚本与补丁，但完整保留服务端局域网配对、已授权客户端、Tailscale HTTPS 直连与官方手机 App 协议兼容。
 
 ### 3.4 已整块删除的独立上游模块（配合 `fork/deleted-paths.txt`）
 
 - `.repos/`（参考资料库）
-- `apps/marketing/`（官网/营销站，已同步清理 `package.json`、`knip.jsonc`）
-- `.task-cache.json`（上游远程任务缓存地址；删除后手机端开发脚本只用本地缓存，不再向上游上报）
-- `infra/`（`infra/relay`、`infra/task-cache` 中继与缓存服务，已同步清理 `pnpm-workspace.yaml`、`knip.jsonc`、`vite.config.ts`）
-- `evals/`（评测集，已同步清理 `pnpm-workspace.yaml`、`knip.jsonc`）
+- `apps/marketing/`（官网/营销站，已同步清理 `package.json`、`knip.jsonc`、`fork/fast-build.mjs`）
+- `apps/mobile/` 与移动端专属脚本/补丁（已同步清理 `pnpm-workspace.yaml`、`package.json`、`knip.jsonc`、`vite.config.ts`、`scripts/check-changed.ts`、`scripts/i18n-check.ts` 等）
+- `.task-cache.json`（上游远程任务缓存地址）
+- `infra/`（`infra/relay`、`infra/task-cache` 中继与缓存服务）
+- `evals/`（评测集）
+- `.coderabbit.config.ts`、`.devcontainer/`、`.cursor/`、`.macroscope/`、`packaging/`（Arch AUR）
 - `.github/` 下的上游 CI 流水线、Actions、Issue/PR 模板与分诊机器人脚本（仅保留 `scripts/check-changed.ts` 依赖的 `.github/scripts/ci-changes.cjs` / `.d.cts`）
 
 ## 4. Bot 协作协议工具（MCP）
 
 所有协议工具均通过 T3 Code 既有 MCP 服务暴露（含 `tool_search` / `tool_call` 与直接 MCP 调用）：
 
-- `bot_dispatch`：队长派单，支持 `dependsOn` 任务依赖图校验、无环检查、`gateId` 关卡绑定、跨 `providerInstanceId`/`driverKind`/`model` 与选项保留、自动继承/限制模式与 `linkOrigin`、自动为每个工人创建独立 git worktree 并唤醒执行。
+- `bot_dispatch`：队长派单，支持 `dependsOn` 任务依赖图校验、无环检查、`gateId` 关卡绑定、跨 `providerInstanceId`/`driverKind`/`model` 与选项保留、自动继承/限制模式与 `linkOrigin`；写任务直接在仓库 `main` 上按仓库串行排队执行（调研/审查可并行），启动前持久化捕获主人未提交文件基线以防误提。
 - `bot_ask`：工人向队长/用户提问，仅将当前工人置为 `waiting_reply` 并暂停，通知队长线程与 Web 面板。
 - `bot_reply`：队长或用户回复提问（仅限所属队长或已鉴权用户），持久化回答，等该工人待回答提问全部清空并等待其提问回合落定后合并投递并唤醒继续。
 - `bot_worker_done`：工人提交完工报告（结果、摘要、改动文件），每个 dispatch 仅可提交一次且校验身份与状态；提交后自动推进下游无阻塞依赖任务并通知队长。

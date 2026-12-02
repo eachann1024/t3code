@@ -91,6 +91,7 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_tasks", "merge_started_at", "TEXT");
     yield* ensureColumn("bot_collab_tasks", "merge_alerts_sent", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_tasks", "board_json", "TEXT");
+    yield* ensureColumn("bot_collab_tasks", "workspace_baseline_json", "TEXT");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_model_cooldowns (
         provider_instance_id TEXT NOT NULL,

@@ -220,6 +220,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
               model_fallback_to = NULL,
               model_fallback_reason = NULL,
               model_tried_json = NULL,
+              workspace_baseline_json = NULL,
               last_activity_at = ${input.now},
               updated_at = ${input.now}
             WHERE id = ${input.taskId}

@@ -9273,6 +9273,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         // Read before the session exists: its own config updates replace what the client showed.
         const unsetOptionDefaults = yield* flavor.unsetOptionDefaults ?? Effect.succeed([]);
+        const isSessionLoadDisconnect = (err: unknown): boolean => {
+          if (!err || typeof err !== "object") return false;
+          const record = err as { readonly _tag?: unknown; readonly cause?: unknown };
+          if (
+            record._tag === "AcpTransportError" ||
+            record._tag === "AcpProcessExitedError" ||
+            record._tag === "AcpInputStreamEndedError"
+          ) {
+            return true;
+          }
+          return record.cause !== undefined && isSessionLoadDisconnect(record.cause);
+        };
         const initialStart = yield* Effect.result(
           startAcpRuntime(input.threadId, input.initialNativeThreadId),
         );
@@ -9281,10 +9293,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           : yield* Effect.gen(function* () {
               const failedMethod =
                 "method" in initialStart.failure ? initialStart.failure.method : undefined;
-              if (
-                input.initialNativeThreadId === undefined ||
-                (failedMethod !== "session/load" && failedMethod !== "session/resume")
-              ) {
+              const sessionLoadError =
+                failedMethod === "session/load" ||
+                failedMethod === "session/resume" ||
+                isSessionLoadDisconnect(initialStart.failure);
+              if (input.initialNativeThreadId === undefined || !sessionLoadError) {
                 return yield* initialStart.failure;
               }
               yield* Ref.set(initialSessionActivationFailure, {

@@ -360,6 +360,12 @@ export class BotCollabStore extends Context.Service<
       updatedAt: string,
     ) => Effect.Effect<void>;
     readonly getTask: (taskId: string) => Effect.Effect<BotTaskRecord | null>;
+    readonly getTaskWorkspaceBaseline: (taskId: string) => Effect.Effect<string | null>;
+    readonly setTaskWorkspaceBaseline: (input: {
+      readonly taskId: string;
+      readonly baselineJson: string | null;
+      readonly now: string;
+    }) => Effect.Effect<void>;
     readonly getTaskByWorkerThread: (threadId: string) => Effect.Effect<BotTaskRecord | null>;
     readonly listTasksByRun: (runId: string) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly listActiveTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;

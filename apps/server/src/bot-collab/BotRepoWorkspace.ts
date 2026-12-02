@@ -37,6 +37,51 @@ export interface RepoDirtyBaseline {
   readonly dirtyFiles: ReadonlyMap<string, string>;
 }
 
+export type CaptureRepoBaselineOutcome =
+  | { readonly ok: true; readonly baseline: RepoDirtyBaseline }
+  | { readonly ok: false; readonly reason: string };
+
+export function serializeRepoBaseline(baseline: RepoDirtyBaseline): string {
+  return JSON.stringify({
+    repoPath: baseline.repoPath,
+    targetBranch: baseline.targetBranch,
+    baseHead: baseline.baseHead,
+    dirtyFiles: [...baseline.dirtyFiles.entries()],
+  });
+}
+
+export function deserializeRepoBaseline(raw: string | null): RepoDirtyBaseline | null {
+  if (raw === null || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.repoPath !== "string" || typeof record.targetBranch !== "string") return null;
+    if (record.baseHead !== null && typeof record.baseHead !== "string") return null;
+    if (!Array.isArray(record.dirtyFiles)) return null;
+    const dirtyFiles = new Map<string, string>();
+    for (const entry of record.dirtyFiles) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== "string" ||
+        typeof entry[1] !== "string"
+      ) {
+        return null;
+      }
+      dirtyFiles.set(entry[0], entry[1]);
+    }
+    return {
+      repoPath: record.repoPath,
+      targetBranch: record.targetBranch,
+      baseHead: record.baseHead,
+      dirtyFiles,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export type FinalizeMainRepoOutcome =
   | { readonly kind: "not_ready"; readonly reason: string }
   | {
@@ -109,24 +154,38 @@ function parsePorcelainZ(output: string): Array<StatusEntry> {
   return entries;
 }
 
+const readIndexBlobSha = Effect.fn("BotRepoWorkspace.readIndexBlobSha")(function* (
+  git: Git,
+  repoPath: string,
+  relPath: string,
+) {
+  const result = yield* run(git, repoPath, ["rev-parse", "--verify", "--quiet", `:0:${relPath}`]);
+  return result.ok && result.stdout !== "" ? result.stdout : "none";
+});
+
 const fingerprintPath = Effect.fn("BotRepoWorkspace.fingerprintPath")(function* (
+  git: Git,
   fs: FileSystem.FileSystem,
   pathService: Path.Path,
   repoPath: string,
   relPath: string,
   xy: string,
 ) {
+  const indexPart =
+    xy[0] !== undefined && xy[0] !== " " && xy[0] !== "?"
+      ? `|idx:${yield* readIndexBlobSha(git, repoPath, relPath)}`
+      : "";
   const absPath = pathService.join(repoPath, relPath);
   const linkTarget = yield* fs.readLink(absPath).pipe(Effect.option);
   if (Option.isSome(linkTarget)) {
-    return `${xy}|link:${linkTarget.value}`;
+    return `${xy}${indexPart}|link:${linkTarget.value}`;
   }
   const info = yield* fs.stat(absPath).pipe(Effect.option);
   if (Option.isNone(info)) {
-    return `${xy}|missing`;
+    return `${xy}${indexPart}|missing`;
   }
   if (info.value.type !== "File") {
-    return `${xy}|type:${info.value.type}`;
+    return `${xy}${indexPart}|type:${info.value.type}`;
   }
   const size = Number(info.value.size);
   if (size > MAX_HASH_BYTES) {
@@ -134,14 +193,14 @@ const fingerprintPath = Effect.fn("BotRepoWorkspace.fingerprintPath")(function* 
       onNone: () => 0,
       onSome: (date) => date.getTime(),
     });
-    return `${xy}|large:${size}:${mtime}`;
+    return `${xy}${indexPart}|large:${size}:${mtime}`;
   }
   const bytes = yield* fs.readFile(absPath).pipe(Effect.option);
   if (Option.isNone(bytes)) {
-    return `${xy}|unreadable`;
+    return `${xy}${indexPart}|unreadable`;
   }
   const digest = NodeCrypto.createHash("sha256").update(bytes.value).digest("hex");
-  return `${xy}|sha256:${digest}`;
+  return `${xy}${indexPart}|sha256:${digest}`;
 });
 
 const readHeadSha = Effect.fn("BotRepoWorkspace.readHeadSha")(function* (
@@ -286,31 +345,39 @@ export const captureRepoBaseline = Effect.fn("BotRepoWorkspace.captureRepoBaseli
   fs: FileSystem.FileSystem,
   pathService: Path.Path,
   input: { readonly repoPath: string; readonly targetBranch: string },
-): Effect.fn.Return<RepoDirtyBaseline> {
-  const baseHead = yield* readHeadSha(git, input.repoPath);
+): Effect.fn.Return<CaptureRepoBaselineOutcome> {
   const status = yield* readPorcelainStatus(git, input.repoPath);
+  if (!status.ok) {
+    return {
+      ok: false,
+      reason: `Could not capture dirty-file baseline in ${input.repoPath}: ${status.error}`,
+    };
+  }
+  const baseHead = yield* readHeadSha(git, input.repoPath);
   const dirtyFiles = new Map<string, string>();
-  if (status.ok) {
-    for (const entry of status.entries) {
-      const fp = yield* fingerprintPath(fs, pathService, input.repoPath, entry.path, entry.xy);
-      dirtyFiles.set(entry.path, fp);
-      if (entry.origPath !== null && !dirtyFiles.has(entry.origPath)) {
-        const origFp = yield* fingerprintPath(
-          fs,
-          pathService,
-          input.repoPath,
-          entry.origPath,
-          entry.xy,
-        );
-        dirtyFiles.set(entry.origPath, origFp);
-      }
+  for (const entry of status.entries) {
+    const fp = yield* fingerprintPath(git, fs, pathService, input.repoPath, entry.path, entry.xy);
+    dirtyFiles.set(entry.path, fp);
+    if (entry.origPath !== null && !dirtyFiles.has(entry.origPath)) {
+      const origFp = yield* fingerprintPath(
+        git,
+        fs,
+        pathService,
+        input.repoPath,
+        entry.origPath,
+        entry.xy,
+      );
+      dirtyFiles.set(entry.origPath, origFp);
     }
   }
   return {
-    repoPath: input.repoPath,
-    targetBranch: input.targetBranch,
-    baseHead,
-    dirtyFiles,
+    ok: true,
+    baseline: {
+      repoPath: input.repoPath,
+      targetBranch: input.targetBranch,
+      baseHead,
+      dirtyFiles,
+    },
   };
 });
 
@@ -321,7 +388,8 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
   input: {
     readonly repoPath: string;
     readonly targetBranch: string;
-    readonly baseline: RepoDirtyBaseline;
+    readonly baseline: RepoDirtyBaseline | null;
+    readonly fallbackBaseHead?: string | null | undefined;
     readonly commitTitle: string;
   },
 ): Effect.fn.Return<FinalizeMainRepoOutcome> {
@@ -353,6 +421,34 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
     };
   }
 
+  if (baseline === null) {
+    if (status.entries.length > 0) {
+      const files = [
+        ...new Set(
+          status.entries.flatMap((entry) =>
+            entry.origPath !== null ? [entry.path, entry.origPath] : [entry.path],
+          ),
+        ),
+      ];
+      return {
+        kind: "owner_conflict",
+        files,
+        reason: `Workspace dirty-file baseline is missing; refusing to auto-commit uncommitted file(s) without knowing which belong to the owner: ${files.slice(0, 10).join(", ")}.`,
+      };
+    }
+    const baseHead = input.fallbackBaseHead ?? null;
+    if (currentHead !== null && baseHead !== null && currentHead === baseHead) {
+      return { kind: "nothing", changedFiles: [] };
+    }
+    const committedFiles =
+      currentHead !== null ? yield* changedFilesFromBase(git, repoPath, baseHead, currentHead) : [];
+    return {
+      kind: "owner_conflict",
+      files: committedFiles,
+      reason: `Workspace dirty-file baseline is missing and HEAD cannot be verified unchanged; refusing to accept unguarded commits${committedFiles.length > 0 ? `: ${committedFiles.slice(0, 10).join(", ")}` : ""}.`,
+    };
+  }
+
   const currentByPath = new Map<string, string>();
   for (const entry of status.entries) {
     currentByPath.set(entry.path, entry.xy);
@@ -379,7 +475,7 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
       conflictFiles.add(relPath);
       continue;
     }
-    const currentFp = yield* fingerprintPath(fs, pathService, repoPath, relPath, currentXy);
+    const currentFp = yield* fingerprintPath(git, fs, pathService, repoPath, relPath, currentXy);
     if (currentFp !== expectedFp) {
       conflictFiles.add(relPath);
     }
@@ -468,11 +564,21 @@ export const rollbackWorkerChanges = Effect.fn("BotRepoWorkspace.rollbackWorkerC
   const { repoPath, baseline } = input;
   const status = yield* readPorcelainStatus(git, repoPath);
   if (!status.ok) {
-    return { reverted: [] as Array<string>, skippedOwnerFiles: [] as Array<string> };
+    return {
+      ok: false,
+      reverted: [] as Array<string>,
+      skippedOwnerFiles: [] as Array<string>,
+      failed: [`git status failed: ${status.error}`],
+    };
   }
+
+  const currentHead = yield* readHeadSha(git, repoPath);
+  const headMoved =
+    baseline.baseHead !== null && currentHead !== null && currentHead !== baseline.baseHead;
 
   const reverted: Array<string> = [];
   const skippedOwnerFiles: Array<string> = [];
+  const failed: Array<string> = [];
   const untrackedPaths: Array<string> = [];
   const trackedPaths: Array<string> = [];
   const addedIndexPaths: Array<string> = [];
@@ -502,6 +608,8 @@ export const rollbackWorkerChanges = Effect.fn("BotRepoWorkspace.rollbackWorkerC
     const removed = yield* removePathBypassAsar(pathService.join(repoPath, relPath));
     if (removed.ok) {
       reverted.push(relPath);
+    } else {
+      failed.push(relPath);
     }
   }
 
@@ -513,23 +621,38 @@ export const rollbackWorkerChanges = Effect.fn("BotRepoWorkspace.rollbackWorkerC
       "--",
       ...trackedPaths,
     ]);
-    if (!restored.ok) {
-      yield* run(git, repoPath, ["reset", "--", ...trackedPaths]);
-      yield* run(git, repoPath, ["checkout", "--", ...trackedPaths]);
+    let trackedOk = restored.ok;
+    if (!trackedOk) {
+      const reset = yield* run(git, repoPath, ["reset", "--", ...trackedPaths]);
+      const checkout = yield* run(git, repoPath, ["checkout", "--", ...trackedPaths]);
+      trackedOk = reset.ok && checkout.ok;
     }
+    const failedAdded = new Set<string>();
     for (const relPath of addedIndexPaths) {
       const absPath = pathService.join(repoPath, relPath);
       const exists = yield* fs.exists(absPath).pipe(Effect.orElseSucceed(() => false));
       if (exists) {
-        yield* removePathBypassAsar(absPath);
+        const removed = yield* removePathBypassAsar(absPath);
+        if (!removed.ok) {
+          failedAdded.add(relPath);
+          failed.push(relPath);
+        }
       }
     }
     for (const relPath of trackedPaths) {
-      if (!reverted.includes(relPath)) reverted.push(relPath);
+      if (trackedOk && !failedAdded.has(relPath)) {
+        if (!reverted.includes(relPath)) reverted.push(relPath);
+      } else if (!failed.includes(relPath)) {
+        failed.push(relPath);
+      }
     }
   }
 
-  return { reverted, skippedOwnerFiles };
+  if (headMoved) {
+    failed.push(`HEAD moved from ${baseline.baseHead} to ${currentHead}`);
+  }
+
+  return { ok: failed.length === 0, reverted, skippedOwnerFiles, failed };
 });
 
 function formatErrorCause(error: unknown): string {

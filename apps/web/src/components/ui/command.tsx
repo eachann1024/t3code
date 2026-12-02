@@ -221,7 +221,7 @@ function CommandShortcut({ className, ...props }: React.ComponentProps<"kbd">) {
   return (
     <kbd
       className={cn(
-        "ms-auto font-medium font-sans text-secondary-label text-xs tracking-widest",
+        "ms-auto shrink-0 font-medium font-sans tabular-nums text-secondary-label text-xs tracking-widest",
         className,
       )}
       data-slot="command-shortcut"

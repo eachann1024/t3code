@@ -27,13 +27,11 @@ const VALID_TARGETS = new Set([
   "desktop",
   "web",
   "server",
-  "marketing",
   "desktop-app",
   "desktop-install",
 ]);
 
 const SKIPPED_WALK_DIRS = new Set([
-  ".astro",
   ".git",
   ".turbo",
   ".vite",
@@ -48,8 +46,6 @@ const SKIPPED_WALK_DIRS = new Set([
 
 const SKIPPED_INPUT_RELATIVE_PATHS = new Set([
   "apps/desktop/src/preview/AnnotationStyles.generated.ts",
-  "apps/marketing/public/install.ps1",
-  "apps/marketing/public/install.sh",
   "apps/web/src/routeTree.gen.ts",
 ]);
 
@@ -79,7 +75,6 @@ const ENV_KEYS_BY_TARGET = {
     "T3CODE_TELEMETRY_CHANNEL",
   ],
   desktop: ["T3CODE_CLERK_PUBLISHABLE_KEY"],
-  marketing: ["NODE_ENV"],
 };
 
 const TARGET_OUTPUT_CONFIG = {
@@ -101,18 +96,13 @@ const TARGET_OUTPUT_CONFIG = {
       "apps/desktop/dist-electron/preload.cjs",
     ],
   },
-  marketing: {
-    outputDir: "apps/marketing/dist",
-    requiredMarkers: ["apps/marketing/dist/index.html"],
-  },
 };
 
 const PRESET_UNITS = {
-  all: ["web", "server-pack", "desktop", "marketing"],
+  all: ["web", "server-pack", "desktop"],
   desktop: ["web", "server-pack", "desktop"],
   web: ["web"],
   server: ["web", "server-pack"],
-  marketing: ["marketing"],
 };
 
 const DEV_WEB_ICON_OVERRIDES = [
@@ -130,7 +120,7 @@ function printHelp() {
 Incremental, parallel, content-cached build runner for this fork.
 
 Options:
-  --target <preset>         all (default), desktop, web, server, marketing, desktop-app, desktop-install
+  --target <preset>         all (default), desktop, web, server, desktop-app, desktop-install
   --fast-web                Skip web sourcemaps for faster local iteration
   --sourcemap               Keep sourcemaps even for desktop-app/desktop-install builds
   -t, --typecheck           Run cached workspace typecheck concurrently with builds
@@ -331,14 +321,6 @@ function computeTargetInputHash({
         ...resolveTransitiveDirs(packages, "@t3tools/desktop"),
         "native/apple-speech",
         "native/browser-secret",
-      ];
-      break;
-    case "marketing":
-      inputEntries = [
-        ...commonRootEntries,
-        ...resolveTransitiveDirs(packages, "@t3tools/marketing"),
-        "scripts/install.sh",
-        "scripts/install.ps1",
       ];
       break;
   }
@@ -744,26 +726,6 @@ async function runBuildUnit({
         command: vpBin,
         args: noSourcemap ? ["pack", "--no-sourcemap"] : ["pack"],
         cwd: desktopDir,
-        baseEnv,
-        verbose,
-      });
-      return;
-    }
-    case "marketing": {
-      const marketingDir = NodePath.join(repoRoot, "apps/marketing");
-      await runCommand({
-        label: "marketing (stage-install-scripts)",
-        command: process.execPath,
-        args: ["scripts/stage-install-scripts.mjs"],
-        cwd: marketingDir,
-        baseEnv,
-        verbose,
-      });
-      await runCommand({
-        label: "marketing (astro build)",
-        command: NodePath.join(marketingDir, "node_modules/.bin/astro"),
-        args: ["build"],
-        cwd: marketingDir,
         baseEnv,
         verbose,
       });

@@ -1492,6 +1492,72 @@ const make = Effect.fn("BotCollabService.make")(function* (
   // Held while a write task finalizes or is cancelled in a repo so commits and cancels stay serialized.
   const repoLandLocks = new Map<string, Semaphore.Semaphore>();
   const taskBaselines = new Map<string, BotRepoWorkspace.RepoDirtyBaseline>();
+  const saveTaskBaseline = Effect.fn("BotCollabService.saveTaskBaseline")(function* (
+    taskId: string,
+    baseline: BotRepoWorkspace.RepoDirtyBaseline,
+  ) {
+    taskBaselines.set(taskId, baseline);
+    yield* store.setTaskWorkspaceBaseline({
+      taskId,
+      baselineJson: BotRepoWorkspace.serializeRepoBaseline(baseline),
+      now: yield* nowIso,
+    });
+  });
+  const loadTaskBaseline = Effect.fn("BotCollabService.loadTaskBaseline")(function* (
+    taskId: string,
+  ) {
+    const cached = taskBaselines.get(taskId);
+    if (cached !== undefined) return cached;
+    const raw = yield* store.getTaskWorkspaceBaseline(taskId);
+    const parsed = BotRepoWorkspace.deserializeRepoBaseline(raw);
+    if (parsed !== null) {
+      taskBaselines.set(taskId, parsed);
+    }
+    return parsed;
+  });
+  const clearTaskBaseline = Effect.fn("BotCollabService.clearTaskBaseline")(function* (
+    taskId: string,
+  ) {
+    taskBaselines.delete(taskId);
+    yield* store.setTaskWorkspaceBaseline({
+      taskId,
+      baselineJson: null,
+      now: yield* nowIso,
+    });
+  });
+  const rollbackAndMaybeClearBaseline = Effect.fn("BotCollabService.rollbackAndMaybeClearBaseline")(
+    function* (task: BotTaskRecord) {
+      if (!isRepoWriteTask(task) || task.repoPath === null) return;
+      const baseline = yield* loadTaskBaseline(task.id);
+      if (baseline === null) return;
+      const result = yield* withKeyedLock(
+        repoLandLocks,
+        repoLockKey(task),
+        BotRepoWorkspace.rollbackWorkerChanges(gitDriver, fs, pathService, {
+          repoPath: task.repoPath,
+          baseline,
+        }),
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("BotCollabService.rollbackWorkerChanges failed; keeping baseline", {
+            taskId: task.id,
+            cause: String(cause),
+          }).pipe(Effect.as({ ok: false, reverted: [], skippedOwnerFiles: [], failed: [] })),
+        ),
+      );
+      if (result.ok) {
+        yield* clearTaskBaseline(task.id);
+      } else {
+        yield* Effect.logWarning(
+          "BotCollabService.rollbackWorkerChanges did not complete cleanly; preserving baseline",
+          {
+            taskId: task.id,
+            failed: result.failed,
+          },
+        );
+      }
+    },
+  );
   const repoLockKey = (task: BotTaskRecord) => BotRepoWorkspace.repoIdentity(task) ?? task.id;
   const serviceScope = yield* Scope.Scope;
   const pinSemaphore = Semaphore.makeUnsafe(1);
@@ -2763,17 +2829,25 @@ const make = Effect.fn("BotCollabService.make")(function* (
           const readOnly = BotRepoWorkspace.isReadOnlyTaskKind(activeTask.kind);
           let protectedOwnerFiles: ReadonlyArray<string> = [];
           if (!readOnly) {
-            const baseline = yield* BotRepoWorkspace.captureRepoBaseline(
-              gitDriver,
-              fs,
-              pathService,
-              {
-                repoPath: activeTask.repoPath,
-                targetBranch: activeTask.targetBranch,
-              },
-            );
-            taskBaselines.set(activeTask.id, baseline);
-            protectedOwnerFiles = Array.from(baseline.dirtyFiles.keys());
+            const existingBaseline = yield* loadTaskBaseline(activeTask.id);
+            if (existingBaseline !== null) {
+              protectedOwnerFiles = Array.from(existingBaseline.dirtyFiles.keys());
+            } else {
+              const captured = yield* BotRepoWorkspace.captureRepoBaseline(
+                gitDriver,
+                fs,
+                pathService,
+                {
+                  repoPath: activeTask.repoPath,
+                  targetBranch: activeTask.targetBranch,
+                },
+              );
+              if (!captured.ok) {
+                return yield* makeBotCollabError("worktree_not_ready", captured.reason);
+              }
+              yield* saveTaskBaseline(activeTask.id, captured.baseline);
+              protectedOwnerFiles = Array.from(captured.baseline.dirtyFiles.keys());
+            }
           }
           const repoSettings = yield* repoSettingsFor(activeTask.repoPath);
           taskWorkspace = {
@@ -3069,6 +3143,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       eventType: "task.failed",
       payload: { reason: "launch_failed", error: reason },
     });
+    if (failed) {
+      yield* rollbackAndMaybeClearBaseline(activeTask);
+    }
     yield* maybeTriggerPostMergeForRepo(activeTask.repoPath);
     yield* releaseItemsFromEndedTask(activeTask, failNow);
     yield* maybeAutoCloseItemsForTask(activeTask.id);
@@ -4274,16 +4351,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
         repoLandLocks,
         repoLockKey(task),
         Effect.gen(function* () {
-          const baseline: BotRepoWorkspace.RepoDirtyBaseline = taskBaselines.get(task.id) ?? {
-            repoPath,
-            targetBranch,
-            baseHead: task.mergeExpectedTip ?? null,
-            dirtyFiles: new Map<string, string>(),
-          };
+          const baseline = yield* loadTaskBaseline(task.id);
           return yield* BotRepoWorkspace.finalizeMainRepoTask(gitDriver, fs, pathService, {
             repoPath,
             targetBranch,
             baseline,
+            fallbackBaseHead: task.mergeExpectedTip ?? null,
             commitTitle: task.title,
           });
         }),
@@ -4302,7 +4375,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         return yield* makeBotCollabError("pre_commit_failed", outcome.reason);
       }
 
-      taskBaselines.delete(task.id);
+      yield* clearTaskBaseline(task.id);
       if (outcome.kind === "committed") {
         committedOutcome = outcome;
         if (outcome.changedFiles.length > 0) {
@@ -4332,18 +4405,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         commitNote = notes.length > 0 ? notes.join(" ") : null;
       }
     } else if (input.status === "failed" && writeTask) {
-      const baseline = taskBaselines.get(task.id);
-      if (baseline !== undefined) {
-        yield* withKeyedLock(
-          repoLandLocks,
-          repoLockKey(task),
-          BotRepoWorkspace.rollbackWorkerChanges(gitDriver, fs, pathService, {
-            repoPath: task.repoPath!,
-            baseline,
-          }).pipe(Effect.ignoreCause({ log: true })),
-        );
-        taskBaselines.delete(task.id);
-      }
+      yield* rollbackAndMaybeClearBaseline(task);
     } else if (changedFiles.length === 0 && task.worktreePath) {
       const status = yield* gitDriver
         .status({ cwd: task.worktreePath })
@@ -5289,20 +5351,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         })
         .pipe(Effect.ignoreCause({ log: true }));
     }
-    if (isRepoWriteTask(cancelled.task) && cancelled.task.repoPath !== null) {
-      const baseline = taskBaselines.get(cancelled.task.id);
-      if (baseline !== undefined) {
-        yield* withKeyedLock(
-          repoLandLocks,
-          repoLockKey(cancelled.task),
-          BotRepoWorkspace.rollbackWorkerChanges(gitDriver, fs, pathService, {
-            repoPath: cancelled.task.repoPath,
-            baseline,
-          }).pipe(Effect.ignoreCause({ log: true })),
-        );
-        taskBaselines.delete(cancelled.task.id);
-      }
-    }
+    yield* rollbackAndMaybeClearBaseline(cancelled.task);
     if (run) {
       yield* syncItemsAfterTaskMutation({
         coordinatorThreadId: run.coordinatorThreadId,
@@ -5338,6 +5387,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   )(function* (input) {
     const { task } = yield* requireLiveBotTask(input.taskId);
     const now = yield* nowIso;
+    yield* rollbackAndMaybeClearBaseline(task);
     const reset = yield* store.retryFailedTask({ taskId: input.taskId, now });
     if (!reset) {
       return yield* makeBotCollabError(
@@ -5345,6 +5395,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         `Task ${input.taskId} did not fail, so it cannot be retried.`,
       );
     }
+    taskBaselines.delete(input.taskId);
     const run = yield* store.getRun(task.runId);
     if (run) {
       yield* syncItemsAfterTaskMutation({
@@ -6621,6 +6672,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           outbox: failOutbox,
         });
         if (failed) {
+          yield* rollbackAndMaybeClearBaseline(task);
           yield* releaseItemsFromEndedTask(task, now);
           yield* scheduleReadyTasks(task.runId);
           yield* maybeTriggerPostMergeForRepo(task.repoPath);
@@ -9115,6 +9167,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           payload: { reason: "worker_thread_deleted" },
         });
         if (failed) {
+          yield* rollbackAndMaybeClearBaseline(task);
           yield* releaseItemsFromEndedTask(task, now);
           yield* scheduleReadyTasks(task.runId);
           yield* maybeAutoCloseItemsForTask(task.id);

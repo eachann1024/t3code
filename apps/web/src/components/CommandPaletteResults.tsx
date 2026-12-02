@@ -1,7 +1,7 @@
 import { startPaletteThreadDrag } from "./CommandPalette.drag";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import { useStableCallback } from "~/hooks/useStableCallback";
-import { type ResolvedKeybindingsConfig } from "@t3tools/contracts";
+import { type KeybindingCommand, type ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { ChevronRightIcon } from "lucide-react";
 import { type ReactNode, type RefObject, useState } from "react";
@@ -58,26 +58,33 @@ export function CommandPaletteResults(props: CommandPaletteResultsProps) {
 
   return (
     <CommandList>
-      {props.groups.map((group) => (
-        <CommandGroup items={group.items} key={group.value}>
-          {group.label ? <CommandGroupLabel>{group.label}</CommandGroupLabel> : null}
-          <CommandCollection>
-            {(item) =>
-              item.disabled ? (
-                <DisabledCommandPaletteResultRow item={item} key={item.value} />
-              ) : (
-                <CommandPaletteResultRow
-                  item={item}
-                  key={item.value}
-                  keybindings={props.keybindings}
-                  isActive={props.highlightedItemValue === item.value}
-                  onExecuteItem={props.onExecuteItem}
-                />
-              )
-            }
-          </CommandCollection>
-        </CommandGroup>
-      ))}
+      {props.groups.map((group) => {
+        const groupPinShortcutCommand = group.items.find(
+          (item) =>
+            item.kind === "action" && item.pin !== undefined && item.shortcutCommand !== undefined,
+        )?.shortcutCommand;
+        return (
+          <CommandGroup items={group.items} key={group.value}>
+            {group.label ? <CommandGroupLabel>{group.label}</CommandGroupLabel> : null}
+            <CommandCollection>
+              {(item) =>
+                item.disabled ? (
+                  <DisabledCommandPaletteResultRow item={item} key={item.value} />
+                ) : (
+                  <CommandPaletteResultRow
+                    item={item}
+                    key={item.value}
+                    keybindings={props.keybindings}
+                    groupPinShortcutCommand={groupPinShortcutCommand}
+                    isActive={props.highlightedItemValue === item.value}
+                    onExecuteItem={props.onExecuteItem}
+                  />
+                )
+              }
+            </CommandCollection>
+          </CommandGroup>
+        );
+      })}
     </CommandList>
   );
 }
@@ -109,7 +116,11 @@ function commandPaletteRowsAreEqual(previous: CommandPaletteRow, next: CommandPa
       previous.first === next.first
     );
   }
-  return previous.item === next.item && previous.itemIndex === next.itemIndex;
+  return (
+    previous.item === next.item &&
+    previous.itemIndex === next.itemIndex &&
+    previous.groupPinShortcutCommand === next.groupPinShortcutCommand
+  );
 }
 
 interface CommandPaletteVirtualizedResultsProps extends Omit<CommandPaletteResultsProps, "groups"> {
@@ -166,6 +177,7 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
               index={row.itemIndex}
               item={row.item}
               keybindings={props.keybindings}
+              groupPinShortcutCommand={row.groupPinShortcutCommand}
               isActive={props.highlightedItemValue === row.item.value}
               onExecuteItem={onExecuteItem}
             />
@@ -265,11 +277,19 @@ function CommandPaletteResultRow(props: {
   item: CommandPaletteActionItem | CommandPaletteSubmenuItem;
   isActive: boolean;
   keybindings: ResolvedKeybindingsConfig;
+  groupPinShortcutCommand?: KeybindingCommand | undefined;
   onExecuteItem: (item: CommandPaletteActionItem | CommandPaletteSubmenuItem) => void;
 }) {
   const shortcutLabel = props.item.shortcutCommand
     ? shortcutLabelForCommand(props.keybindings, props.item.shortcutCommand)
     : null;
+  const shortcutSlotPlaceholder =
+    !shortcutLabel &&
+    props.item.kind === "action" &&
+    props.item.pin &&
+    props.groupPinShortcutCommand
+      ? shortcutLabelForCommand(props.keybindings, props.groupPinShortcutCommand)
+      : null;
 
   return (
     <CommandItem
@@ -334,7 +354,13 @@ function CommandPaletteResultRow(props: {
           {props.item.timestamp}
         </span>
       ) : null}
-      {shortcutLabel ? <CommandShortcut>{shortcutLabel}</CommandShortcut> : null}
+      {shortcutLabel ? (
+        <CommandShortcut>{shortcutLabel}</CommandShortcut>
+      ) : shortcutSlotPlaceholder ? (
+        <CommandShortcut aria-hidden className="invisible select-none">
+          {shortcutSlotPlaceholder}
+        </CommandShortcut>
+      ) : null}
       {props.item.kind === "submenu" ? (
         <ChevronRightIcon className="-me-0.5 ms-auto size-4 shrink-0 text-muted-foreground/70" />
       ) : null}

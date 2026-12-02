@@ -67,6 +67,23 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
+  const getTaskWorkspaceBaseline: BotCollabStore["Service"]["getTaskWorkspaceBaseline"] = (
+    taskId,
+  ) =>
+    sql<{ readonly workspace_baseline_json: string | null }>`
+      SELECT workspace_baseline_json FROM bot_collab_tasks WHERE id = ${taskId} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => rows[0]?.workspace_baseline_json ?? null),
+      Effect.orDie,
+    );
+
+  const setTaskWorkspaceBaseline: BotCollabStore["Service"]["setTaskWorkspaceBaseline"] = (input) =>
+    sql`
+      UPDATE bot_collab_tasks
+      SET workspace_baseline_json = ${input.baselineJson}, updated_at = ${input.now}
+      WHERE id = ${input.taskId}
+    `.pipe(Effect.asVoid, Effect.orDie);
+
   const getTaskByWorkerThread: BotCollabStore["Service"]["getTaskByWorkerThread"] = (threadId) =>
     sql<RawTaskRow>`
       SELECT * FROM bot_collab_tasks
@@ -385,6 +402,8 @@ export const makeTasksOps = (ctx: StoreCtx) => {
     getActiveRunByCoordinator,
     updateRunStatus,
     getTask,
+    getTaskWorkspaceBaseline,
+    setTaskWorkspaceBaseline,
     getTaskByWorkerThread,
     listTasksByRun,
     listActiveTasks,
