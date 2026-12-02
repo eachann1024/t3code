@@ -2920,7 +2920,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "new-thread-with-reference": {
             if (isMobile) setOpenMobile(false);
-            copyThreadIdToClipboard(thread.id, { threadId: thread.id });
             const result = await settlePromise(() =>
               handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId)),
             );
