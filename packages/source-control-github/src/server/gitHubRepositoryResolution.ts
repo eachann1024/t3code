@@ -49,9 +49,9 @@ export function selectGitHubBaseRepository(input: {
     const [owner, name, ...rest] = mark[2]!.toLowerCase().split("/");
     return owner && name && rest.length === 0 ? { owner, name } : null;
   }
-  // gh ranks these names case-insensitively; a top-ranked tie has no defined winner.
+  // Prefer origin over upstream so independent forks stay on their own repository.
   const score = (remoteName: string) =>
-    ["origin", "github", "upstream"].indexOf(remoteName.toLowerCase()) + 1;
+    ["upstream", "github", "origin"].indexOf(remoteName.toLowerCase()) + 1;
   const ranked = [...repositories.entries()].toSorted(
     ([left], [right]) => score(right) - score(left),
   );
@@ -83,8 +83,8 @@ export function resolveGitHubRepository(input: {
     host,
   });
   if (selected !== null) return { host, locator: { host, ...selected } };
-  // Match gh's host-filtered priority: upstream, github, origin, then the first remote.
-  const rank = (name: string) => ["upstream", "github", "origin"].indexOf(name.toLowerCase());
+  // Prefer origin over upstream so independent forks stay on their own repository.
+  const rank = (name: string) => ["origin", "github", "upstream"].indexOf(name.toLowerCase());
   const candidates = fetchRemotes
     .filter(
       (remote) =>

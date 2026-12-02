@@ -1461,7 +1461,7 @@ const program = Effect.gen(function* () {
                 sources: [
                   { type: "url", url: "https://t3.codes" },
                   { type: "url", url: "https://t3.codes" },
-                  { type: "url", url: "https://github.com/pingdotgg/t3code" },
+                  { type: "url", url: "https://github.com/eachann1024/t3code" },
                 ],
               },
               id: "grok-web-search",

@@ -838,30 +838,7 @@ export function makeSourceControlDefinitionRegistry(
     const scope = issueScope(identity);
     if (scope === null) return [];
     const host = changeRequestHost(identity, tracker);
-    const primary = { tracker, host, scope };
-    const origin = identity.origin;
-    // The origin keeps no provider or web URL, so it is read only on the primary's server. Keys
-    // drop schemes and ports, so an HTTP origin must match the primary's remote, its web address
-    // when the remote is SSH, else the issue host.
-    const originUrl = origin?.remoteUrl === undefined ? null : httpUrl(origin.remoteUrl);
-    const primaryUrl =
-      (identity.locator?.remoteUrl === undefined ? null : httpUrl(identity.locator.remoteUrl)) ??
-      (identity.webUrl === undefined ? null : httpUrl(identity.webUrl));
-    if (
-      origin === undefined ||
-      projectChangeRequestHost(origin, undefined) !==
-        projectChangeRequestHost(identity, undefined) ||
-      (originUrl !== null &&
-        (primaryUrl === null ? originUrl.host !== host : originUrl.origin !== primaryUrl.origin))
-    )
-      return [primary];
-    const originScope = issueScope({
-      provider: tracker,
-      canonicalKey: origin.canonicalKey,
-      displayName: origin.displayName ?? origin.canonicalKey.split("/").slice(1).join("/"),
-    });
-    if (originScope === null || originScope.toLowerCase() === scope.toLowerCase()) return [primary];
-    return [primary, { tracker, host, scope: originScope }];
+    return [{ tracker, host, scope }];
   };
   return {
     definitions,

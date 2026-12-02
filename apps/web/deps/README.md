@@ -1,4 +1,4 @@
-The Words tarball comes from the [`fork/t3-words` branch](https://github.com/pingdotgg/pierre/tree/fork/t3-words) of our fork of [pierrecomputer/pierre](https://github.com/pierrecomputer/pierre). Its `t3-fork.json` records the source commit and the upstream base. The fork adds opt-in options, all off by default so default output stays byte-identical to upstream:
+The Words tarball is vendored from a fork of [pierrecomputer/pierre](https://github.com/pierrecomputer/pierre) (`fork/t3-words`). Its `t3-fork.json` records the source commit and base. The fork adds opt-in options, all off by default so default output stays byte-identical:
 
 - `singleTilde: false`: only `~~` strikes.
 - `windowsPaths`: backslashes in Windows drive paths stay.

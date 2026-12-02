@@ -122,7 +122,7 @@ interface SupportedProject extends ProjectTrackerBinding {
 
 /**
  * The git-host path of resolution: the tracker is the host's own, named like the remote's
- * provider kind. A fork reads its upstream and its own repository.
+ * provider kind.
  */
 function resolveGitHostBindings(
   project: OrchestrationProjectShell,
@@ -947,7 +947,7 @@ const make = Effect.gen(function* () {
         if (found === null) {
           return yield* new IssueOperationError({
             operation: "resolveUrl",
-            detail: `No project in T3 Code is on ${link.host}. Add any ${link.host} project to read its issues.`,
+            detail: `No project in Cooool Agent is on ${link.host}. Add any ${link.host} project to read its issues.`,
           });
         }
         return found.resolved;
