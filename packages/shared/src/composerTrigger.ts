@@ -183,3 +183,22 @@ export function parseSideChatCommand(text: string): { prompt: string } | null {
   const match = /^\/(?:side|btw)(?:\s+([\s\S]*))?$/i.exec(text.trim());
   return match ? { prompt: match[1]?.trim() ?? "" } : null;
 }
+
+export type BotSlashCommand =
+  | { readonly kind: "status" }
+  | { readonly kind: "items" }
+  | { readonly kind: "workers" }
+  | { readonly kind: "wrapup" }
+  | { readonly kind: "ask"; readonly prompt: string };
+
+/** Bot main-thread local slash commands (`/status`, `/items`, `/workers`, `/wrapup`, `/ask [prompt]`). */
+export function parseBotSlashCommand(text: string): BotSlashCommand | null {
+  const trimmed = text.trim();
+  if (/^\/status$/i.test(trimmed)) return { kind: "status" };
+  if (/^\/items$/i.test(trimmed)) return { kind: "items" };
+  if (/^\/workers$/i.test(trimmed)) return { kind: "workers" };
+  if (/^\/wrapup$/i.test(trimmed)) return { kind: "wrapup" };
+  const askMatch = /^\/ask(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (askMatch) return { kind: "ask", prompt: askMatch[1]?.trim() ?? "" };
+  return null;
+}

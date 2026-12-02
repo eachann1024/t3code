@@ -6,6 +6,8 @@ import {
   decodeBotWrapUpSettings,
   decodeBotTidySettings,
   hasModernBotRoutineShape,
+  type BotQuickAskResult,
+  type BotWrapUpTriggerResult,
   type EnvironmentId,
   type ModelSelection,
 } from "@t3tools/contracts";
@@ -292,6 +294,26 @@ export async function replyBotQuestion(
   await requestJson(environmentId, "/api/bot/reply", {
     method: "POST",
     body: JSON.stringify({ questionId, answer }),
+  });
+}
+
+export async function runBotQuickAsk(
+  environmentId: EnvironmentId | null,
+  input: { readonly botId: string; readonly prompt: string },
+): Promise<BotQuickAskResult> {
+  return requestJson<BotQuickAskResult>(environmentId, "/api/bot/bots/quick-ask", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function triggerBotWrapUp(
+  environmentId: EnvironmentId | null,
+  input: { readonly botId: string },
+): Promise<BotWrapUpTriggerResult> {
+  return requestJson<BotWrapUpTriggerResult>(environmentId, "/api/bot/bots/wrap-up", {
+    method: "POST",
+    body: JSON.stringify(input),
   });
 }
 

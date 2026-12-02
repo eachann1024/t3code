@@ -13,6 +13,7 @@ import type {
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { lazy, Suspense } from "react";
 import { BotDemandDetailPane } from "../../bot-collab/BotDemandDetail";
+import { BotQuickAskPane } from "../../bot-collab/BotQuickAskPane";
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
@@ -261,6 +262,17 @@ export function RightPanelSurfaceContent(props: {
           threadRef={threadRef}
           demandKey={surface.demandKey}
           title={surface.title}
+        />
+      );
+    case "bot-quick-ask":
+      return (
+        <BotQuickAskPane
+          key={surface.id}
+          environmentId={props.environmentId}
+          threadRef={threadRef}
+          botId={surface.botId}
+          mode={surface.mode}
+          onClose={() => onCloseSurface(surface)}
         />
       );
     case "device":

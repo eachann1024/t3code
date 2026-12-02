@@ -26,7 +26,12 @@ export function slashCommandItemsForPromptPosition(
       (item.type === "slash-command" &&
         item.command !== "side" &&
         item.command !== "btw" &&
-        item.command !== "clear"),
+        item.command !== "clear" &&
+        item.command !== "ask" &&
+        item.command !== "status" &&
+        item.command !== "items" &&
+        item.command !== "workers" &&
+        item.command !== "wrapup"),
   );
 }
 

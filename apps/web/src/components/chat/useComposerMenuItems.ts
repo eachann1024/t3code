@@ -75,6 +75,7 @@ export function useComposerMenuItems({
   sideChatAvailable,
   sideChatDisabledReason,
   freshSessionAvailable,
+  botCommandsAvailable,
   compactSlashCommandAvailable,
   selectedProvider,
   selectedProviderSkills,
@@ -95,6 +96,7 @@ export function useComposerMenuItems({
   readonly sideChatAvailable: boolean;
   readonly sideChatDisabledReason: string | null;
   readonly freshSessionAvailable: boolean;
+  readonly botCommandsAvailable?: boolean;
   readonly compactSlashCommandAvailable: boolean;
   readonly selectedProvider: ProviderDriverKind;
   readonly selectedProviderSkills: ServerProvider["skills"];
@@ -288,6 +290,45 @@ export function useComposerMenuItems({
                 command: "clear",
                 label: "/clear",
                 description: gt("Start a fresh session; earlier messages stay visible"),
+              },
+            ] as const)
+          : []),
+        ...(botCommandsAvailable
+          ? ([
+              {
+                id: "slash-command:ask",
+                type: "slash-command",
+                command: "ask",
+                label: "/ask",
+                description: gt("Ask a read-only question without interrupting the main chat"),
+              },
+              {
+                id: "slash-command:status",
+                type: "slash-command",
+                command: "status",
+                label: "/status",
+                description: gt("Show Bot status, active items, and workers"),
+              },
+              {
+                id: "slash-command:items",
+                type: "slash-command",
+                command: "items",
+                label: "/items",
+                description: gt("List active Bot items"),
+              },
+              {
+                id: "slash-command:workers",
+                type: "slash-command",
+                command: "workers",
+                label: "/workers",
+                description: gt("List Bot worker tasks"),
+              },
+              {
+                id: "slash-command:wrapup",
+                type: "slash-command",
+                command: "wrapup",
+                label: "/wrapup",
+                description: gt("Trigger Bot wrap-up"),
               },
             ] as const)
           : []),

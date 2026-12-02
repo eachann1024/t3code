@@ -33,6 +33,7 @@ const RIGHT_PANEL_KINDS = [
   "thread",
   "linked-thread",
   "bot-demand",
+  "bot-quick-ask",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -115,9 +116,26 @@ export type RightPanelSurface =
    * One Bot item's detail, beside the Bot's own chat. The id is the demand key, so the same item
    * is one tab and a second click only activates it.
    */
-  | BotDemandSurface;
+  | BotDemandSurface
+  | BotQuickAskSurface;
 
 export type ThreadSurface = { id: `thread:${string}`; kind: "thread"; threadId: ThreadId };
+
+export type BotQuickAskMode = "ask" | "status" | "items" | "workers";
+
+export type BotQuickAskSurface = {
+  id: `bot-quick-ask:${string}`;
+  kind: "bot-quick-ask";
+  botId: string;
+  mode: BotQuickAskMode;
+};
+
+const botQuickAskSurface = (botId: string, mode: BotQuickAskMode): BotQuickAskSurface => ({
+  id: `bot-quick-ask:${botId}`,
+  kind: "bot-quick-ask",
+  botId,
+  mode,
+});
 
 export type BotDemandSurface = {
   id: `bot-demand:${string}`;
@@ -210,7 +228,14 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "bot-demand"
+      | "file"
+      | "terminal"
+      | "pull-request"
+      | "issue"
+      | "thread"
+      | "linked-thread"
+      | "bot-demand"
+      | "bot-quick-ask"
     >,
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
@@ -222,6 +247,7 @@ interface RightPanelStoreState {
     title: string,
     transient?: boolean,
   ) => void;
+  openBotQuickAsk: (ref: ScopedThreadRef, botId: string, mode: BotQuickAskMode) => void;
   /** Turns a transient tab into one that stays until closed. */
   keepSurface: (ref: ScopedThreadRef, surfaceId: string) => void;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
@@ -295,7 +321,14 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "bot-demand"
+      | "file"
+      | "terminal"
+      | "pull-request"
+      | "issue"
+      | "thread"
+      | "linked-thread"
+      | "bot-demand"
+      | "bot-quick-ask"
     >,
   ) => void;
   setThreadPanelOpen: (
@@ -329,6 +362,7 @@ const singletonSurface = (
     | "thread"
     | "linked-thread"
     | "bot-demand"
+    | "bot-quick-ask"
   >,
 ): RightPanelSurface => {
   switch (kind) {
@@ -766,6 +800,18 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                         ),
                       ];
                     }
+                    if (surface.kind === "bot-quick-ask") {
+                      if (typeof surface.botId !== "string" || surface.botId === "") {
+                        return [];
+                      }
+                      const mode: BotQuickAskMode =
+                        surface.mode === "status" ||
+                        surface.mode === "items" ||
+                        surface.mode === "workers"
+                          ? surface.mode
+                          : "ask";
+                      return [botQuickAskSurface(surface.botId, mode)];
+                    }
                     if (surface.kind !== "terminal") return [surface];
                     if (
                       !("resourceId" in surface) ||
@@ -1002,6 +1048,22 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             const surfaces = next.surfaces.map((entry) =>
               entry.kind === "bot-demand" && entry.id === surface.id && entry.title !== title
                 ? { ...entry, title }
+                : entry,
+            );
+            return surfaces.some((entry, index) => entry !== next.surfaces[index])
+              ? { ...next, surfaces }
+              : next;
+          });
+        }),
+      openBotQuickAsk: (ref, botId, mode) =>
+        set((state) => {
+          if (botId === "") return state;
+          return userAction(state, scopedThreadKey(ref), (current) => {
+            const surface = botQuickAskSurface(botId, mode);
+            const next = upsertSurface(current, surface);
+            const surfaces = next.surfaces.map((entry) =>
+              entry.kind === "bot-quick-ask" && entry.id === surface.id && entry.mode !== mode
+                ? { ...entry, mode }
                 : entry,
             );
             return surfaces.some((entry, index) => entry !== next.surfaces[index])

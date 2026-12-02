@@ -6,6 +6,9 @@ import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
 import { BotSettingsDialog } from "../bot-collab/BotDialogs";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { openBotDemand } from "../bot-collab/BotDemandCard";
+import { requestBotQuickAskFocus, submitBotQuickAsk } from "../bot-collab/BotQuickAskPane";
+import { triggerBotWrapUp } from "../bot-collab/botCollabClient";
+import type { BotSlashCommand } from "@t3tools/shared/composerTrigger";
 import { BotThreadApprovals } from "../bot-collab/BotThreadApprovals";
 import { BotComposerTakeoverNotice, BotTakeoverRailCard } from "../bot-collab/BotTakeoverSurface";
 import { useBotDemands } from "../bot-collab/useBotDemands";
@@ -1734,7 +1737,10 @@ export default function ChatView(props: ChatViewProps) {
     phase,
     isSendBusy,
     isCompacting,
-    runlessWorkStartedAt,
+    runlessWorkStartedAt:
+      activeBot !== null && phase !== "running" && phase !== "connecting"
+        ? null
+        : runlessWorkStartedAt,
   });
   const botWrapUpReady =
     activeBot !== undefined &&
@@ -3303,6 +3309,55 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
+  const handleBotQuickAsk = (question: string) => {
+    if (!activeBot || !routeThreadRef) return;
+    useRightPanelStore.getState().openBotQuickAsk(routeThreadRef, activeBot.id, "ask");
+    void submitBotQuickAsk(environmentId, activeBot.id, question);
+  };
+  const handleBotQuickAskStable = useStableCallback(handleBotQuickAsk);
+
+  const handleBotSlashCommand = (command: BotSlashCommand) => {
+    if (!activeBot || !routeThreadRef) return;
+    if (command.kind === "status" || command.kind === "items" || command.kind === "workers") {
+      useRightPanelStore.getState().openBotQuickAsk(routeThreadRef, activeBot.id, command.kind);
+      return;
+    }
+    if (command.kind === "ask") {
+      useRightPanelStore.getState().openBotQuickAsk(routeThreadRef, activeBot.id, "ask");
+      if (command.prompt.length > 0) {
+        void submitBotQuickAsk(environmentId, activeBot.id, command.prompt);
+      } else {
+        requestBotQuickAskFocus(activeBot.id);
+      }
+      return;
+    }
+    if (command.kind === "wrapup") {
+      void triggerBotWrapUp(environmentId, { botId: activeBot.id })
+        .then((result) => {
+          toastManager.add({
+            type: result.status === "triggered" ? "success" : "info",
+            title:
+              result.status === "triggered"
+                ? gt("Wrap-up started")
+                : result.status === "busy"
+                  ? gt("Bot is busy")
+                  : result.status === "already_ready"
+                    ? gt("Wrap-up already ready")
+                    : gt("Nothing to wrap up"),
+            description: result.detail,
+          });
+        })
+        .catch((error) => {
+          toastManager.add({
+            type: "error",
+            title: gt("Wrap-up failed"),
+            description: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
+  };
+  const handleBotSlashCommandStable = useStableCallback(handleBotSlashCommand);
+
   const { onSend, captureDetachedSend } = useComposerSend({
     environmentId,
     routeThreadKey,
@@ -3377,6 +3432,7 @@ export default function ChatView(props: ChatViewProps) {
     anchorNewTurn,
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
+    onBotSlashCommand: activeBot !== null ? handleBotSlashCommandStable : undefined,
     sideChatDisabledReason,
     handleNewThreadInActiveProject,
     persistThreadSettingsForNextTurn,
@@ -4178,6 +4234,10 @@ export default function ChatView(props: ChatViewProps) {
                                 onToggleKeepFullHistory={toggleKeepFullHistoryStable}
                                 sideChatAvailable={sideChat.available}
                                 sideChatDisabledReason={sideChatDisabledReason}
+                                isBotThread={activeBot !== null}
+                                onBotQuickAsk={
+                                  activeBot !== null ? handleBotQuickAskStable : undefined
+                                }
                                 onFreshSession={
                                   freshSessionCommandAvailable ? armFreshSessionStable : undefined
                                 }

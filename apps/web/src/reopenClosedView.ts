@@ -166,6 +166,9 @@ export async function reopenClosedView(
     case "bot-demand":
       panels.openBotDemand(ref, surface.demandKey, surface.title);
       break;
+    case "bot-quick-ask":
+      panels.openBotQuickAsk(ref, surface.botId, surface.mode);
+      break;
     default:
       panels.open(ref, surface.kind);
   }

@@ -651,6 +651,8 @@ function surfaceTitle(
       );
     case "bot-demand":
       return surface.title.trim() || resolve(msg("Item", { $context: "bot demand tab" }));
+    case "bot-quick-ask":
+      return resolve(msg("Ask aside"));
     case "preview": {
       const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;
       if (!snapshot || snapshot.navStatus._tag === "Idle") return resolve(msg("Browser"));
@@ -746,6 +748,7 @@ function SurfaceIcon({
     case "linked-thread":
       return <MessagesSquare className="size-3 shrink-0" />;
     case "bot-demand":
+    case "bot-quick-ask":
       return <Bot className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
