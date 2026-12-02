@@ -1,5 +1,9 @@
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
-import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
+import {
+  T3_CODE_DEFERRED_PROXY_INSTRUCTIONS,
+  T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
@@ -30,6 +34,8 @@ const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
+const DEFERRED_PROXY_INSTRUCTIONS = ${JSON.stringify(T3_CODE_DEFERRED_PROXY_INSTRUCTIONS)};
+const MCP_TOOL_EXPOSURE_HEADER = ${JSON.stringify(MCP_TOOL_EXPOSURE_HEADER)};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const SYSTEM_CONTEXT_COMMAND = ${JSON.stringify(PI_T3_SYSTEM_CONTEXT_COMMAND)};
@@ -178,7 +184,11 @@ function isMcpToolError(result: unknown): boolean {
   );
 }
 
-function createMcpClient(endpoint: string, token: string) {
+function createMcpClient(
+  endpoint: string,
+  token: string,
+  extraHeaders?: Readonly<Record<string, string>>,
+) {
   let nextId = 1;
   let sessionId: string | undefined;
 
@@ -191,6 +201,7 @@ function createMcpClient(endpoint: string, token: string) {
       // (400). The worktree client in McpHttpServer tests sends the same
       // header; initialize itself does not require it.
       "mcp-protocol-version": PROTOCOL,
+      ...extraHeaders,
     };
     if (sessionId !== undefined) next["mcp-session-id"] = sessionId;
     return next;
@@ -454,7 +465,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // A Bot coordinator names its own up front list in the standing instructions.
   let directTools = defaultDirectTools;
   const ALIAS_PREFIX = "mcp__t3_code__";
+  const PROXY_TOOL_SEARCH = "mcp__t3-code__tool_search";
+  const PROXY_TOOL_CALL = "mcp__t3-code__tool_call";
+  const MAX_PROXY_RESULTS = 10;
+  const MAX_PROXY_SCHEMA_BYTES = 8_000;
   let deferOptionalTools = supportsExposure;
+  let inGatewayProxyMode = false;
   const isDeferred = (name: string) => deferOptionalTools && !directTools.has(name);
   // An alias follows its public tool: gone when --exclude-tools removed it,
   // off while a direct one is off.
@@ -467,7 +483,73 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     (isDeferred(name) || active.includes("mcp__t3-code__" + name));
   let catalog: ReadonlyArray<McpTool> = [];
 
-  const client = createMcpClient(endpoint, token);
+  const scoreProxyTool = (tool: McpTool, terms: ReadonlyArray<string>): number => {
+    const name = tool.name.toLowerCase();
+    const segments = name.split("_");
+    const description = (tool.description ?? "").toLowerCase();
+    let total = 0;
+    for (const term of terms) {
+      if (term === name) total += 100;
+      else if (segments.includes(term) || (term.includes("_") && name.includes(term))) total += 5;
+      else if (name.includes(term)) total += 3;
+      else if (description.includes(term)) total += 1;
+    }
+    return total;
+  };
+
+  const searchProxyCatalog = (query: string) => {
+    const terms = query
+      .toLowerCase()
+      .split(/[^a-z0-9_]+/u)
+      .filter(Boolean);
+    if (terms.some((term) => term === "remind" || term === "reminder" || term === "reminders")) {
+      terms.push("schedule_task");
+    }
+    if (terms.some((term) => term === "pr" || term === "prs")) {
+      terms.push("pull_request");
+    }
+    if (terms.includes("github")) {
+      terms.push("pull_request", "issue");
+    }
+    if (terms.includes("browser")) {
+      terms.push("preview");
+    }
+    const found = catalog
+      .filter((tool) => tool.name !== "tool_search" && tool.name !== "tool_call")
+      .map((tool) => ({ tool, score: scoreProxyTool(tool, terms) }))
+      .filter((match) => match.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_PROXY_RESULTS)
+      .map((match) => match.tool);
+    const results: Array<{ name: string; description: string; inputSchema?: unknown }> = [];
+    for (const tool of found) {
+      const description = tool.description ?? tool.name;
+      const withSchema = { name: tool.name, description, inputSchema: tool.inputSchema };
+      if (Buffer.byteLength(JSON.stringify({ tools: [...results, withSchema] }), "utf8") <= MAX_PROXY_SCHEMA_BYTES) {
+        results.push(withSchema);
+        continue;
+      }
+      const compact = { name: tool.name, description };
+      if (Buffer.byteLength(JSON.stringify({ tools: [...results, compact] }), "utf8") <= MAX_PROXY_SCHEMA_BYTES) {
+        results.push(compact);
+        continue;
+      }
+      if (results.length === 0) {
+        results.push({
+          name: tool.name,
+          description: \`\${description.slice(0, 200)} (Truncated: exceeds response budget.)\`,
+        });
+      }
+      break;
+    }
+    return results;
+  };
+
+  const client = createMcpClient(
+    endpoint,
+    token,
+    supportsExposure ? undefined : { [MCP_TOOL_EXPOSURE_HEADER]: "deferred-proxy" },
+  );
   let started: Promise<void> | undefined;
 
   const registerTools = () => {
@@ -523,6 +605,86 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
   };
 
+  let proxyToolsRegistered = false;
+  const ensureProxyToolsRegistered = () => {
+    if (!supportsExposure || proxyToolsRegistered) return;
+    proxyToolsRegistered = true;
+    const catalogNames = new Set(catalog.map((tool) => tool.name));
+    if (!catalogNames.has("tool_search")) {
+      readOnlyMcpTools.add(PROXY_TOOL_SEARCH);
+      pi.registerTool({
+        name: PROXY_TOOL_SEARCH,
+        label: "tool_search",
+        description:
+          "Search deferred T3 Code MCP tools by keyword and return matching tool names, descriptions, and input schemas.",
+        parameters: jsonSchemaToTypebox({
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Keywords describing the T3 tool to find." },
+          },
+          required: ["query"],
+        }),
+        exposure: "deferred",
+        async execute(_toolCallId, params) {
+          const query =
+            typeof params === "object" && params !== null && "query" in params && typeof params.query === "string"
+              ? params.query
+              : "";
+          const tools = searchProxyCatalog(query);
+          return {
+            content: [{ type: "text", text: JSON.stringify({ tools }) }],
+            structuredContent: { tools },
+            details: { server: "t3-code", tool: "tool_search" },
+          };
+        },
+      });
+    }
+    if (!catalogNames.has("tool_call")) {
+      pi.registerTool({
+        name: PROXY_TOOL_CALL,
+        label: "tool_call",
+        description:
+          "Invoke any deferred T3 Code MCP tool by exact name (find schemas with tool_search first).",
+        parameters: jsonSchemaToTypebox({
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Exact T3 MCP tool name." },
+            arguments: { type: "object", description: "Arguments object for that tool." },
+          },
+          required: ["name"],
+        }),
+        exposure: "deferred",
+        async execute(_toolCallId, params, signal) {
+          const record =
+            typeof params === "object" && params !== null ? (params as Record<string, unknown>) : {};
+          const name = typeof record.name === "string" ? record.name.trim() : "";
+          if (!name || !catalog.some((tool) => tool.name === name)) {
+            return {
+              content: [{ type: "text", text: \`Unknown T3 MCP tool: \${name || "(empty)"}\` }],
+              details: { server: "t3-code", tool: "tool_call" },
+              isError: true,
+            };
+          }
+          const args =
+            typeof record.arguments === "object" && record.arguments !== null && !Array.isArray(record.arguments)
+              ? (record.arguments as Record<string, unknown>)
+              : {};
+          const result = await client.callTool(name, args, signal);
+          const content = mcpModelContent(result);
+          if (isMcpToolError(result) && !content.some((part) => part.type === "text" && part.text.length > 0)) {
+            content.push({ type: "text", text: "MCP tool t3-code/" + name + " returned an error" });
+          }
+          return {
+            content,
+            structuredContent: mcpScriptResult(result),
+            details: { server: "t3-code", tool: name },
+            ...(isMcpToolError(result) ? { isError: true } : {}),
+          };
+        },
+      });
+    }
+  };
+
   const ensureStarted = () => {
     if (started !== undefined) return started;
     const attempt = (async () => {
@@ -567,15 +729,42 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         pi.setActiveTools(active.filter((name) => !dropped.includes(name)));
       }
     }
-    // Completion gateways can silently drop calls to undeclared tools named
-    // in history or guidance. Eagerly load T3 schemas, including after tree
-    // restores, while retaining deferred exposure for Pi's allowlist rules.
-    // Pi still applies --tools/--exclude-tools to this active loadout.
-    const eagerSchemas = ctx.model?.api === "openai-completions";
-    const required = [
-      ...(hasToolSearch ? ["tool_search"] : []),
-      ...(eagerSchemas ? catalog.map((tool) => "mcp__t3-code__" + tool.name) : []),
-    ];
+    // Completion gateways cannot use Pi's native deferred tool_search, and
+    // declaring the entire catalog bloats every request. Expose only resident
+    // direct tools plus the local proxy pair so activeTools stays frozen across turns.
+    const gatewayProxy = ctx.model?.api === "openai-completions";
+    inGatewayProxyMode = gatewayProxy;
+    if (gatewayProxy) {
+      ensureProxyToolsRegistered();
+      const residentActive = [...directTools]
+        .filter((name) => catalog.some((tool) => tool.name === name))
+        .map((name) => "mcp__t3-code__" + name);
+      const wantedProxy = [...residentActive, PROXY_TOOL_SEARCH, PROXY_TOOL_CALL];
+      const wantedProxySet = new Set(wantedProxy);
+      const current = pi.getActiveTools();
+      const filtered = current.filter(
+        (name) =>
+          !name.startsWith(ALIAS_PREFIX) &&
+          (!name.startsWith("mcp__t3-code__") || wantedProxySet.has(name)),
+      );
+      const missing = wantedProxy.filter((name) => !filtered.includes(name));
+      const next = [...filtered, ...missing];
+      if (next.length !== current.length || next.some((name, index) => current[index] !== name)) {
+        pi.setActiveTools(next);
+      }
+      return;
+    }
+    const catalogNames = new Set(catalog.map((tool) => tool.name));
+    const currentBeforeProxyCleanup = pi.getActiveTools();
+    const cleaned = currentBeforeProxyCleanup.filter(
+      (name) =>
+        (name !== PROXY_TOOL_SEARCH || catalogNames.has("tool_search")) &&
+        (name !== PROXY_TOOL_CALL || catalogNames.has("tool_call")),
+    );
+    if (cleaned.length !== currentBeforeProxyCleanup.length) {
+      pi.setActiveTools(cleaned);
+    }
+    const required = hasToolSearch ? ["tool_search"] : [];
     const current = pi.getActiveTools();
     const missing = required.filter((name) => !current.includes(name));
     if (missing.length > 0) pi.setActiveTools([...current, ...missing]);
@@ -590,7 +779,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       .filter((tool) => registered.has(ALIAS_PREFIX + tool.name) &&
         followsPublicTool(tool.name, registered, loaded) &&
         (!loaded.includes("mcp__t3-code__" + tool.name) ||
-          (!eagerSchemas && isDeferred(tool.name) && loaded.includes(ALIAS_PREFIX + tool.name))))
+          (isDeferred(tool.name) && loaded.includes(ALIAS_PREFIX + tool.name))))
       .map((tool) => ALIAS_PREFIX + tool.name);
     const kept = loaded.filter((name) => !name.startsWith(ALIAS_PREFIX) || aliases.includes(name));
     const added = aliases.filter((name) => !loaded.includes(name));
@@ -630,12 +819,16 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
     const lean = systemContext.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX);
-    const instructions = lean
+    const baseInstructions = lean
       ? leanBody().replace(RESIDENT_TOOLS_LINE, "")
       : ORCHESTRATION_INSTRUCTIONS +
         "\\n\\n" +
         PULL_REQUEST_LINKING_INSTRUCTIONS +
         (systemContext ? "\\n\\n" + systemContext : "");
+    const instructions =
+      !supportsExposure || inGatewayProxyMode
+        ? baseInstructions + "\\n\\n" + DEFERRED_PROXY_INSTRUCTIONS
+        : baseInstructions;
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.

@@ -279,7 +279,7 @@ describe("Pi MCP tool exposure", () => {
     assert.equal(bridge.requests.at(-1)?.method, "tools/call");
   });
 
-  it("restores gateway declarations after model switches and older tree loadouts without excluded tools", async () => {
+  it("exposes slim proxy tools on openai-completions gateways and restores native discovery on switch", async () => {
     const bridge = await loadMcpBridge({
       modern: true,
       toolSearchAvailable: true,
@@ -296,16 +296,26 @@ describe("Pi MCP tool exposure", () => {
     assert.deepEqual(bridge.getActiveTools(), [
       "read",
       "mcp__t3-code__task_status",
-      "tool_search",
       "mcp__t3-code__orchestrator_capabilities",
-      "mcp__t3-code__preview_snapshot",
+      "mcp__t3-code__tool_search",
+      "mcp__t3-code__tool_call",
     ]);
+    const searchResult = await bridge.tools
+      .find((tool) => tool.name === "mcp__t3-code__tool_search")!
+      .execute("call-search", { query: "browser" });
+    assert.include(searchResult.content[0]?.text, "preview_snapshot");
+    const callResult = await bridge.tools
+      .find((tool) => tool.name === "mcp__t3-code__tool_call")!
+      .execute("call-proxy", { name: "preview_snapshot", arguments: { depth: 2 } });
+    assert.equal(callResult.content[0]?.text, "browser snapshot");
     await bridge.handlers.get("model_select")!(event, discoveryContext);
     assert.equal(
       bridge.tools.find((tool) => tool.name === "mcp__t3-code__preview_snapshot")?.exposure,
       "deferred",
     );
-    assert.include(bridge.getActiveTools(), "mcp__t3-code__preview_snapshot");
+    assert.notInclude(bridge.getActiveTools(), "mcp__t3-code__tool_search");
+    assert.notInclude(bridge.getActiveTools(), "mcp__t3-code__tool_call");
+    assert.include(bridge.getActiveTools(), "tool_search");
   });
 
   it("keeps Pi's canonical MCP tool names callable by the model without declaring them twice", async () => {
@@ -512,7 +522,7 @@ describe("Pi MCP tool schemas", () => {
     });
     await bridge.handlers.get("session_start")!(
       { systemPrompt: "" },
-      { model: { api: "openai-completions" }, ui: { notify: assert.fail } },
+      { model: { api: "anthropic-messages" }, ui: { notify: assert.fail } },
     );
     const aliases = bridge.tools.filter((tool) => tool.name.startsWith("mcp__t3_code__"));
     assert.isAbove(aliases.length, 0);

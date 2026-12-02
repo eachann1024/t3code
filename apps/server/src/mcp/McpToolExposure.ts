@@ -56,10 +56,12 @@ const score = (
   terms: ReadonlyArray<string>,
 ) => {
   const name = tool.name.toLowerCase();
+  const segments = name.split("_");
   const description = tool.description.toLowerCase();
   let total = 0;
   for (const term of terms) {
     if (term === name) total += 100;
+    else if (segments.includes(term) || (term.includes("_") && name.includes(term))) total += 5;
     else if (name.includes(term)) total += 3;
     else if (description.includes(term)) total += 1;
   }
@@ -95,11 +97,17 @@ export const make = (
         .toLowerCase()
         .split(/[^a-z0-9_]+/u)
         .filter(Boolean);
-      if (
-        options?.mode === "deferred-proxy" &&
-        terms.some((term) => term === "remind" || term === "reminder" || term === "reminders")
-      ) {
+      if (terms.some((term) => term === "remind" || term === "reminder" || term === "reminders")) {
         terms.push("schedule_task");
+      }
+      if (terms.some((term) => term === "pr" || term === "prs")) {
+        terms.push("pull_request");
+      }
+      if (terms.includes("github")) {
+        terms.push("pull_request", "issue");
+      }
+      if (terms.includes("browser")) {
+        terms.push("preview");
       }
       const found = tools()
         .filter(

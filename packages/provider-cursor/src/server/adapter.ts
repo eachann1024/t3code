@@ -247,6 +247,7 @@ export function cursorMcpServers(
       url: session.endpoint,
       headers: {
         Authorization: session.authorizationHeader,
+        [McpProviderSession.MCP_TOOL_EXPOSURE_HEADER]: "deferred-proxy",
       },
     },
   };
@@ -1138,6 +1139,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly agent: string;
           readonly orchestration: boolean;
           readonly device: boolean;
+          readonly deferredProxy: boolean;
           readonly backgroundWait: boolean;
           readonly runtime: string | undefined;
           readonly appContext: ReadonlyMap<string, string>;
@@ -2571,6 +2573,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   agent: context.run.agentId,
                   orchestration: false,
                   device: false,
+                  deferredProxy: false,
                   backgroundWait: false,
                   runtime: undefined,
                   appContext: new Map(),
@@ -2987,6 +2990,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           delivered: {
             readonly orchestration: boolean;
             readonly device: boolean;
+            readonly deferredProxy: boolean;
             readonly backgroundWait: boolean;
             readonly runtime: string | undefined;
             readonly appContext: ReadonlyMap<string, string>;
@@ -3016,6 +3020,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             hasDeviceTools,
             orchestrationDelivered: delivered.orchestration,
             deviceInstructionsDelivered: delivered.device,
+            toolExposure: mcpServers !== undefined ? "deferred-proxy" : undefined,
+            deferredProxyInstructionsDelivered: delivered.deferredProxy,
             providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
             providerInstructionsDelivered: delivered.backgroundWait,
           });
@@ -3126,6 +3132,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 : {
                     orchestration: turnInput.nativeThreadHasTurns ?? turnInput.runOrdinal > 1,
                     device: false,
+                    deferredProxy: false,
                     backgroundWait: false,
                     runtime: undefined,
                     appContext: new Map<string, string>(),
@@ -3286,6 +3293,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 agent: agent.nativeThreadId,
                 orchestration: !compacted && (delivered.orchestration || mcpServers !== undefined),
                 device: !compacted && hasDeviceTools,
+                deferredProxy: !compacted && (delivered.deferredProxy || mcpServers !== undefined),
                 backgroundWait:
                   !compacted && (delivered.backgroundWait || mcpServers !== undefined),
                 runtime: compacted ? undefined : delivered.runtime,
@@ -3861,6 +3869,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                     agent,
                     orchestration: false,
                     device: false,
+                    deferredProxy: false,
                     backgroundWait: false,
                     runtime: undefined,
                     appContext: new Map(),

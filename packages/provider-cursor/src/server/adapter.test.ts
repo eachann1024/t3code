@@ -3260,6 +3260,7 @@ describe("CursorAdapterV2", () => {
         url: "http://127.0.0.1:43123/mcp",
         headers: {
           Authorization: "Bearer secret-cursor-mcp-token",
+          "t3-tool-exposure": "deferred-proxy",
         },
       },
     });
