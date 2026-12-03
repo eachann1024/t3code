@@ -36,6 +36,9 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
                   AND send_attempted = 0
                   AND target_thread_id = ${input.targetThreadId}
                   AND task_id = ${input.taskId}
+                  -- A done: letter may be held for batching; anything else must not ride along and wait.
+                  AND (${input.dedupeKey.startsWith("done:") ? 1 : 0} = 1
+                    OR substr(dedupe_key, 1, 5) <> 'done:')
                 ORDER BY created_at ASC
                 LIMIT 1
               )

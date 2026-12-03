@@ -2160,6 +2160,50 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (pending.length === 0) return [] as Array<string>;
 
         const now = yield* nowIso;
+        const WORKER_DONE_BATCH_MAX_WAIT_MS = 5 * 60 * 1000;
+        const wakesByRunId = new Map<string, Array<(typeof pending)[number]>>();
+        for (const item of pending) {
+          if (item.kind !== "coordinator_wake" || item.runId === null) continue;
+          const group = wakesByRunId.get(item.runId);
+          if (group) group.push(item);
+          else wakesByRunId.set(item.runId, [item]);
+        }
+        const deferredBatchRunIds = new Set<string>();
+        for (const [runId, group] of wakesByRunId) {
+          let allNormalCompletions = true;
+          let earliestCreatedAtMs = Number.POSITIVE_INFINITY;
+          for (const wake of group) {
+            if (wake.taskId === null || !wake.dedupeKey.startsWith("done:")) {
+              allNormalCompletions = false;
+              break;
+            }
+            const wakeTask = yield* store.getTask(wake.taskId);
+            if (
+              wakeTask === null ||
+              wakeTask.status !== "completed" ||
+              wakeTask.needsCoordinator === true ||
+              isPatrolWorkerTask(wakeTask)
+            ) {
+              allNormalCompletions = false;
+              break;
+            }
+            const createdMs = Date.parse(wake.createdAt);
+            if (Number.isFinite(createdMs) && createdMs < earliestCreatedAtMs) {
+              earliestCreatedAtMs = createdMs;
+            }
+          }
+          if (!allNormalCompletions) continue;
+          if (
+            Number.isFinite(earliestCreatedAtMs) &&
+            nowMs - earliestCreatedAtMs >= WORKER_DONE_BATCH_MAX_WAIT_MS
+          ) {
+            continue;
+          }
+          const runTasks = yield* store.listTasksByRun(runId);
+          if (runTasks.some((t) => t.status === "running" || t.status === "stuck")) {
+            deferredBatchRunIds.add(runId);
+          }
+        }
         const deadThreads = new Set<string>();
         const giveUpOrRetry = Effect.fn("BotCollabService.giveUpOrRetry")(function* (
           item: (typeof pending)[number],
@@ -2175,6 +2219,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
           yield* store.markOutboxRetry(item.id, errMsg, nowMs + backoffMs);
         });
         for (const item of pending) {
+          if (
+            item.kind === "coordinator_wake" &&
+            item.runId !== null &&
+            deferredBatchRunIds.has(item.runId)
+          ) {
+            continue;
+          }
           if (item.kind === "worker_reply" && item.taskId !== null) {
             const task = yield* store.getTask(item.taskId);
             if (
@@ -3466,6 +3517,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
               yield* store.setTaskQueue({ taskId: task.id, queue: blocked, now });
               continue;
             }
+            // A post-merge check runs in the repo folder itself; a gate approved mid-check must wait for it.
+            if (
+              isRepoWriteTask(task) &&
+              task.repoPath !== null &&
+              postMergeRunningThreadByRepo.has(task.repoPath)
+            ) {
+              yield* store.setTaskQueue({
+                taskId: task.id,
+                queue: { reason: "repo", waitingOn: [] },
+                now,
+              });
+              continue;
+            }
 
             if (coordinatorShell && coordinatorShell.deletedAt === null) {
               const { candidates, preferQueueOrder } = yield* buildWorkerCandidates({
@@ -4592,6 +4656,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* releaseItemsFromEndedTask(task, now);
 
     const run = yield* store.getRun(task.runId);
+    let shouldTriggerPostMerge = false;
     if (committedOutcome !== null && task.repoPath !== null && task.targetBranch !== null) {
       const repoSettings = yield* repoSettingsFor(task.repoPath);
       const shouldEnqueuePostMerge =
@@ -4615,12 +4680,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
           : {}),
         now,
       });
-      if (shouldEnqueuePostMerge) {
-        yield* maybeTriggerPostMergeForRepo(task.repoPath);
-      }
+      shouldTriggerPostMerge = shouldEnqueuePostMerge;
     }
 
     yield* scheduleRepoWaiters(task);
+    if (shouldTriggerPostMerge && task.repoPath !== null) {
+      yield* maybeTriggerPostMergeForRepo(task.repoPath);
+    }
     const runStatus = yield* recomputeRunStatus(task.runId);
     const updatedTask = (yield* store.getTask(task.id)) ?? task;
     if (run && isPatrolWorkerTask(task)) {
@@ -4675,7 +4741,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     // Not delivered yet, so an Item this report closes can ride along in the same wake.
     yield* maybeAutoCloseItemsForTask(task.id);
-    yield* flushOutbox;
+    const shouldDeferWakeFlush =
+      run !== null &&
+      !quiet &&
+      input.status === "completed" &&
+      !needsCoordinator &&
+      (yield* store.listTasksByRun(task.runId)).some(
+        (sibling) =>
+          sibling.id !== task.id && (sibling.status === "running" || sibling.status === "stuck"),
+      );
+    if (!shouldDeferWakeFlush) {
+      yield* flushOutbox;
+    }
     yield* publishSnapshot;
     if (run) yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
     return { task: updatedTask, runStatus };
@@ -5144,6 +5221,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             postMergeRunningThreadByRepo.delete(repoPath);
             postMergeProgressByRepo.delete(repoPath);
             yield* maybeTriggerPostMergeForRepo(repoPath);
+            yield* scheduleRepoWritersAfterPostMerge(repoPath);
             if (threadId) yield* maybeRunPendingWrapUpByThread(threadId);
           }),
         ),
@@ -5177,7 +5255,60 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     if (postMergeRunningThreadByRepo.has(repoPath)) return null;
     const active = yield* store.listActiveTasks();
-    if (active.some((task) => task.repoPath === repoPath)) return null;
+    if (
+      active.some(
+        (task) =>
+          task.repoPath === repoPath &&
+          (task.status === "running" || task.status === "waiting_reply" || task.status === "stuck"),
+      )
+    ) {
+      return null;
+    }
+    const queuedSameRepoWriters = active.filter(
+      (task) => task.repoPath === repoPath && task.status === "queued" && isRepoWriteTask(task),
+    );
+    if (queuedSameRepoWriters.length > 0) {
+      const runStateCache = new Map<
+        string,
+        {
+          readonly activeAndUnpaused: boolean;
+          readonly taskById: ReadonlyMap<string, BotTaskRecord>;
+          readonly gateById: ReadonlyMap<string, BotGateRecord>;
+        }
+      >();
+      for (const candidate of queuedSameRepoWriters) {
+        let cached = runStateCache.get(candidate.runId);
+        if (cached === undefined) {
+          const candidateRun = yield* store.getRun(candidate.runId);
+          const activeAndUnpaused =
+            candidateRun !== null &&
+            candidateRun.status === "active" &&
+            !(yield* isBotPausedForThread(candidateRun.coordinatorThreadId));
+          const [runTasks, runGates] = activeAndUnpaused
+            ? yield* Effect.all([
+                store.listTasksByRun(candidate.runId),
+                store.listGatesByRun(candidate.runId),
+              ])
+            : [[], []];
+          cached = {
+            activeAndUnpaused,
+            taskById: new Map(runTasks.map((t) => [t.id, t])),
+            gateById: new Map(runGates.map((g) => [g.id, g])),
+          };
+          runStateCache.set(candidate.runId, cached);
+        }
+        if (!cached.activeAndUnpaused) continue;
+        const depsSatisfied = candidate.dependsOn.every(
+          (depId) => cached.taskById.get(depId)?.status === "completed",
+        );
+        if (!depsSatisfied) continue;
+        if (candidate.gateId) {
+          const gate = cached.gateById.get(candidate.gateId);
+          if (!gate || gate.status !== "approved") continue;
+        }
+        return null;
+      }
+    }
     // A row still marked running belongs to this process or to a command a restart left
     // behind. A live command must not be joined by a second check; a dead one stays until
     // sweep marks it interrupted, and that pass then starts whatever is still waiting.
@@ -5219,6 +5350,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (postMergeProgressByRepo.get(repoPath)?.attemptId === attemptId) {
         postMergeProgressByRepo.delete(repoPath);
         postMergeRunningThreadByRepo.delete(repoPath);
+        // Forked: scheduling re-enters this repo's trigger lock, which is held here.
+        yield* scheduleRepoWritersAfterPostMerge(repoPath).pipe(Effect.forkIn(serviceScope));
       }
       return null;
     }
@@ -5233,6 +5366,24 @@ const make = Effect.fn("BotCollabService.make")(function* (
     });
     yield* runPostMergeForRepo(repoPath).pipe(Effect.interruptible, Effect.forkIn(serviceScope));
     return null;
+  });
+
+  const scheduleRepoWritersAfterPostMerge = Effect.fn(
+    "BotCollabService.scheduleRepoWritersAfterPostMerge",
+  )(function* (repoPath: string) {
+    const runIds = new Set<string>();
+    for (const task of yield* store.listActiveTasks()) {
+      if (
+        task.repoPath === repoPath &&
+        (task.status === "queued" || task.status === "waiting_gate") &&
+        isRepoWriteTask(task)
+      ) {
+        runIds.add(task.runId);
+      }
+    }
+    for (const runId of runIds) {
+      yield* scheduleReadyTasks(runId).pipe(Effect.ignoreCause({ log: true }));
+    }
   });
 
   /** Re-check every repo this run touched once a task may have left the active set. */
@@ -5499,6 +5650,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
     yield* scheduleRepoWaiters(cancelled.task);
     yield* maybeAutoCloseItemsForTask(input.taskId);
+    yield* flushOutbox;
     yield* publishSnapshot;
     if (run) yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
     return (yield* store.getTask(input.taskId)) ?? cancelled.task;
@@ -11484,6 +11636,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         (request) => request.toBotId === updated.id,
         `${updated.name} was switched off.`,
       );
+      yield* triggerPendingPostMerges().pipe(Effect.ignoreCause({ log: true }));
     }
     if (existing.paused && input.paused === false) {
       const run = yield* store.getActiveRunByCoordinator(updated.homeThreadId);
