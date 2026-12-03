@@ -31,7 +31,7 @@ import { toastManager } from "../components/ui/toast";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { cn } from "../lib/utils";
-import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../timestampFormat";
+import { formatDayAwareTimestamp } from "../timestampFormat";
 import { patrolBotNow, useBotCollabState } from "./botCollabClient";
 import { BotDemandRow } from "./BotDemandRow";
 import { openBotDemand } from "./BotDemandCard";
@@ -64,60 +64,61 @@ function useTimeFormatting(environmentId: EnvironmentId) {
     nowMs,
     past: (iso: string) =>
       formatDayAwareTimestamp(iso, timestampFormat, nowMs, undefined, messages),
-    upcoming: (iso: string) =>
-      formatUpcomingTimestamp(iso, timestampFormat, nowMs, undefined, messages),
   };
 }
 
 const STATE_WORD_CLASS = {
   needs_you: "text-warning-foreground",
+  patrolling: "text-info-foreground",
   working: "text-info-foreground",
   idle: "text-muted-foreground",
   paused: "text-muted-foreground",
 } as const;
 
-/** The Bot's state, access level and patrol rhythm, with its patrol and settings actions. */
+/** The Bot's live state, with its patrol and settings actions. */
 export function BotStatusSection({
   environmentId,
   bot,
   demands,
-  patrolNextRunAt,
   isWorking,
   onOpenSettings,
 }: {
   readonly environmentId: EnvironmentId;
   readonly bot: BotRecord;
   readonly demands: ReadonlyArray<BotDemand>;
-  readonly patrolNextRunAt: string | null;
   readonly isWorking: boolean;
   readonly onOpenSettings: () => void;
 }) {
   const gt = useGT();
   const time = useTimeFormatting(environmentId);
+  const { snapshot } = useBotCollabState(environmentId);
   const [patrolling, setPatrolling] = useState(false);
+  const isPatrolling =
+    !bot.paused &&
+    (patrolling ||
+      (snapshot.timelineRecords?.some(
+        (record) =>
+          record.botId === bot.id &&
+          record.kind === "patrol_divider" &&
+          record.status === "running",
+      ) ??
+        false));
   const state = bot.paused
     ? "paused"
     : demands.some((demand) => demand.status === "needs_you")
       ? "needs_you"
-      : isWorking || demands.some((demand) => demand.status === "in_progress")
-        ? "working"
-        : "idle";
+      : isPatrolling
+        ? "patrolling"
+        : isWorking || demands.some((demand) => demand.status === "in_progress")
+          ? "working"
+          : "idle";
   const stateLabel = botLiveStateLabel(gt, state);
 
   const lastPatrol = bot.patrol.lastPatrolAt ? time.past(bot.patrol.lastPatrolAt) : null;
-  const nextPatrol =
-    !bot.paused && bot.patrol.on && patrolNextRunAt ? time.upcoming(patrolNextRunAt) : null;
-  const patrolLine = !bot.patrol.on
-    ? gt("Patrol off")
-    : !bot.paused && bot.patrol.parked
-      ? gt("Patrol paused")
-      : nextPatrol
-        ? gt("Next patrol {next}", { next: nextPatrol })
-        : null;
   const lastPatrolLine = lastPatrol ? gt("Last patrol {last}", { last: lastPatrol }) : null;
 
   const handlePatrolNow = async () => {
-    if (patrolling || bot.paused) return;
+    if (isPatrolling || bot.paused) return;
     setPatrolling(true);
     try {
       await patrolBotNow(environmentId, bot.id);
@@ -147,7 +148,7 @@ export function BotStatusSection({
                 variant="ghost"
                 part="icon"
                 aria-label={gt("Patrol now")}
-                disabled={patrolling || bot.paused}
+                disabled={isPatrolling || bot.paused}
                 onClick={() => void handlePatrolNow()}
               >
                 <PlayIcon className="size-3.5" />
@@ -184,13 +185,18 @@ export function BotStatusSection({
         )}
       >
         <BotTakeoverBeacon
-          tone={state === "needs_you" ? "needs_you" : state === "working" ? "working" : "idle"}
+          tone={
+            state === "needs_you"
+              ? "needs_you"
+              : state === "working" || state === "patrolling"
+                ? "working"
+                : "idle"
+          }
           size="sm"
         />
-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/85">
-          {patrolLine ?? lastPatrolLine}
-        </span>
-        <span className={cn("shrink-0 text-2xs font-medium", STATE_WORD_CLASS[state])}>
+        <span
+          className={cn("min-w-0 flex-1 truncate text-sm font-medium", STATE_WORD_CLASS[state])}
+        >
           {stateLabel}
         </span>
       </div>

@@ -395,8 +395,9 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
 
   return (
     <div className="group flex flex-col items-end gap-1" data-user-message-attribution="automation">
-      {row.message.inputIntent === "steer" ||
-      row.message.inputIntent === "promoted_queued_to_steer" ? (
+      {!ctx.isBotChat &&
+      (row.message.inputIntent === "steer" ||
+        row.message.inputIntent === "promoted_queued_to_steer") ? (
         <UserMessageIntentMarker
           intent={row.message.inputIntent}
           unread={row.projectedItem?.item.status === "pending"}
@@ -996,7 +997,8 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           <GuestMessageName name={userMessage.guestName} />
         </div>
       ) : null}
-      {(row.message.inputIntent === "steer" ||
+      {!ctx.isBotChat &&
+      (row.message.inputIntent === "steer" ||
         row.message.inputIntent === "promoted_queued_to_steer") &&
       !row.continuesSteer ? (
         <UserMessageIntentMarker

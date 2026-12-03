@@ -16,7 +16,7 @@ export function botPublicStatusLabel(gt: Gt, status: BotPublicStatus): string {
 }
 
 /** What a Bot as a whole is doing: a demand status, or a resting state. */
-export type BotLiveState = "needs_you" | "working" | "idle" | "paused";
+export type BotLiveState = "needs_you" | "patrolling" | "working" | "idle" | "paused";
 
 export function botLiveStateLabel(gt: Gt, state: BotLiveState): string {
   switch (state) {
@@ -24,6 +24,8 @@ export function botLiveStateLabel(gt: Gt, state: BotLiveState): string {
       return gt("Idle");
     case "paused":
       return gt("Paused");
+    case "patrolling":
+      return gt("Patrolling", { $context: "Bot live status: currently running a patrol" });
     case "needs_you":
       return botPublicStatusLabel(gt, "needs_you");
     case "working":

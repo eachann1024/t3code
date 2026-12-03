@@ -110,7 +110,7 @@ interface ThreadDetailsPanelProps extends Pick<
     /** The demands the Items list shows, one row each. */
     demands: ReadonlyArray<BotDemand>;
     homeThreadKey: string;
-    patrolNextRunAt: string | null;
+    patrolNextRunAt?: string | null;
     isWorking: boolean;
     onOpenSettings: () => void;
   };
@@ -258,7 +258,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 environmentId={props.environmentId}
                 bot={bot.record}
                 demands={bot.demands}
-                patrolNextRunAt={bot.patrolNextRunAt}
                 isWorking={bot.isWorking}
                 onOpenSettings={bot.onOpenSettings}
               />

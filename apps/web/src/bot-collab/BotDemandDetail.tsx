@@ -1,4 +1,5 @@
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { ThreadId, type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { useGT, useMessages } from "gt-react";
@@ -9,6 +10,10 @@ import { cn } from "~/lib/utils";
 import { Button } from "../components/ui/button";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../hooks/useSettings";
+import { useQuietThreadShell } from "../state/entities";
+import { useEnvironmentShellStatus } from "../state/shell";
+import { useEnvironmentThread } from "../state/threads";
+import { isThreadRouteSnapshotAuthoritative, resolveThreadRouteRenderState } from "../threadRoutes";
 import { formatDayAwareTimestamp } from "../timestampFormat";
 import { BotAvatar } from "./BotAvatar";
 import { openBotChildThread } from "./BotChildThreads";
@@ -353,17 +358,12 @@ function DemandDetailBody(props: {
                           {stepDuration ? <span>{stepDuration}</span> : null}
                           {stepCost ? <span>{stepCost}</span> : null}
                           {earlierThreadIds.map((earlierId) => (
-                            <button
+                            <EarlierAttemptButton
                               key={earlierId}
-                              type="button"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                props.onOpenWorker(earlierId);
-                              }}
-                              className="cursor-pointer underline underline-offset-2 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                            >
-                              {gt("Open the earlier attempt")}
-                            </button>
+                              environmentId={props.environmentId}
+                              threadId={earlierId}
+                              onOpen={() => props.onOpenWorker(earlierId)}
+                            />
                           ))}
                         </div>
                       </div>
@@ -376,5 +376,43 @@ function DemandDetailBody(props: {
         ) : null}
       </div>
     </div>
+  );
+}
+
+function EarlierAttemptButton(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: string;
+  readonly onOpen: () => void;
+}) {
+  const gt = useGT();
+  const threadId = ThreadId.make(props.threadId);
+  const threadRef = scopeThreadRef(props.environmentId, threadId);
+  const shell = useQuietThreadShell(threadRef);
+  const bootstrapComplete = isThreadRouteSnapshotAuthoritative(
+    useEnvironmentShellStatus(props.environmentId),
+  );
+  const unlistedDetail = useEnvironmentThread(
+    shell === null ? props.environmentId : null,
+    shell === null ? threadId : null,
+  );
+  const renderState = resolveThreadRouteRenderState({
+    bootstrapComplete,
+    serverThreadExists: shell !== null,
+    serverThreadDeleted: shell?.deletedAt != null || shell?.archivedAt != null,
+    unlistedThreadDetail: unlistedDetail,
+    draftThreadExists: false,
+  });
+  if (renderState !== "ready") return null;
+  return (
+    <button
+      type="button"
+      onClick={(event) => {
+        event.stopPropagation();
+        props.onOpen();
+      }}
+      className="cursor-pointer underline underline-offset-2 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
+      {gt("Open the earlier attempt")}
+    </button>
   );
 }

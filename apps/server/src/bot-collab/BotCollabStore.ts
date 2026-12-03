@@ -1124,14 +1124,29 @@ const make = Effect.gen(function* () {
         JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
         WHERE t.worker_thread_id IS NOT NULL AND b.deleted_at IS NULL
         UNION
-        -- A relaunch on another model clears worker_thread_id; the event keeps the older thread.
+        -- A relaunch on another model clears worker_thread_id; keep the older thread only while
+        -- it is still openable and has actual worker activity.
         SELECT DISTINCT json_extract(e.payload_json, '$.workerThreadId') AS thread_id,
           b.id AS bot_id, 'worker' AS kind, e.task_id AS task_id
         FROM bot_collab_events e
         JOIN bot_collab_runs r ON r.id = e.run_id
         JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
+        JOIN orchestration_v2_projection_threads pt
+          ON pt.thread_id = json_extract(e.payload_json, '$.workerThreadId')
+         AND pt.deleted_at IS NULL
+         AND pt.archived_at IS NULL
         WHERE e.event_type = 'task.dispatched' AND b.deleted_at IS NULL
           AND json_extract(e.payload_json, '$.workerThreadId') IS NOT NULL
+          AND (
+            EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_messages m
+              WHERE m.thread_id = pt.thread_id AND m.role != 'user'
+            )
+            OR EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_turn_items ti
+              WHERE ti.thread_id = pt.thread_id
+            )
+          )
         UNION
         SELECT DISTINCT tl.related_thread_id AS thread_id, b.id AS bot_id, 'upkeep' AS kind,
           NULL AS task_id
