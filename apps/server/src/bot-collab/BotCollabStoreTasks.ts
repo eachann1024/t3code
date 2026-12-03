@@ -140,7 +140,9 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
-  const listUncleanedFinishedTasks: BotCollabStore["Service"]["listUncleanedFinishedTasks"] = (now) =>
+  const listUncleanedFinishedTasks: BotCollabStore["Service"]["listUncleanedFinishedTasks"] = (
+    now,
+  ) =>
     sql<RawTaskRow>`
         SELECT * FROM bot_collab_tasks
         WHERE status IN ('completed', 'failed', 'cancelled')

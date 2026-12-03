@@ -12,7 +12,6 @@ import { removePathBypassAsar as removePathBypassAsarRaw } from "../vcs/removePa
 
 type Git = GitVcsDriver.GitVcsDriver["Service"];
 
-const HOOK_TIMEOUT_MS = 15 * 60_000;
 const OUTPUT_TAIL_CHARS = 1_500;
 const MAX_HASH_BYTES = 2 * 1024 * 1024;
 const WORKER_BRANCH_PREFIX = "bot/";
@@ -90,12 +89,6 @@ export type FinalizeMainRepoOutcome =
       readonly reason: string;
     }
   | { readonly kind: "nothing"; readonly changedFiles: ReadonlyArray<string> }
-  | {
-      readonly kind: "hook_failed";
-      readonly exitCode: number;
-      readonly output: string;
-      readonly reason: string;
-    }
   | {
       readonly kind: "committed";
       readonly commitSha: string;
@@ -228,7 +221,7 @@ const readPorcelainStatus = Effect.fn("BotRepoWorkspace.readPorcelainStatus")(fu
   return { ok: true as const, entries: parsePorcelainZ(result.stdout) };
 });
 
-const inProgressOperation = Effect.fn("BotRepoWorkspace.inProgressOperation")(function* (
+export const inProgressOperation = Effect.fn("BotRepoWorkspace.inProgressOperation")(function* (
   git: Git,
   fs: FileSystem.FileSystem,
   repoPath: string,
@@ -270,11 +263,6 @@ const changedFilesFromBase = Effect.fn("BotRepoWorkspace.changedFilesFromBase")(
   ]);
   return diff.ok && diff.stdout !== "" ? diff.stdout.split("\n") : [];
 });
-
-function sanitizeCommitTitle(title: string): string {
-  const singleLine = title.replace(/[\r\n]+/g, " ").trim();
-  return singleLine.length > 0 ? singleLine : "bot: apply task changes";
-}
 
 export function isReadOnlyTaskKind(kind: string | null | undefined): boolean {
   return kind === "investigate" || kind === "review";
@@ -390,10 +378,9 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
     readonly targetBranch: string;
     readonly baseline: RepoDirtyBaseline | null;
     readonly verifiedCommitSha?: string | null | undefined;
-    readonly commitTitle: string;
   },
 ): Effect.fn.Return<FinalizeMainRepoOutcome> {
-  const { repoPath, targetBranch, baseline, commitTitle } = input;
+  const { repoPath, targetBranch, baseline } = input;
   const branch = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (!branch.ok || branch.stdout === "") {
     return {
@@ -500,172 +487,29 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
     };
   }
 
-  const workerPathsSet = new Set<string>();
-  for (const entry of status.entries) {
-    if (!baseline.dirtyFiles.has(entry.path)) {
-      workerPathsSet.add(entry.path);
-    }
-    if (entry.origPath !== null && !baseline.dirtyFiles.has(entry.origPath)) {
-      workerPathsSet.add(entry.origPath);
-    }
-  }
-  const workerPaths = [...workerPathsSet];
-
-  if (workerPaths.length === 0) {
-    return verified
-      ? {
-          kind: "committed",
-          commitSha: verifiedSha,
-          baseHead: verifiedBase?.ok ? verifiedBase.stdout : null,
-          changedFiles: committedFiles,
-          autoCommitted: false,
-        }
-      : { kind: "nothing", changedFiles: [] };
-  }
-
-  // 2A/3A: path-scoped add + commit ensures pre-staged owner files are never swept into the commit.
-  const added = yield* run(git, repoPath, ["add", "-A", "--", ...workerPaths]);
-  if (!added.ok) {
-    return {
-      kind: "not_ready",
-      reason: `Could not stage worker changes: ${tail(added.stderr || added.stdout)}`,
-    };
-  }
-  const safeTitle = sanitizeCommitTitle(commitTitle);
-  const commit = yield* run(
-    git,
-    repoPath,
-    ["commit", "-m", safeTitle, "--", ...workerPaths],
-    HOOK_TIMEOUT_MS,
+  // A baseline only proves what was dirty before the worker started. New changes can belong to anyone.
+  const unattributed = status.entries.filter(
+    (entry) =>
+      !baseline.dirtyFiles.has(entry.path) ||
+      (entry.origPath !== null && !baseline.dirtyFiles.has(entry.origPath)),
   );
-  if (!commit.ok) {
-    yield* run(git, repoPath, ["reset", "--", ...workerPaths]);
-    const combined = [commit.stderr, commit.stdout].filter(Boolean).join("\n");
-    const output = tail(combined || "git commit failed");
+  if (unattributed.length > 0) {
+    const files = unattributed.map((entry) => entry.path);
     return {
-      kind: "hook_failed",
-      exitCode: commit.exitCode,
-      output,
-      reason: `git commit failed (exit ${commit.exitCode}): ${output}`,
+      kind: "owner_conflict",
+      files,
+      reason: `Shared checkout has changes that need manual review: ${files.slice(0, 10).join(", ")}.`,
     };
   }
-
-  const made = /^\[[^\n]*\s([0-9a-f]{7,64})\]/m.exec(commit.stdout)?.[1];
-  const resolved = made ? yield* run(git, repoPath, ["rev-parse", "--verify", made]) : null;
-  const newHead = resolved?.ok ? resolved.stdout : null;
-  if (newHead === null) {
-    return { kind: "not_ready", reason: `Could not verify the worker commit in ${repoPath}.` };
-  }
-  const parent = yield* run(git, repoPath, ["rev-parse", "--verify", `${newHead}^`]);
-  const baseHead = parent.ok ? parent.stdout : currentHead;
-  const allChangedFiles = yield* changedFilesFromBase(git, repoPath, baseHead, newHead);
-  return {
-    kind: "committed",
-    commitSha: newHead,
-    baseHead,
-    changedFiles: allChangedFiles,
-    autoCommitted: true,
-  };
-});
-
-export const rollbackWorkerChanges = Effect.fn("BotRepoWorkspace.rollbackWorkerChanges")(function* (
-  git: Git,
-  fs: FileSystem.FileSystem,
-  pathService: Path.Path,
-  input: { readonly repoPath: string; readonly baseline: RepoDirtyBaseline },
-) {
-  const { repoPath, baseline } = input;
-  const status = yield* readPorcelainStatus(git, repoPath);
-  if (!status.ok) {
-    return {
-      ok: false,
-      reverted: [] as Array<string>,
-      skippedOwnerFiles: [] as Array<string>,
-      failed: [`git status failed: ${status.error}`],
-    };
-  }
-
-  const currentHead = yield* readHeadSha(git, repoPath);
-  const headMoved =
-    baseline.baseHead !== null && currentHead !== null && currentHead !== baseline.baseHead;
-
-  const reverted: Array<string> = [];
-  const skippedOwnerFiles: Array<string> = [];
-  const failed: Array<string> = [];
-  const untrackedPaths: Array<string> = [];
-  const trackedPaths: Array<string> = [];
-  const addedIndexPaths: Array<string> = [];
-
-  for (const entry of status.entries) {
-    const ownerTouched =
-      baseline.dirtyFiles.has(entry.path) ||
-      (entry.origPath !== null && baseline.dirtyFiles.has(entry.origPath));
-    if (ownerTouched) {
-      skippedOwnerFiles.push(entry.path);
-      continue;
-    }
-    if (entry.xy === "??") {
-      untrackedPaths.push(entry.path);
-      continue;
-    }
-    trackedPaths.push(entry.path);
-    if (entry.xy[0] === "A") {
-      addedIndexPaths.push(entry.path);
-    }
-    if (entry.origPath !== null) {
-      trackedPaths.push(entry.origPath);
-    }
-  }
-
-  for (const relPath of untrackedPaths) {
-    const removed = yield* removePathBypassAsar(pathService.join(repoPath, relPath));
-    if (removed.ok) {
-      reverted.push(relPath);
-    } else {
-      failed.push(relPath);
-    }
-  }
-
-  if (trackedPaths.length > 0) {
-    const restored = yield* run(git, repoPath, [
-      "restore",
-      "--staged",
-      "--worktree",
-      "--",
-      ...trackedPaths,
-    ]);
-    let trackedOk = restored.ok;
-    if (!trackedOk) {
-      const reset = yield* run(git, repoPath, ["reset", "--", ...trackedPaths]);
-      const checkout = yield* run(git, repoPath, ["checkout", "--", ...trackedPaths]);
-      trackedOk = reset.ok && checkout.ok;
-    }
-    const failedAdded = new Set<string>();
-    for (const relPath of addedIndexPaths) {
-      const absPath = pathService.join(repoPath, relPath);
-      const exists = yield* fs.exists(absPath).pipe(Effect.orElseSucceed(() => false));
-      if (exists) {
-        const removed = yield* removePathBypassAsar(absPath);
-        if (!removed.ok) {
-          failedAdded.add(relPath);
-          failed.push(relPath);
-        }
+  return verified
+    ? {
+        kind: "committed",
+        commitSha: verifiedSha,
+        baseHead: verifiedBase?.ok ? verifiedBase.stdout : null,
+        changedFiles: committedFiles,
+        autoCommitted: false,
       }
-    }
-    for (const relPath of trackedPaths) {
-      if (trackedOk && !failedAdded.has(relPath)) {
-        if (!reverted.includes(relPath)) reverted.push(relPath);
-      } else if (!failed.includes(relPath)) {
-        failed.push(relPath);
-      }
-    }
-  }
-
-  if (headMoved) {
-    failed.push(`HEAD moved from ${baseline.baseHead} to ${currentHead}`);
-  }
-
-  return { ok: failed.length === 0, reverted, skippedOwnerFiles, failed };
+    : { kind: "nothing", changedFiles: [] };
 });
 
 function formatErrorCause(error: unknown): string {
@@ -949,13 +793,7 @@ export const reclaimScratchFolder = Effect.fn("BotRepoWorkspace.reclaimScratchFo
   const started = new Set(input.removalStarted ?? []);
   const announce = (target: string) => input.onRemoving?.(target) ?? Effect.void;
   if (started.has(root)) {
-    const resumed = yield* removePathBypassAsar(root);
-    return resumed.ok
-      ? { removed: [root], kept: [] as Array<{ readonly path: string; readonly reason: string }> }
-      : {
-          removed: [] as Array<string>,
-          kept: [{ path: root, reason: `could not be removed: ${resumed.reason}` }],
-        };
+    return { removed: [], kept: [{ path: root, reason: "a previous removal was interrupted" }] };
   }
   const relPath = (target: string) => pathService.relative(root, target) || ".";
   const within = (target: string) =>
@@ -985,28 +823,34 @@ export const reclaimScratchFolder = Effect.fn("BotRepoWorkspace.reclaimScratchFo
         }
         continue;
       }
-      const reason = started.has(checkout.path)
-        ? null
-        : yield* worktreeKeepReason(git, {
-            fs,
-            pathService,
-            worktreePath: checkout.path,
-            targetBranch: null,
-          });
+      const reason = yield* worktreeKeepReason(git, {
+        fs,
+        pathService,
+        worktreePath: checkout.path,
+        targetBranch: null,
+      });
       if (reason !== null) {
         kept.push({ path: checkout.path, reason: `Worktree ${relPath(checkout.path)} ${reason}` });
         continue;
       }
       const listed = yield* run(git, checkout.path, ["worktree", "list", "--porcelain"]);
       const entries = parseWorktreeListPorcelain(listed.stdout);
+      const [mainCheckout] = entries;
+      if (!listed.ok || mainCheckout === undefined) {
+        kept.push({
+          path: checkout.path,
+          reason: `Worktree ${relPath(checkout.path)} could not be identified`,
+        });
+        continue;
+      }
       let branch: string | null = null;
       for (const entry of entries) {
         if ((yield* realPathOrSelf(fs, pathService, entry.path)) === checkout.path) {
           branch = entry.branch;
         }
       }
-      worktrees.push({ path: checkout.path, mainCheckout: entries[0]!.path, branch });
-      repos.add(entries[0]!.path);
+      worktrees.push({ path: checkout.path, mainCheckout: mainCheckout.path, branch });
+      repos.add(mainCheckout.path);
     }
     const found = new Set(scan.checkouts.map((checkout) => checkout.path));
     for (const repo of repos) {
@@ -1036,24 +880,21 @@ export const reclaimScratchFolder = Effect.fn("BotRepoWorkspace.reclaimScratchFo
       right.path.split(pathService.sep).length - left.path.split(pathService.sep).length,
   );
   for (const worktree of ordered) {
-    const resuming = started.has(worktree.path);
-    const reason = resuming
-      ? null
-      : yield* worktreeKeepReason(git, {
-          fs,
-          pathService,
-          worktreePath: worktree.path,
-          targetBranch: null,
-        });
+    const reason = yield* worktreeKeepReason(git, {
+      fs,
+      pathService,
+      worktreePath: worktree.path,
+      targetBranch: null,
+    });
     if (reason !== null) {
       return {
         removed,
         kept: [{ path: worktree.path, reason: `Worktree ${relPath(worktree.path)} ${reason}` }],
       };
     }
-    if (!resuming) yield* announce(worktree.path);
+    if (!started.has(worktree.path)) yield* announce(worktree.path);
     const removal = yield* git
-      .removeWorktree({ cwd: worktree.mainCheckout, path: worktree.path, force: resuming })
+      .removeWorktree({ cwd: worktree.mainCheckout, path: worktree.path, force: false })
       .pipe(Effect.result);
     if (Result.isFailure(removal)) {
       return {

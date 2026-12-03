@@ -380,7 +380,9 @@ export class BotCollabStore extends Context.Service<
     readonly listTasksByRun: (runId: string) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly listActiveTasks: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     /** Finished tasks whose folder is still on disk. */
-    readonly listUncleanedFinishedTasks: (now: string) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
+    readonly listUncleanedFinishedTasks: (
+      now: string,
+    ) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     /**
      * Unarchived worker and memory upkeep threads unchanged since `before` with no unfinished task,
      * deleted Bots' included. A Bot's own conversation is never one.

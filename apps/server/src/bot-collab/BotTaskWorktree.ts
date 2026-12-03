@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as BotRepoWorkspace from "./BotRepoWorkspace.ts";
 
 type Git = GitVcsDriver.GitVcsDriver["Service"];
 
@@ -152,6 +153,35 @@ export const linkNodeModules = Effect.fn("BotTaskWorktree.linkNodeModules")(func
   }
 });
 
+const validateTaskWorktree = Effect.fn("BotTaskWorktree.validateTaskWorktree")(function* (
+  git: Git,
+  fs: FileSystem.FileSystem,
+  pathService: Path.Path,
+  repoPath: string,
+  worktreePath: string,
+) {
+  const [repoKey, worktreeKey, root, actualPath, branch] = yield* Effect.all(
+    [
+      BotRepoWorkspace.repositoryKey(git, fs, pathService, repoPath),
+      BotRepoWorkspace.repositoryKey(git, fs, pathService, worktreePath),
+      run(git, worktreePath, ["rev-parse", "--show-toplevel"]),
+      fs.realPath(worktreePath).pipe(Effect.orElseSucceed(() => null)),
+      run(git, worktreePath, ["symbolic-ref", "--quiet", "HEAD"]),
+    ],
+    { concurrency: "unbounded" },
+  );
+  if (
+    repoKey === null ||
+    repoKey !== worktreeKey ||
+    !root.ok ||
+    actualPath !== root.stdout ||
+    branch.exitCode !== 1
+  ) {
+    return `${worktreePath} is not a detached worktree of ${repoPath}.`;
+  }
+  return null;
+});
+
 /** Creates, or reuses after a restart, a detached worktree at the target branch's latest tip. */
 export const ensureTaskWorktree = Effect.fn("BotTaskWorktree.ensureTaskWorktree")(function* (
   git: Git,
@@ -164,14 +194,13 @@ export const ensureTaskWorktree = Effect.fn("BotTaskWorktree.ensureTaskWorktree"
   },
 ) {
   const { repoPath, targetBranch, worktreePath } = input;
-  if (yield* fs.exists(worktreePath).pipe(Effect.orElseSucceed(() => false))) {
-    const inside = yield* run(git, worktreePath, ["rev-parse", "--is-inside-work-tree"]);
-    return inside.ok
-      ? { ok: true as const }
-      : {
-          ok: false as const,
-          reason: `${worktreePath} exists but is not a git worktree; remove it and retry.`,
-        };
+  const present = yield* fs.exists(worktreePath).pipe(Effect.option);
+  if (Option.isNone(present)) {
+    return { ok: false as const, reason: `Could not inspect ${worktreePath}.` };
+  }
+  if (present.value) {
+    const reason = yield* validateTaskWorktree(git, fs, pathService, repoPath, worktreePath);
+    return reason === null ? { ok: true as const } : { ok: false as const, reason };
   }
   yield* fs
     .makeDirectory(pathService.dirname(worktreePath), { recursive: true })
@@ -283,6 +312,8 @@ export type LandOutcome =
  */
 export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(function* (
   git: Git,
+  fs: FileSystem.FileSystem,
+  pathService: Path.Path,
   input: {
     readonly repoPath: string;
     readonly targetBranch: string;
@@ -311,6 +342,15 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
       : `Repository check failed (exit ${result.exitCode}): ${tail(result.output)}`;
   });
 
+  const invalid = yield* validateTaskWorktree(git, fs, pathService, repoPath, worktreePath);
+  if (invalid !== null) return { kind: "not_ready", reason: invalid } satisfies LandOutcome;
+  const pendingOperation = yield* BotRepoWorkspace.inProgressOperation(git, fs, worktreePath);
+  if (pendingOperation !== null) {
+    return {
+      kind: "not_ready",
+      reason: `${worktreePath} ${pendingOperation}.`,
+    } satisfies LandOutcome;
+  }
   const status = yield* run(git, worktreePath, ["status", "--porcelain"]);
   if (!status.ok) {
     return {
@@ -362,7 +402,13 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
       );
     }
     const base = yield* run(git, worktreePath, ["merge-base", "HEAD", tip.stdout]);
-    if (!base.ok || base.stdout !== tip.stdout) {
+    if (!base.ok) {
+      return {
+        kind: "not_ready",
+        reason: `Could not verify a common base with ${targetBranch}.`,
+      } satisfies LandOutcome;
+    }
+    if (base.stdout !== tip.stdout) {
       const rebased = yield* run(git, worktreePath, ["rebase", tip.stdout], HOOK_TIMEOUT_MS);
       if (!rebased.ok) {
         const unmerged = yield* run(git, worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
@@ -378,9 +424,15 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
         } satisfies LandOutcome;
       }
     }
-    if (!autoCommitted || !base.ok || base.stdout !== tip.stdout) {
+    if (!autoCommitted || attempt > 0 || base.stdout !== tip.stdout) {
       // Verify the complete staged patch on the exact base being landed.
       const rebasedHead = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
+      if (!rebasedHead.ok) {
+        return {
+          kind: "not_ready",
+          reason: `Could not read HEAD in ${worktreePath}.`,
+        } satisfies LandOutcome;
+      }
       if (rebasedHead.stdout === tip.stdout)
         return { kind: "nothing", changedFiles: [] } satisfies LandOutcome;
       const reset = yield* run(git, worktreePath, ["reset", "--soft", tip.stdout]);
@@ -405,15 +457,35 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
         } satisfies LandOutcome;
       }
     }
-    const head = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
+    const head = yield* run(git, worktreePath, ["rev-parse", "--verify", "HEAD"]);
+    if (!head.ok) {
+      return {
+        kind: "not_ready",
+        reason: `Could not read HEAD in ${worktreePath}.`,
+      } satisfies LandOutcome;
+    }
     const reason = yield* checkFailure(tip.stdout);
     if (reason !== null)
       return { kind: "check_failed", reason, commit: null } satisfies LandOutcome;
-    const checkedOut = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    const landed =
-      checkedOut.ok && checkedOut.stdout === targetBranch
-        ? yield* run(git, repoPath, ["merge", "--ff-only", "--no-overwrite-ignore", head.stdout])
-        : yield* run(git, repoPath, ["update-ref", targetRef, head.stdout, tip.stdout]);
+    const checkedOut = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "HEAD"]);
+    if (!checkedOut.ok || checkedOut.stdout !== targetRef) {
+      return {
+        kind: "not_ready",
+        reason: `${repoPath} must have ${targetBranch} checked out to land this task.`,
+      } satisfies LandOutcome;
+    }
+    const currentTip = yield* run(git, repoPath, ["rev-parse", "--verify", targetRef]);
+    if (!currentTip.ok || currentTip.stdout !== tip.stdout) continue;
+    const ownerOperation = yield* BotRepoWorkspace.inProgressOperation(git, fs, repoPath);
+    if (ownerOperation !== null) {
+      return { kind: "not_ready", reason: `${repoPath} ${ownerOperation}.` } satisfies LandOutcome;
+    }
+    const landed = yield* run(git, repoPath, [
+      "merge",
+      "--ff-only",
+      "--no-overwrite-ignore",
+      head.stdout,
+    ]);
     if (landed.ok) {
       const changed = yield* run(git, repoPath, [
         "diff",
@@ -447,6 +519,6 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
   }
   return {
     kind: "not_ready",
-    reason: `${targetBranch} kept moving while landing; call bot_worker_done again.`,
+    reason: `${targetBranch} kept moving while landing. The task's commits are still in ${worktreePath}.`,
   } satisfies LandOutcome;
 });
