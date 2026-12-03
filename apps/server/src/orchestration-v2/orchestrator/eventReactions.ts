@@ -269,15 +269,15 @@ export function makeEventReactions({
         Effect.forkScoped,
       );
 
-    // A child whose run ends while its background tasks or its own subagents still run has no
-    // result yet. When that work settles there is no run update to finalize it, so these events
-    // do it. A roster counts when a task seen holding leaves it, since that may be one follow-up's.
+    // A child can end its run while still waiting for work or an answer. Those can settle
+    // without another run update. A background roster counts when a previously awaited task leaves.
     const holdingTaskIdsByProviderThread = new Map<string, ReadonlySet<string>>();
 
     const settlesChildWork = (stored: OrchestrationV2StoredEvent) => {
       const { event } = stored;
       if (event.type === "subagent.updated")
         return !isOrchestrationV2WorkActive(event.payload.status);
+      if (event.type === "runtime-request.updated") return event.payload.status !== "pending";
       if (event.type !== "provider-thread.updated") return false;
       const holding = new Set(
         (event.payload.pendingBackgroundTasks ?? [])
@@ -290,15 +290,16 @@ export function makeEventReactions({
       return previous !== undefined && [...previous].some((taskId) => !holding.has(taskId));
     };
 
-    yield* Stream.merge(
-      eventSink.stream({
-        afterSequence: terminalEventsAfterSequence,
-        eventType: "provider-thread.updated",
-      }),
-      eventSink.stream({
-        afterSequence: terminalEventsAfterSequence,
-        eventType: "subagent.updated",
-      }),
+    const childWorkEventTypes = [
+      "provider-thread.updated",
+      "subagent.updated",
+      "runtime-request.updated",
+    ] as const;
+    yield* Stream.mergeAll(
+      childWorkEventTypes.map((eventType) =>
+        eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType }),
+      ),
+      { concurrency: "unbounded" },
     ).pipe(
       Stream.runForEach((stored) => {
         const { event } = stored;

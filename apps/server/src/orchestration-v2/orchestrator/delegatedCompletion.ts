@@ -272,44 +272,33 @@ export function makeDelegatedCompletion({
 
   const readDelegatedCompletionPlanRecords =
     /* The delegated task operation that calls this owns the span. */
-    Effect.fnUntraced(function* (parentThreadId: ThreadId, parentRunId: RunId | null) {
+    Effect.fnUntraced(function* ({
+      parentThreadId,
+      parentRunId,
+    }: {
+      readonly parentThreadId: ThreadId;
+      readonly parentRunId: RunId | null;
+    }) {
+      const ownerRunIds = parentRunId === null ? [] : [parentRunId];
       const {
         thread,
         runs: [parentRun],
-      } = yield* projectionStore.getThreadRecords(parentThreadId, ["runs"], {
-        runIds: parentRunId === null ? [] : [parentRunId],
+        subagents,
+      } = yield* projectionStore.getThreadRecords(parentThreadId, ["runs", "subagents"], {
+        runIds: ownerRunIds,
+        subagentRunIds: ownerRunIds,
       });
       const delivery = parentRun?.delegatedCompletion?.delivery;
-      if (delivery == null) {
-        const { subagents } =
-          parentRunId === null
-            ? { subagents: [] }
-            : yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"]);
-        return {
-          thread,
-          parentRun,
-          runs: [],
-          messages: [],
-          subagents: subagents.filter((task) => task.runId === parentRunId),
-        };
-      }
+      if (delivery == null) return { thread, parentRun, runs: [], messages: [], subagents };
       const { messages } = yield* projectionStore.getThreadRecords(parentThreadId, ["messages"], {
         messageIds: [delivery.messageId],
         messageRoles: ["user"],
       });
       const deliveryRunId = messages[0]?.runId;
-      const { runs, subagents } = yield* projectionStore.getThreadRecords(
-        parentThreadId,
-        ["runs", "subagents"],
-        { runIds: deliveryRunId == null ? [] : [deliveryRunId] },
-      );
-      return {
-        thread,
-        parentRun,
-        runs,
-        messages,
-        subagents: subagents.filter((task) => task.runId === parentRunId),
-      };
+      const { runs } = yield* projectionStore.getThreadRecords(parentThreadId, ["runs"], {
+        runIds: deliveryRunId == null ? [] : [deliveryRunId],
+      });
+      return { thread, parentRun, runs, messages, subagents };
     });
 
   const offerDelegatedCompletionDelivery =
@@ -532,10 +521,10 @@ export function makeDelegatedCompletion({
         task.completionDelivery?.state !== "pending"
       )
         return;
-      const { parentRun, ...records } = yield* readDelegatedCompletionPlanRecords(
-        command.parentThreadId,
-        task.runId,
-      ).pipe(mapDispatchError(command));
+      const { parentRun, ...records } = yield* readDelegatedCompletionPlanRecords({
+        parentThreadId: command.parentThreadId,
+        parentRunId: task.runId,
+      }).pipe(mapDispatchError(command));
       if (parentRun !== undefined && isLiveRun(parentRun)) return;
       const plan = yield* planDelegatedCompletionDelivery({
         parentProjection: records,
@@ -1014,10 +1003,10 @@ export function makeDelegatedCompletion({
 
   const reconcileDelegatedCompletion = Effect.fn("Orchestrator.reconcileDelegatedCompletion")(
     function* (threadId: ThreadId, parentRunId: RunId) {
-      const { parentRun, ...projection } = yield* readDelegatedCompletionPlanRecords(
-        threadId,
+      const { parentRun, ...projection } = yield* readDelegatedCompletionPlanRecords({
+        parentThreadId: threadId,
         parentRunId,
-      );
+      });
       const delivery = parentRun?.delegatedCompletion?.delivery;
       const deliveryRun = completionDeliveryRun(projection, delivery);
       if (

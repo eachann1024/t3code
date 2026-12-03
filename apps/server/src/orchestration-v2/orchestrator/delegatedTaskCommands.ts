@@ -839,10 +839,10 @@ export function makeDelegatedTaskCommands({
       completedAt: now,
       updatedAt: now,
     };
-    const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
-      command.parentThreadId,
-      task.runId,
-    ).pipe(mapDispatchError(command));
+    const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords({
+      parentThreadId: command.parentThreadId,
+      parentRunId: task.runId,
+    }).pipe(mapDispatchError(command));
     const plan = yield* planDelegatedCompletionDelivery({
       parentProjection,
       parentRun,
@@ -1009,9 +1009,10 @@ export function makeDelegatedTaskCommands({
     };
     const records =
       command.completionWake === "always" && isTerminalDelegatedTaskStatus(task.status)
-        ? yield* readDelegatedCompletionPlanRecords(command.parentThreadId, task.runId).pipe(
-            mapDispatchError(command),
-          )
+        ? yield* readDelegatedCompletionPlanRecords({
+            parentThreadId: command.parentThreadId,
+            parentRunId: task.runId,
+          }).pipe(mapDispatchError(command))
         : undefined;
     const completionPlan =
       records === undefined

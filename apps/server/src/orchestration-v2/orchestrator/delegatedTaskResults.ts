@@ -444,10 +444,10 @@ export function makeDelegatedTaskResults({
       if (from !== to && !(yield* allowTaskTransition(task.id, from, to))) return;
 
       const now = yield* DateTime.now;
-      const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
+      const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords({
         parentThreadId,
-        task.runId,
-      );
+        parentRunId: task.runId,
+      });
       const parentNode = parentTask.nodes.find((candidate) => candidate.id === task.id);
       const parentTurnItem = parentTask.turnItems.find(
         (candidate) => candidate.type === "subagent" && candidate.subagentId === task.id,
@@ -602,10 +602,10 @@ export function makeDelegatedTaskResults({
           turnItemTypes: ["subagent"],
         },
       );
-      const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
-        task.threadId,
-        task.runId,
-      );
+      const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords({
+        parentThreadId: task.threadId,
+        parentRunId: task.runId,
+      });
       const result = "The delegated task's thread has no run to complete.";
       const plan = yield* planDelegatedCompletionDelivery({
         parentProjection,
