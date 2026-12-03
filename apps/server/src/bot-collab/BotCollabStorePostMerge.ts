@@ -241,6 +241,22 @@ export const makePostMergeOps = (ctx: StoreCtx) => {
           `;
           const row = rows[0];
           if (!row) return false;
+          if (input.retrySha !== undefined) {
+            yield* sql`
+              INSERT INTO bot_collab_post_merge_pending (
+                repo_path, run_id, project_id, coordinator_thread_id, target_branch,
+                task_ids_json, latest_sha, updated_at
+              ) VALUES (
+                ${row.repo_path}, ${row.run_id}, ${row.project_id}, ${row.coordinator_thread_id},
+                ${row.target_branch}, ${row.task_ids_json}, ${input.retrySha}, ${input.now}
+              ) ON CONFLICT(repo_path) DO UPDATE SET task_ids_json = (
+                SELECT json_group_array(value) FROM (
+                  SELECT value FROM json_each(excluded.task_ids_json)
+                  UNION SELECT value FROM json_each(bot_collab_post_merge_pending.task_ids_json)
+                )
+              ), updated_at = excluded.updated_at
+            `;
+          }
           yield* insertOutboxRow(input.outbox);
           yield* insertEventRow({
             runId: row.run_id,
@@ -254,12 +270,18 @@ export const makePostMergeOps = (ctx: StoreCtx) => {
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
-  const finishPostMerge: BotCollabStore["Service"]["finishPostMerge"] = (attemptId) =>
-    sql`
-      DELETE FROM bot_collab_post_merge
-      WHERE attempt_id = ${attemptId}
-        AND status = 'running'
-    `.pipe(Effect.asVoid, Effect.orDie);
+  const finishPostMerge: BotCollabStore["Service"]["finishPostMerge"] = (attemptId, outbox) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<{ readonly attempt_id: string }>`
+        DELETE FROM bot_collab_post_merge WHERE attempt_id = ${attemptId} AND status = 'running'
+        RETURNING attempt_id
+      `;
+          if (rows.length > 0 && outbox !== undefined) yield* insertOutboxRow(outbox);
+        }),
+      )
+      .pipe(Effect.orDie);
 
   const getPostMergePending: BotCollabStore["Service"]["getPostMergePending"] = (repoPath) =>
     sql<RawPostMergePendingRow>`

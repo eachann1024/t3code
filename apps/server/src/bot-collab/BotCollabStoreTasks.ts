@@ -203,7 +203,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
   const listInterruptedLaunches: BotCollabStore["Service"]["listInterruptedLaunches"] = () =>
     sql<RawTaskRow>`
       SELECT * FROM bot_collab_tasks
-      WHERE status = 'running'
+      WHERE status IN ('running', 'stuck')
         AND worker_thread_id IS NULL
         AND dispatch_id IS NOT NULL
         AND takeover_state IS NULL

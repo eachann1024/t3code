@@ -294,9 +294,11 @@ type LandedCommit = {
 
 export type LandOutcome =
   | { readonly kind: "nothing"; readonly changedFiles: ReadonlyArray<string> }
+  | { readonly kind: "superseded" }
   | LandedCommit
   /** The change does not apply on the latest target, or would overwrite the owner's uncommitted files. */
   | { readonly kind: "conflict"; readonly files: ReadonlyArray<string>; readonly reason: string }
+  | { readonly kind: "blocked"; readonly reason: string }
   /** The hook ran in the task worktree. */
   | { readonly kind: "hook_failed"; readonly reason: string; readonly exitCode: number }
   | {
@@ -319,6 +321,8 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
     readonly targetBranch: string;
     readonly worktreePath: string;
     readonly commitTitle: string;
+    readonly verifiedSha?: string | null | undefined;
+    readonly verifyLanding: (commitSha: string, baseSha: string) => Effect.Effect<boolean>;
     readonly check?:
       | ((
           cwd: string,
@@ -361,6 +365,9 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
   const alreadyLanded =
     status.stdout === "" ? yield* landedWorktreeCommit(git, worktreePath, targetRef) : null;
   if (alreadyLanded !== null) {
+    if (alreadyLanded.commitSha === input.verifiedSha) {
+      return { ...alreadyLanded, hookVerified: true } satisfies LandOutcome;
+    }
     const reason = yield* checkFailure(alreadyLanded.baseHead);
     return reason === null
       ? alreadyLanded
@@ -467,6 +474,8 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
     const reason = yield* checkFailure(tip.stdout);
     if (reason !== null)
       return { kind: "check_failed", reason, commit: null } satisfies LandOutcome;
+    if (!(yield* input.verifyLanding(head.stdout, tip.stdout)))
+      return { kind: "superseded" } satisfies LandOutcome;
     const checkedOut = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "HEAD"]);
     if (!checkedOut.ok || checkedOut.stdout !== targetRef) {
       return {
@@ -511,11 +520,13 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
     ]);
     const dirty = new Set(yield* ownerDirtyFiles(git, repoPath));
     const files = lines(incoming.stdout).filter((file) => dirty.has(file));
-    return {
-      kind: "conflict",
-      files,
-      reason: `${targetBranch} in ${repoPath} could not be fast-forwarded${files.length > 0 ? `: the owner has uncommitted edits in files your change also touches (${files.join(", ")})` : ""}. ${tail(landed.stderr)}`,
-    } satisfies LandOutcome;
+    const detail = `${targetBranch} in ${repoPath} could not be fast-forwarded: ${tail(landed.stderr)}`;
+    const ownerWouldLoseFiles =
+      files.length > 0 || /would be overwritten by merge/i.test(landed.stderr);
+    if (ownerWouldLoseFiles) {
+      return { kind: "blocked", reason: detail } satisfies LandOutcome;
+    }
+    return { kind: "not_ready", reason: detail } satisfies LandOutcome;
   }
   return {
     kind: "not_ready",

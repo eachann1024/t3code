@@ -140,7 +140,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         work_counting_since = NULL,
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
-        AND status = 'running'
+        AND status IN ('running', 'stuck')
         AND dispatch_id = ${input.expectedDispatchId}
         AND worker_thread_id IS NULL
       RETURNING *

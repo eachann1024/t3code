@@ -600,13 +600,17 @@ export const makeTaskLifecycleOps = (
               queue_json = NULL,
               merge_state = NULL,
               merge_stage = NULL,
+              merge_retry_at = NULL,
+              merge_blocked_since = NULL,
+              merge_blocked_count = 0,
+              takeover_state = NULL,
               stuck_notified_at = NULL,
               work_elapsed_ms = ${settledElapsedMs},
               work_counting_since = NULL,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND status IN ('queued', 'waiting_gate', 'running', 'waiting_reply', 'stuck')
-              AND COALESCE(merge_state, '') != 'merging'
+              AND (COALESCE(merge_state, '') != 'merging' OR merge_retry_at IS NOT NULL)
             RETURNING *
           `;
           const row = rows[0];
@@ -1019,7 +1023,8 @@ export const makeTaskLifecycleOps = (
             return false;
           const rows = yield* sql<{ readonly id: string }>`
         UPDATE bot_collab_tasks SET merge_state = 'merging', merge_stage = 'landing',
-          merge_started_at = COALESCE(merge_started_at, ${input.now}), updated_at = ${input.now}
+          merge_started_at = COALESCE(merge_started_at, ${input.now}), merge_retry_at = NULL,
+          updated_at = ${input.now}
         WHERE id = ${input.taskId} AND (worker_done_submitted_at IS NULL OR merge_state = 'merging')
           ${idleWorker(input)}
         RETURNING id
@@ -1038,6 +1043,33 @@ export const makeTaskLifecycleOps = (
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const verifyWorkerLanding: BotCollabStore["Service"]["verifyWorkerLanding"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks
+      SET merge_verified_sha = ${input.commitSha}, merge_expected_tip = ${input.baseSha}, pre_commit_exit_code = 0
+      WHERE id = ${input.taskId} AND dispatch_id = ${input.dispatchId}
+        AND worker_thread_id = ${input.workerThreadId} AND takeover_state IS NULL AND merge_state = 'merging'
+        AND status IN ('running', 'stuck') ${idleWorker(input)}
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.orDie,
+    );
+
+  const parkWorkerLanding: BotCollabStore["Service"]["parkWorkerLanding"] = (input) =>
+    sql<{ readonly id: string }>`
+      UPDATE bot_collab_tasks SET merge_retry_at = ${input.retryAt},
+        merge_blocked_since = COALESCE(merge_blocked_since, ${input.now}),
+        merge_blocked_count = COALESCE(merge_blocked_count, 0) + 1,
+        merge_note = ${input.note}, updated_at = ${input.now}
+      WHERE id = ${input.taskId} AND dispatch_id = ${input.dispatchId} AND merge_state = 'merging'
+      RETURNING id
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.tap(bumpSnapshotIf),
+      Effect.orDie,
+    );
 
   const returnWorkerLanding: BotCollabStore["Service"]["returnWorkerLanding"] = (input) =>
     sql
@@ -1213,6 +1245,8 @@ export const makeTaskLifecycleOps = (
     markTaskWorktreeCleaned,
     saveWorkerReport,
     beginWorkerLanding,
+    verifyWorkerLanding,
+    parkWorkerLanding,
     returnWorkerLanding,
     settleWorkerTask,
     setTaskQueue,

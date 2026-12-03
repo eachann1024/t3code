@@ -599,6 +599,22 @@ export class BotCollabStore extends Context.Service<
       readonly latestRunId: string | null;
       readonly now: string;
     }) => Effect.Effect<boolean>;
+    readonly verifyWorkerLanding: (input: {
+      readonly taskId: string;
+      readonly workerThreadId: string;
+      readonly dispatchId: string;
+      readonly latestRunId: string | null;
+      readonly commitSha: string;
+      readonly baseSha: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
+    readonly parkWorkerLanding: (input: {
+      readonly taskId: string;
+      readonly dispatchId: string;
+      readonly note: string;
+      readonly retryAt: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
     readonly returnWorkerLanding: (input: {
       readonly taskId: string;
       readonly workerThreadId: string;
@@ -751,10 +767,11 @@ export class BotCollabStore extends Context.Service<
     readonly interruptPostMerge: (input: {
       readonly attemptId: string;
       readonly now: string;
+      readonly retrySha?: string;
       readonly outbox: NewOutboxInput;
     }) => Effect.Effect<boolean>;
-    /** Drops a phase that finished in this process. Leaves an interrupted row in place. */
-    readonly finishPostMerge: (attemptId: string) => Effect.Effect<void>;
+    /** Drops a finished phase and records its wake together. */
+    readonly finishPostMerge: (attemptId: string, outbox?: NewOutboxInput) => Effect.Effect<void>;
     readonly getPostMergePending: (repoPath: string) => Effect.Effect<PostMergePending | null>;
     readonly listPostMergePending: () => Effect.Effect<ReadonlyArray<PostMergePending>>;
     readonly deletePostMergePending: (repoPath: string) => Effect.Effect<void>;

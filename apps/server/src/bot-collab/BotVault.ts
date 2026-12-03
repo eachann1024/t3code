@@ -4,6 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 
 export interface StartedRepoCommand {
   readonly pid: number | null;
+  readonly cancel: () => void;
   readonly result: Promise<{
     readonly ok: boolean;
     readonly exitCode: number;
@@ -17,18 +18,30 @@ export function startRepoCommand(
   command: string,
   args: ReadonlyArray<string>,
   timeoutMs: number,
+  ownsProcessGroup: boolean,
 ): StartedRepoCommand {
   const child = NodeChildProcess.spawn(command, [...args], {
     cwd,
     env: process.env,
+    detached: ownsProcessGroup,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  let settled = false;
+  const cancel = () => {
+    if (settled || child.pid === undefined) return;
+    try {
+      if (ownsProcessGroup) process.kill(-child.pid, "SIGKILL");
+      else child.kill("SIGKILL");
+    } catch {
+      // The process group can disappear during cancellation.
+    }
+  };
   const cap = 10 * 1024 * 1024;
   let stdout = "";
   let stderr = "";
   const append = (current: string, chunk: Buffer) => {
     const next = current + chunk.toString("utf8");
-    if (next.length > cap) child.kill("SIGKILL");
+    if (next.length > cap) cancel();
     return next.length > cap ? next.slice(-cap) : next;
   };
   child.stdout?.on("data", (chunk: Buffer) => {
@@ -42,7 +55,6 @@ export function startRepoCommand(
     readonly exitCode: number;
     readonly output: string;
   }>((resolve) => {
-    let settled = false;
     const finish = (ok: boolean, exitCode: number, extra?: string) => {
       if (settled) return;
       settled = true;
@@ -54,7 +66,7 @@ export function startRepoCommand(
       resolve({ ok, exitCode, output: trimmed || extra || "" });
     };
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      cancel();
       finish(false, -1, `command timed out after ${timeoutMs}ms`);
     }, timeoutMs);
     child.on("error", (error) => {
@@ -64,7 +76,7 @@ export function startRepoCommand(
       finish(code === 0, typeof code === "number" ? code : -1);
     });
   });
-  return { pid: child.pid ?? null, result };
+  return { pid: child.pid ?? null, cancel, result };
 }
 
 function parseEtimeSeconds(raw: string): number | null {
