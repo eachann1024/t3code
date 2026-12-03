@@ -21,6 +21,7 @@ export interface SemanticGateInput {
   readonly cwd: string;
   readonly modelSelection: ModelSelection;
   readonly projectId?: ProjectId | null | undefined;
+  readonly allowModelFallback?: boolean | undefined;
   readonly policy: string;
   readonly eventSummary: string;
   readonly timeoutMs?: number | undefined;
@@ -117,13 +118,16 @@ export const evaluateSemanticGate = Effect.fn("SemanticGate.evaluate")(function*
   );
 
   const timed = yield* textGeneration
-    .generateStructured({
-      cwd: input.cwd,
-      prompt,
-      outputSchema: SemanticGateModelOutput,
-      modelSelection: input.modelSelection,
-      projectId: input.projectId,
-    })
+    .generateStructured(
+      {
+        cwd: input.cwd,
+        prompt,
+        outputSchema: SemanticGateModelOutput,
+        modelSelection: input.modelSelection,
+        projectId: input.projectId,
+      },
+      { allowModelFallback: input.allowModelFallback },
+    )
     .pipe(Effect.result, Effect.timeoutOption(Duration.millis(timeoutMs)));
 
   const latencyMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAt);

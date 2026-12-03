@@ -148,10 +148,7 @@ export function workerModelIdentity(selection: {
   return `${selection.instanceId}::${selection.model}`;
 }
 
-/**
- * Configured worker model, then that kind's table, then the Bot's own model.
- * The same model is kept once, at its earliest place.
- */
+/** The same model is kept once, at its earliest place. */
 export function fallbackModelQueue<
   T extends { readonly instanceId: string; readonly model: string },
 >(saved: T | null, routed: ReadonlyArray<T>, session: T): ReadonlyArray<T> {
@@ -167,20 +164,6 @@ export function fallbackModelQueue<
     queue.push(entry);
   }
   return queue;
-}
-
-/** An explicit target stays ahead of `fallbackModelQueue`. One entry per model. */
-export function dispatchModelSelections<
-  T extends { readonly instanceId: string; readonly model: string },
->(input: {
-  readonly saved: T | null;
-  readonly routed: ReadonlyArray<T>;
-  readonly session: T;
-  readonly explicit: T | null;
-}): ReadonlyArray<T> {
-  const queue = fallbackModelQueue(input.saved, input.routed, input.session);
-  if (!input.explicit) return queue;
-  return fallbackModelQueue(input.explicit, queue, input.session);
 }
 
 /**

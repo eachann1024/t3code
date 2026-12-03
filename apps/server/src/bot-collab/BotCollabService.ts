@@ -30,6 +30,7 @@ import {
   normalizeBotWeekdays,
   redactBotBoard,
   scheduledTaskThreadMode,
+  textGeneratorForSelection,
   validateBotBoard,
   type BotQuickAskEscalateInput,
   type BotQuickAskEscalateResult,
@@ -112,7 +113,6 @@ import * as BotRepoWorkspace from "./BotRepoWorkspace.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
 import {
   classifyBotTask,
-  dispatchModelSelections,
   fallbackModelQueue,
   loadBotModelRouting,
   pickReadyFromCooldowns,
@@ -2587,51 +2587,83 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
-  // A Bot's saved worker model can go stale (provider off, signed out, model removed). Workers then
-  // fall back to the Bot's own conversation model instead of failing, and the caller tells the owner.
+  const modelUnavailableReason = Effect.fn("BotCollabService.modelUnavailableReason")(function* (
+    projectId: ProjectId,
+    selection: ModelSelection,
+    requireTextGeneration = false,
+  ) {
+    const provider = (yield* providersRegistry.getProviders).find(
+      (entry) => entry.instanceId === selection.instanceId,
+    );
+    if (provider === undefined) return "its provider was removed";
+    if (
+      !provider.enabled ||
+      !provider.installed ||
+      !(yield* providerAdapters.list()).includes(provider.instanceId)
+    ) {
+      return "its provider is turned off or not installed";
+    }
+    if (provider.auth.status === "unauthenticated") return "its provider is signed out";
+    if (!isProviderAvailable(provider)) return "its provider is unavailable right now";
+    const enabledForProject = yield* threadManagement
+      .isProviderInstanceEnabledForProject({ projectId, instanceId: provider.instanceId })
+      .pipe(Effect.orElseSucceed(() => false));
+    if (!enabledForProject) return "its provider is not enabled for this project";
+    const model = provider.models.find((entry) => entry.slug === selection.model);
+    if (provider.models.length > 0 && model === undefined) {
+      return "the provider no longer offers this model";
+    }
+    if (
+      requireTextGeneration &&
+      (!isProviderTextGenerationCapable(provider) || model?.supportsTextGeneration === false)
+    ) {
+      return "this model does not support text generation";
+    }
+    return null;
+  });
+
   const pickWorkerDefault = Effect.fn("BotCollabService.pickWorkerDefault")(function* (input: {
     readonly projectId: ProjectId;
     readonly saved: ModelSelection | null;
     readonly session: ModelSelection;
   }) {
-    const saved = input.saved;
-    if (saved === null) return { selection: input.session, fallback: null };
-    const provider = (yield* providersRegistry.getProviders).find(
-      (entry) => entry.instanceId === saved.instanceId,
-    );
-    const capable = yield* providerAdapters
-      .list()
-      .pipe(Effect.map((ids) => ids.includes(saved.instanceId)));
-    const enabledForProject = provider
-      ? yield* threadManagement
-          .isProviderInstanceEnabledForProject({
-            projectId: input.projectId,
-            instanceId: provider.instanceId,
-          })
-          .pipe(Effect.orElseSucceed(() => false))
-      : false;
-    const reason = !provider
-      ? "its provider was removed"
-      : !provider.enabled || !provider.installed || !capable
-        ? "its provider is turned off or not installed"
-        : provider.auth.status === "unauthenticated"
-          ? "its provider is signed out"
-          : !isProviderAvailable(provider)
-            ? "its provider is unavailable right now"
-            : !enabledForProject
-              ? "its provider is not enabled for this project"
-              : provider.models.length > 0 && !provider.models.some((m) => m.slug === saved.model)
-                ? "the provider no longer offers this model"
-                : null;
+    const { saved, session } = input;
+    if (saved === null) return { selection: session, fallback: null };
+    const reason = yield* modelUnavailableReason(input.projectId, saved);
     if (reason === null) return { selection: saved, fallback: null };
-    return { selection: input.session, fallback: { from: saved, reason } };
+    return { selection: session, fallback: { from: saved, reason } };
   });
+
+  const buildWorkerModelQueue = Effect.fn("BotCollabService.buildWorkerModelQueue")(
+    function* (input: {
+      readonly projectId: ProjectId;
+      readonly saved: ModelSelection | null;
+      readonly session: ModelSelection;
+      readonly routed: ReadonlyArray<ModelSelection>;
+    }) {
+      const workerDefault = yield* pickWorkerDefault(input);
+      const unavailableKey = workerDefault.fallback && workerModelKey(workerDefault.fallback.from);
+      const routed = yield* Effect.filter(input.routed, (selection) =>
+        workerModelKey(selection) === unavailableKey
+          ? Effect.succeed(false)
+          : modelUnavailableReason(input.projectId, selection).pipe(
+              Effect.map((reason) => reason === null),
+            ),
+      );
+      const first = input.saved === null ? null : workerDefault.selection;
+      return {
+        workerDefault,
+        selections: fallbackModelQueue(first, routed, input.session),
+      };
+    },
+  );
 
   type WorkerCandidate =
     | {
         readonly kind: "target";
         readonly key: string;
         readonly selection: ModelSelection | null;
+        readonly base: ModelSelection;
         readonly target: BotTaskTarget;
       }
     | {
@@ -2643,9 +2675,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
   function orderUntriedCandidates(
     candidates: ReadonlyArray<WorkerCandidate>,
     triedKeys: ReadonlyArray<string>,
+    preferQueueOrder = false,
   ): ReadonlyArray<WorkerCandidate> {
     const triedSet = new Set(triedKeys);
-    const lastTriedKey = triedKeys.at(-1);
+    const lastTriedKey = preferQueueOrder ? undefined : triedKeys.at(-1);
     const lastIdx =
       lastTriedKey === undefined ? -1 : candidates.findIndex((c) => c.key === lastTriedKey);
     const ordered =
@@ -2707,63 +2740,59 @@ const make = Effect.fn("BotCollabService.make")(function* (
         : null;
       const routed =
         table !== null ? routedModelsFor(table, task.kind ?? classifyBotTask(table, task)) : [];
-      // A configured worker model leads. The kind's table, then the Bot's own model, follow it.
-      // No worker model leaves the table in front, as before. An explicit target is ahead of both.
-      const ownerQueue = {
-        saved: input.isBotOwner ? input.saved : null,
-        routed: input.isBotOwner ? routed : [],
-        session: input.session,
-      };
-
       const target =
         input.isBotOwner && task.target ? { ...task.target, runtimeMode: undefined } : task.target;
-      const hasTarget = Boolean(target?.model ?? target?.providerInstanceId ?? target?.driverKind);
+      const hasTarget =
+        target !== null &&
+        (target.model !== undefined ||
+          target.providerInstanceId !== undefined ||
+          target.driverKind !== undefined ||
+          target.options !== undefined);
+      const { workerDefault, selections } = yield* buildWorkerModelQueue({
+        projectId: input.projectId,
+        saved: input.isBotOwner ? input.saved : null,
+        session: input.session,
+        routed,
+      });
+
       const candidates: Array<WorkerCandidate> = [];
-      let explicit: ModelSelection | null = null;
-      if (hasTarget && target) {
-        if (target.providerInstanceId && target.model) {
-          explicit = {
-            instanceId: ProviderInstanceId.make(target.providerInstanceId),
-            model: target.model,
-            ...(target.options !== undefined && target.options.length > 0
-              ? { options: target.options }
-              : {}),
-          };
-        } else {
-          const base =
-            fallbackModelQueue(ownerQueue.saved, ownerQueue.routed, ownerQueue.session)[0] ??
-            input.session;
-          const resolved = yield* resolveTargetConfiguration({
-            projectId: input.projectId,
-            coordinatorSelection: base,
-            parentRuntimeMode: input.parentRuntimeMode,
-            parentInteractionMode: input.parentInteractionMode,
+      let preferQueueOrder = workerDefault.fallback !== null;
+      let fallbackSelections = selections;
+      if (hasTarget) {
+        const base = workerDefault.selection;
+        const resolved = yield* resolveTargetConfiguration({
+          projectId: input.projectId,
+          coordinatorSelection: base,
+          parentRuntimeMode: input.parentRuntimeMode,
+          parentInteractionMode: input.parentInteractionMode,
+          target,
+        }).pipe(Effect.result);
+        if (Result.isSuccess(resolved)) {
+          const selection = resolved.success.modelSelection;
+          candidates.push({
+            kind: "target",
+            key: workerModelKey(selection),
+            selection,
+            base,
             target,
-          }).pipe(Effect.result);
-          if (Result.isSuccess(resolved)) {
-            explicit = resolved.success.modelSelection;
-          } else {
-            candidates.push({
-              kind: "target",
-              key: "__target__",
-              selection: null,
-              target,
-            });
-          }
+          });
+        } else if (
+          !input.isBotOwner ||
+          (resolved.failure.code !== "provider_unavailable" &&
+            resolved.failure.code !== "model_unavailable")
+        ) {
+          candidates.push({ kind: "target", key: "__target__", selection: null, base, target });
+        } else if (input.saved === null) {
+          preferQueueOrder = true;
+          fallbackSelections = fallbackModelQueue(input.session, selections, input.session);
         }
       }
-      const explicitKey = explicit ? workerModelKey(explicit) : null;
-      let taggedExplicit = false;
-      for (const selection of dispatchModelSelections({ ...ownerQueue, explicit })) {
+      const explicitKey = candidates[0]?.key;
+      for (const selection of fallbackSelections) {
         const key = workerModelKey(selection);
-        if (!taggedExplicit && explicit && target && key === explicitKey) {
-          taggedExplicit = true;
-          candidates.push({ kind: "target", key, selection: explicit, target });
-          continue;
-        }
-        candidates.push({ kind: "queue", key, selection });
+        if (key !== explicitKey) candidates.push({ kind: "queue", key, selection });
       }
-      return candidates;
+      return { candidates, preferQueueOrder };
     },
   );
 
@@ -2845,7 +2874,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const effectiveLinkOrigin = activeTask.linkOrigin ?? coordinatorShell.linkOrigin ?? undefined;
 
       const projectId = ProjectId.make(run.projectId);
-      const candidates = yield* buildWorkerCandidates({
+      const { candidates, preferQueueOrder } = yield* buildWorkerCandidates({
         projectId,
         task: activeTask,
         saved: isBotOwner ? coordinatorBot.workerModelSelection : null,
@@ -2992,7 +3021,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       let cooldownSkippedNotice: { readonly from: string; readonly reason: string } | null = null;
 
       while (true) {
-        const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
+        const orderedUntried = orderUntriedCandidates(candidates, triedKeys, preferQueueOrder);
         const cooldowns = yield* activeCooldownMap;
         const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
         if (picked.kind === "exhausted") {
@@ -3021,11 +3050,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
         const resolvedResult = yield* (
           picked.candidate.kind === "target"
-            ? resolveForTarget(
-                candidates.find((c) => c.kind === "queue")?.selection ??
-                  coordinatorShell.modelSelection,
-                picked.candidate.target,
-              )
+            ? resolveForTarget(picked.candidate.base, picked.candidate.target)
             : resolveForTarget(picked.candidate.selection, null)
         ).pipe(Effect.result);
 
@@ -3443,7 +3468,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             }
 
             if (coordinatorShell && coordinatorShell.deletedAt === null) {
-              const candidates = yield* buildWorkerCandidates({
+              const { candidates, preferQueueOrder } = yield* buildWorkerCandidates({
                 projectId: ProjectId.make(run.projectId),
                 task,
                 saved: isBotOwner && coordinatorBot ? coordinatorBot.workerModelSelection : null,
@@ -3452,7 +3477,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 parentRuntimeMode: effectiveParentRuntime,
                 parentInteractionMode: effectiveParentInteraction,
               });
-              const orderedUntried = orderUntriedCandidates(candidates, task.modelTried ?? []);
+              const orderedUntried = orderUntriedCandidates(
+                candidates,
+                task.modelTried ?? [],
+                preferQueueOrder,
+              );
               const selection = selectCandidateFromCooldowns(orderedUntried, cooldowns);
               if (selection.kind === "wait_cooldown") {
                 if (task.queue !== null) {
@@ -6697,7 +6726,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             const isBotOwner = coordinatorBot !== null && coordinatorBot.deletedAt === null;
             if (coordinatorShell && coordinatorShell.deletedAt === null && isBotOwner) {
               const activeLimit = yield* DispatchModeLimit;
-              const candidates = yield* buildWorkerCandidates({
+              const { candidates, preferQueueOrder } = yield* buildWorkerCandidates({
                 projectId: ProjectId.make(run.projectId),
                 task,
                 saved: coordinatorBot.workerModelSelection,
@@ -6714,7 +6743,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 ...(task.modelTried ?? []),
                 ...(failedSelection ? [failedKey] : []),
               ];
-              const orderedUntried = orderUntriedCandidates(candidates, nextTried);
+              const orderedUntried = orderUntriedCandidates(
+                candidates,
+                nextTried,
+                preferQueueOrder,
+              );
               const cooldowns = yield* activeCooldownMap;
               const nextPick = selectCandidateFromCooldowns(orderedUntried, cooldowns);
               if (nextPick.kind !== "exhausted") {
@@ -7519,15 +7552,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (Option.isNone(textGenerationOption)) return null;
       const shell = yield* threadManagement.getThreadShell(ThreadId.make(bot.homeThreadId));
       if (shell === null) return null;
-      // Wrap-up notes are chores: the worker model first, then that row of the table.
-      // A Bot with no worker model stays on its own model, which is what this note used before.
+      const projectId = ProjectId.make(bot.projectId);
       const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
-      const routed = bot.workerModelSelection ? routedModelsFor(table, "chore") : [];
-      const candidates: Array<WorkerCandidate> = fallbackModelQueue(
-        bot.workerModelSelection,
-        routed,
-        shell.modelSelection,
-      ).map((selection) => ({ kind: "queue", key: workerModelKey(selection), selection }));
+      const { workerDefault, selections } = yield* buildWorkerModelQueue({
+        projectId,
+        saved: bot.workerModelSelection,
+        session: shell.modelSelection,
+        routed: bot.workerModelSelection !== null ? routedModelsFor(table, "chore") : [],
+      });
+      const candidates: Array<WorkerCandidate> = selections.map((selection) => ({
+        kind: "queue",
+        key: workerModelKey(selection),
+        selection,
+      }));
       // Providers run in a working directory; the note needs no checkout.
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wrap-up-summary-" });
       const fullPrompt = `${prompt}\n\nReturn only a JSON object with a single "transcription" string containing the note. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.`;
@@ -7536,7 +7573,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const runCandidates = Effect.gen(function* () {
         while (true) {
-          const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
+          const orderedUntried = orderUntriedCandidates(
+            candidates,
+            triedKeys,
+            workerDefault.fallback !== null,
+          );
           const cooldowns = yield* activeCooldownMap;
           const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
           if (picked.kind === "exhausted") {
@@ -7549,33 +7590,19 @@ const make = Effect.fn("BotCollabService.make")(function* (
             continue;
           }
           const candidateSelection = picked.candidate.selection!;
-          // Skip unavailable configured worker models before invoking TextGeneration when a fallback exists.
-          if (picked.candidate.key !== workerModelKey(shell.modelSelection)) {
-            const availability = yield* pickWorkerDefault({
-              projectId: ProjectId.make(bot.projectId),
-              saved: candidateSelection,
-              session: shell.modelSelection,
-            });
-            if (
-              availability.fallback !== null &&
-              candidates.some((c) => c.key === workerModelKey(shell.modelSelection))
-            ) {
-              yield* recordWorkerModelCooldown({
-                instanceId: candidateSelection.instanceId,
-                model: candidateSelection.model,
-                reason: `model_not_found: ${availability.fallback.reason}`,
-              });
-              triedKeys.push(picked.candidate.key);
-              continue;
-            }
+          if (
+            picked.candidate.key !== workerModelKey(shell.modelSelection) &&
+            (yield* modelUnavailableReason(projectId, candidateSelection)) !== null
+          ) {
+            triedKeys.push(picked.candidate.key);
+            continue;
           }
           activeCandidate = candidateSelection;
           const attempt = yield* textGenerationOption.value
-            .generateTranscriptionPostProcessing({
-              cwd,
-              prompt: fullPrompt,
-              modelSelection: candidateSelection,
-            })
+            .generateTranscriptionPostProcessing(
+              { cwd, prompt: fullPrompt, modelSelection: candidateSelection },
+              { allowModelFallback: false },
+            )
             .pipe(Effect.result);
           activeCandidate = null;
           if (Result.isSuccess(attempt)) {
@@ -10269,44 +10296,46 @@ const make = Effect.fn("BotCollabService.make")(function* (
   );
 
   const resolveGateModelSelection = Effect.fn("BotCollabService.resolveGateModelSelection")(
-    function* (botId: string) {
+    function* (botId: string, explicitSelection?: ModelSelection | null) {
+      const bot = yield* store.getBot(botId);
+      if (bot === null || bot.deletedAt !== null) return null;
+      const projectId = ProjectId.make(bot.projectId);
       const cooldowns = yield* activeCooldownMap;
-      const isCooling = (selection: ModelSelection) => cooldowns.has(workerModelKey(selection));
+      const settings = Option.isSome(serverSettingsOption)
+        ? yield* serverSettingsOption.value.getSettings.pipe(Effect.orElseSucceed(() => null))
+        : null;
+      const isAvailable = (selection: ModelSelection) => {
+        const generator = settings && textGeneratorForSelection(settings, selection.instanceId);
+        if (generator) return Effect.succeed(generator.enabled && generator.apiKey !== "");
+        return modelUnavailableReason(projectId, selection, true).pipe(
+          Effect.map((reason) => reason === null),
+        );
+      };
+
+      if (explicitSelection && (yield* isAvailable(explicitSelection))) return explicitSelection;
+
+      const shell = yield* threadManagement
+        .getThreadShell(ThreadId.make(bot.homeThreadId))
+        .pipe(Effect.orElseSucceed(() => null));
+      const session = shell?.deletedAt === null ? shell.modelSelection : null;
+      if (explicitSelection && session !== null) return session;
 
       const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir).pipe(
         Effect.orElseSucceed(() => null),
       );
-      if (table !== null) {
-        const gateCandidate = routedModelsFor(table, "gate").find((s) => !isCooling(s));
-        if (gateCandidate) return gateCandidate;
-        const choreCandidate = routedModelsFor(table, "chore").find((s) => !isCooling(s));
-        if (choreCandidate) return choreCandidate;
-      }
-
-      if (Option.isSome(serverSettingsOption)) {
-        const settings = yield* serverSettingsOption.value.getSettings.pipe(
-          Effect.orElseSucceed(() => null),
-        );
-        const writerSelection = settings?.sourceControlWriterModelSelection ?? null;
-        if (writerSelection !== null && !isCooling(writerSelection)) {
-          return writerSelection;
+      const writerSelection = settings?.sourceControlWriterModelSelection ?? null;
+      const candidates = [
+        ...(table === null ? [] : routedModelsFor(table, "gate")),
+        ...(table === null ? [] : routedModelsFor(table, "chore")),
+        ...(writerSelection === null ? [] : [writerSelection]),
+        ...(bot.workerModelSelection === null ? [] : [bot.workerModelSelection]),
+      ];
+      for (const selection of candidates) {
+        if (!cooldowns.has(workerModelKey(selection)) && (yield* isAvailable(selection))) {
+          return selection;
         }
       }
-
-      const bot = yield* store.getBot(botId);
-      if (bot && bot.deletedAt === null) {
-        const shell = yield* threadManagement
-          .getThreadShell(ThreadId.make(bot.homeThreadId))
-          .pipe(Effect.orElseSucceed(() => null));
-        if (shell && shell.deletedAt === null) {
-          return shell.modelSelection;
-        }
-        if (bot.workerModelSelection !== null) {
-          return bot.workerModelSelection;
-        }
-      }
-
-      return null;
+      return session;
     },
     Effect.orElseSucceed(() => null),
   );
@@ -10619,19 +10648,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
   }
 
-  const eventHookTarget = scheduledTasks as typeof scheduledTasks & {
-    readonly registerBotEventRouter?: (
-      router: (input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult>,
-    ) => Effect.Effect<void>;
-    readonly registerGateModelResolver?: (
-      resolver: (botId: string) => Effect.Effect<ModelSelection | null>,
-    ) => Effect.Effect<void>;
-  };
-  if (eventHookTarget.registerBotEventRouter) {
-    yield* eventHookTarget.registerBotEventRouter(routeEventToBot);
+  if (scheduledTasks.registerBotEventRouter) {
+    yield* scheduledTasks.registerBotEventRouter(routeEventToBot);
   }
-  if (eventHookTarget.registerGateModelResolver) {
-    yield* eventHookTarget.registerGateModelResolver(resolveGateModelSelection);
+  if (scheduledTasks.registerGateModelResolver) {
+    yield* scheduledTasks.registerGateModelResolver(resolveGateModelSelection);
   }
 
   const ensureAllBotsPinnedAtTop = pinSemaphore.withPermits(1)(
@@ -13563,31 +13584,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
           recentQuickAsks,
         });
 
+        const projectId = ProjectId.make(bot.projectId);
         const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
-        const routed = bot.workerModelSelection ? routedModelsFor(table, "chore") : [];
-        const providers = yield* providersRegistry.getProviders;
-        const supportsNativeTextGen = (selection: ModelSelection): boolean => {
-          const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
-          return (
-            provider?.enabled === true &&
-            provider.installed &&
-            provider.auth.status !== "unauthenticated" &&
-            isProviderAvailable(provider) &&
-            isProviderTextGenerationCapable(provider) &&
-            provider.models.find((m) => m.slug === selection.model)?.supportsTextGeneration !==
-              false
-          );
-        };
-        const queuedSelections = fallbackModelQueue(
-          bot.workerModelSelection,
-          routed,
-          shell.modelSelection,
-        );
-        const orderedSelections = [
-          ...queuedSelections.filter(supportsNativeTextGen),
-          ...queuedSelections.filter((selection) => !supportsNativeTextGen(selection)),
-        ];
-        const candidates: Array<WorkerCandidate> = orderedSelections.map((selection) => ({
+        const { workerDefault, selections } = yield* buildWorkerModelQueue({
+          projectId,
+          saved: bot.workerModelSelection,
+          session: shell.modelSelection,
+          routed: bot.workerModelSelection !== null ? routedModelsFor(table, "chore") : [],
+        });
+        const candidates: Array<WorkerCandidate> = selections.map((selection) => ({
           kind: "queue",
           key: workerModelKey(selection),
           selection,
@@ -13614,7 +13619,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
         const runCandidates = Effect.gen(function* () {
           while (true) {
-            const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
+            const orderedUntried = orderUntriedCandidates(
+              candidates,
+              triedKeys,
+              workerDefault.fallback !== null,
+            );
             const cooldowns = yield* activeCooldownMap;
             const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
             if (picked.kind === "exhausted") {
@@ -13627,33 +13636,27 @@ const make = Effect.fn("BotCollabService.make")(function* (
               continue;
             }
             const candidateSelection = picked.candidate.selection!;
-            if (picked.candidate.key !== workerModelKey(shell.modelSelection)) {
-              const availability = yield* pickWorkerDefault({
-                projectId: ProjectId.make(bot.projectId),
-                saved: candidateSelection,
-                session: shell.modelSelection,
-              });
-              if (
-                availability.fallback !== null &&
-                candidates.some((c) => c.key === workerModelKey(shell.modelSelection))
-              ) {
-                yield* recordWorkerModelCooldown({
-                  instanceId: candidateSelection.instanceId,
-                  model: candidateSelection.model,
-                  reason: `model_not_found: ${availability.fallback.reason}`,
-                });
-                triedKeys.push(picked.candidate.key);
-                continue;
-              }
+            const isSessionModel = picked.candidate.key === workerModelKey(shell.modelSelection);
+            if (
+              !isSessionModel &&
+              (yield* modelUnavailableReason(projectId, candidateSelection)) !== null
+            ) {
+              triedKeys.push(picked.candidate.key);
+              continue;
             }
+            const usingSessionFallback = isSessionModel && workerDefault.fallback !== null;
             activeCandidate = candidateSelection;
             const attempt = yield* textGenerationOption.value
-              .generateStructured({
-                cwd,
-                prompt: fullPrompt,
-                outputSchema: QuickAskStructuredOutput,
-                modelSelection: candidateSelection,
-              })
+              .generateStructured(
+                {
+                  cwd,
+                  prompt: fullPrompt,
+                  outputSchema: QuickAskStructuredOutput,
+                  modelSelection: candidateSelection,
+                  projectId,
+                },
+                { allowModelFallback: false },
+              )
               .pipe(Effect.result);
             activeCandidate = null;
             if (Result.isSuccess(attempt)) {
@@ -13667,6 +13670,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
               }
               triedKeys.push(picked.candidate.key);
               lastErrorSummary = "model returned an empty answer";
+              if (usingSessionFallback) return null;
               continue;
             }
             const errText = extractErrorMessageChain(attempt.failure);
@@ -13675,6 +13679,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             if (errText.length > 0) {
               lastErrorSummary = errText.slice(0, 200);
             }
+            if (classified === null && usingSessionFallback) return null;
             if (classified !== null) {
               yield* recordWorkerModelCooldown({
                 instanceId: candidateSelection.instanceId,

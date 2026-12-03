@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as Schema from "effect/Schema";
 import type { ModelSelection, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import {
   isProviderAvailable,
@@ -11,7 +12,12 @@ import * as DateTime from "effect/DateTime";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
-import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
+import type {
+  ProviderTextGeneration,
+  StructuredGenerationInput,
+  TranscriptionPostProcessingInput,
+  TranscriptionPostProcessingResult,
+} from "@t3tools/provider-core/server/textGeneration";
 import { TextGenerationError } from "@t3tools/contracts";
 
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
@@ -38,7 +44,22 @@ export type {
   TranscriptionPostProcessingResult,
 } from "@t3tools/provider-core/server/textGeneration";
 
-export class TextGeneration extends Context.Service<TextGeneration, ProviderTextGeneration>()(
+interface TextGenerationOptions {
+  readonly allowModelFallback?: boolean | undefined;
+}
+
+interface TextGenerationService extends ProviderTextGeneration {
+  readonly generateTranscriptionPostProcessing: (
+    input: TranscriptionPostProcessingInput,
+    options?: TextGenerationOptions,
+  ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;
+  readonly generateStructured: <S extends Schema.Top>(
+    input: StructuredGenerationInput<S>,
+    options?: TextGenerationOptions,
+  ) => Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]>;
+}
+
+export class TextGeneration extends Context.Service<TextGeneration, TextGenerationService>()(
   "t3/textGeneration/TextGeneration",
 ) {}
 
@@ -87,6 +108,7 @@ export const make = Effect.gen(function* () {
       service: ProviderTextGeneration,
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError, R>,
+    options?: TextGenerationOptions,
   ) {
     const textGenerator = yield* textGenerators.runner(selection.instanceId);
     // A review guide reaches a text generator only through a fallback; it needs an agent instead.
@@ -117,7 +139,16 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
+    const exhausted = exhaustedUsageWindow(selected, now, selection.model);
+    if (unusable || exhausted) {
+      if (options?.allowModelFallback === false) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: exhausted
+            ? "The selected model has exhausted its quota."
+            : "The selected model is unavailable for text generation.",
+        });
+      }
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(
           (cause) =>
@@ -210,21 +241,23 @@ export const make = Effect.gen(function* () {
     }),
     generateTranscriptionPostProcessing: Effect.fn(
       "TextGeneration.generateTranscriptionPostProcessing",
-    )(function (input) {
+    )(function (input, options) {
       return generate(
         "generateTranscriptionPostProcessing",
         input.modelSelection,
         null,
         (service, modelSelection) =>
           service.generateTranscriptionPostProcessing({ ...input, modelSelection }),
+        options,
       );
     }),
-    generateStructured: Effect.fn("TextGeneration.generateStructured")(function (input) {
+    generateStructured: Effect.fn("TextGeneration.generateStructured")(function (input, options) {
       return generate(
         "generateStructured",
         input.modelSelection,
         input.projectId,
         (service, modelSelection) => service.generateStructured({ ...input, modelSelection }),
+        options,
       );
     }),
     generateThreadTitle: Effect.fn("TextGeneration.generateThreadTitle")(function (input) {

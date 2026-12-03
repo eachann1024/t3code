@@ -447,7 +447,7 @@ export interface BotEventRouteInput {
 export interface BotEventRouteResult {
   readonly tier: BotEventActionTier;
   readonly wouldWakeCoordinator: boolean;
-  readonly previewText: string;
+  readonly previewText?: string | undefined;
 }
 
 export class ScheduledTaskService extends Context.Service<
@@ -508,11 +508,14 @@ export class ScheduledTaskService extends Context.Service<
     readonly registerBotEventRouter?: (
       router: (input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult, never>,
     ) => Effect.Effect<void>;
-    readonly registerGateModelResolver?: (
-      resolver: (botId: string) => Effect.Effect<ModelSelection | null, never>,
-    ) => Effect.Effect<void>;
+    readonly registerGateModelResolver?: (resolver: GateModelResolver) => Effect.Effect<void>;
   }
 >()("t3/scheduledTasks/ScheduledTaskService") {}
+
+type GateModelResolver = (
+  botId: string,
+  explicitSelection: ModelSelection | null,
+) => Effect.Effect<ModelSelection | null>;
 
 function taskError(message: string, input?: { taskId?: ScheduledTaskId; cause?: unknown }) {
   return new ScheduledTaskError({
@@ -769,11 +772,8 @@ export const layer = Layer.effect(
       Effect.sync(() => {
         botEventRouter = router;
       });
-    let gateModelResolver: ((botId: string) => Effect.Effect<ModelSelection | null, never>) | null =
-      null;
-    const registerGateModelResolver = (
-      resolver: (botId: string) => Effect.Effect<ModelSelection | null, never>,
-    ) =>
+    let gateModelResolver: GateModelResolver | null = null;
+    const registerGateModelResolver = (resolver: GateModelResolver) =>
       Effect.sync(() => {
         gateModelResolver = resolver;
       });
@@ -1282,14 +1282,12 @@ export const layer = Layer.effect(
     const resolveGateModel = Effect.fn("ScheduledTaskService.resolveGateModel")(function* (
       task: ScheduledTask,
     ) {
-      if (task.semanticGate?.modelSelection != null) {
-        return task.semanticGate.modelSelection;
-      }
+      const explicitSelection = task.semanticGate?.modelSelection ?? null;
       if (task.targetBotId != null && gateModelResolver !== null) {
-        const botModel = yield* gateModelResolver(task.targetBotId);
-        if (botModel !== null) return botModel;
+        const botModel = yield* gateModelResolver(task.targetBotId, explicitSelection);
+        if (botModel !== null) return { modelSelection: botModel, allowModelFallback: false };
       }
-      return task.modelSelection;
+      return { modelSelection: explicitSelection ?? task.modelSelection };
     });
 
     const getLastTriggeredAt = (taskId: ScheduledTaskId) =>
@@ -1618,10 +1616,10 @@ export const layer = Layer.effect(
         let gateDegradedOrGray = false;
         let gateNotice: string | undefined = undefined;
         if (active.semanticGate?.enabled === true && Option.isSome(textGenerationOpt)) {
-          const gateModelSelection = yield* resolveGateModel(active);
+          const gateModel = yield* resolveGateModel(active);
           const gateRes = yield* evaluateSemanticGate({
+            ...gateModel,
             cwd: process.cwd(),
-            modelSelection: gateModelSelection,
             projectId: active.projectId,
             policy: active.semanticGate.condition,
             eventSummary: resolvedPrompt,
@@ -3588,10 +3586,10 @@ export const layer = Layer.effect(
         task.semanticGate?.enabled === true &&
         Option.isSome(textGenerationOpt)
       ) {
-        const gateModelSelection = yield* resolveGateModel(task);
+        const gateModel = yield* resolveGateModel(task);
         const gateRes = yield* evaluateSemanticGate({
+          ...gateModel,
           cwd: process.cwd(),
-          modelSelection: gateModelSelection,
           projectId: task.projectId,
           policy: task.semanticGate.condition,
           eventSummary: resolvedPrompt,
@@ -3638,7 +3636,7 @@ export const layer = Layer.effect(
           });
           resolvedTier = routeRes.tier;
           wouldWakeCoordinator = routeRes.wouldWakeCoordinator;
-          previewText = routeRes.previewText;
+          previewText = routeRes.previewText ?? null;
         } else {
           wouldWakeCoordinator = resolvedTier === null || resolvedTier === "wake_coordinator";
           previewText = payloadText.slice(0, 500);
