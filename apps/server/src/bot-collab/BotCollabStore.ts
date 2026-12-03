@@ -47,6 +47,7 @@ import {
   type NewOutboxInput,
   type DispatchItemLink,
   type DispatchBatchResult,
+  MEMORY_SUGGESTED_REASON,
   decodeBot,
   decodeRun,
   decodeTask,
@@ -969,346 +970,334 @@ const make = Effect.gen(function* () {
 
   const getSnapshot: BotCollabStore["Service"]["getSnapshot"] = Effect.fn(
     "BotCollabStore.getSnapshot",
-  )(function* (filter) {
-    const runId = filter?.runId;
-    const coordinatorThreadId = filter?.coordinatorThreadId;
-    const taskId = filter?.taskId;
-    const statusOnly = filter?.statusOnly === true;
-    const {
-      bots,
-      runs,
-      tasks,
-      questions,
-      gates,
-      events,
-      items,
-      itemRunLinks,
-      memoryLines,
-      memoryBatches,
-      peerRequests,
-      teamChanges,
-      timelineRecords,
-      ownedThreads,
-    } = yield* Effect.all({
-      teamChanges: statusOnly
-        ? Effect.succeed([])
-        : sql<RawTeamChangeRow>`
+  )(
+    function* (filter) {
+      const runId = filter?.runId;
+      const coordinatorThreadId = filter?.coordinatorThreadId;
+      const taskId = filter?.taskId;
+      const statusOnly = filter?.statusOnly === true;
+      const snapshotVersion = version();
+      const scope =
+        coordinatorThreadId === undefined
+          ? sql`1 = 1`
+          : sql`r.coordinator_thread_id = ${coordinatorThreadId}`;
+      const ownerScope =
+        coordinatorThreadId === undefined
+          ? sql`1 = 1`
+          : sql`b.home_thread_id = ${coordinatorThreadId}`;
+      const snapshotWindow = <Row extends object>(
+        source: ReturnType<typeof sql.unsafe>,
+        active: ReturnType<typeof sql.unsafe>,
+        historyLimit: number,
+        historyOrder: ReturnType<typeof sql.unsafe>,
+        resultOrder = historyOrder,
+      ) => sql<Row>`
+      WITH entries AS NOT MATERIALIZED (${source})
+      SELECT * FROM (
+        SELECT * FROM entries WHERE ${active}
+        UNION ALL
+        SELECT * FROM (SELECT * FROM entries WHERE NOT (${active}) ORDER BY ${historyOrder} LIMIT ${historyLimit})
+      ) ORDER BY ${resultOrder}
+    `;
+      const runRows = sql`SELECT r.* FROM bot_collab_runs r WHERE ${scope}`;
+      const taskRows = sql`
+      SELECT t.* FROM bot_collab_tasks t
+      JOIN bot_collab_runs r ON r.id = t.run_id WHERE ${scope}
+    `;
+      const questionRows = sql`
+      SELECT q.* FROM bot_collab_questions q
+      JOIN bot_collab_runs r ON r.id = q.run_id WHERE ${scope}
+    `;
+      const gateRows = sql`
+      SELECT g.* FROM bot_collab_gates g
+      JOIN bot_collab_runs r ON r.id = g.run_id WHERE ${scope}
+    `;
+      // Read ownership in pages without dropping older threads from the owner's sidebar filter.
+      const listOwnedThreads = Effect.gen(function* () {
+        const pageSize = 500;
+        const result: Array<RawOwnedThreadRow> = [];
+        let after: RawOwnedThreadRow | undefined;
+        for (;;) {
+          const cursor =
+            after === undefined
+              ? sql`1 = 1`
+              : sql`
+          (thread_id, bot_id, kind, COALESCE(task_id, '')) >
+          (${after.thread_id}, ${after.bot_id}, ${after.kind}, ${after.task_id ?? ""})
+        `;
+          const page: ReadonlyArray<RawOwnedThreadRow> = yield* sql<RawOwnedThreadRow>`
+          WITH owned AS NOT MATERIALIZED (
+            SELECT t.worker_thread_id AS thread_id, b.id AS bot_id, 'worker' AS kind,
+              t.id AS task_id
+            FROM bot_collab_tasks t
+            JOIN bot_collab_runs r ON r.id = t.run_id
+            JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
+            WHERE t.worker_thread_id IS NOT NULL AND b.deleted_at IS NULL AND ${ownerScope}
+            UNION
+            -- A relaunch on another model clears worker_thread_id; keep the older thread only while
+            -- it is still openable and has actual worker activity.
+            SELECT json_extract(e.payload_json, '$.workerThreadId') AS thread_id,
+              b.id AS bot_id, 'worker' AS kind, e.task_id AS task_id
+            FROM bot_collab_events e
+            JOIN bot_collab_runs r ON r.id = e.run_id
+            JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
+            JOIN orchestration_v2_projection_threads pt
+              ON pt.thread_id = json_extract(e.payload_json, '$.workerThreadId')
+             AND pt.deleted_at IS NULL
+             AND pt.archived_at IS NULL
+            WHERE e.event_type = 'task.dispatched' AND b.deleted_at IS NULL AND ${ownerScope}
+              AND json_extract(e.payload_json, '$.workerThreadId') IS NOT NULL
+              AND (
+                EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_messages m
+                  WHERE m.thread_id = pt.thread_id AND m.role != 'user'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_turn_items ti
+                  WHERE ti.thread_id = pt.thread_id
+                )
+              )
+            UNION
+            SELECT tl.related_thread_id AS thread_id, b.id AS bot_id, 'upkeep' AS kind,
+              NULL AS task_id
+            FROM bot_collab_timeline tl
+            JOIN bot_collab_bots b ON b.id = tl.bot_id
+            WHERE tl.kind = 'upkeep_run' AND tl.related_thread_id IS NOT NULL AND b.deleted_at IS NULL AND ${ownerScope}
+          )
+          SELECT * FROM owned WHERE ${cursor}
+          ORDER BY thread_id, bot_id, kind, COALESCE(task_id, '')
+          LIMIT ${pageSize}
+        `;
+          result.push(...page);
+          if (page.length < pageSize) return result;
+          after = page.at(-1);
+        }
+      });
+      const {
+        bots,
+        runs,
+        tasks,
+        questions,
+        gates,
+        events,
+        items,
+        itemRunLinks,
+        memoryLines,
+        memoryBatches,
+        peerRequests,
+        teamChanges,
+        timelineRecords,
+        ownedThreads,
+      } = yield* Effect.all({
+        teamChanges: statusOnly
+          ? Effect.succeed([])
+          : sql<RawTeamChangeRow>`
         SELECT * FROM bot_collab_team_changes ORDER BY created_at DESC LIMIT 30
       `,
-      bots: statusOnly
-        ? Effect.succeed([])
-        : sql<RawBotRow>`
+        bots: statusOnly
+          ? Effect.succeed([])
+          : sql<RawBotRow>`
         SELECT * FROM bot_collab_bots
         WHERE deleted_at IS NULL
         ORDER BY sidebar_order ASC, created_at ASC, id ASC
       `,
-      runs: coordinatorThreadId
-        ? runId
-          ? sql<RawRunRow>`
-              SELECT * FROM bot_collab_runs
-              WHERE id = ${runId} AND coordinator_thread_id = ${coordinatorThreadId}
-              ORDER BY updated_at DESC LIMIT 50
-            `
-          : sql<RawRunRow>`
-              SELECT * FROM bot_collab_runs
-              WHERE coordinator_thread_id = ${coordinatorThreadId}
-              ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC
-              LIMIT 50
-            `
-        : runId
-          ? sql<RawRunRow>`SELECT * FROM bot_collab_runs WHERE id = ${runId} ORDER BY updated_at DESC LIMIT 50`
-          : sql<RawRunRow>`
-              SELECT * FROM bot_collab_runs
-              ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC
-              LIMIT 50
-            `,
-      tasks: coordinatorThreadId
-        ? runId
-          ? sql<RawTaskRow>`
-              SELECT t.* FROM bot_collab_tasks t
-              JOIN bot_collab_runs r ON r.id = t.run_id
-              WHERE t.run_id = ${runId} AND r.coordinator_thread_id = ${coordinatorThreadId}
-                AND (${taskId ?? null} IS NULL OR t.id = ${taskId ?? null})
-              ORDER BY t.created_at ASC, t.id ASC
-            `
-          : sql<RawTaskRow>`
-              SELECT * FROM (
-                SELECT t.* FROM bot_collab_tasks t
-                JOIN bot_collab_runs r ON r.id = t.run_id
-                WHERE r.coordinator_thread_id = ${coordinatorThreadId}
-                ORDER BY
-                  CASE WHEN t.status IN ('queued', 'running', 'waiting_reply', 'waiting_gate', 'stuck') THEN 0 ELSE 1 END,
-                  t.updated_at DESC,
-                  t.created_at DESC
-                LIMIT 500
+        runs:
+          runId === undefined
+            ? snapshotWindow<RawRunRow>(
+                runRows,
+                sql`status = 'active'`,
+                50,
+                sql`updated_at DESC, id ASC`,
+                sql`CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, id ASC`,
               )
-              ORDER BY created_at ASC, id ASC
-            `
-        : runId
-          ? sql<RawTaskRow>`SELECT * FROM bot_collab_tasks WHERE run_id = ${runId} ORDER BY created_at ASC, id ASC`
-          : sql<RawTaskRow>`
-              SELECT * FROM (
-                SELECT * FROM bot_collab_tasks
-                ORDER BY
-                  CASE WHEN status IN ('queued', 'running', 'waiting_reply', 'waiting_gate', 'stuck') THEN 0 ELSE 1 END,
-                  updated_at DESC,
-                  created_at DESC
-                LIMIT 500
+            : sql<RawRunRow>`${runRows} AND r.id = ${runId}`,
+        tasks:
+          runId === undefined
+            ? snapshotWindow<RawTaskRow>(
+                taskRows,
+                sql`status NOT IN ('completed', 'failed', 'cancelled') OR COALESCE(merge_state, '') IN ('merging', 'conflict')`,
+                500,
+                sql`updated_at DESC, created_at DESC, id ASC`,
+                sql`created_at ASC, id ASC`,
               )
-              ORDER BY created_at ASC, id ASC
-            `,
-      questions: coordinatorThreadId
-        ? runId
-          ? sql<RawQuestionRow>`
-              SELECT q.* FROM bot_collab_questions q
-              JOIN bot_collab_runs r ON r.id = q.run_id
-              WHERE q.run_id = ${runId} AND r.coordinator_thread_id = ${coordinatorThreadId}
-                AND (${taskId ?? null} IS NULL OR q.task_id = ${taskId ?? null})
-              ORDER BY CASE WHEN q.status = 'pending' THEN 0 ELSE 1 END, q.created_at DESC
-            `
-          : sql<RawQuestionRow>`
-              SELECT q.* FROM bot_collab_questions q
-              JOIN bot_collab_runs r ON r.id = q.run_id
-              WHERE r.coordinator_thread_id = ${coordinatorThreadId}
-              ORDER BY CASE WHEN q.status = 'pending' THEN 0 ELSE 1 END, q.created_at DESC
-              LIMIT 200
-            `
-        : runId
-          ? sql<RawQuestionRow>`
-              SELECT * FROM bot_collab_questions WHERE run_id = ${runId}
-              ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
-            `
-          : sql<RawQuestionRow>`
-              SELECT * FROM bot_collab_questions
-              ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
-              LIMIT 200
-            `,
-      gates: coordinatorThreadId
-        ? runId
-          ? sql<RawGateRow>`
-              SELECT g.* FROM bot_collab_gates g
-              JOIN bot_collab_runs r ON r.id = g.run_id
-              WHERE g.run_id = ${runId} AND r.coordinator_thread_id = ${coordinatorThreadId}
-              ORDER BY CASE WHEN g.status = 'pending' THEN 0 ELSE 1 END, g.created_at DESC
-            `
-          : sql<RawGateRow>`
-              SELECT g.* FROM bot_collab_gates g
-              JOIN bot_collab_runs r ON r.id = g.run_id
-              WHERE r.coordinator_thread_id = ${coordinatorThreadId}
-              ORDER BY CASE WHEN g.status = 'pending' THEN 0 ELSE 1 END, g.created_at DESC
-              LIMIT 200
-            `
-        : runId
-          ? sql<RawGateRow>`
-              SELECT * FROM bot_collab_gates WHERE run_id = ${runId}
-              ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
-            `
-          : sql<RawGateRow>`
-              SELECT * FROM bot_collab_gates
-              ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
-              LIMIT 200
-            `,
-      events: statusOnly
-        ? Effect.succeed([])
-        : coordinatorThreadId
-          ? runId
-            ? sql<RawEventRow>`
+            : sql<RawTaskRow>`
+            ${taskRows} AND t.run_id = ${runId} AND (${taskId ?? null} IS NULL OR t.id = ${taskId ?? null})
+            ORDER BY t.created_at ASC, t.id ASC
+          `,
+        questions:
+          runId === undefined
+            ? snapshotWindow<RawQuestionRow>(
+                questionRows,
+                sql`status = 'pending'`,
+                200,
+                sql`created_at DESC, id ASC`,
+                sql`CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC, id ASC`,
+              )
+            : sql<RawQuestionRow>`
+            ${questionRows} AND q.run_id = ${runId} AND (${taskId ?? null} IS NULL OR q.task_id = ${taskId ?? null})
+            ORDER BY CASE WHEN q.status = 'pending' THEN 0 ELSE 1 END, q.created_at DESC, q.id ASC
+          `,
+        gates:
+          runId === undefined
+            ? snapshotWindow<RawGateRow>(
+                gateRows,
+                sql`status = 'pending'`,
+                200,
+                sql`created_at DESC, id ASC`,
+                sql`CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC, id ASC`,
+              )
+            : sql<RawGateRow>`
+            ${gateRows} AND g.run_id = ${runId}
+            ORDER BY CASE WHEN g.status = 'pending' THEN 0 ELSE 1 END, g.created_at DESC, g.id ASC
+          `,
+        events: statusOnly
+          ? Effect.succeed([])
+          : coordinatorThreadId
+            ? runId
+              ? sql<RawEventRow>`
               SELECT e.* FROM bot_collab_events e
               JOIN bot_collab_runs r ON r.id = e.run_id
               WHERE e.run_id = ${runId} AND r.coordinator_thread_id = ${coordinatorThreadId}
               ORDER BY e.seq DESC LIMIT 100
             `
-            : sql<RawEventRow>`
+              : sql<RawEventRow>`
               SELECT e.* FROM bot_collab_events e
               JOIN bot_collab_runs r ON r.id = e.run_id
               WHERE r.coordinator_thread_id = ${coordinatorThreadId}
               ORDER BY e.seq DESC LIMIT 100
             `
-          : runId
-            ? sql<RawEventRow>`SELECT * FROM bot_collab_events WHERE run_id = ${runId} ORDER BY seq DESC LIMIT 100`
-            : sql<RawEventRow>`SELECT * FROM bot_collab_events ORDER BY seq DESC LIMIT 100`,
-      items: statusOnly
-        ? Effect.succeed([])
-        : coordinatorThreadId
-          ? sql<RawItemRow>`
+            : runId
+              ? sql<RawEventRow>`SELECT * FROM bot_collab_events WHERE run_id = ${runId} ORDER BY seq DESC LIMIT 100`
+              : sql<RawEventRow>`SELECT * FROM bot_collab_events ORDER BY seq DESC LIMIT 100`,
+        items: statusOnly
+          ? Effect.succeed([])
+          : coordinatorThreadId
+            ? sql<RawItemRow>`
             SELECT i.* FROM bot_collab_items i
             JOIN bot_collab_bots b ON b.id = i.bot_id
             WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
             ORDER BY i.number ASC
           `
-          : sql<RawItemRow>`
+            : sql<RawItemRow>`
             SELECT i.* FROM bot_collab_items i
             JOIN bot_collab_bots b ON b.id = i.bot_id
             WHERE b.deleted_at IS NULL
             ORDER BY i.number ASC
           `,
-      itemRunLinks: statusOnly
-        ? Effect.succeed([])
-        : coordinatorThreadId
-          ? sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
-            SELECT r.bot_id, r.item_id, r.run_id FROM bot_collab_item_runs r
-            JOIN bot_collab_bots b ON b.id = r.bot_id
-            WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
-            ORDER BY r.created_at DESC
-            LIMIT 2000
-          `
-          : sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
-            SELECT r.bot_id, r.item_id, r.run_id FROM bot_collab_item_runs r
-            JOIN bot_collab_bots b ON b.id = r.bot_id
-            WHERE b.deleted_at IS NULL
-            ORDER BY r.created_at DESC
-            LIMIT 2000
-          `,
-      memoryLines: statusOnly
-        ? Effect.succeed([])
-        : coordinatorThreadId
-          ? sql<RawMemoryLineRow>`
-            SELECT m.* FROM bot_collab_memory_lines m
-            JOIN bot_collab_bots b ON b.id = m.bot_id
-            WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
-            ORDER BY m.created_at ASC, m.id ASC
-          `
-          : sql<RawMemoryLineRow>`
-            SELECT m.* FROM bot_collab_memory_lines m
-            JOIN bot_collab_bots b ON b.id = m.bot_id
-            WHERE b.deleted_at IS NULL
-            ORDER BY m.created_at ASC, m.id ASC
-          `,
-      memoryBatches: statusOnly
-        ? Effect.succeed([])
-        : coordinatorThreadId
-          ? sql<RawMemoryBatchRow>`
+        itemRunLinks: statusOnly
+          ? Effect.succeed([])
+          : snapshotWindow<{
+              readonly bot_id: string;
+              readonly item_id: string;
+              readonly run_id: string;
+            }>(
+              sql`
+              SELECT r.*, i.closed_at, turn.status AS turn_status FROM bot_collab_item_runs r
+              JOIN bot_collab_items i ON i.id = r.item_id
+              JOIN bot_collab_bots b ON b.id = r.bot_id
+              LEFT JOIN orchestration_v2_projection_runs turn ON turn.run_id = r.run_id
+              WHERE b.deleted_at IS NULL AND ${ownerScope}
+            `,
+              sql`closed_at IS NULL OR COALESCE(turn_status, '') IN ('preparing', 'queued', 'starting', 'running', 'waiting')`,
+              2000,
+              sql`created_at DESC, item_id ASC, run_id ASC`,
+            ),
+        memoryLines: statusOnly
+          ? Effect.succeed([])
+          : snapshotWindow<RawMemoryLineRow>(
+              sql`
+              SELECT m.* FROM bot_collab_memory_lines m
+              JOIN bot_collab_bots b ON b.id = m.bot_id
+              WHERE b.deleted_at IS NULL AND ${ownerScope}
+            `,
+              sql`kind <> 'archived' OR COALESCE(archive_reason, '') = ${MEMORY_SUGGESTED_REASON}`,
+              500,
+              sql`updated_at DESC, id ASC`,
+              sql`created_at ASC, id ASC`,
+            ),
+        memoryBatches: statusOnly
+          ? Effect.succeed([])
+          : coordinatorThreadId
+            ? sql<RawMemoryBatchRow>`
             SELECT mb.* FROM bot_collab_memory_batches mb
             JOIN bot_collab_bots b ON b.id = mb.bot_id
             WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
             ORDER BY mb.created_at DESC
             LIMIT 200
           `
-          : sql<RawMemoryBatchRow>`
+            : sql<RawMemoryBatchRow>`
             SELECT mb.* FROM bot_collab_memory_batches mb
             JOIN bot_collab_bots b ON b.id = mb.bot_id
             WHERE b.deleted_at IS NULL
             ORDER BY mb.created_at DESC
             LIMIT 200
           `,
-      peerRequests: statusOnly
-        ? Effect.succeed([])
-        : coordinatorThreadId
-          ? sql<RawPeerRequestRow>`
-            SELECT * FROM bot_collab_peer_requests
-            WHERE from_thread_id = ${coordinatorThreadId} OR to_thread_id = ${coordinatorThreadId}
-            ORDER BY created_at DESC
-            LIMIT 200
-          `
-          : sql<RawPeerRequestRow>`
-            SELECT * FROM bot_collab_peer_requests
-            ORDER BY created_at DESC
-            LIMIT 200
-          `,
-      timelineRecords: statusOnly
-        ? Effect.succeed([])
-        : coordinatorThreadId
-          ? sql<RawTimelineRow>`
-            SELECT * FROM (
-              SELECT t.* FROM bot_collab_timeline t
-              WHERE t.thread_id = ${coordinatorThreadId}
-                AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
-                  SELECT 1 FROM bot_collab_pending_wrap_ups w
-                  WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
-                ))
-              ORDER BY t.created_at DESC
-              LIMIT 400
-            ) ORDER BY created_at ASC
-          `
-          : sql<RawTimelineRow>`
-            SELECT * FROM (
+        peerRequests: statusOnly
+          ? Effect.succeed([])
+          : snapshotWindow<RawPeerRequestRow>(
+              sql`
+                SELECT * FROM bot_collab_peer_requests
+                WHERE ${coordinatorThreadId === undefined ? sql`1 = 1` : sql`from_thread_id = ${coordinatorThreadId} OR to_thread_id = ${coordinatorThreadId}`}
+              `,
+              sql`status = 'pending'`,
+              200,
+              sql`created_at DESC, id ASC`,
+            ),
+        timelineRecords: statusOnly
+          ? Effect.succeed([])
+          : snapshotWindow<RawTimelineRow>(
+              sql`
               SELECT t.* FROM bot_collab_timeline t
               JOIN bot_collab_bots b ON b.id = t.bot_id
-              WHERE b.deleted_at IS NULL
+              WHERE b.deleted_at IS NULL AND ${ownerScope}
                 AND (t.kind != 'wrap_up' OR t.status != 'ready' OR EXISTS (
                   SELECT 1 FROM bot_collab_pending_wrap_ups w
                   WHERE w.bot_id = t.bot_id AND w.ready_record_id = t.id
                 ))
-              ORDER BY t.created_at DESC
-              LIMIT 1000
-            ) ORDER BY created_at ASC
-          `,
-      // Every thread a live Bot runs for itself, unbounded, so clients can keep them all out of
-      // the owner's thread list however old they are.
-      ownedThreads: statusOnly
-        ? Effect.succeed([])
-        : sql<RawOwnedThreadRow>`
-        SELECT DISTINCT t.worker_thread_id AS thread_id, b.id AS bot_id, 'worker' AS kind,
-          t.id AS task_id
-        FROM bot_collab_tasks t
-        JOIN bot_collab_runs r ON r.id = t.run_id
-        JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
-        WHERE t.worker_thread_id IS NOT NULL AND b.deleted_at IS NULL
-        UNION
-        -- A relaunch on another model clears worker_thread_id; keep the older thread only while
-        -- it is still openable and has actual worker activity.
-        SELECT DISTINCT json_extract(e.payload_json, '$.workerThreadId') AS thread_id,
-          b.id AS bot_id, 'worker' AS kind, e.task_id AS task_id
-        FROM bot_collab_events e
-        JOIN bot_collab_runs r ON r.id = e.run_id
-        JOIN bot_collab_bots b ON b.home_thread_id = r.coordinator_thread_id
-        JOIN orchestration_v2_projection_threads pt
-          ON pt.thread_id = json_extract(e.payload_json, '$.workerThreadId')
-         AND pt.deleted_at IS NULL
-         AND pt.archived_at IS NULL
-        WHERE e.event_type = 'task.dispatched' AND b.deleted_at IS NULL
-          AND json_extract(e.payload_json, '$.workerThreadId') IS NOT NULL
-          AND (
-            EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_messages m
-              WHERE m.thread_id = pt.thread_id AND m.role != 'user'
-            )
-            OR EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_turn_items ti
-              WHERE ti.thread_id = pt.thread_id
-            )
-          )
-        UNION
-        SELECT DISTINCT tl.related_thread_id AS thread_id, b.id AS bot_id, 'upkeep' AS kind,
-          NULL AS task_id
-        FROM bot_collab_timeline tl
-        JOIN bot_collab_bots b ON b.id = tl.bot_id
-        WHERE tl.kind = 'upkeep_run' AND tl.related_thread_id IS NOT NULL AND b.deleted_at IS NULL
-      `,
-    });
-    return {
-      version: version(),
-      bots: bots.map(decodeBot),
-      runs: runs.map(decodeRun),
-      tasks: tasks.map(decodeTask),
-      questions: questions.map(decodeQuestion),
-      gates: gates.map(decodeGate),
-      events: events.map(decodeEvent),
-      items: items.map(decodeItem),
-      itemRunLinks: itemRunLinks.map((row) => ({
-        botId: row.bot_id,
-        itemId: row.item_id,
-        runId: row.run_id,
-      })),
-      memoryLines: memoryLines.map(decodeMemoryLine),
-      memoryBatches: memoryBatches.map(decodeMemoryBatch),
-      peerRequests: peerRequests.map(decodePeerRequest),
-      teamChanges: teamChanges.map(decodeTeamChange).map((change) => ({
-        ...change,
-        before: clipTeamChangeSoul(change.before),
-        after: clipTeamChangeSoul(change.after),
-      })),
-      timelineRecords: timelineRecords.map(decodeTimeline),
-      ownedThreads: ownedThreads.map((row) => ({
-        threadId: row.thread_id,
-        botId: row.bot_id,
-        kind: row.kind,
-        ...(row.task_id === null ? {} : { taskId: row.task_id }),
-      })),
-      patrolNextRunByBotId: {},
-      tidyNextRunByBotId: {},
-    } satisfies BotCollabSnapshot;
-  }, Effect.orDie);
+            `,
+              sql`status IN ('ready', 'running') OR (status = 'pending' AND no_action_needed = 0)`,
+              coordinatorThreadId === undefined ? 1000 : 400,
+              sql`created_at DESC, id DESC`,
+              sql`created_at ASC, id ASC`,
+            ),
+        ownedThreads: statusOnly ? Effect.succeed([]) : listOwnedThreads,
+      });
+      return {
+        version: snapshotVersion,
+        bots: bots.map(decodeBot),
+        runs: runs.map(decodeRun),
+        tasks: tasks.map(decodeTask),
+        questions: questions.map(decodeQuestion),
+        gates: gates.map(decodeGate),
+        events: events.map(decodeEvent),
+        items: items.map(decodeItem),
+        itemRunLinks: itemRunLinks.map((row) => ({
+          botId: row.bot_id,
+          itemId: row.item_id,
+          runId: row.run_id,
+        })),
+        memoryLines: memoryLines.map(decodeMemoryLine),
+        memoryBatches: memoryBatches.map(decodeMemoryBatch),
+        peerRequests: peerRequests.map(decodePeerRequest),
+        teamChanges: teamChanges.map(decodeTeamChange).map((change) => ({
+          ...change,
+          before: clipTeamChangeSoul(change.before),
+          after: clipTeamChangeSoul(change.after),
+        })),
+        timelineRecords: timelineRecords.map(decodeTimeline),
+        ownedThreads: ownedThreads.map((row) => ({
+          threadId: row.thread_id,
+          botId: row.bot_id,
+          kind: row.kind,
+          ...(row.task_id === null ? {} : { taskId: row.task_id }),
+        })),
+        patrolNextRunByBotId: {},
+        tidyNextRunByBotId: {},
+      } satisfies BotCollabSnapshot;
+    },
+    sql.withTransaction,
+    Effect.orDie,
+  );
 
   return BotCollabStore.of({
     getSnapshot,

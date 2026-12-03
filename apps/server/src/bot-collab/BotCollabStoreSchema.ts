@@ -451,6 +451,10 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
       CREATE INDEX IF NOT EXISTS idx_bot_collab_memory_lines_bot
       ON bot_collab_memory_lines (bot_id, kind, created_at ASC)
     `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_memory_lines_page
+      ON bot_collab_memory_lines (bot_id, created_at, id)
+    `;
 
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_memory_batches (

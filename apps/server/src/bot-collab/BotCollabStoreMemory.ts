@@ -4,6 +4,7 @@ import {
   type BotMemoryBatchRecord,
   type BotMemoryChangeItem,
   type BotMemoryKind,
+  type BotMemoryLineRecord,
   type BotMemorySource,
 } from "./types.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
@@ -20,16 +21,27 @@ import {
 export const makeMemoryOps = (ctx: StoreCtx) => {
   const { sql, bumpSnapshotIf } = ctx;
 
-  // Memory lines & batches
+  const readMemoryLines = Effect.fnUntraced(function* (botId: string) {
+    const pageSize = 500;
+    const lines: Array<BotMemoryLineRecord> = [];
+    let after: RawMemoryLineRow | undefined;
+    for (;;) {
+      const cursor =
+        after === undefined
+          ? sql`1 = 1`
+          : sql`(created_at, id) > (${after.created_at}, ${after.id})`;
+      const rows: ReadonlyArray<RawMemoryLineRow> = yield* sql<RawMemoryLineRow>`
+        SELECT * FROM bot_collab_memory_lines
+        WHERE bot_id = ${botId} AND ${cursor}
+        ORDER BY created_at ASC, id ASC LIMIT ${pageSize}
+      `;
+      lines.push(...rows.map(decodeMemoryLine));
+      if (rows.length < pageSize) return lines;
+      after = rows.at(-1);
+    }
+  });
   const listMemoryLines: BotCollabStore["Service"]["listMemoryLines"] = (botId) =>
-    sql<RawMemoryLineRow>`
-      SELECT * FROM bot_collab_memory_lines
-      WHERE bot_id = ${botId}
-      ORDER BY created_at ASC, id ASC
-    `.pipe(
-      Effect.map((rows) => rows.map(decodeMemoryLine)),
-      Effect.orDie,
-    );
+    sql.withTransaction(readMemoryLines(botId)).pipe(Effect.orDie);
 
   const getMemoryLine: BotCollabStore["Service"]["getMemoryLine"] = (botId, lineId) =>
     sql<RawMemoryLineRow>`
@@ -67,12 +79,7 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
               `;
             }
           }
-          const rows = yield* sql<RawMemoryLineRow>`
-            SELECT * FROM bot_collab_memory_lines
-            WHERE bot_id = ${botId}
-            ORDER BY created_at ASC, id ASC
-          `;
-          return { lines: rows.map(decodeMemoryLine), seeded };
+          return { lines: yield* readMemoryLines(botId), seeded };
         }),
       )
       .pipe(
@@ -234,12 +241,11 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
               )
             `;
           }
-          const rows = yield* sql<RawMemoryLineRow>`
-            SELECT * FROM bot_collab_memory_lines
-            WHERE bot_id = ${batch.botId}
-            ORDER BY created_at ASC, id ASC
-          `;
-          return { batch: fullBatch, lines: rows.map(decodeMemoryLine), changed: !existing };
+          return {
+            batch: fullBatch,
+            lines: yield* readMemoryLines(batch.botId),
+            changed: !existing,
+          };
         }),
       )
       .pipe(
@@ -428,12 +434,7 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
               NULL, ${undoBatch.revertsBatchId}, ${undoBatch.createdAt}
             )
           `;
-          const rows = yield* sql<RawMemoryLineRow>`
-            SELECT * FROM bot_collab_memory_lines
-            WHERE bot_id = ${input.botId}
-            ORDER BY created_at ASC, id ASC
-          `;
-          return { undoBatch, lines: rows.map(decodeMemoryLine) };
+          return { undoBatch, lines: yield* readMemoryLines(input.botId) };
         }),
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
