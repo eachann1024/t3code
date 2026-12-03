@@ -1,2409 +1,253 @@
-import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
-import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
-import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-import { projectTurnItemForWire } from "./WireProjection.ts";
-import * as Digest from "effect/crypto/Digest";
-import * as Stream from "effect/Stream";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { makeThreadFind } from "./ThreadFind.ts";
-import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
-import type {
-  OrchestrationV2ThreadLinkMetadata,
-  OrchestrationV2SearchThreadInput,
-  OrchestrationV2SearchThreadResult,
-  OrchestrationV2ThreadHistoryPage,
-} from "@t3tools/contracts";
 import {
-  latestRootProviderFailure,
-  latestUnheldRun,
-  runRanAfter,
-  threadErrorSummary,
-  usageLimitRunPresentedAsLatest,
-} from "@t3tools/shared/orchestrationV2ThreadError";
-import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
+  type ProjectionStoreV2Shape,
+  type ProjectionRecords,
+  ProjectionStoreApplyEventError,
+  type ProjectionWindow,
+  type ProjectionRecordFilter,
+  type ProjectionRecordField,
+  ProjectionStoreThreadNotFoundError,
+  PROMPT_NARROWING_BLOCKING_FILTERS,
+  isProjectionStoreThreadNotFoundError,
+  ProjectionStoreReadError,
+  ProjectionStoreV2Error,
+  isProjectionStoreReadError,
+  type ProjectionLimitRecoveryCandidate,
+  ProjectionStoreSetupError,
+  type ProjectionRecoveryKind,
+  type ProjectionRuntimeRecoveryState,
+  decodeCheckpointContext,
+  type ProjectionCheckpointRollbackContext,
+  decodeRollbackTargetAttempts,
+  type ProjectionTimelinePageOptions,
+  type ShellSnapshotOptions,
+  type ProjectionSettlementCandidate,
+  type ProjectionThreadPullRequests,
+  decodePullRequestThread,
+  type AgentAwarenessThread,
+  type ActiveShellIndexEntry,
+  type ActiveThreadListEntry,
+} from "./projection/ProjectionApi.ts";
 import {
-  anchorsModelSwitch,
-  isModelSwitchCandidate,
-  isShownUserMessageItem,
-} from "./modelSwitch.ts";
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2Checkpoint,
-  OrchestrationV2CheckpointScope,
-  OrchestrationV2ExecutionNode,
-  OrchestrationV2PlanArtifact,
-  OrchestrationV2PendingRuntimeRequestSummary,
-  PlanId,
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2ContextTransfer,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2OlderSettledCount,
-  OrchestrationV2OlderSettledCursor,
-  OrchestrationV2ProjectedTurnItem,
-  OrchestrationV2ProviderThread,
-  OrchestrationV2ProviderTurn,
-  OrchestrationV2Run,
-  OrchestrationV2RuntimeRequest,
-  OrchestrationV2Subagent,
-  OrchestrationV2ThreadShellSnapshot,
-  OrchestrationV2ShellThreadStatus,
-  OrchestrationV2ThreadShell,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2TurnItem,
-  GuestShareId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RunAttemptId,
-} from "@t3tools/contracts";
+  DEFERRED_WORK_ITEM_TYPES,
+  THREAD_HISTORY_MAX_RAW_TURNS,
+  THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT,
+  THREAD_HISTORY_PAGE_POLICY,
+  THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT,
+  encodeThreadHistoryCursor,
+  isThreadHistoryUserTurn,
+  type SelectTimelinePageResult,
+  type ThreadHistoryPrefix,
+  decodeThreadHistoryCursor,
+  isFoldableWorkItem,
+  deferWorkHistoryRows,
+  olderHistoryPagePolicy,
+  findCursorEndIndex,
+  selectDeferredWorkPage,
+  selectHistoryPageFromCursor,
+  isConversationHistoryItem,
+  selectRecentTimelineWindow,
+  missingInterruptRequests,
+} from "./threadHistoryPaging.ts";
 import {
-  IDLE_COMPACTION_TEXT,
-  idleCompactionOf,
-  isQueuedProviderThreadPlaceholder,
-  OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
-  OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
-  OrchestrationV2CheckpointScopeJson as OrchestrationV2CheckpointScopeJsonSchema,
-  OrchestrationV2ContextHandoffJson as OrchestrationV2ContextHandoffJsonSchema,
-  OrchestrationV2ContextTransferJson as OrchestrationV2ContextTransferJsonSchema,
-  OrchestrationV2ConversationMessageJson as OrchestrationV2ConversationMessageJsonSchema,
-  OrchestrationV2ExecutionNodeJson as OrchestrationV2ExecutionNodeJsonSchema,
-  OrchestrationV2PlanArtifact as OrchestrationV2PlanArtifactSchema,
-  OrchestrationV2ProviderSessionJson as OrchestrationV2ProviderSessionJsonSchema,
-  OrchestrationV2ProviderThreadJson as OrchestrationV2ProviderThreadJsonSchema,
-  OrchestrationV2ProviderTurnJson as OrchestrationV2ProviderTurnJsonSchema,
-  OrchestrationV2RunAttemptJson as OrchestrationV2RunAttemptJsonSchema,
-  OrchestrationV2RunJson as OrchestrationV2RunJsonSchema,
-  OrchestrationV2RuntimeRequestJson as OrchestrationV2RuntimeRequestJsonSchema,
-  OrchestrationV2SubagentJson as OrchestrationV2SubagentJsonSchema,
-  OrchestrationV2TurnItemJson as OrchestrationV2TurnItemJsonSchema,
-  orchestrationV2RunWorkStartedAt,
-  RunId,
-  MessageId,
-  RuntimeRequestId,
-  CheckpointScopeId,
-  CheckpointId,
-  EnvironmentId,
   ThreadId,
+  type OrchestrationV2TurnItem,
+  MessageId,
   TurnItemId,
-  NodeId,
+  type OrchestrationV2ProjectedTurnItem,
+  applyOrchestrationV2ThreadVisit,
+  isQueuedProviderThreadPlaceholder,
+  RunId,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
   ProjectId,
+  CheckpointScopeId,
+  type RunAttemptId,
+  type OrchestrationV2ConversationMessage,
+  NodeId,
+  IDLE_COMPACTION_TEXT,
   ProviderInstanceId,
+  pendingGuestMessageCount,
+  EnvironmentId,
+  type GuestShareId,
 } from "@t3tools/contracts";
-import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import {
-  deriveBlockedOnThreadWait,
-  derivePendingBackgroundWork,
-} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
-import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as Result from "effect/Result";
-import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
-import type * as Statement from "effect/sql/Statement";
-
-import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
-import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
-import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
+  ProviderBatchProjectionState,
+  writeThreadTouches,
+  attributePendingBackgroundTasks,
+  upsertProviderTurn,
+  isInlineWorkOutput,
+} from "./projection/ProjectionEvents.ts";
+import {
+  applyThreadPullRequestLinkUpdate,
+  threadPullRequestsOf,
+} from "../sourceControl/threadPullRequests.ts";
+import {
+  encodeThreadPayload,
+  parseEncodedPayload,
+  stringField,
+  nullableStringField,
+  encodeRunPayload,
+  encodeRestartCancelledBackgroundWork,
+  encodeRunOutput,
+  encodeRunAttemptPayload,
+  encodeNodePayload,
+  encodeSubagentPayload,
+  encodeProviderSessionPayload,
+  type PayloadRow,
+  encodeProviderThreadPayload,
+  decodeProviderThreadPayload,
+  decodeThreadPayload,
+  decodeProviderTurnPayload,
+  encodeProviderTurnPayload,
+  encodeRuntimeRequestPayload,
+  encodeMessagePayload,
+  encodePayloadTimestamp,
+  booleanInt,
+  encodePlanPayload,
+  encodeTurnItemPayload,
+  encodeCheckpointScopePayload,
+  encodeCheckpointPayload,
+  encodeContextHandoffPayload,
+  encodeContextTransferPayload,
+  encodeThreadUpdatedAt,
+  encodeIdList,
+  decodeRows,
+  decodeTurnItemPayload,
+  decodeRunPayload,
+  decodeRunAttemptPayload,
+  decodeNodePayload,
+  decodeSubagentPayload,
+  decodeProviderSessionPayload,
+  decodeRuntimeRequestPayload,
+  decodeMessagePayload,
+  decodePlanJson,
+  decodeCheckpointScopePayload,
+  decodeCheckpointPayload,
+  decodeContextHandoffPayload,
+  decodeContextTransferPayload,
+  encodeForkRunIds,
+  decodeForkRunIds,
+  encodeTimelineSources,
+} from "./projection/ProjectionCodecs.ts";
+import { readableSearchText } from "./messageSearchIndex.ts";
+import {
+  isShownUserMessageItem,
+  isModelSwitchCandidate,
+  anchorsModelSwitch,
+} from "./modelSwitch.ts";
+import { runRanAfter, threadErrorSummary } from "@t3tools/shared/orchestrationV2ThreadError";
+import { matchesNothing } from "./projection/ProjectionRecords.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
+import {
+  sortMessagesByTurnItemOrder,
+  inheritedRunFork,
+  withLocalVisibleTurnItems,
+  activeLocalTurnItems,
+  buildVisibleTurnItems,
+  forkMemberRunOrdinals,
+  createInheritedTurnItemVisibility,
+  isTurnItemAtOrBeforeRun,
+  makeForkMarkerTurnItem,
+} from "./projection/ProjectionVisibility.ts";
+import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
   JAVASCRIPT_TRIM_WHITESPACE,
 } from "./deferredCommandMessage.ts";
-import { readableSearchText } from "./messageSearchIndex.ts";
-import {
-  isFoldableWorkItem,
-  isThreadHistoryUserTurn,
-  isConversationHistoryItem,
-  THREAD_HISTORY_MAX_RAW_TURNS,
-  missingInterruptRequests,
-  DEFERRED_WORK_ITEM_TYPES,
-  decodeThreadHistoryCursor,
-  deferWorkHistoryRows,
-  findCursorEndIndex,
-  selectDeferredWorkPage,
-  encodeThreadHistoryCursor,
-  olderHistoryPagePolicy,
-  selectHistoryPageFromCursor,
-  selectRecentTimelineWindow,
-  THREAD_HISTORY_PAGE_POLICY,
-  THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT,
-  THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT,
-  type SelectTimelinePageResult,
-  type ThreadHistoryPrefix,
-} from "./threadHistoryPaging.ts";
+import { inheritsForkConversation } from "./projection/ProjectionThreadReads.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
+import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
+import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
+import { makeThreadFind } from "./ThreadFind.ts";
+import { projectTurnItemForWire } from "./WireProjection.ts";
+import {
+  type ShellThreadRow,
+  type ShellRunRow,
+  type ShellRunItemCountRow,
+  type ShellItemCountRow,
+  type ShellPendingTurnItemRow,
+  type ShellRun,
+  type SettlementThreadRow,
+  shellStatusFromStoredRunStatus,
+  linkCardStillAsks,
+  pendingRuntimeRequestSummary,
+  secretRequestAsPendingInput,
+  providerInstanceHistoryForShell,
+  activeProviderGoalForShell,
+  type ShellThreadState,
+  shellForkSourceIds,
+  shellFromState,
+  visibleItemCountForShell,
+  shellIndexLineage,
+} from "./projection/ProjectionShellModel.ts";
+import {
+  derivePendingBackgroundWork,
+  deriveBlockedOnThreadWait,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import * as Context from "effect/Context";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Digest from "effect/crypto/Digest";
+import type * as Statement from "effect/sql/Statement";
+import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
+import * as Result from "effect/Result";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Layer from "effect/Layer";
 
-export class ProjectionStoreApplyEventError extends Schema.TaggedError<ProjectionStoreApplyEventError>()(
-  "ProjectionStoreApplyEventError",
-  {
-    eventType: Schema.String,
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return `Failed to apply orchestration projection event ${this.eventType}.`;
-  }
-}
-
-export class ProjectionStoreSetupError extends Schema.TaggedError<ProjectionStoreSetupError>()(
-  "ProjectionStoreSetupError",
-  {
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return "Failed to initialize orchestration projection store.";
-  }
-}
-
-export class ProjectionStoreThreadNotFoundError extends Schema.TaggedError<ProjectionStoreThreadNotFoundError>()(
-  "ProjectionStoreThreadNotFoundError",
-  {
-    threadId: ThreadId,
-  },
-) {
-  override get message(): string {
-    return `No orchestration projection exists for thread ${this.threadId}.`;
-  }
-}
-
-export class ProjectionStoreReadError extends Schema.TaggedError<ProjectionStoreReadError>()(
-  "ProjectionStoreReadError",
-  {
-    threadId: ThreadId,
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return `Failed to read orchestration projection for thread ${this.threadId}.`;
-  }
-}
-
-export const ProjectionStoreV2Error = Schema.Union([
-  ProjectionStoreSetupError,
+export {
   ProjectionStoreApplyEventError,
+  ProjectionStoreSetupError,
   ProjectionStoreThreadNotFoundError,
   ProjectionStoreReadError,
-]);
-export type ProjectionStoreV2Error = typeof ProjectionStoreV2Error.Type;
-
-export type ProjectionRecoveryKind =
-  | "queued-runs"
-  | "runtime"
-  | "restart-continuations"
-  | "subagent-results"
-  | "delegated-completions"
-  | "delegated-group-notifications"
-  | "unread-steers";
-
-export type ProjectionLimitRecoveryCandidate = Pick<
-  OrchestrationV2ThreadShell,
-  | "id"
-  | "status"
-  | "lastErrorClass"
-  | "latestRunId"
-  | "usageLimitResetAt"
-  | "archivedAt"
-  | "settledOverride"
-  | "pendingRuntimeRequest"
-  | "latestRunCompletedAt"
-  | "updatedAt"
-  | "limitRecovery"
-  | "snoozedUntil"
->;
-
-export type ProjectionThreadPullRequests = Pick<
-  OrchestrationV2AppThread,
-  "id" | "projectId" | "lineage" | "settledOverride" | "settledAt" | "pullRequests"
->;
-
-export type ProjectionSettlementCandidate = Pick<
-  OrchestrationV2ThreadShell,
-  | "id"
-  | "projectId"
-  | "branch"
-  | "worktreePath"
-  | "lineage"
-  | "pullRequests"
-  | "linkedPullRequest"
-  | "branchPullRequest"
-  | "createdAt"
-  | "updatedAt"
-  | "archivedAt"
-  | "settledOverride"
-  | "pinnedAt"
-  | "autoSettleDisabledAt"
-  | "snoozedUntil"
-  | "snoozedAt"
-  | "latestRunId"
-  | "latestRunRequestedAt"
-  | "latestRunStartedAt"
-  | "latestRunCompletedAt"
-  | "latestUserMessageAt"
-  | "status"
-  | "activityRunStartedAt"
-  | "activityRunStatus"
-  | "pendingRuntimeRequest"
-  | "pendingBackgroundTasks"
-  | "pendingGuestMessageCount"
-> &
-  Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
-    /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
-    readonly latestResumingMessageAt: DateTime.Utc | null;
-  };
-
-const ProjectionCheckpointContext = Schema.Struct({
-  runs: Schema.Array(
-    OrchestrationV2RunJsonSchema.mapFields(({ id, ordinal, status }) => ({ id, ordinal, status })),
-  ),
-  checkpointScopes: Schema.Array(
-    OrchestrationV2CheckpointScopeJsonSchema.mapFields(({ id, runId, kind, cwd }) => ({
-      id,
-      runId,
-      kind,
-      cwd,
-      // SQLite reads an absent JSON key as null.
-      label: Schema.optionalKey(Schema.NullOr(Schema.String)),
-      repositoryPath: Schema.optionalKey(Schema.NullOr(Schema.String)),
-    })),
-  ),
-  checkpoints: Schema.Array(
-    OrchestrationV2CheckpointJsonSchema.mapFields(
-      ({ scopeId, runId, ordinalWithinScope, appRunOrdinal, status, ref }) => ({
-        scopeId,
-        runId,
-        ordinalWithinScope,
-        appRunOrdinal,
-        status,
-        ref,
-      }),
-    ),
-  ),
-});
-export type ProjectionCheckpointContext = typeof ProjectionCheckpointContext.Type;
-const decodeCheckpointContext = Schema.decodeUnknownEffect(ProjectionCheckpointContext);
-
-export interface ProjectionCheckpointCaptureContext {
-  readonly run: OrchestrationV2Run | undefined;
-  readonly rootNode: OrchestrationV2ExecutionNode | undefined;
-  readonly scope: OrchestrationV2CheckpointScope | undefined;
-  readonly providerThread: OrchestrationV2ProviderThread | undefined;
-  /**
-   * Ordinals a runless baseline must not overwrite: ready snapshots, and missing checkpoints pinning
-   * a run. Without file snapshots that run link is what rewind uses. Stale rows are rebaselined.
-   */
-  readonly preservedCheckpointOrdinals: ReadonlyArray<number>;
-  /** Side chats share their parent's worktree and never snapshot it. */
-  readonly sideChat: boolean;
-  /** What resolves the tracked folders the thread reaches. */
-  readonly thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath"> | undefined;
-  /** Every repository scope the thread has recorded so far. */
-  readonly repositoryScopes: ReadonlyArray<OrchestrationV2CheckpointScope>;
-  /** Repository scopes whose baseline for this run a runless baseline must not overwrite. */
-  readonly repositoryScopesWithBaseline: ReadonlyArray<CheckpointScopeId>;
-}
-
-const RollbackTargetAttempts = Schema.Array(
-  OrchestrationV2RunAttemptJsonSchema.mapFields(({ id, providerTurnId }) => ({
-    id,
-    providerTurnId,
-  })),
-);
-const decodeRollbackTargetAttempts = Schema.decodeUnknownEffect(RollbackTargetAttempts);
-
-export interface ProjectionCheckpointRollbackContext {
-  readonly thread: OrchestrationV2AppThread;
-  readonly providerThread: OrchestrationV2ProviderThread | undefined;
-  readonly providerSession: OrchestrationV2ThreadProjection["providerSessions"][number] | undefined;
-  readonly checkpoint: OrchestrationV2Checkpoint | undefined;
-  readonly scope: OrchestrationV2CheckpointScope | undefined;
-  readonly targetAttempt: (typeof RollbackTargetAttempts.Type)[number] | undefined;
-  readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
-  readonly rolledBackAttemptIds: ReadonlyArray<RunAttemptId>;
-  readonly runsToRollback: ReadonlyArray<OrchestrationV2Run>;
-  readonly rootNodes: ReadonlyArray<OrchestrationV2ExecutionNode>;
-  /** Ready checkpoints of the target scope and of repository scopes that the rollback discards. */
-  readonly staleCheckpoints: ReadonlyArray<OrchestrationV2Checkpoint>;
-}
-
-export interface ProjectionProviderControlContext {
-  readonly providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] | undefined;
-  readonly providerTurn: OrchestrationV2ProviderTurn | undefined;
-  readonly attempt: OrchestrationV2ThreadProjection["attempts"][number] | undefined;
-  readonly message: OrchestrationV2ConversationMessage | undefined;
-  readonly run: OrchestrationV2Run | undefined;
-}
-
-export interface ProjectionProviderControlTarget {
-  readonly providerThreadId: ProviderThreadId;
-  readonly providerTurnId: ProviderTurnId;
-  readonly attemptId?: RunAttemptId;
-  readonly messageId?: MessageId;
-}
-
-export type ProjectionRuntimeRecoveryState = Pick<
-  OrchestrationV2ThreadProjection,
-  | "thread"
-  | "runs"
-  | "attempts"
-  | "nodes"
-  | "subagents"
-  | "providerSessions"
-  | "providerThreads"
-  | "providerTurns"
-  | "runtimeRequests"
-  | "messages"
-  | "turnItems"
->;
-
-export type ProjectionPendingUserInputs = Pick<
-  OrchestrationV2ThreadProjection,
-  "runtimeRequests" | "nodes" | "turnItems"
->;
-
-export type ProjectionThreadProviderContext = Pick<
-  OrchestrationV2ThreadProjection,
-  "thread" | "providerSessions" | "providerThreads"
->;
-export interface ProjectionRuntimeResponseContext {
-  readonly request: OrchestrationV2ThreadProjection["runtimeRequests"][number] | undefined;
-  readonly node: OrchestrationV2ThreadProjection["nodes"][number] | undefined;
-  readonly item: OrchestrationV2ThreadProjection["turnItems"][number] | undefined;
-  readonly session: OrchestrationV2ThreadProjection["providerSessions"][number] | undefined;
-}
-
-const PROMPT_NARROWING_BLOCKING_FILTERS = [
-  "runIds",
-  "runStatuses",
-  "latestRunLimit",
-  "turnItemRunId",
-  "turnItemRunIds",
-  "turnItemNodeIds",
-  "turnItemRequestIds",
-  "turnItemStatuses",
-] as const satisfies ReadonlyArray<keyof ProjectionRecordFilter>;
-
-export interface ProjectionRecordFilter {
-  readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
-  readonly providerTurnIds?: ReadonlyArray<ProviderTurnId>;
-  readonly providerTurnAttemptIds?: ReadonlyArray<RunAttemptId>;
-  readonly attemptIds?: ReadonlyArray<RunAttemptId>;
-  readonly checkpointIds?: ReadonlyArray<CheckpointId>;
-  readonly messageRoles?: ReadonlyArray<OrchestrationV2ConversationMessage["role"]>;
-  readonly monitorNotificationsOnly?: boolean;
-  /** User messages that are monitor notifications or delegated-completion wakes, through their partial index. */
-  readonly delegatedTaskMessagesOnly?: true;
-  readonly turnItemRunId?: RunId;
-  readonly messageIds?: ReadonlyArray<MessageId>;
-  readonly messageRunIds?: ReadonlyArray<RunId>;
-  readonly turnItemRunIds?: ReadonlyArray<RunId | null>;
-  readonly turnItemNodeIds?: ReadonlyArray<NodeId>;
-  readonly runIds?: ReadonlyArray<RunId>;
-  /** Without `includeLatestRun`, reads through a status index and sorts the matches, so keep it to statuses few runs hold. */
-  readonly runStatuses?: ReadonlyArray<OrchestrationV2Run["status"]>;
-  /** Keeps the thread's highest-ordinal run even when `runStatuses` excludes it. */
-  readonly includeLatestRun?: true;
-  /** The thread's N highest-ordinal runs, plus any run `runStatuses` matches. Ignores `includeLatestRun`. */
-  readonly latestRunLimit?: number;
-  /** Keeps the run `latestExecutedRun` picks even when `runStatuses` excludes it. Ignores `includeLatestRun`. */
-  readonly includeLatestExecutedRun?: true;
-  readonly providerTurnThreadIds?: ReadonlyArray<ProviderThreadId>;
-  /** Only the provider turn whose token usage was updated last. */
-  readonly latestProviderTurnUsageOnly?: true;
-  readonly runtimeRequestStatuses?: ReadonlyArray<OrchestrationV2RuntimeRequest["status"]>;
-  readonly contextTransferStatuses?: ReadonlyArray<OrchestrationV2ContextTransfer["status"]>;
-  readonly subagentIds?: ReadonlyArray<NodeId>;
-  readonly subagentRunIds?: ReadonlyArray<RunId>;
-  readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
-  readonly nodeIds?: ReadonlyArray<NodeId>;
-  readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
-  readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
-  readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
-  readonly omitSettledLeafNodes?: boolean;
-  /**
-   * Skips ended subagents whose completion was acknowledged, delivered or disposed, unless their
-   * run is active or `except` names them.
-   */
-  readonly omitSettledSubagents?: true | { readonly except: ReadonlyArray<NodeId> };
-  /**
-   * Also skips the provider thread of each subagent that `omitSettledSubagents: true` skips, and
-   * with `omitSettledLeafNodes` its node. A provider thread that shares a provider session with
-   * the thread stays.
-   */
-  readonly omitSettledSubagentRecords?: boolean;
-  /**
-   * For a compacted thread, reads attempts, nodes, messages and provider turns of the recent runs
-   * and the runs named here. Turn items are the failed errors of every run and the prompts of the
-   * recent, fresh-context and model-switch runs. `turnItemTypes` does not apply. A read without `runs`, or with a run or turn-item
-   * filter, keeps its filtered items. Runs stay whole.
-   */
-  readonly sinceLastCompaction?: {
-    readonly keepRunIds: ReadonlyArray<RunId>;
-    /** Keeps the run that already holds this message, for a message that is sent again. */
-    readonly keepMessageId: MessageId;
-  };
-}
-
-// A fork inherits its source's history before it has messages of its own,
-// unless a portable handoff's budget left none of that history to deliver.
-const inheritsForkConversation = ({
-  thread,
-  contextTransfers,
-  contextHandoffs,
-}: Pick<OrchestrationV2ThreadProjection, "thread" | "contextTransfers" | "contextHandoffs">) => {
-  if (thread.forkedFrom?.type !== "run") return false;
-  const resolution = contextTransfers.find(
-    (transfer) => transfer.type === "fork" && transfer.targetThreadId === thread.id,
-  )?.resolution;
-  return (
-    resolution?.strategy !== "portable_context" ||
-    contextHandoffs.some(
-      (handoff) =>
-        handoff.id === resolution.contextHandoffId && (handoff.history?.messages.length ?? 0) > 0,
-    )
-  );
-};
-
-export type ProjectionRecordField = Exclude<
-  keyof OrchestrationV2ThreadProjection,
-  "thread" | "updatedAt" | "visibleTurnItems"
->;
-export type ProjectionRecords<K extends ProjectionRecordField> = Pick<
-  OrchestrationV2ThreadProjection,
-  "thread" | K
->;
-
-/**
- * A page holds the oldest matches after `afterPosition`, or with `beforePosition`,
- * the newest matches before it. `itemId` ignores both bounds.
- */
-export interface ProjectionTimelinePageOptions {
-  readonly afterPosition?: number;
-  readonly beforePosition?: number;
-  readonly itemId?: TurnItemId;
-  readonly attachmentId?: string;
-  readonly view?: "messages" | "activity";
-  readonly limit: number;
-}
-export interface ProjectionTimelinePage {
-  readonly items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
-  readonly totalItems: number;
-  /** Matches exist after the page. */
-  readonly hasMore: boolean;
-  /** Matches exist before the page. */
-  readonly hasEarlier: boolean;
-}
-
-export interface ShellSnapshotOptions {
-  readonly location?: "active" | "archive";
-  readonly projectId?: ProjectId;
-  readonly unsettledOnly?: boolean;
-  /**
-   * Only the threads sharing this thread's `lineage.rootThreadId`: the root, its forks, and their
-   * subagent trees. The thread may be deleted: forks keep a deleted source's root.
-   */
-  readonly familyOf?: ThreadId;
-  readonly worktreePath?: string;
-  readonly threadIds?: ReadonlyArray<ThreadId>;
-}
-
-/** What a shell subscriber's trims read from an active thread, without building its shell. */
-export interface ActiveShellIndexEntry extends Pick<
-  OrchestrationV2ThreadShell,
-  | "id"
-  | "projectId"
-  | "lineage"
-  | "delegatedFrom"
-  | "settledOverride"
-  | "settledAt"
-  | "pinnedAt"
-  | "pinOrderKey"
-  | "snoozedUntil"
-> {
-  /** False only when no run, request, work item, or watch can make the shell live. */
-  readonly mayBeLive: boolean;
-  /** Whether it delegated a task to a linked environment, whose clients nest that task under it. */
-  readonly hasRemoteTasks: boolean;
-}
-
-/** What thread listings filter and order an active thread by, without building its shell. */
-export type ActiveThreadListEntry = Pick<
-  OrchestrationV2ThreadShell,
-  | "id"
-  | "projectId"
-  | "title"
-  | "lineage"
-  | "delegatedFrom"
-  | "settledOverride"
-  | "settledAt"
-  | "snoozedUntil"
-  | "updatedAt"
->;
-
-export interface OlderSettledThreadsQuery {
-  readonly before: OrchestrationV2OlderSettledCursor;
-  readonly projectIds?: ReadonlyArray<ProjectId> | undefined;
-  readonly limit: number;
-}
-
-export interface OlderSettledThreadsListing {
-  readonly threadIds: ReadonlyArray<ThreadId>;
-  /** Only for `limit: 0`. */
-  readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
-}
-
-export interface ProjectionStoreV2Shape {
-  readonly searchThreadStream: (
-    input: OrchestrationV2SearchThreadInput,
-  ) => Stream.Stream<OrchestrationV2SearchThreadResult, ProjectionStoreV2Error>;
-  readonly searchThread: (
-    input: OrchestrationV2SearchThreadInput,
-  ) => Effect.Effect<OrchestrationV2SearchThreadResult, ProjectionStoreV2Error>;
-  /** Files thread deletion may remove; `includeShownByLiveFork` adds ones a live fork shows. */
-  readonly getThreadAttachmentIds: (
-    threadId: ThreadId,
-    options?: { readonly includeShownByLiveFork?: boolean },
-  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
-  readonly getThreadHistoryPage: (
-    threadId: ThreadId,
-    cursor: string,
-    throughEntryId?: string,
-    conversationOnly?: boolean,
-    workMode?: "deferred" | "work",
-  ) => Effect.Effect<OrchestrationV2ThreadHistoryPage, ProjectionStoreV2Error>;
-  readonly getTimelinePage: (
-    threadId: ThreadId,
-    options: ProjectionTimelinePageOptions,
-  ) => Effect.Effect<ProjectionTimelinePage, ProjectionStoreV2Error>;
-  readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
-  /** Bytes of tool output a transcript export is sure to hold, or 0 when it can fit in `limit`. */
-  readonly getTranscriptByteFloor: (
-    threadId: ThreadId,
-    limit: number,
-  ) => Effect.Effect<number, ProjectionStoreV2Error>;
-  readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
-  readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
-  /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
-  readonly listAppOwnedChildThreadIds: (
-    threadId: ThreadId,
-  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
-  readonly hasPendingDelegatedCompletion: (
-    childThreadId: ThreadId,
-  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  readonly getNextTurnItemOrdinal: (
-    threadId: ThreadId,
-  ) => Effect.Effect<number, ProjectionStoreV2Error>;
-  readonly getTurnItem: (input: {
-    readonly threadId: ThreadId;
-    readonly itemId: TurnItemId;
-  }) => Effect.Effect<OrchestrationV2TurnItem | null, ProjectionStoreV2Error>;
-  readonly getMessagesById: (
-    threadId: ThreadId,
-    messageIds: ReadonlyArray<MessageId>,
-  ) => Effect.Effect<
-    ReadonlyMap<MessageId, OrchestrationV2ConversationMessage>,
-    ProjectionStoreV2Error
-  >;
-  readonly getThreadRecords: <K extends ProjectionRecordField>(
-    threadId: ThreadId,
-    fields: ReadonlyArray<K>,
-    filter?: ProjectionRecordFilter,
-  ) => Effect.Effect<ProjectionRecords<K>, ProjectionStoreV2Error>;
-
-  readonly getForkSourceRunIds: (
-    threadId: ThreadId,
-  ) => Effect.Effect<ReadonlyArray<RunId>, ProjectionStoreV2Error>;
-
-  readonly apply: (
-    event: OrchestrationV2DomainEvent,
-  ) => Effect.Effect<void, ProjectionStoreV2Error>;
-  readonly getPullRequestSnapshot: (options: {
-    readonly threadId?: ThreadId;
-    readonly unsettledOnly?: boolean;
-  }) => Effect.Effect<
-    {
-      readonly snapshotSequence: number;
-      readonly threads: ReadonlyArray<typeof PullRequestThread.Type>;
-    },
-    ProjectionStoreV2Error
-  >;
-  readonly getAgentAwarenessSnapshot: (
-    threadId?: ThreadId,
-  ) => Effect.Effect<
-    { readonly snapshotSequence: number; readonly threads: ReadonlyArray<AgentAwarenessThread> },
-    ProjectionStoreV2Error
-  >;
-  readonly getShellSnapshot: (
-    options?: ShellSnapshotOptions,
-  ) => Effect.Effect<OrchestrationV2ThreadShellSnapshot, ProjectionStoreV2Error>;
-  readonly listActiveSubagentThreadIds: () => Effect.Effect<
-    ReadonlyArray<ThreadId>,
-    ProjectionStoreV2Error
-  >;
-  /** Threads that are not deleted, archived ones included. */
-  readonly countThreads: () => Effect.Effect<number, ProjectionStoreV2Error>;
-  /** Every active thread, in shell order. */
-  readonly listActiveShellIndex: () => Effect.Effect<
-    ReadonlyArray<ActiveShellIndexEntry>,
-    ProjectionStoreV2Error
-  >;
-  /** Every active thread, or one project's. */
-  readonly listActiveThreads: (
-    projectId?: ProjectId,
-  ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ProjectionStoreV2Error>;
-  /** Older settled thread ids below a cursor, newest settle first, and per-project counts. */
-  readonly listOlderSettledThreads: (
-    query: OlderSettledThreadsQuery,
-  ) => Effect.Effect<OlderSettledThreadsListing, ProjectionStoreV2Error>;
-  /**
-   * Callers that combine the shell with other reads run this inside their own
-   * transaction and the returned decode after it commits, so the shared
-   * connection is not held while thousands of rows are converted.
-   */
-  readonly readShellSnapshot: (
-    options?: ShellSnapshotOptions,
-  ) => Effect.Effect<
-    Effect.Effect<OrchestrationV2ThreadShellSnapshot, ProjectionStoreV2Error>,
-    ProjectionStoreV2Error
-  >;
-  readonly getThreadShell: (
-    threadId: ThreadId,
-  ) => Effect.Effect<OrchestrationV2ThreadShell | null, ProjectionStoreV2Error>;
-  readonly hasProviderThread: (
-    threadId: ThreadId,
-    providerThreadId: ProviderThreadId,
-  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** The thread whose current guest share has this id. Scans thread rows; only redeem uses it. */
-  readonly findGuestShareThreadId: (
-    shareId: GuestShareId,
-  ) => Effect.Effect<ThreadId | null, ProjectionStoreV2Error>;
-  readonly getThread: (
-    threadId: ThreadId,
-  ) => Effect.Effect<OrchestrationV2AppThread, ProjectionStoreV2Error>;
-  /** Like getThread, but a missing thread is null, so an expected miss is not an error span. */
-  readonly findThread: (
-    threadId: ThreadId,
-  ) => Effect.Effect<OrchestrationV2AppThread | null, ProjectionStoreV2Error>;
-  readonly getLimitRecoveryCandidates: (options: {
-    readonly now: DateTime.Utc;
-    readonly autoResume: boolean;
-    readonly snooze: boolean;
-  }) => Effect.Effect<ReadonlyArray<ProjectionLimitRecoveryCandidate>, ProjectionStoreV2Error>;
-  /** Epoch ms of the next armed reset or snooze end after `now`, when a waiting thread becomes a candidate. */
-  readonly getLimitRecoveryWakeAt: (
-    now: DateTime.Utc,
-  ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
-  readonly getSettlementCandidates: (
-    threadId?: ThreadId,
-  ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
-  readonly getThreadsWithPullRequests: (
-    threadId?: ThreadId,
-    options?: { readonly includeArchived?: boolean },
-  ) => Effect.Effect<ReadonlyArray<ProjectionThreadPullRequests>, ProjectionStoreV2Error>;
-  /** Titles of the given threads that exist, archived ones included. */
-  readonly getThreadLinkMetadata: (
-    threadIds: ReadonlyArray<ThreadId>,
-  ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadLinkMetadata>, ProjectionStoreV2Error>;
-  readonly getThreadTitles: (
-    threadIds: ReadonlyArray<ThreadId>,
-  ) => Effect.Effect<Record<ThreadId, string>, ProjectionStoreV2Error>;
-  readonly getThreadWorktreePaths: (options?: {
-    readonly includeArchived?: boolean;
-  }) => Effect.Effect<
-    ReadonlyArray<{ readonly threadId: ThreadId; readonly worktreePath: string }>,
-    ProjectionStoreV2Error
-  >;
-  /**
-   * Delegated tasks in a linked environment with work left for this one: no
-   * result yet, or cancelled or stopped here without that stop reaching there,
-   * including a Stop after the task had its result.
-   */
-  readonly getOpenRemoteDelegatedTasks: Effect.Effect<
-    ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
-    ProjectionStoreV2Error
-  >;
-  readonly getTurnStartContext: (
-    threadId: ThreadId,
-    runId: RunId,
-  ) => Effect.Effect<
-    Pick<
-      OrchestrationV2ThreadProjection,
-      | "thread"
-      | "runs"
-      | "attempts"
-      | "nodes"
-      | "subagents"
-      | "providerSessions"
-      | "providerThreads"
-      | "providerTurns"
-      | "messages"
-      | "checkpointScopes"
-      | "contextHandoffs"
-      | "contextTransfers"
-      | "turnItems"
-    > & { readonly hasConversation: boolean },
-    ProjectionStoreV2Error
-  >;
-  readonly getTurnStartHistory: (
-    threadId: ThreadId,
-    runIds?: ReadonlyArray<RunId>,
-  ) => Effect.Effect<ReadonlyArray<OrchestrationV2TurnItem>, ProjectionStoreV2Error>;
-  readonly getThreadProjection: (
-    threadId: ThreadId,
-  ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error>;
-  readonly getRuntimeRecoveryProjection: (
-    threadId: ThreadId,
-  ) => Effect.Effect<ProjectionRuntimeRecoveryState, ProjectionStoreV2Error>;
-  readonly getPendingNativeUserInputs: (
-    threadId: ThreadId,
-    providerTurnId: ProviderTurnId,
-  ) => Effect.Effect<ProjectionPendingUserInputs, ProjectionStoreV2Error>;
-  readonly getPlan: (
-    threadId: ThreadId,
-    planId: PlanId,
-  ) => Effect.Effect<OrchestrationV2PlanArtifact | undefined, ProjectionStoreV2Error>;
-  readonly hasUnpairedRunInterruptRequest: (
-    threadId: ThreadId,
-    requestId: TurnItemId,
-    resultId: TurnItemId,
-  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** Whether Stop reached the run. Reads one index entry, however long the thread is. */
-  readonly hasRunInterruptRequest: (
-    threadId: ThreadId,
-    runId: RunId,
-  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** One run and node with the run's provider thread, active attempt and provider turn, read together. */
-  readonly getRunProviderRecords: (
-    threadId: ThreadId,
-    runId: RunId,
-    nodeId: NodeId,
-  ) => Effect.Effect<
-    ProjectionRecords<"runs" | "nodes" | "providerThreads" | "providerTurns" | "attempts">,
-    ProjectionStoreV2Error
-  >;
-  /** `getRunProviderRecords` and the thread's cards of one type, read together. */
-  readonly getRunCardRecords: (
-    threadId: ThreadId,
-    runId: RunId,
-    nodeId: NodeId,
-    cardType: "secret_request" | "link_request",
-  ) => Effect.Effect<
-    ProjectionRecords<
-      "runs" | "nodes" | "providerThreads" | "providerTurns" | "attempts" | "turnItems"
-    >,
-    ProjectionStoreV2Error
-  >;
-  readonly isNodeStored: (
-    node: OrchestrationV2ExecutionNode,
-  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  readonly getRuntimeRequest: (
-    threadId: ThreadId,
-    requestId: RuntimeRequestId,
-  ) => Effect.Effect<
-    OrchestrationV2ThreadProjection["runtimeRequests"][number] | undefined,
-    ProjectionStoreV2Error
-  >;
-  readonly getProviderControlContext: (
-    threadId: ThreadId,
-    target: ProjectionProviderControlTarget,
-  ) => Effect.Effect<ProjectionProviderControlContext, ProjectionStoreV2Error>;
-  readonly getRunningTurnContext: (
-    threadId: ThreadId,
-  ) => Effect.Effect<
-    Pick<ProjectionProviderControlContext, "run" | "providerThread" | "providerTurn">,
-    ProjectionStoreV2Error
-  >;
-  readonly getThreadProviderContext: (
-    threadId: ThreadId,
-    targetInstanceId?: ProviderInstanceId,
-  ) => Effect.Effect<ProjectionThreadProviderContext, ProjectionStoreV2Error>;
-  readonly getRuntimeResponseContext: (
-    threadId: ThreadId,
-    requestId: RuntimeRequestId,
-  ) => Effect.Effect<ProjectionRuntimeResponseContext, ProjectionStoreV2Error>;
-  readonly getCheckpointContext: (
-    threadId: ThreadId,
-  ) => Effect.Effect<ProjectionCheckpointContext, ProjectionStoreV2Error>;
-  readonly getCheckpointCaptureContext: (
-    threadId: ThreadId,
-    target: { readonly runId: RunId; readonly scopeId: CheckpointScopeId },
-    options?: { readonly preservedCheckpoints: "baselines" },
-  ) => Effect.Effect<ProjectionCheckpointCaptureContext, ProjectionStoreV2Error>;
-  readonly getCheckpointRollbackContext: (
-    threadId: ThreadId,
-    target: {
-      readonly providerThreadId: ProviderThreadId;
-      readonly checkpointId: CheckpointId;
-      readonly scopeId: CheckpointScopeId;
-    },
-  ) => Effect.Effect<ProjectionCheckpointRollbackContext, ProjectionStoreV2Error>;
-  readonly getRunMessage: (
-    threadId: ThreadId,
-    runId: RunId,
-  ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
-  readonly getRun: (
-    threadId: ThreadId,
-    runId: RunId,
-  ) => Effect.Effect<OrchestrationV2Run | undefined, ProjectionStoreV2Error>;
-  /**
-   * One snapshot: the `windowSize` runs that ended last, unfinished runs, the runs of `taskIds` and
-   * their wakes. `runsFloor` is set when older runs were left out; every run that ran after it is
-   * in `runs`.
-   */
-  readonly getDelegatedChildControls: (
-    threadId: ThreadId,
-    input: { readonly taskIds: ReadonlyArray<NodeId>; readonly windowSize: number },
-  ) => Effect.Effect<
-    ProjectionRecords<"runs" | "messages" | "subagents" | "providerThreads"> & {
-      readonly runsFloor: OrchestrationV2Run | undefined;
-    },
-    ProjectionStoreV2Error
-  >;
-  readonly canStartQueuedRun: (
-    threadId: ThreadId,
-  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  readonly getHeldQueuedRuns: (
-    threadId: ThreadId,
-  ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
-  readonly getRecoveryThreadIds: (
-    kind: ProjectionRecoveryKind,
-    projects?: {
-      readonly include?: ReadonlyArray<string>;
-      readonly exclude?: ReadonlyArray<string>;
-    },
-  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
-  readonly getUnreadableThreadIds: () => Effect.Effect<
-    ReadonlyArray<ThreadId>,
-    ProjectionStoreV2Error
-  >;
-  readonly getThreadSnapshot: (threadId: ThreadId) => Effect.Effect<
-    {
-      readonly schemaVersion: number;
-      readonly snapshotSequence: number;
-      readonly projection: OrchestrationV2ThreadProjection;
-    },
-    ProjectionStoreV2Error
-  >;
-  /** Context handoffs come without `history` and `delivery`; no window reader uses them. */
-  readonly getThreadSnapshotWindow: (
-    threadId: ThreadId,
-    options: {
-      readonly rowLimit: number;
-      readonly userTurnLimit?: number | undefined;
-      readonly deferWork?: boolean | undefined;
-      readonly anchorItemId?: TurnItemId | undefined;
-      readonly anchorThreadId?: ThreadId | undefined;
-      readonly requiredRunId?: RunId | undefined;
-    },
-  ) => Effect.Effect<
-    {
-      readonly schemaVersion: number;
-      readonly snapshotSequence: number;
-      readonly projection: OrchestrationV2ThreadProjection;
-    },
-    ProjectionStoreV2Error
-  >;
-}
-
-type ProjectionWindow = Omit<
-  Parameters<ProjectionStoreV2Shape["getThreadSnapshotWindow"]>[1],
-  "anchorThreadId"
-> & {
-  readonly suppressLocal?: boolean | undefined;
-  readonly forkRunIdsJson?: string | undefined;
-  readonly historyAnchor?: { readonly threadId: ThreadId; readonly itemId: TurnItemId } | undefined;
-};
+  ProjectionStoreV2Error,
+  type ProjectionRecoveryKind,
+  type ProjectionLimitRecoveryCandidate,
+  type ProjectionThreadPullRequests,
+  type ProjectionSettlementCandidate,
+  type ProjectionCheckpointContext,
+  type ProjectionCheckpointCaptureContext,
+  type ProjectionCheckpointRollbackContext,
+  type ProjectionProviderControlContext,
+  type ProjectionProviderControlTarget,
+  type ProjectionRuntimeRecoveryState,
+  type ProjectionPendingUserInputs,
+  type ProjectionThreadProviderContext,
+  type ProjectionRuntimeResponseContext,
+  type ProjectionRecordFilter,
+  type ProjectionRecordField,
+  type ProjectionRecords,
+  type ProjectionTimelinePageOptions,
+  type ProjectionTimelinePage,
+  type ShellSnapshotOptions,
+  type ActiveShellIndexEntry,
+  type ActiveThreadListEntry,
+  type OlderSettledThreadsQuery,
+  type OlderSettledThreadsListing,
+  type ProjectionStoreV2Shape,
+  type AgentAwarenessThread,
+} from "./projection/ProjectionApi.ts";
+export {
+  type ProviderBatchProjection,
+  ProviderBatchProjectionState,
+  writeThreadTouches,
+  emptyProjection,
+  applyToProjection,
+} from "./projection/ProjectionEvents.ts";
+export {
+  encodeSubagentPayload,
+  encodeProviderThreadPayload,
+  encodeTurnItemPayload,
+} from "./projection/ProjectionCodecs.ts";
+export { threadShellFromProjection } from "./projection/ProjectionShellModel.ts";
+export { forkInheritedRunOrdinals } from "./projection/ProjectionVisibility.ts";
 
 export class ProjectionStoreV2 extends Context.Service<ProjectionStoreV2, ProjectionStoreV2Shape>()(
   "t3/orchestration-v2/ProjectionStore/ProjectionStoreV2",
 ) {}
 
-// The provider batch owns the writer, so no other write can change these rows before it commits.
-export interface ProviderBatchProjection {
-  readonly nodeReads: Map<NodeId, string | undefined>;
-  /** Thread `updated_at` bumps, written once by `writeThreadTouches` before the batch commits. */
-  readonly threadTouches: Map<ThreadId, string>;
-}
-export class ProviderBatchProjectionState extends Context.Reference<
-  ProviderBatchProjection | undefined
->("t3/orchestration-v2/ProjectionStore/ProviderBatchProjectionState", {
-  defaultValue: () => undefined,
-}) {}
-
-// Runs per projected event or once per batch; the projection or batch commit span traces it.
-export const writeThreadTouches = Effect.fnUntraced(function* (
-  sql: SqlClient.SqlClient,
-  touches: ReadonlyMap<ThreadId, string>,
-) {
-  for (const [threadId, updatedAt] of touches) {
-    yield* sql`
-      UPDATE orchestration_v2_projection_threads
-      SET
-        updated_at = ${updatedAt},
-        payload_json = json_set(payload_json, '$.updatedAt', ${updatedAt})
-      WHERE thread_id = ${threadId}
-    `;
-  }
-});
-
 export const ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION = 2;
-
-function upsertById<T extends { readonly id: string }>(items: ReadonlyArray<T>, next: T): Array<T> {
-  const index = items.findIndex((item) => item.id === next.id);
-  if (index === -1) {
-    return [...items, next];
-  }
-
-  const updated = [...items];
-  updated[index] = next;
-  return updated;
-}
-
-/** Adapters resend whole rosters without runs, so a task keeps the run it first appeared under. */
-function attributePendingBackgroundTasks(
-  next: OrchestrationV2ProviderThread,
-  previous: Pick<OrchestrationV2ProviderThread, "pendingBackgroundTasks"> | undefined,
-  runId: OrchestrationV2DomainEvent["runId"],
-): OrchestrationV2ProviderThread {
-  const tasks = next.pendingBackgroundTasks ?? [];
-  if (tasks.every((task) => task.runId !== undefined)) return next;
-  const known = new Map(
-    (previous?.pendingBackgroundTasks ?? []).map((task) => [task.taskId, task.runId]),
-  );
-  return {
-    ...next,
-    pendingBackgroundTasks: tasks.map((task) => {
-      const owner = task.runId ?? (known.has(task.taskId) ? known.get(task.taskId) : runId);
-      return owner === undefined ? task : { ...task, runId: owner };
-    }),
-  };
-}
-
-function upsertProviderTurn(
-  turns: ReadonlyArray<OrchestrationV2ProviderTurn>,
-  next: OrchestrationV2ProviderTurn,
-): Array<OrchestrationV2ProviderTurn> {
-  const current = turns.find((turn) => turn.id === next.id);
-  return upsertById(turns, {
-    ...next,
-    ...((next.tokenUsage ?? current?.tokenUsage) === undefined
-      ? {}
-      : { tokenUsage: next.tokenUsage ?? current?.tokenUsage }),
-  });
-}
-
-function preserveRunRecordedFields(
-  current: OrchestrationV2Run | undefined,
-  next: OrchestrationV2Run,
-): OrchestrationV2Run {
-  if (current === undefined) return next;
-  return {
-    ...next,
-    ...(next.delegatedCompletion === undefined && current.delegatedCompletion !== undefined
-      ? { delegatedCompletion: current.delegatedCompletion }
-      : {}),
-    ...(next.restartCancelledBackgroundWork === undefined &&
-    current.restartCancelledBackgroundWork !== undefined
-      ? { restartCancelledBackgroundWork: current.restartCancelledBackgroundWork }
-      : {}),
-    ...(next.explicitQueue === undefined && current.explicitQueue !== undefined
-      ? { explicitQueue: current.explicitQueue }
-      : {}),
-    // Only a submission sets the output; a lifecycle write carries it as it was when read.
-    ...(current.output !== undefined ? { output: current.output } : {}),
-  };
-}
-
-function preserveCompletionDelivery(
-  current: OrchestrationV2Subagent | undefined,
-  next: OrchestrationV2Subagent,
-): OrchestrationV2Subagent {
-  if (next.completionDelivery !== undefined || current?.completionDelivery === undefined) {
-    return next;
-  }
-  return { ...next, completionDelivery: current.completionDelivery };
-}
-
-export function emptyProjection(
-  event: Extract<OrchestrationV2DomainEvent, { readonly type: "thread.created" }>,
-): OrchestrationV2ThreadProjection {
-  return {
-    thread: event.payload,
-    runs: [],
-    attempts: [],
-    nodes: [],
-    subagents: [],
-    providerSessions: [],
-    providerThreads: [],
-    providerTurns: [],
-    runtimeRequests: [],
-    messages: [],
-    plans: [],
-    turnItems: [],
-    checkpointScopes: [],
-    checkpoints: [],
-    contextHandoffs: [],
-    contextTransfers: [],
-    visibleTurnItems: [],
-    updatedAt: event.occurredAt,
-  };
-}
-
-export function applyToProjection(
-  projection: OrchestrationV2ThreadProjection,
-  event: OrchestrationV2DomainEvent,
-): OrchestrationV2ThreadProjection {
-  const base = {
-    ...projection,
-    thread: {
-      ...projection.thread,
-      updatedAt: event.occurredAt,
-    },
-    updatedAt: event.occurredAt,
-  };
-
-  switch (event.type) {
-    case "thread.pull-request-link-updated":
-      return {
-        ...projection,
-        thread: applyThreadPullRequestLinkUpdate(projection.thread, event.payload),
-      };
-    case "thread.created":
-    case "thread.deleted":
-    case "thread.snoozed":
-    case "thread.unsnoozed":
-    case "thread.pinned":
-    case "thread.unpinned":
-    case "thread.pin-reordered":
-    case "thread.metadata-updated":
-    case "thread.runtime-mode-updated":
-    case "thread.interaction-mode-updated":
-    case "thread.model-selection-updated":
-    case "thread.provider-switched":
-    case "thread.guest-share-updated":
-      return {
-        ...base,
-        thread: event.payload,
-      };
-    // Reordering, lifecycle state changes, and PR refreshes preserve the orchestrator's activity timestamp.
-    case "thread.archived":
-    case "thread.unarchived":
-    case "thread.settled":
-    case "thread.unsettled":
-    case "thread.auto-settle-set":
-    case "thread.active-reordered":
-    case "thread.tags-updated":
-    case "thread.tool-overrides-updated":
-    case "thread.pull-request-synced":
-    case "thread.issue-synced":
-      return {
-        ...base,
-        thread: event.payload,
-        updatedAt: event.payload.updatedAt,
-      };
-    case "thread.visited":
-    case "thread.marked-unread":
-      return {
-        ...projection,
-        thread: event.payload,
-      };
-    case "thread.visit-recorded":
-      return {
-        ...projection,
-        thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
-      };
-    case "run.created":
-    case "run.updated":
-      return withLocalVisibleTurnItems({
-        ...base,
-        runs: upsertById(
-          base.runs,
-          preserveRunRecordedFields(
-            base.runs.find((run) => run.id === event.payload.id),
-            event.payload,
-          ),
-        ),
-      });
-    case "run.background-work-cancelled":
-      return {
-        ...base,
-        runs: base.runs.map((run) =>
-          run.id === event.payload.runId
-            ? {
-                ...run,
-                restartCancelledBackgroundWork: event.payload.restartCancelledBackgroundWork,
-              }
-            : run,
-        ),
-      };
-    case "run.output-submitted":
-      return {
-        ...base,
-        runs: base.runs.map((run) =>
-          run.id === event.payload.runId ? { ...run, output: event.payload.output } : run,
-        ),
-      };
-    case "run-attempt.created":
-    case "run-attempt.updated":
-      return withLocalVisibleTurnItems({
-        ...base,
-        attempts: upsertById(base.attempts, event.payload),
-      });
-    case "node.updated":
-      return {
-        ...base,
-        nodes: upsertById(base.nodes, event.payload),
-      };
-    case "subagent.updated":
-      return {
-        ...base,
-        subagents: upsertById(
-          base.subagents,
-          preserveCompletionDelivery(
-            base.subagents.find((task) => task.id === event.payload.id),
-            event.payload,
-          ),
-        ),
-      };
-    case "provider-session.attached":
-    case "provider-session.updated":
-      return {
-        ...projection,
-        providerSessions: upsertById(projection.providerSessions, event.payload),
-      };
-    case "provider-session.detached":
-      return {
-        ...projection,
-        providerSessions: projection.providerSessions.filter(
-          (session) => session.id !== event.payload.providerSessionId,
-        ),
-      };
-    case "provider-thread.updated":
-      return {
-        ...projection,
-        thread:
-          event.payload.appThreadId === projection.thread.id &&
-          !isQueuedProviderThreadPlaceholder(event.payload)
-            ? {
-                ...projection.thread,
-                activeProviderThreadId: event.payload.id,
-              }
-            : projection.thread,
-        providerThreads: upsertById(
-          projection.providerThreads,
-          attributePendingBackgroundTasks(
-            event.payload,
-            projection.providerThreads.find((thread) => thread.id === event.payload.id),
-            event.runId,
-          ),
-        ),
-      };
-    case "provider-turn.updated":
-      return {
-        ...base,
-        providerTurns: upsertProviderTurn(base.providerTurns, event.payload),
-      };
-    case "runtime-request.updated":
-      return {
-        ...base,
-        runtimeRequests: upsertById(base.runtimeRequests, event.payload),
-      };
-    case "message.updated":
-      return {
-        ...base,
-        messages: upsertById(base.messages, event.payload),
-      };
-    case "turn-item.updated":
-      return withLocalVisibleTurnItems({
-        ...base,
-        turnItems: upsertById(base.turnItems, event.payload),
-      });
-    case "plan.updated":
-      return {
-        ...base,
-        plans: upsertById(base.plans, event.payload),
-      };
-    case "checkpoint-scope.created":
-      return {
-        ...base,
-        checkpointScopes: upsertById(base.checkpointScopes, event.payload),
-      };
-    case "checkpoint.captured":
-      return {
-        ...base,
-        checkpoints: upsertById(base.checkpoints, event.payload),
-      };
-    case "checkpoint.rollback-requested":
-      return base;
-    case "context-handoff.updated":
-      return {
-        ...base,
-        contextHandoffs: upsertById(base.contextHandoffs, event.payload),
-      };
-    case "context-transfer.created":
-    case "context-transfer.updated":
-      return {
-        ...base,
-        contextTransfers: upsertById(base.contextTransfers, event.payload),
-      };
-  }
-}
-
-type PayloadRow = {
-  readonly payload_json: string;
-};
-
-type ShellPendingTurnItemRow = PayloadRow & {
-  readonly thread_id: string;
-  readonly owning_provider_instance_id: string | null;
-};
-
-export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
-  Pick<
-    OrchestrationV2ThreadShell,
-    | "projectId"
-    | "creationSource"
-    | "latestRunCompletedAt"
-    | "archivedAt"
-    | "snoozedUntil"
-    | "snoozedAt"
-    | "pendingGuestMessageCount"
-    | "activeRunId"
-    | "latestRunId"
-    | "hasActionableProposedPlan"
-  >;
-
-type ShellThreadRow = {
-  readonly fork_run_ids_json: string | null;
-  readonly thread_id: string;
-  readonly payload_json: string;
-  readonly forked_from_run_source_thread_id: string | null;
-  readonly worktree_path: string | null;
-  readonly latest_run_id: string | null;
-  readonly latest_run_status: string | null;
-  readonly latest_run_requested_at: string | null;
-  readonly latest_run_started_at: string | null;
-  readonly latest_run_completed_at: string | null;
-  readonly latest_run_stop_requested: number;
-  readonly latest_run_background_wake: number;
-  readonly active_run_id: string | null;
-  readonly active_run_status: string | null;
-  readonly activity_run_status: string | null;
-  readonly activity_run_started_at: string | null;
-  readonly last_error: string | null;
-  readonly terminal_failure_payload_json: string | null;
-  readonly blocking_run_id: string | null;
-  readonly blocking_run_requested_at: string | null;
-  readonly blocking_run_started_at: string | null;
-  readonly blocking_run_completed_at: string | null;
-  readonly blocking_run_stop_requested: number;
-  readonly blocking_run_background_wake: number;
-  readonly blocking_failure_payload_json: string | null;
-  readonly pending_request_payload_json: string | null;
-  readonly pending_secret_request_payload_json: string | null;
-  readonly pending_link_request_payload_json: string | null;
-  readonly latest_user_message_at: string | null;
-  readonly latest_user_authored_message_at: string | null;
-  readonly has_actionable_proposed_plan: number;
-};
-
-type ShellRunRow = {
-  readonly thread_id: string;
-  readonly run_id: string;
-  readonly ordinal: number;
-  readonly rolled_back_at: string | null;
-};
-
-type ShellRun = {
-  readonly ordinal: number;
-  readonly rolledBackAt: DateTime.Utc | null;
-};
-
-type SettlementThreadRow = Pick<
-  ShellThreadRow,
-  | "thread_id"
-  | "payload_json"
-  | "latest_run_id"
-  | "latest_run_status"
-  | "latest_run_requested_at"
-  | "latest_run_started_at"
-  | "latest_run_completed_at"
-  | "latest_user_message_at"
-> & {
-  readonly latest_resuming_message_at: string | null;
-};
-
-type ShellRunItemCountRow = {
-  readonly thread_id: string;
-  readonly run_id: string;
-  readonly item_count: number;
-};
-
-type ShellItemCountRow = {
-  readonly thread_id: string;
-  readonly item_count: number;
-  readonly runless_item_count: number;
-};
-
-const encodeTimelineSources = Schema.encodeEffect(
-  Schema.fromJsonString(
-    Schema.Array(Schema.Struct({ threadId: Schema.String, id: Schema.NullOr(Schema.String) })),
-  ),
-);
-const shellIndexLineage = (row: {
-  readonly relationship_to_parent: string | null;
-  readonly parent_thread_id: string | null;
-  readonly root_thread_id: string;
-  readonly side_chat: number | null;
-}): OrchestrationV2ThreadShell["lineage"] => ({
-  parentThreadId: row.parent_thread_id === null ? null : ThreadId.make(row.parent_thread_id),
-  relationshipToParent:
-    row.relationship_to_parent === "fork" || row.relationship_to_parent === "subagent"
-      ? row.relationship_to_parent
-      : null,
-  rootThreadId: ThreadId.make(row.root_thread_id),
-  ...(row.side_chat === null ? {} : { sideChat: row.side_chat === 1 }),
-});
-
-const encodeIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
-
-// Empty filters still scan SQLite rows; short-circuit them, including turnItemTypes: [].
-const matchesNothing = (...filters: ReadonlyArray<ReadonlyArray<unknown> | undefined>) =>
-  filters.some((values) => values?.length === 0);
-
-const encodeThreadPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
-);
-const encodeThreadUpdatedAt = Schema.encodeEffect(
-  OrchestrationV2AppThreadJsonSchema.fields.updatedAt,
-);
-const encodeRunPayload = Schema.encodeEffect(Schema.fromJsonString(OrchestrationV2RunJsonSchema));
-const encodeRestartCancelledBackgroundWork = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2RunJsonSchema.fields.restartCancelledBackgroundWork),
-);
-const encodeRunOutput = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2RunJsonSchema.fields.output),
-);
-const encodeRunAttemptPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2RunAttemptJsonSchema),
-);
-const encodeNodePayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2ExecutionNodeJsonSchema),
-);
-export const encodeSubagentPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2SubagentJsonSchema),
-);
-const encodeProviderSessionPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderSessionJsonSchema),
-);
-export const encodeProviderThreadPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderThreadJsonSchema),
-);
-const encodeProviderTurnPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderTurnJsonSchema),
-);
-const encodeRuntimeRequestPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2RuntimeRequestJsonSchema),
-);
-const encodeMessagePayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2ConversationMessageJsonSchema),
-);
-const encodePlanPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
-);
-export const encodeTurnItemPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
-);
-// The codec every *Json payload schema uses for timestamps, so index columns match payload_json.
-const encodePayloadTimestamp = Schema.encodeEffect(Schema.DateTimeUtcFromString);
-const encodeCheckpointScopePayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2CheckpointScopeJsonSchema),
-);
-const encodeCheckpointPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2CheckpointJsonSchema),
-);
-const encodeContextHandoffPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2ContextHandoffJsonSchema),
-);
-const encodeContextTransferPayload = Schema.encodeEffect(
-  Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
-);
-
-const PullRequestThread = OrchestrationV2AppThreadJsonSchema.mapFields(
-  ({
-    id,
-    projectId,
-    lineage,
-    createdAt,
-    updatedAt,
-    branch,
-    worktreePath,
-    archivedAt,
-    settledOverride,
-    settledAt,
-    linkedPullRequest,
-    branchPullRequest,
-    pullRequests,
-  }) => ({
-    id,
-    projectId,
-    lineage,
-    createdAt,
-    updatedAt,
-    branch,
-    worktreePath,
-    archivedAt,
-    settledOverride,
-    settledAt,
-    linkedPullRequest,
-    branchPullRequest,
-    pullRequests,
-  }),
-);
-const decodePullRequestThread = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(PullRequestThread),
-);
-
-const forkRunIdsJson = Schema.fromJsonString(Schema.Array(RunId));
-const decodeForkRunIds = Schema.decodeUnknownEffect(forkRunIdsJson);
-const encodeForkRunIds = Schema.encodeEffect(forkRunIdsJson);
-
-const decodeThreadPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
-);
-const decodeRunPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2RunJsonSchema),
-);
-const decodeRunAttemptPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2RunAttemptJsonSchema),
-);
-const decodeNodePayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ExecutionNodeJsonSchema),
-);
-const decodeSubagentPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2SubagentJsonSchema),
-);
-const decodeProviderSessionPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderSessionJsonSchema),
-);
-const decodeProviderThreadPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderThreadJsonSchema),
-);
-const decodeProviderTurnPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderTurnJsonSchema),
-);
-const decodeRuntimeRequestPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2RuntimeRequestJsonSchema),
-);
-const decodeMessagePayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ConversationMessageJsonSchema),
-);
-const decodePlanJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
-);
-const decodeTurnItemPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
-);
-const decodeCheckpointScopePayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2CheckpointScopeJsonSchema),
-);
-const decodeCheckpointPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2CheckpointJsonSchema),
-);
-const decodeContextHandoffPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ContextHandoffJsonSchema),
-);
-const decodeContextTransferPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
-);
-
-const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
-const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
-
-function parseEncodedPayload(json: string): Record<string, unknown> {
-  return JSON.parse(json) as Record<string, unknown>;
-}
-
-function stringField(payload: Record<string, unknown>, field: string): string {
-  const value = payload[field];
-  return typeof value === "string" ? value : String(value);
-}
-
-function nullableStringField(payload: Record<string, unknown>, field: string): string | null {
-  const value = payload[field];
-  if (value === null || value === undefined) {
-    return null;
-  }
-  return typeof value === "string" ? value : String(value);
-}
-
-function booleanInt(value: boolean): 0 | 1 {
-  return value ? 1 : 0;
-}
-
-const decodeRows =
-  <A, E>(decode: (json: string) => Effect.Effect<A, E>, threadId: ThreadId) =>
-  (rows: ReadonlyArray<PayloadRow>): Effect.Effect<Array<A>, ProjectionStoreReadError> =>
-    Effect.forEach(rows, (row) => decode(row.payload_json)).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProjectionStoreReadError({
-            threadId,
-            cause,
-          }),
-      ),
-    );
-
-function messageIdForTurnItem(item: OrchestrationV2TurnItem): string | null {
-  switch (item.type) {
-    case "user_message":
-    case "assistant_message":
-      return item.messageId;
-    default:
-      return null;
-  }
-}
-
-function sortMessagesByTurnItemOrder(
-  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
-  turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
-  messageOrdinals = new Map<string, number>(),
-): Array<OrchestrationV2ConversationMessage> {
-  for (const turnItem of turnItems) {
-    const messageId = messageIdForTurnItem(turnItem);
-    if (messageId === null) {
-      continue;
-    }
-    const existing = messageOrdinals.get(messageId);
-    if (existing === undefined || turnItem.ordinal < existing) {
-      messageOrdinals.set(messageId, turnItem.ordinal);
-    }
-  }
-
-  return messages.toSorted((left, right) => {
-    const leftOrdinal = messageOrdinals.get(left.id) ?? Number.MAX_SAFE_INTEGER;
-    const rightOrdinal = messageOrdinals.get(right.id) ?? Number.MAX_SAFE_INTEGER;
-    if (leftOrdinal !== rightOrdinal) {
-      return leftOrdinal - rightOrdinal;
-    }
-
-    const leftCreatedAt = DateTime.toEpochMillis(left.createdAt);
-    const rightCreatedAt = DateTime.toEpochMillis(right.createdAt);
-    if (leftCreatedAt !== rightCreatedAt) {
-      return leftCreatedAt - rightCreatedAt;
-    }
-
-    return left.id.localeCompare(right.id);
-  });
-}
-
-function activeLocalTurnItems(
-  projection: OrchestrationV2ThreadProjection,
-): Array<OrchestrationV2ProjectedTurnItem> {
-  const isVisible = createOrchestrationV2TurnItemVisibility({
-    runs: projection.runs,
-    attempts: projection.attempts,
-    items: projection.turnItems,
-  });
-  return projection.turnItems.filter(isVisible).map((item, position) => ({
-    position,
-    visibility: "local" as const,
-    sourceThreadId: item.threadId,
-    sourceItemId: item.id,
-    item,
-  }));
-}
-
-function localVisibleTurnItems(
-  projection: OrchestrationV2ThreadProjection,
-): Array<OrchestrationV2ProjectedTurnItem> {
-  return activeLocalTurnItems(projection);
-}
-
-function inheritedVisibleTurnItemsFromLocalItems(
-  items: ReadonlyArray<OrchestrationV2TurnItem>,
-): Array<Omit<OrchestrationV2ProjectedTurnItem, "position">> {
-  return items.map((item) => ({
-    visibility: "inherited" as const,
-    sourceThreadId: item.threadId,
-    sourceItemId: item.id,
-    item,
-  }));
-}
-
-function withLocalVisibleTurnItems(
-  projection: OrchestrationV2ThreadProjection,
-): OrchestrationV2ThreadProjection {
-  return {
-    ...projection,
-    visibleTurnItems: localVisibleTurnItems(projection),
-  };
-}
-
-function renumberVisibleTurnItems(
-  rows: ReadonlyArray<Omit<OrchestrationV2ProjectedTurnItem, "position">>,
-  offset = 0,
-): Array<OrchestrationV2ProjectedTurnItem> {
-  return rows.map((row, position) => ({ ...row, position: position + offset }));
-}
-
-function makeForkMarkerTurnItem(input: {
-  readonly targetProjection: Pick<OrchestrationV2ThreadProjection, "thread">;
-  readonly sourceThreadId: ThreadId;
-  readonly sourceRunId: NonNullable<OrchestrationV2TurnItem["runId"]>;
-}): Extract<OrchestrationV2TurnItem, { type: "fork" }> {
-  const createdAt = input.targetProjection.thread.createdAt;
-  return {
-    id: TurnItemId.make(`turn-item:fork:${input.targetProjection.thread.id}`),
-    threadId: input.targetProjection.thread.id,
-    runId: null,
-    nodeId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
-    ordinal: 0,
-    status: "completed",
-    title: "Forked from conversation",
-    startedAt: null,
-    completedAt: createdAt,
-    updatedAt: createdAt,
-    type: "fork",
-    source: { type: "run", threadId: input.sourceThreadId, runId: input.sourceRunId },
-    targetThreadId: input.targetProjection.thread.id,
-  };
-}
-
-function isTurnItemAtOrBeforeRun(input: {
-  readonly historyOrigin: OrchestrationV2ThreadProjection["thread"]["historyOrigin"];
-  readonly itemRunId: OrchestrationV2TurnItem["runId"];
-  readonly runOrdinalById: ReadonlyMap<NonNullable<OrchestrationV2TurnItem["runId"]>, number>;
-  readonly sourceRunOrdinal: number;
-}): boolean {
-  if (input.itemRunId === null) {
-    return input.historyOrigin === "v1_import";
-  }
-  const ordinal = input.runOrdinalById.get(input.itemRunId);
-  return ordinal !== undefined && ordinal <= input.sourceRunOrdinal;
-}
-
-// Run ordinals enforce the fork cutoff; this keeps later rollbacks from hiding
-// inherited history while retaining cancellation evidence for undelivered input.
-function createInheritedTurnItemVisibility(
-  source: Parameters<typeof createOrchestrationV2TurnItemVisibility>[0],
-) {
-  const cancelledRunIds = new Set(
-    source.attempts
-      .filter((attempt) => attempt.status === "cancelled")
-      .map((attempt) => attempt.runId),
-  );
-  return createOrchestrationV2TurnItemVisibility({
-    ...source,
-    runs: source.runs.flatMap((run) =>
-      run.status !== "rolled_back"
-        ? [run]
-        : cancelledRunIds.has(run.id)
-          ? [{ ...run, status: "cancelled" as const }]
-          : [],
-    ),
-  });
-}
-
-// Rollback stamps completedAt; a fork made after the rewind never received that run.
-function runRolledBackAt(run: Pick<OrchestrationV2Run, "status" | "completedAt">) {
-  return run.status === "rolled_back" ? run.completedAt : null;
-}
-
-function isRolledBackBeforeFork(
-  rolledBackAt: DateTime.Utc | null,
-  forkCreatedAt: DateTime.Utc,
-): boolean {
-  return rolledBackAt !== null && DateTime.isLessThan(rolledBackAt, forkCreatedAt);
-}
-
-export function forkInheritedRunOrdinals(
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  forkCreatedAt: DateTime.Utc,
-): Map<RunId, number> {
-  return new Map(
-    runs
-      .filter((run) => !isRolledBackBeforeFork(runRolledBackAt(run), forkCreatedAt))
-      .map((run) => [run.id, run.ordinal]),
-  );
-}
-
-function forkMemberRunOrdinals(
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  inheritedRunIds: ReadonlyArray<RunId>,
-): Map<RunId, number> {
-  const membership = new Set(inheritedRunIds);
-  return new Map(runs.filter((run) => membership.has(run.id)).map((run) => [run.id, run.ordinal]));
-}
-
-function visibleTurnItemsThroughRun(input: {
-  readonly sourceProjection: OrchestrationV2ThreadProjection;
-  readonly sourceRunId: NonNullable<OrchestrationV2TurnItem["runId"]>;
-  readonly inheritedRunIds: ReadonlyArray<RunId>;
-}): Array<Omit<OrchestrationV2ProjectedTurnItem, "position">> {
-  const sourceRun = input.sourceProjection.runs.find((run) => run.id === input.sourceRunId);
-  if (sourceRun === undefined) {
-    return [];
-  }
-
-  const runOrdinalById = forkMemberRunOrdinals(input.sourceProjection.runs, input.inheritedRunIds);
-  const isVisible = createInheritedTurnItemVisibility({
-    runs: input.sourceProjection.runs,
-    attempts: input.sourceProjection.attempts,
-    items: input.sourceProjection.turnItems,
-  });
-  const inheritedPrefix = input.sourceProjection.visibleTurnItems
-    .filter(
-      (row) => row.item.threadId !== input.sourceProjection.thread.id || row.item.type === "fork",
-    )
-    .map((row) => ({
-      visibility: "inherited" as const,
-      sourceThreadId: row.sourceThreadId,
-      sourceItemId: row.sourceItemId,
-      item: row.item,
-    }));
-  const localPrefix = inheritedVisibleTurnItemsFromLocalItems(
-    input.sourceProjection.turnItems.filter(
-      (item) =>
-        isVisible(item) &&
-        isTurnItemAtOrBeforeRun({
-          historyOrigin: input.sourceProjection.thread.historyOrigin,
-          itemRunId: item.runId,
-          runOrdinalById,
-          sourceRunOrdinal: sourceRun.ordinal,
-        }),
-    ),
-  );
-
-  return [...inheritedPrefix, ...localPrefix];
-}
-
-// Side chats show only their own rows; the fork transfer carries the parent's context to the model.
-function inheritedRunFork(thread: Pick<OrchestrationV2AppThread, "forkedFrom" | "lineage">) {
-  return thread.forkedFrom?.type === "run" && thread.lineage.sideChat !== true
-    ? thread.forkedFrom
-    : null;
-}
-
-function buildVisibleTurnItems(input: {
-  readonly projection: OrchestrationV2ThreadProjection;
-  readonly sourceProjection: OrchestrationV2ThreadProjection | null;
-  readonly inheritedRowCount?: number;
-  readonly inheritedRunIds?: ReadonlyArray<RunId>;
-}): Array<OrchestrationV2ProjectedTurnItem> {
-  const forkedFrom = inheritedRunFork(input.projection.thread);
-  if (
-    forkedFrom === null ||
-    (input.sourceProjection === null && input.inheritedRowCount === undefined)
-  ) {
-    return localVisibleTurnItems(input.projection);
-  }
-
-  const inherited =
-    input.sourceProjection === null
-      ? []
-      : visibleTurnItemsThroughRun({
-          sourceProjection: input.sourceProjection,
-          sourceRunId: forkedFrom.runId,
-          inheritedRunIds: input.inheritedRunIds ?? [],
-        });
-  const markerItem = makeForkMarkerTurnItem({
-    targetProjection: input.projection,
-    sourceThreadId: forkedFrom.threadId,
-    sourceRunId: forkedFrom.runId,
-  });
-  const local = activeLocalTurnItems(input.projection).map((row) => ({
-    visibility: "local" as const,
-    sourceThreadId: row.sourceThreadId,
-    sourceItemId: row.sourceItemId,
-    item: row.item,
-  }));
-
-  return renumberVisibleTurnItems(
-    [
-      ...inherited,
-      {
-        visibility: "synthetic",
-        sourceThreadId: forkedFrom.threadId,
-        sourceItemId: markerItem.id,
-        item: markerItem,
-      },
-      ...local,
-    ],
-    input.inheritedRowCount ?? 0,
-  );
-}
-
-function pendingRuntimeRequestSummary(
-  request: OrchestrationV2ThreadProjection["runtimeRequests"][number] | null,
-): OrchestrationV2PendingRuntimeRequestSummary | null {
-  if (request === null) return null;
-  return {
-    id: request.id,
-    kind: request.kind,
-    createdAt: request.createdAt,
-    blocking: request.responseCapability.type !== "message",
-  };
-}
-
-function secretRequestAsPendingInput(
-  item: OrchestrationV2TurnItem | null,
-): OrchestrationV2PendingRuntimeRequestSummary | null {
-  if ((item?.type !== "secret_request" && item?.type !== "link_request") || item.nodeId === null)
-    return null;
-  return {
-    id: RuntimeRequestId.make(item.id),
-    kind: "user_input",
-    createdAt: item.startedAt ?? item.updatedAt,
-    blocking: true,
-    userOnly: true,
-  };
-}
-
-/**
- * A secret card is answered while its agent waits in the run. A link card's
- * agent asked without waiting, so the card waits on the user after its run,
- * until the user writes in the thread again or a later run completes, either of
- * which moves past it. The shell SQL checks the later run in its link queries.
- */
-const waitsOnUser = (
-  item: OrchestrationV2TurnItem,
-  liveRunIds: ReadonlySet<RunId>,
-  latestUserAuthoredMessageAt: DateTime.Utc | null,
-  latestCompletedRunRequestedAt: DateTime.Utc | null,
-) =>
-  (item.type === "link_request" &&
-    linkCardStillAsks(item, latestUserAuthoredMessageAt) &&
-    linkCardStillAsks(item, latestCompletedRunRequestedAt)) ||
-  (item.type === "secret_request" && item.runId !== null && liveRunIds.has(item.runId));
-
-const linkCardStillAsks = (item: OrchestrationV2TurnItem, movedOnAt: DateTime.Utc | null) =>
-  movedOnAt === null || !DateTime.isGreaterThan(movedOnAt, item.startedAt ?? item.updatedAt);
-
-export function threadShellFromProjection(
-  projection: OrchestrationV2ThreadProjection,
-): OrchestrationV2ThreadShell {
-  const providerSession =
-    projection.providerSessions
-      .filter((session) => session.providerInstanceId === projection.thread.providerInstanceId)
-      .toSorted(
-        (left, right) =>
-          DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
-      )[0] ?? null;
-  // T3 Code's own idle compactions stay out of the shell unless they fail, so thread lists,
-  // notifications and the relay keep presenting the user's last turn.
-  const runs = projection.runs.filter((run) => !isSilentRunForShell(run, projection));
-  const latestRun =
-    usageLimitRunPresentedAsLatest(
-      runs,
-      projection.turnItems,
-      providerSession?.lastError ?? null,
-    ) ?? latestUnheldRun(runs);
-  const activeRun =
-    runs
-      .filter(isInterruptibleRunForShell)
-      .toSorted((left, right) => right.ordinal - left.ordinal)[0] ?? null;
-  const activityRun =
-    runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
-    null;
-  const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
-  let pendingRuntimeRequest = pendingRuntimeRequestSummary(
-    projection.runtimeRequests
-      .filter((request) => request.status === "pending")
-      .toSorted(
-        (left, right) =>
-          Number(left.kind === "user_input") - Number(right.kind === "user_input") ||
-          DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-      )[0] ?? null,
-  );
-
-  const userMessages = projection.messages
-    .filter((message) => message.role === "user" && idleCompactionOf(message) === undefined)
-    .toSorted(
-      (left, right) =>
-        DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
-    );
-  const latestUserAuthoredMessageAt =
-    userMessages.find((message) => message.createdBy === "user")?.updatedAt ?? null;
-  const latestCompletedRunRequestedAt =
-    runs
-      .filter((run) => run.status === "completed")
-      .toSorted(
-        (left, right) =>
-          DateTime.toEpochMillis(right.requestedAt) - DateTime.toEpochMillis(left.requestedAt),
-      )[0]?.requestedAt ?? null;
-  if (pendingRuntimeRequest === null || pendingRuntimeRequest.kind === "user_input") {
-    const waitingCard = secretRequestAsPendingInput(
-      projection.turnItems
-        .filter(
-          (item) =>
-            item.status === "waiting" &&
-            waitsOnUser(
-              item,
-              liveRunIds,
-              latestUserAuthoredMessageAt,
-              latestCompletedRunRequestedAt,
-            ),
-        )
-        .toSorted(
-          (left, right) =>
-            DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
-        )[0] ?? null,
-    );
-    if (
-      waitingCard !== null &&
-      (pendingRuntimeRequest === null ||
-        DateTime.toEpochMillis(waitingCard.createdAt) >=
-          DateTime.toEpochMillis(pendingRuntimeRequest.createdAt))
-    ) {
-      pendingRuntimeRequest = waitingCard;
-    }
-  }
-  const latestUserMessage = userMessages[0] ?? null;
-  const pendingBackgroundTasks = derivePendingBackgroundWork({
-    latestRun,
-    providerThreads: projection.providerThreads,
-    turnItems: projection.turnItems,
-    activeProviderThreadId: projection.thread.activeProviderThreadId,
-    runs,
-    pullRequests: projection.thread.pullRequests,
-  });
-  return {
-    createdBy: projection.thread.createdBy,
-    creationSource: projection.thread.creationSource,
-    id: projection.thread.id,
-    projectId: projection.thread.projectId,
-    title: projection.thread.title,
-    providerInstanceId: projection.thread.providerInstanceId,
-    modelSelection: projection.thread.modelSelection,
-    runtimeMode: projection.thread.runtimeMode,
-    interactionMode: projection.thread.interactionMode,
-    branch: projection.thread.branch,
-    worktreePath: projection.thread.worktreePath,
-    pullRequests: threadPullRequestsOf(projection.thread),
-    ...(projection.thread.linkedPullRequest === undefined
-      ? {}
-      : { linkedPullRequest: projection.thread.linkedPullRequest }),
-    ...(projection.thread.branchPullRequest === undefined
-      ? {}
-      : { branchPullRequest: projection.thread.branchPullRequest }),
-    ...(projection.thread.issues === undefined ? {} : { issues: projection.thread.issues }),
-    ...(projection.thread.activeOrderKey === undefined
-      ? {}
-      : { activeOrderKey: projection.thread.activeOrderKey }),
-    lineage: projection.thread.lineage,
-    forkedFrom: projection.thread.forkedFrom,
-    activeProviderThreadId: projection.thread.activeProviderThreadId,
-    ...(projection.thread.historyOrigin === undefined
-      ? {}
-      : { historyOrigin: projection.thread.historyOrigin }),
-    ...(projection.thread.linkOrigin === undefined
-      ? {}
-      : { linkOrigin: projection.thread.linkOrigin }),
-    ...(projection.thread.delegatedFrom === undefined
-      ? {}
-      : { delegatedFrom: projection.thread.delegatedFrom }),
-    ...(projection.thread.workflowRun === undefined
-      ? {}
-      : { workflowRun: projection.thread.workflowRun }),
-    latestRunId: latestRun?.id ?? null,
-    latestRunRequestedAt: latestRun?.requestedAt ?? null,
-    latestRunStartedAt: latestRun?.startedAt ?? null,
-    latestRunCompletedAt: latestRun?.completedAt ?? null,
-    latestRunStopRequested:
-      latestRun != null &&
-      projection.turnItems.some(
-        (item) => item.runId === latestRun.id && item.type === "run_interrupt_request",
-      ),
-    latestRunBackgroundWake:
-      latestRun != null && isBackgroundWakeRunForShell(latestRun, projection),
-    activeRunId: activeRun?.id ?? null,
-    blockedOnThreadWait: deriveBlockedOnThreadWait({ activeRun, turnItems: projection.turnItems }),
-    activityRunStatus: activityRun?.status ?? null,
-    activityRunStartedAt:
-      activityRun === null ? null : orchestrationV2RunWorkStartedAt(activityRun),
-    status: latestRun?.status ?? "idle",
-    ...threadErrorSummary(
-      latestRootProviderFailure(latestRun, projection.turnItems),
-      providerSession?.lastError ?? null,
-    ),
-    pendingRuntimeRequest,
-    pendingGuestMessageCount: pendingGuestMessageCount(projection.thread.guestShare),
-    // Thread detail owns message bodies. Keeping them out of shell rows makes
-    // initial hydration and streaming updates independent of transcript size.
-    latestVisibleMessage: null,
-    latestUserMessageAt: latestUserMessage?.updatedAt ?? null,
-    latestUserAuthoredMessageAt,
-    hasActionableProposedPlan: projection.plans.some(
-      (plan) => plan.kind === "proposed_plan" && plan.status === "active",
-    ),
-    pendingBackgroundTasks: [...pendingBackgroundTasks],
-    providerInstanceHistory: providerInstanceHistoryForShell({
-      threadId: projection.thread.id,
-      providerThreads: projection.providerThreads,
-    }),
-    goal: activeProviderGoalForShell(
-      projection.providerThreads,
-      projection.thread.activeProviderThreadId,
-    ),
-    itemCount: activeLocalTurnItems(projection).length,
-    visibleItemCount: projection.visibleTurnItems.length,
-    createdAt: projection.thread.createdAt,
-    updatedAt: projection.thread.updatedAt,
-    archivedAt: projection.thread.archivedAt,
-    settledOverride: projection.thread.settledOverride,
-    settledAt: projection.thread.settledAt,
-    unsettledAt: projection.thread.unsettledAt ?? null,
-    snoozedUntil: projection.thread.snoozedUntil ?? null,
-    snoozedAt: projection.thread.snoozedAt ?? null,
-    pinnedAt: projection.thread.pinnedAt ?? null,
-
-    autoSettleDisabledAt: projection.thread.autoSettleDisabledAt ?? null,
-    pinOrderKey: projection.thread.pinOrderKey ?? null,
-    ...(projection.thread.tags?.length ? { tags: projection.thread.tags } : {}),
-    ...(projection.thread.toolOverrides === undefined
-      ? {}
-      : { toolOverrides: projection.thread.toolOverrides }),
-    lastVisitedAt: projection.thread.lastVisitedAt,
-    opens: projection.thread.opens ?? null,
-    titleRegeneration: projection.thread.titleRegeneration ?? null,
-    lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
-    limitRecovery: projection.thread.limitRecovery ?? null,
-    deletedAt: projection.thread.deletedAt,
-  };
-}
-
-function providerInstanceHistoryForShell(input: {
-  readonly threadId: ThreadId;
-  readonly providerThreads: ReadonlyArray<
-    OrchestrationV2ThreadProjection["providerThreads"][number]
-  >;
-}): ReadonlyArray<ProviderInstanceId> {
-  const history: Array<ProviderInstanceId> = [];
-  for (const providerThread of input.providerThreads
-    .filter((thread) => thread.appThreadId === input.threadId && thread.ownerNodeId === null)
-    .toSorted(
-      (left, right) =>
-        DateTime.toEpochMillis(left.createdAt) - DateTime.toEpochMillis(right.createdAt) ||
-        left.id.localeCompare(right.id),
-    )) {
-    if (!history.includes(providerThread.providerInstanceId)) {
-      history.push(providerThread.providerInstanceId);
-    }
-  }
-  return history;
-}
-
-function activeProviderGoalForShell(
-  providerThreads: ReadonlyArray<OrchestrationV2ThreadProjection["providerThreads"][number]>,
-  activeProviderThreadId: OrchestrationV2ThreadProjection["thread"]["activeProviderThreadId"],
-): OrchestrationV2ThreadShell["goal"] {
-  return providerThreads.find((thread) => thread.id === activeProviderThreadId)?.goal ?? null;
-}
-
-function isSilentRunForShell(
-  run: OrchestrationV2ThreadProjection["runs"][number],
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
-): boolean {
-  return (
-    run.status !== "failed" &&
-    projection.messages.some(
-      (message) => message.id === run.userMessageId && idleCompactionOf(message) !== undefined,
-    ) &&
-    !projection.turnItems.some(
-      (item) => item.runId === run.id && item.type === "compaction" && item.status === "failed",
-    )
-  );
-}
-
-const BACKGROUND_WAKE_SOURCE_KINDS = new Set(["background_task", "command", "monitor"]);
-
-function isBackgroundWakeRunForShell(
-  run: OrchestrationV2ThreadProjection["runs"][number],
-  projection: Pick<OrchestrationV2ThreadProjection, "messages">,
-): boolean {
-  const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-  return (
-    message?.delegatedCompletion === undefined &&
-    // Only progress wakes; a terminal one ("Command … finished") is the work reporting its end.
-    message?.notification?.outcome === "updated" &&
-    BACKGROUND_WAKE_SOURCE_KINDS.has(message.notification.source.kind) &&
-    // A follow-up the user steered into the wake makes the run theirs.
-    !projection.messages.some(
-      (candidate) => candidate.runId === run.id && candidate.createdBy === "user",
-    )
-  );
-}
-
-function isInterruptibleRunForShell(run: OrchestrationV2ThreadProjection["runs"][number]): boolean {
-  return run.status === "preparing" || run.status === "starting" || run.status === "running";
-}
-
-type ShellActivityRunStatus = "preparing" | "running" | "starting" | "waiting";
-
-function isActivityRunForShell(
-  run: OrchestrationV2ThreadProjection["runs"][number],
-): run is OrchestrationV2ThreadProjection["runs"][number] & {
-  readonly status: ShellActivityRunStatus;
-} {
-  return isInterruptibleRunForShell(run) || run.status === "waiting";
-}
-
-type ShellThreadState = {
-  readonly thread: OrchestrationV2ThreadProjection["thread"];
-  readonly latestRunId: RunId | null;
-  readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
-  readonly latestRunRequestedAt: DateTime.Utc | null;
-  readonly latestRunStartedAt: DateTime.Utc | null;
-  readonly latestRunCompletedAt: DateTime.Utc | null;
-  readonly latestRunStopRequested: boolean;
-  readonly latestRunBackgroundWake: boolean;
-  readonly activeRunId: RunId | null;
-  readonly blockedOnThreadWait: boolean;
-  readonly activityRunStatus: ShellActivityRunStatus | null;
-  readonly activityRunStartedAt: DateTime.Utc | null;
-  readonly lastError: string | null;
-  readonly lastErrorClass: OrchestrationV2ThreadShell["lastErrorClass"];
-  readonly lastErrorCode: OrchestrationV2ThreadShell["lastErrorCode"];
-  readonly usageLimitResetAt: OrchestrationV2ThreadShell["usageLimitResetAt"];
-  readonly pendingRuntimeRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
-  readonly latestUserMessageAt: DateTime.Utc | null;
-  readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
-  readonly hasActionableProposedPlan: boolean;
-  readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
-  readonly providerInstanceHistory: OrchestrationV2ThreadShell["providerInstanceHistory"];
-  readonly goal: OrchestrationV2ThreadShell["goal"];
-  readonly itemCount: number;
-  readonly runlessItemCount: number;
-  readonly updatedAt: OrchestrationV2ThreadProjection["updatedAt"];
-  readonly runsById: ReadonlyMap<RunId, ShellRun>;
-  readonly inheritedRunIds: ReadonlySet<RunId> | null;
-  readonly itemCountByRunId: ReadonlyMap<RunId, number>;
-};
-
-function shellStatusFromStoredRunStatus(status: string | null): OrchestrationV2ShellThreadStatus {
-  switch (status) {
-    case null:
-      return "idle";
-    case "preparing":
-    case "queued":
-    case "starting":
-    case "running":
-    case "waiting":
-    case "completed":
-    case "interrupted":
-    case "failed":
-    case "cancelled":
-    case "rolled_back":
-      return status;
-    default:
-      return "failed";
-  }
-}
-
-function itemCountThroughRun(input: {
-  readonly state: ShellThreadState;
-  readonly runId: RunId;
-  readonly forkCreatedAt: DateTime.Utc;
-  readonly inheritedRunIds: ReadonlySet<RunId> | null;
-}): number {
-  const runOrdinal = input.state.runsById.get(input.runId)?.ordinal;
-  if (runOrdinal === undefined) {
-    return 0;
-  }
-
-  let count = input.state.thread.historyOrigin === "v1_import" ? input.state.runlessItemCount : 0;
-  for (const [runId, itemCount] of input.state.itemCountByRunId) {
-    const itemRun = input.state.runsById.get(runId);
-    if (
-      itemRun !== undefined &&
-      itemRun.ordinal <= runOrdinal &&
-      (input.inheritedRunIds?.has(runId) ??
-        !isRolledBackBeforeFork(itemRun.rolledBackAt, input.forkCreatedAt))
-    ) {
-      count += itemCount;
-    }
-  }
-  return count;
-}
-
-function shellForkSourceIds(
-  rows: ReadonlyArray<{ readonly forked_from_run_source_thread_id: string | null }>,
-): ReadonlyArray<ThreadId> {
-  return [
-    ...new Set(
-      rows.flatMap((row) =>
-        row.forked_from_run_source_thread_id === null
-          ? []
-          : [ThreadId.make(row.forked_from_run_source_thread_id)],
-      ),
-    ),
-  ];
-}
-
-function visibleItemCountForShell(input: {
-  readonly threadId: ThreadId;
-  readonly statesByThreadId: ReadonlyMap<ThreadId, ShellThreadState>;
-  readonly seenThreadIds?: ReadonlySet<ThreadId>;
-}): number {
-  const state = input.statesByThreadId.get(input.threadId);
-  if (state === undefined) {
-    return 0;
-  }
-
-  const forkedFrom = inheritedRunFork(state.thread);
-  if (forkedFrom === null) {
-    return state.itemCount;
-  }
-
-  const seenThreadIds = input.seenThreadIds ?? new Set<ThreadId>();
-  if (seenThreadIds.has(state.thread.id)) {
-    return state.itemCount;
-  }
-
-  const sourceState = input.statesByThreadId.get(forkedFrom.threadId);
-  if (sourceState === undefined) {
-    return state.itemCount;
-  }
-
-  const inheritedPrefixCount =
-    inheritedRunFork(sourceState.thread) !== null
-      ? visibleItemCountForShell({
-          threadId: sourceState.thread.id,
-          statesByThreadId: input.statesByThreadId,
-          seenThreadIds: new Set([...seenThreadIds, state.thread.id]),
-        }) - sourceState.itemCount
-      : 0;
-
-  return (
-    inheritedPrefixCount +
-    itemCountThroughRun({
-      state: sourceState,
-      runId: forkedFrom.runId,
-      forkCreatedAt: state.thread.createdAt,
-      inheritedRunIds: state.inheritedRunIds,
-    }) +
-    1 +
-    state.itemCount
-  );
-}
-
-function shellFromState(input: {
-  readonly state: ShellThreadState;
-  readonly visibleItemCount: number;
-}): OrchestrationV2ThreadShell {
-  return {
-    createdBy: input.state.thread.createdBy,
-    creationSource: input.state.thread.creationSource,
-    id: input.state.thread.id,
-    projectId: input.state.thread.projectId,
-    title: input.state.thread.title,
-    providerInstanceId: input.state.thread.providerInstanceId,
-    modelSelection: input.state.thread.modelSelection,
-    runtimeMode: input.state.thread.runtimeMode,
-    interactionMode: input.state.thread.interactionMode,
-    branch: input.state.thread.branch,
-    worktreePath: input.state.thread.worktreePath,
-    pullRequests: threadPullRequestsOf(input.state.thread),
-    ...(input.state.thread.linkedPullRequest === undefined
-      ? {}
-      : { linkedPullRequest: input.state.thread.linkedPullRequest }),
-    ...(input.state.thread.branchPullRequest === undefined
-      ? {}
-      : { branchPullRequest: input.state.thread.branchPullRequest }),
-    ...(input.state.thread.issues === undefined ? {} : { issues: input.state.thread.issues }),
-    ...(input.state.thread.activeOrderKey === undefined
-      ? {}
-      : { activeOrderKey: input.state.thread.activeOrderKey }),
-    lineage: input.state.thread.lineage,
-    forkedFrom: input.state.thread.forkedFrom,
-    activeProviderThreadId: input.state.thread.activeProviderThreadId,
-    ...(input.state.thread.historyOrigin === undefined
-      ? {}
-      : { historyOrigin: input.state.thread.historyOrigin }),
-    ...(input.state.thread.linkOrigin === undefined
-      ? {}
-      : { linkOrigin: input.state.thread.linkOrigin }),
-    ...(input.state.thread.delegatedFrom === undefined
-      ? {}
-      : { delegatedFrom: input.state.thread.delegatedFrom }),
-    ...(input.state.thread.workflowRun === undefined
-      ? {}
-      : { workflowRun: input.state.thread.workflowRun }),
-    latestRunId: input.state.latestRunId,
-    latestRunRequestedAt: input.state.latestRunRequestedAt,
-    latestRunStartedAt: input.state.latestRunStartedAt,
-    latestRunCompletedAt: input.state.latestRunCompletedAt,
-    latestRunStopRequested: input.state.latestRunStopRequested,
-    latestRunBackgroundWake: input.state.latestRunBackgroundWake,
-    activeRunId: input.state.activeRunId,
-    blockedOnThreadWait: input.state.blockedOnThreadWait,
-    activityRunStatus: input.state.activityRunStatus,
-    activityRunStartedAt: input.state.activityRunStartedAt,
-    status: input.state.latestRunStatus,
-    lastError: input.state.lastError,
-    lastErrorClass: input.state.lastErrorClass,
-    lastErrorCode: input.state.lastErrorCode,
-    usageLimitResetAt: input.state.usageLimitResetAt,
-    pendingRuntimeRequest: input.state.pendingRuntimeRequest,
-    pendingGuestMessageCount: pendingGuestMessageCount(input.state.thread.guestShare),
-    latestVisibleMessage: null,
-    latestUserMessageAt: input.state.latestUserMessageAt,
-    latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
-    hasActionableProposedPlan: input.state.hasActionableProposedPlan,
-    pendingBackgroundTasks: input.state.pendingBackgroundTasks,
-    providerInstanceHistory: input.state.providerInstanceHistory,
-    goal: input.state.goal,
-    itemCount: input.state.itemCount,
-    visibleItemCount: input.visibleItemCount,
-    createdAt: input.state.thread.createdAt,
-    updatedAt: input.state.updatedAt,
-    archivedAt: input.state.thread.archivedAt,
-    settledOverride: input.state.thread.settledOverride,
-    settledAt: input.state.thread.settledAt,
-    unsettledAt: input.state.thread.unsettledAt ?? null,
-    snoozedUntil: input.state.thread.snoozedUntil ?? null,
-    snoozedAt: input.state.thread.snoozedAt ?? null,
-    pinnedAt: input.state.thread.pinnedAt ?? null,
-
-    autoSettleDisabledAt: input.state.thread.autoSettleDisabledAt ?? null,
-    pinOrderKey: input.state.thread.pinOrderKey ?? null,
-    ...(input.state.thread.tags?.length ? { tags: input.state.thread.tags } : {}),
-    ...(input.state.thread.toolOverrides === undefined
-      ? {}
-      : { toolOverrides: input.state.thread.toolOverrides }),
-    lastVisitedAt: input.state.thread.lastVisitedAt,
-    opens: input.state.thread.opens ?? null,
-    titleRegeneration: input.state.thread.titleRegeneration ?? null,
-    lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
-    limitRecovery: input.state.thread.limitRecovery ?? null,
-    deletedAt: input.state.thread.deletedAt,
-  };
-}
-
-// Dynamic tool output the client renders inline (HTML, MCP apps, viewed images, delegated
-// tasks, messages sent to the user), so its work group never defers. Mirrors the LIKE backfill
-// in migration 095, where a tool name counts anywhere after the first toolName. Searching from
-// that first one once avoids rescanning the payload for every nested toolName.
-const INLINE_WORK_OUTPUT = new RegExp(
-  `htmlRender|${MCP_APP_OUTPUT_KEY}|"viewedImagePath"|sentMessage`,
-  "i",
-);
-const TOOL_NAME_PREFIX = /"toolName":"/i;
-const INLINE_TOOL_NAME = /(?:delegate.task|send.to.user)"/is;
-
-const isInlineWorkOutput = (payloadJson: string) => {
-  if (INLINE_WORK_OUTPUT.test(payloadJson)) return true;
-  const toolName = TOOL_NAME_PREFIX.exec(payloadJson);
-  return (
-    toolName !== null &&
-    INLINE_TOOL_NAME.test(payloadJson.slice(toolName.index + toolName[0].length))
-  );
-};
 
 type ProjectionStoreServices = SqlClient.SqlClient | Digest.Digest;
 
@@ -2477,6 +321,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ELSE ${payload}
       END
     `;
+
     // Only a submission sets the output; a lifecycle write carries it as it was when read.
     const keepRecordedRunOutput = (payload: Statement.Fragment) => sql`
       CASE
@@ -2506,6 +351,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       readonly persistentOutput?: boolean;
       readonly deferredWork?: OrchestrationV2TurnItem["deferredWork"];
     };
+
     type TimelineIndexRow = {
       readonly sourceThreadId: ThreadId;
       readonly sourceItemId: TurnItemId;
@@ -2513,6 +359,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       readonly item: TimelineIndexItem;
       readonly synthetic?: OrchestrationV2TurnItem;
     };
+
     type TimelineIndex = {
       readonly records: ProjectionRecords<"runs" | "attempts">;
       /** The thread and every fork source the index read. */
@@ -2520,8 +367,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       readonly local: ReadonlyArray<TimelineIndexRow>;
       readonly visible: ReadonlyArray<TimelineIndexRow>;
     };
+
     // Least recently used first; a few cover clients scrolling side by side without pinning every thread.
     const TIMELINE_INDEX_CACHE_LIMIT = 8;
+
     const timelineIndexes = new Map<
       string,
       { readonly sequence: number; readonly index: TimelineIndex }
@@ -6155,6 +4004,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       `;
       if (rows.length === 0) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
     });
+
     const controlReadError = (threadId: ThreadId) => (cause: unknown) =>
       isProjectionStoreThreadNotFoundError(cause)
         ? cause
@@ -6870,6 +4720,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+
     // Tool output reaches the export unchanged, so the bytes of its text, also inside a structured
     // result, are a floor for the export. Other stored bytes are not: decoding drops fields. A
     // rolled back run is the only way the export hides a tool row, and rows a fork inherits only
@@ -6905,6 +4756,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows[0]?.bytes ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+
     const getRunCount: ProjectionStoreV2Shape["getRunCount"] = (threadId) =>
       sql<{
         count: number;
@@ -6912,6 +4764,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+
     const getSubagentCount: ProjectionStoreV2Shape["getSubagentCount"] = (threadId) =>
       sql<{
         count: number;
@@ -6919,6 +4772,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+
     const listAppOwnedChildThreadIds: ProjectionStoreV2Shape["listAppOwnedChildThreadIds"] = (
       threadId,
     ) =>
@@ -6929,6 +4783,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => [...new Set(rows.map((row) => ThreadId.make(row.child_thread_id)))]),
         Effect.mapError(controlReadError(threadId)),
       );
+
     const hasPendingDelegatedCompletion: ProjectionStoreV2Shape["hasPendingDelegatedCompletion"] =
       Effect.fn("ProjectionStore.hasPendingDelegatedCompletion")((childThreadId) =>
         sql`SELECT 1 FROM orchestration_v2_projection_subagents AS task
@@ -6943,6 +4798,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           Effect.mapError(controlReadError(childThreadId)),
         ),
       );
+
     const getNextTurnItemOrdinal: ProjectionStoreV2Shape["getNextTurnItemOrdinal"] = (threadId) =>
       sql<{ ordinal: number | null }>`SELECT MAX(ordinal) AS ordinal
         FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`.pipe(
@@ -7409,6 +5265,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows[0]?.sequence ?? 0),
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
       );
+
     const readSnapshotTimelineIndex = Effect.fn("ProjectionStore.readSnapshotTimelineIndex")(
       function* (threadId: ThreadId, includeAttempts: boolean) {
         const key = `${includeAttempts ? "work" : "plain"}:${threadId}`;
@@ -7500,6 +5357,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ...(row.message_id === null ? {} : { messageId: MessageId.make(row.message_id) }),
       }));
     });
+
     const localTimelineRow = (item: TimelineIndexItem): TimelineIndexRow => ({
       sourceThreadId: item.threadId,
       sourceItemId: item.id,
@@ -7642,7 +5500,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readTimelineWindow(threadId, includePersistentOutput, where, limit),
       };
     });
+
     type LocalTimeline = NonNullable<Effect.Success<ReturnType<typeof openLocalTimeline>>>;
+
     type IndexedTimelineRow = TimelineIndexRow & {
       readonly position: number;
       readonly canonicalPosition: number;
@@ -8496,6 +6356,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
       )`;
     };
+
     // Mirrors isSilentRunForShell.
     const isSilentShellRun = (alias: string) => {
       const run = sql.literal(alias);
@@ -8513,6 +6374,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
       )`;
     };
+
     // The newest run not held or outlived before it started, matching latestUnheldRun.
     const presentedShellRunId = (threadId: Statement.Fragment) => sql`(
       SELECT candidate.run_id
@@ -9254,14 +7116,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     // The minute sweeps reread mostly unchanged rows; reuse a thread's decode while its payload digest matches.
     const textEncoder = new TextEncoder();
+
     const decodedPullRequestThreads = new Map<
       string,
       { readonly digest: string; readonly thread: ProjectionThreadPullRequests }
     >();
+
     const pullRequestSweepIds = {
       active: new Set<string>(),
       includeArchived: new Set<string>(),
     };
+
     const getThreadsWithPullRequests: ProjectionStoreV2Shape["getThreadsWithPullRequests"] =
       Effect.fn("ProjectionStore.getThreadsWithPullRequests")(
         function* (threadId, options) {
@@ -9823,10 +7688,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql.literal(
         `CASE WHEN json_valid(t.payload_json) THEN ${read}(t.payload_json, '${path}') END`,
       );
+
     // The planner otherwise scans the whole (thread_id, type, status) index for this list.
     const PENDING_ITEMS_INDEX = sql.literal(
       "INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx",
     );
+
     const listActiveShellIndex = Effect.fn("ProjectionStore.listActiveShellIndex")(function* () {
       const rows = yield* sql<{
         readonly thread_id: string;
