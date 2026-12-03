@@ -1,10 +1,14 @@
 import * as Effect from "effect/Effect";
+import { allowTaskTransition } from "../orchestration-v2/taskLifecycle.ts";
 import { type BotReclaimState, type BotTaskRecord, EMPTY_RECLAIM_STATE } from "./types.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
+import { enqueuePostMergePending } from "./BotCollabStorePostMerge.ts";
 import {
   type RawTaskRow,
+  type NewOutboxInput,
   SETTLED_BEFORE_REPLY_ANSWER,
+  botTaskLifecycleState,
   encodeJson,
   decodeTask,
   parseJson,
@@ -16,6 +20,53 @@ export const makeTaskLifecycleOps = (
 ) => {
   const { sql, bumpSnapshotIf, bumpVersion, insertEventRow, insertOutboxRow } = ctx;
   const { getTask } = deps;
+
+  const recordTaskTerminal = Effect.fn("BotCollabStore.recordTaskTerminal")(function* (
+    row: Pick<
+      RawTaskRow,
+      "id" | "run_id" | "dispatch_id" | "title" | "status" | "summary" | "worker_thread_id"
+    >,
+    now: string,
+    payload: Record<string, unknown>,
+    outbox?: NewOutboxInput,
+  ) {
+    yield* insertEventRow({
+      runId: row.run_id,
+      taskId: row.id,
+      eventType: "task.terminal",
+      payload: { ...payload, status: row.status, dispatchId: row.dispatch_id },
+      createdAt: now,
+    });
+    if (outbox) {
+      yield* insertOutboxRow(outbox);
+      return;
+    }
+    const [run] = yield* sql<{
+      readonly project_id: string;
+      readonly coordinator_thread_id: string;
+    }>`
+      SELECT project_id, coordinator_thread_id FROM bot_collab_runs WHERE id = ${row.run_id}
+    `;
+    if (!run) return;
+    const dedupeKey = `task-terminal:${row.id}:${row.dispatch_id ?? "queued"}`;
+    yield* insertOutboxRow({
+      id: `botout:${dedupeKey}`,
+      dedupeKey,
+      kind: "coordinator_wake",
+      runId: row.run_id,
+      taskId: row.id,
+      projectId: run.project_id,
+      targetThreadId: run.coordinator_thread_id,
+      senderThreadId: row.worker_thread_id,
+      waitForRunId: null,
+      text: `[Bot Worker Done] ${row.id} (${row.title}): ${row.status}\n${row.summary ?? ""}`,
+      commandId: `bot:${dedupeKey}`,
+      messageId: `bot-msg:${dedupeKey}`,
+      mode: "queue",
+      nextAttemptAtMs: Date.parse(now),
+      createdAt: now,
+    });
+  });
 
   const attachWorkerThread: BotCollabStore["Service"]["attachWorkerThread"] = (input) =>
     sql<RawTaskRow>`
@@ -86,6 +137,12 @@ export const makeTaskLifecycleOps = (
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const task = yield* getTask(input.taskId);
+          if (
+            !task ||
+            !(yield* allowTaskTransition(task.id, botTaskLifecycleState(task), "waiting_gate"))
+          )
+            return false;
           const rows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET status = 'waiting_gate', updated_at = ${input.now}
@@ -126,6 +183,12 @@ export const makeTaskLifecycleOps = (
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const task = yield* getTask(input.taskId);
+          if (
+            !task ||
+            !(yield* allowTaskTransition(task.id, botTaskLifecycleState(task), "failed"))
+          )
+            return null;
           const clockRows = yield* sql<{
             readonly work_elapsed_ms: number | null;
             readonly work_counting_since: string | null;
@@ -183,9 +246,7 @@ export const makeTaskLifecycleOps = (
               createdAt: input.now,
             });
           }
-          if (input.outbox) {
-            yield* insertOutboxRow(input.outbox);
-          }
+          yield* recordTaskTerminal(row, input.now, { summary: input.summary }, input.outbox);
           return decodeTask(row);
         }),
       )
@@ -254,6 +315,7 @@ export const makeTaskLifecycleOps = (
             WHERE id = ${input.taskId}
               AND dispatch_id = ${input.dispatchId}
               AND status = 'running'
+              AND takeover_state IS NULL
               AND COALESCE(last_activity_at, updated_at) = ${input.expectedActivityAt}
             RETURNING *
           `;
@@ -313,7 +375,10 @@ export const makeTaskLifecycleOps = (
               work_alerts_sent = ${nextAlerts}
             WHERE id = ${input.taskId}
               AND COALESCE(work_alerts_sent, 0) = ${alerts}
-              AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
+              AND dispatch_id IS ${input.dispatchId}
+              AND takeover_state IS NULL
+              AND COALESCE(merge_state, '') != 'merging'
+              AND (status IN ('running', 'stuck') OR (${input.countable ? 1 : 0} = 0 AND status IN ('queued', 'waiting_reply', 'waiting_gate')))
             RETURNING id
           `;
           if (!updated[0]) return { elapsedMs: elapsed, alerted: false };
@@ -415,6 +480,12 @@ export const makeTaskLifecycleOps = (
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const task = yield* getTask(input.taskId);
+          if (
+            !task ||
+            !(yield* allowTaskTransition(task.id, botTaskLifecycleState(task), "queued"))
+          )
+            return null;
           const rows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET
@@ -426,6 +497,12 @@ export const makeTaskLifecycleOps = (
               queue_json = NULL,
               worker_done_submitted_at = NULL,
               result_status = NULL,
+              summary = NULL,
+              result = NULL,
+              board_json = NULL,
+              changed_files_json = '[]',
+              needs_coordinator = 0,
+              needs_coordinator_reason = NULL,
               error_message = NULL,
               work_counting_since = NULL,
               spec = ${input.spec},
@@ -492,6 +569,12 @@ export const makeTaskLifecycleOps = (
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const task = yield* getTask(input.taskId);
+          if (
+            !task ||
+            !(yield* allowTaskTransition(task.id, botTaskLifecycleState(task), "cancelled"))
+          )
+            return { updated: false, task };
           const clockRows = yield* sql<{
             readonly work_elapsed_ms: number | null;
             readonly work_counting_since: string | null;
@@ -509,16 +592,20 @@ export const makeTaskLifecycleOps = (
           const rows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET
-              status = 'failed',
-              result_status = 'failed',
+              status = 'cancelled',
+              result_status = NULL,
               summary = 'Cancelled.',
               error_message = 'Cancelled.',
+              queue_json = NULL,
+              merge_state = NULL,
+              merge_stage = NULL,
               stuck_notified_at = NULL,
               work_elapsed_ms = ${settledElapsedMs},
               work_counting_since = NULL,
               updated_at = ${input.now}
             WHERE id = ${input.taskId}
               AND status IN ('queued', 'waiting_gate', 'running', 'waiting_reply', 'stuck')
+              AND COALESCE(merge_state, '') != 'merging'
             RETURNING *
           `;
           const row = rows[0];
@@ -540,13 +627,7 @@ export const makeTaskLifecycleOps = (
             SET status = 'dead', last_error = 'Task cancelled.'
             WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
           `;
-          yield* insertEventRow({
-            runId: row.run_id,
-            taskId: row.id,
-            eventType: "task.failed",
-            payload: { reason: "cancelled" },
-            createdAt: input.now,
-          });
+          yield* recordTaskTerminal(row, input.now, { reason: "cancelled" });
           return { updated: true, task: decodeTask(row) };
         }),
       )
@@ -652,13 +733,7 @@ export const makeTaskLifecycleOps = (
               `;
             }
           }
-          yield* insertEventRow({
-            runId: input.runId,
-            taskId: input.taskId,
-            eventType: "task.cancelled",
-            payload: input.eventPayload,
-            createdAt: input.now,
-          });
+          yield* recordTaskTerminal(row, input.now, { detail: input.eventPayload });
           return { updated: true, task: decodeTask(row) };
         }),
       )
@@ -761,13 +836,12 @@ export const makeTaskLifecycleOps = (
             payload: input.eventPayload,
             createdAt: input.now,
           });
-          yield* insertEventRow({
-            runId: input.runId,
-            taskId: input.sourceTaskId,
-            eventType: "task.cancelled",
-            payload: { reason: "merged", mergedIntoTaskId: input.targetTaskId },
-            createdAt: input.now,
-          });
+          if (updatedSources[0]) {
+            yield* recordTaskTerminal(updatedSources[0], input.now, {
+              reason: "merged",
+              mergedIntoTaskId: input.targetTaskId,
+            });
+          }
           return {
             updated: true,
             targetTask: updatedTargets[0] ? decodeTask(updatedTargets[0]) : null,
@@ -886,10 +960,94 @@ export const makeTaskLifecycleOps = (
       )
       .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
-  const submitWorkerDoneOnce: BotCollabStore["Service"]["submitWorkerDoneOnce"] = (input) =>
+  const idleWorker = (input: {
+    taskId: string;
+    workerThreadId: string;
+    latestRunId: string | null;
+  }) => sql`
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${input.workerThreadId}
+        AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))
+    AND (SELECT run_id FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${input.workerThreadId} ORDER BY ordinal DESC LIMIT 1)
+      IS ${input.latestRunId}
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests
+      WHERE thread_id = ${input.workerThreadId} AND status = 'pending')
+    AND NOT EXISTS (SELECT 1 FROM bot_collab_outbox
+      WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
+        AND dedupe_key GLOB 'reply-batch:*')
+    AND NOT EXISTS (SELECT 1 FROM bot_collab_questions
+      WHERE task_id = ${input.taskId} AND status = 'pending')
+  `;
+
+  const saveWorkerReport: BotCollabStore["Service"]["saveWorkerReport"] = (input) =>
+    sql<RawTaskRow>`
+      UPDATE bot_collab_tasks
+      SET summary = ${input.summary}, result = ${input.result},
+          board_json = ${input.board ? encodeJson(input.board) : null},
+          changed_files_json = ${encodeJson(input.changedFiles)},
+          needs_coordinator = ${input.needsCoordinator ? 1 : 0},
+          needs_coordinator_reason = ${input.needsCoordinatorReason}, updated_at = ${input.now}
+      WHERE id = ${input.taskId} AND dispatch_id = ${input.dispatchId}
+        AND worker_thread_id = ${input.workerThreadId} AND takeover_state IS NULL
+        AND status IN ('running', 'stuck', 'waiting_reply')
+        AND COALESCE(merge_state, '') != 'merging'
+      RETURNING *
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? decodeTask(rows[0]) : null)),
+      Effect.tap(bumpSnapshotIf),
+      Effect.orDie,
+    );
+
+  const beginWorkerLanding: BotCollabStore["Service"]["beginWorkerLanding"] = (input) =>
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const task = yield* getTask(input.taskId);
+          if (
+            task?.dispatchId !== input.dispatchId ||
+            task.workerThreadId !== input.workerThreadId ||
+            task.takeoverState === "stopping" ||
+            (task.status !== "running" && task.status !== "stuck")
+          )
+            return false;
+          if (
+            task.mergeState !== "merging" &&
+            !(yield* allowTaskTransition(task.id, botTaskLifecycleState(task), "landing"))
+          )
+            return false;
+          const rows = yield* sql<{ readonly id: string }>`
+        UPDATE bot_collab_tasks SET merge_state = 'merging', merge_stage = 'landing',
+          merge_started_at = COALESCE(merge_started_at, ${input.now}), updated_at = ${input.now}
+        WHERE id = ${input.taskId} AND (worker_done_submitted_at IS NULL OR merge_state = 'merging')
+          ${idleWorker(input)}
+        RETURNING id
+      `;
+          if (!rows[0]) return false;
+          if (task.mergeState !== "merging") {
+            yield* insertEventRow({
+              runId: task.runId,
+              taskId: task.id,
+              eventType: "task.landing",
+              payload: { dispatchId: input.dispatchId },
+              createdAt: input.now,
+            });
+          }
+          return true;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const settleWorkerTask: BotCollabStore["Service"]["settleWorkerTask"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const task = yield* getTask(input.taskId);
+          if (!task || (task.status !== "running" && task.status !== "stuck")) return false;
+          if (
+            !(yield* allowTaskTransition(task.id, botTaskLifecycleState(task), input.resultStatus))
+          )
+            return false;
           const clockRows = yield* sql<{
             readonly work_elapsed_ms: number | null;
             readonly work_counting_since: string | null;
@@ -904,7 +1062,7 @@ export const makeTaskLifecycleOps = (
             clockRows[0]?.work_counting_since ?? null,
             input.now,
           );
-          const rows = yield* sql<{ readonly id: string; readonly run_id: string }>`
+          const rows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET
               status = ${input.resultStatus},
@@ -914,6 +1072,10 @@ export const makeTaskLifecycleOps = (
               board_json = ${input.board ? encodeJson(input.board) : null},
               changed_files_json = ${encodeJson(input.changedFiles)},
               worker_done_submitted_at = ${input.now},
+              queue_json = NULL,
+              merged_commit_sha = ${input.settlement.commitSha},
+              merge_note = ${input.settlement.mergeNote},
+              pre_commit_exit_code = ${input.settlement.preCommitExitCode},
               error_message = ${input.resultStatus === "failed" ? input.summary : null},
               last_activity_at = ${input.now},
               stuck_notified_at = NULL,
@@ -935,8 +1097,10 @@ export const makeTaskLifecycleOps = (
               AND worker_thread_id = ${input.workerThreadId}
               AND dispatch_id = ${input.dispatchId}
               AND status IN ('running', 'stuck')
-              AND worker_done_submitted_at IS NULL
-            RETURNING id, run_id
+              AND takeover_state IS NULL
+              AND (worker_done_submitted_at IS NULL OR merge_state = 'merging')
+              ${idleWorker({ ...input, latestRunId: input.settlement.latestRunId })}
+            RETURNING *
           `;
           const row = rows[0];
           if (!row) return false;
@@ -954,18 +1118,25 @@ export const makeTaskLifecycleOps = (
             SET status = 'dead', last_error = 'Worker already finished.'
             WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
           `;
-          yield* insertEventRow({
-            runId: row.run_id,
-            taskId: row.id,
-            eventType: "task.worker_done",
-            payload: {
-              dispatchId: input.dispatchId,
-              status: input.resultStatus,
+          yield* recordTaskTerminal(
+            row,
+            input.now,
+            {
               summary: input.summary,
               changedFiles: input.changedFiles,
+              commitSha: input.settlement.commitSha,
             },
-            createdAt: input.now,
-          });
+            input.settlement.outbox,
+          );
+          if (input.settlement.enqueuePostMerge && input.settlement.commitSha !== null) {
+            yield* enqueuePostMergePending(sql, {
+              ...input.settlement.enqueuePostMerge,
+              runId: row.run_id,
+              taskId: row.id,
+              sha: input.settlement.commitSha,
+              now: input.now,
+            });
+          }
           return true;
         }),
       )
@@ -1007,7 +1178,9 @@ export const makeTaskLifecycleOps = (
     getReclaimState,
     updateReclaimState,
     markTaskWorktreeCleaned,
-    submitWorkerDoneOnce,
+    saveWorkerReport,
+    beginWorkerLanding,
+    settleWorkerTask,
     setTaskQueue,
   };
 };

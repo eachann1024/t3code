@@ -453,9 +453,12 @@ export function delegatedTaskProgress(
     projection.providerThreads.some((thread) =>
       backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
     );
-  const resultRun = workRuns
-    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
-    .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+  const resultRun =
+    workRuns
+      .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
+      .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0] ??
+    workRuns.toReversed().find((run) => terminal(run.status)) ??
+    projection.runs.toReversed().find((run) => terminal(run.status));
   return {
     state:
       active || awaitsUserRun || resultRun === undefined

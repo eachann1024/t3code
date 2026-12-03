@@ -174,7 +174,7 @@ const BotReplyTool = Tool.make("bot_reply", {
 
 const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   description:
-    'Worker only. Commit in your assigned folder and report once per dispatch or merge handback. Write `summary` for the owner in up to 3 plain lines. Set `needsCoordinator` and a one-line reason if action or an owner notice is needed. Optional `board` for 3+ metrics or structured comparisons: `{"blocks":[{"t":"kpi","items":[{"l":"Fixed","v":3}]}]}`. Other blocks: bars, line, table (`cols`, `rows`), cards.',
+    'Worker only. T3 settles the task when the provider run ends. Optionally attach a `summary` for the owner in up to 3 plain lines, a detailed `result`, and a `board` for 3+ metrics or structured comparisons. Example board: `{"blocks":[{"t":"kpi","items":[{"l":"Fixed","v":3}]}]}`. Use `needsCoordinator` and a one-line reason for an owner notice. The `status` field is accepted for compatibility.',
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -196,7 +196,7 @@ const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Submit bot worker completion")
+  .annotate(Tool.Title, "Attach a bot worker report")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 

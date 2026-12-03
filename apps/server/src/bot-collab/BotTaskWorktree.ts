@@ -199,23 +199,87 @@ export const ownerDirtyFiles = Effect.fn("BotTaskWorktree.ownerDirtyFiles")(func
   return status.ok ? lines(status.stdout).map((line) => line.slice(3)) : [];
 });
 
+// HEAD's reflog is local to the task worktree. The target branch's reflog also contains
+// the owner's and other workers' commits, even when the task started from the same base.
+const landedWorktreeCommit = Effect.fn("BotTaskWorktree.landedWorktreeCommit")(function* (
+  git: Git,
+  worktreePath: string,
+  targetRef: string,
+) {
+  const head = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
+  if (!head.ok) return null;
+  const reflog = yield* run(git, worktreePath, ["reflog", "show", "--format=%H%x09%gs", "HEAD"]);
+  if (!reflog.ok) return null;
+  const authored = new Set(
+    lines(reflog.stdout).flatMap((entry) => {
+      const [sha, action] = entry.split("\t", 2);
+      return sha &&
+        /^(commit(?: \([^)]*\))?|cherry-pick|rebase \((pick|continue|squash|fixup)\)):/.test(
+          action ?? "",
+        )
+        ? [sha]
+        : [];
+    }),
+  );
+  if (!authored.has(head.stdout)) return null;
+  const landed = yield* run(git, worktreePath, [
+    "merge-base",
+    "--is-ancestor",
+    head.stdout,
+    targetRef,
+  ]);
+  if (!landed.ok) return null;
+  const history = yield* run(git, worktreePath, [
+    "rev-list",
+    "--first-parent",
+    `--max-count=${authored.size + 1}`,
+    head.stdout,
+  ]);
+  if (!history.ok) return null;
+  const baseHead = lines(history.stdout).find((sha) => !authored.has(sha)) ?? null;
+  const diff = yield* run(
+    git,
+    worktreePath,
+    baseHead === null
+      ? ["diff-tree", "--root", "--no-commit-id", "--no-renames", "--name-only", "-r", head.stdout]
+      : ["diff", "--no-renames", "--name-only", baseHead, head.stdout],
+  );
+  if (!diff.ok) return null;
+  return {
+    kind: "committed" as const,
+    commitSha: head.stdout,
+    baseHead,
+    changedFiles: lines(diff.stdout),
+    autoCommitted: false,
+  };
+});
+
+type LandedCommit = {
+  readonly kind: "committed";
+  readonly commitSha: string;
+  readonly baseHead: string | null;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly autoCommitted: boolean;
+  readonly hookVerified?: boolean;
+};
+
 export type LandOutcome =
   | { readonly kind: "nothing"; readonly changedFiles: ReadonlyArray<string> }
-  | {
-      readonly kind: "committed";
-      readonly commitSha: string;
-      readonly baseHead: string | null;
-      readonly changedFiles: ReadonlyArray<string>;
-      readonly autoCommitted: boolean;
-    }
+  | LandedCommit
   /** The change does not apply on the latest target, or would overwrite the owner's uncommitted files. */
   | { readonly kind: "conflict"; readonly files: ReadonlyArray<string>; readonly reason: string }
-  | { readonly kind: "hook_failed"; readonly reason: string }
+  /** The hook ran in the task worktree. */
+  | { readonly kind: "hook_failed"; readonly reason: string; readonly exitCode: number }
+  | {
+      readonly kind: "check_failed";
+      readonly reason: string;
+      readonly commit: LandedCommit | null;
+    }
   | { readonly kind: "not_ready"; readonly reason: string };
 
 /**
  * One merge-queue turn; the caller holds the repository's merge lock. Commits leftovers, rebases
- * onto the latest target, re-runs the pre-commit hook when the base moved, then fast-forwards.
+ * onto the latest target, verifies the commit and runs the configured check, then fast-forwards.
  */
 export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(function* (
   git: Git,
@@ -224,11 +288,28 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
     readonly targetBranch: string;
     readonly worktreePath: string;
     readonly commitTitle: string;
+    readonly check?:
+      | ((
+          cwd: string,
+          base: string | null,
+        ) => Effect.Effect<{
+          readonly ok: boolean;
+          readonly exitCode: number | null;
+          readonly output: string;
+        }>)
+      | undefined;
   },
 ) {
-  const { repoPath, targetBranch, worktreePath } = input;
+  const { repoPath, targetBranch, worktreePath, check } = input;
   const targetRef = `refs/heads/${targetBranch}`;
   const title = input.commitTitle.replace(/[\r\n]+/g, " ").trim() || "bot: apply task changes";
+  const checkFailure = Effect.fn("BotTaskWorktree.checkFailure")(function* (base: string | null) {
+    if (check === undefined) return null;
+    const result = yield* check(worktreePath, base);
+    return result.ok
+      ? null
+      : `Repository check failed (exit ${result.exitCode}): ${tail(result.output)}`;
+  });
 
   const status = yield* run(git, worktreePath, ["status", "--porcelain"]);
   if (!status.ok) {
@@ -237,14 +318,28 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
       reason: `git status failed: ${tail(status.stderr)}`,
     } satisfies LandOutcome;
   }
+  const alreadyLanded =
+    status.stdout === "" ? yield* landedWorktreeCommit(git, worktreePath, targetRef) : null;
+  if (alreadyLanded !== null) {
+    const reason = yield* checkFailure(alreadyLanded.baseHead);
+    return reason === null
+      ? alreadyLanded
+      : ({ kind: "check_failed", reason, commit: alreadyLanded } satisfies LandOutcome);
+  }
   let autoCommitted = false;
   if (status.stdout !== "") {
-    yield* run(git, worktreePath, ["add", "-A"]);
+    const added = yield* run(git, worktreePath, ["add", "-A"]);
+    if (!added.ok)
+      return {
+        kind: "not_ready",
+        reason: `git add failed: ${tail(added.stderr)}`,
+      } satisfies LandOutcome;
     const commit = yield* run(git, worktreePath, ["commit", "-m", title], HOOK_TIMEOUT_MS);
     if (!commit.ok) {
       yield* run(git, worktreePath, ["reset", "-q"]);
       return {
         kind: "hook_failed",
+        exitCode: commit.exitCode,
         reason: `git commit failed in ${worktreePath} (exit ${commit.exitCode}): ${tail(commit.stderr || commit.stdout)}`,
       } satisfies LandOutcome;
     }
@@ -261,11 +356,13 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
     }
     const ahead = yield* run(git, worktreePath, ["rev-list", "--count", `${tip.stdout}..HEAD`]);
     if (ahead.ok && ahead.stdout === "0") {
-      return { kind: "nothing", changedFiles: [] } satisfies LandOutcome;
+      return (
+        (yield* landedWorktreeCommit(git, worktreePath, targetRef)) ??
+        ({ kind: "nothing", changedFiles: [] } satisfies LandOutcome)
+      );
     }
     const base = yield* run(git, worktreePath, ["merge-base", "HEAD", tip.stdout]);
     if (!base.ok || base.stdout !== tip.stdout) {
-      const original = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
       const rebased = yield* run(git, worktreePath, ["rebase", tip.stdout], HOOK_TIMEOUT_MS);
       if (!rebased.ok) {
         const unmerged = yield* run(git, worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
@@ -280,9 +377,18 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
               : `Rebasing onto the latest ${targetBranch} failed: ${tail(rebased.stderr || rebased.stdout)}`,
         } satisfies LandOutcome;
       }
-      // The hook passed on the old base; check the whole change again on the new one.
+    }
+    if (!autoCommitted || !base.ok || base.stdout !== tip.stdout) {
+      // Verify the complete staged patch on the exact base being landed.
       const rebasedHead = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
-      yield* run(git, worktreePath, ["reset", "--soft", tip.stdout]);
+      if (rebasedHead.stdout === tip.stdout)
+        return { kind: "nothing", changedFiles: [] } satisfies LandOutcome;
+      const reset = yield* run(git, worktreePath, ["reset", "--soft", tip.stdout]);
+      if (!reset.ok)
+        return {
+          kind: "not_ready",
+          reason: `git reset failed: ${tail(reset.stderr)}`,
+        } satisfies LandOutcome;
       const single = ahead.stdout === "1";
       const squash = yield* run(
         git,
@@ -294,11 +400,15 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
         yield* run(git, worktreePath, ["reset", "--soft", rebasedHead.stdout]);
         return {
           kind: "hook_failed",
-          reason: `The pre-commit hook failed on your change rebased onto the latest ${targetBranch} (your commits before the rebase: ${original.stdout.slice(0, 12)}): ${tail(squash.stderr || squash.stdout)}`,
+          exitCode: squash.exitCode,
+          reason: `The pre-commit hook failed on the staged change for ${targetBranch}: ${tail(squash.stderr || squash.stdout)}`,
         } satisfies LandOutcome;
       }
     }
     const head = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
+    const reason = yield* checkFailure(tip.stdout);
+    if (reason !== null)
+      return { kind: "check_failed", reason, commit: null } satisfies LandOutcome;
     const checkedOut = yield* run(git, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
     const landed =
       checkedOut.ok && checkedOut.stdout === targetBranch
@@ -316,6 +426,7 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
         baseHead: tip.stdout,
         changedFiles: lines(changed.stdout),
         autoCommitted,
+        hookVerified: true,
       } satisfies LandOutcome;
     }
     const tipNow = yield* run(git, repoPath, ["rev-parse", "--verify", targetRef]);

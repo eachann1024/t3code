@@ -21,6 +21,7 @@ export const prepareBotWakes = (
     );
     for (const message of chronological.reverse()) {
       const source = byMessageId.get(message.id);
+      if (source?.dedupeKey.startsWith("report-reminder:")) continue;
       // Older outbox rows could mix several alerts and questions under a single key.
       if (source === undefined || source.combined) {
         const nativePrefix = "bot-msg:native-ask:";
@@ -75,6 +76,7 @@ export const prepareBotWakes = (
           kind === "stuck-rewake" ||
           kind === "work-limit" ||
           kind === "done" ||
+          kind === "task-terminal" ||
           kind === "fail" ||
           kind === "escalate")
       ) {
@@ -88,20 +90,35 @@ export const prepareBotWakes = (
             dispatchId !== task.dispatchId)
         )
           continue;
+        if (kind === "task-terminal") {
+          if (
+            dispatchId !== (task.dispatchId ?? "queued") ||
+            (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled")
+          )
+            continue;
+          stateKey = `terminal:${task.id}:${dispatchId}`;
+        }
         if (kind === "done" && task.resultStatus !== "completed" && task.resultStatus !== "failed")
           continue;
         if (kind === "fail" && task.status !== "failed") continue;
-        if (kind === "stuck" || kind === "stuck-rewake") {
-          if (task.status !== "stuck") continue;
-          stateKey = `stuck:${task.id}`;
-        } else if (kind === "work-limit" || kind === "escalate") {
+        if (kind === "stuck" || kind === "stuck-rewake" || kind === "work-limit") {
+          const suffix = source.dedupeKey.slice(`${kind}:${task.id}:${dispatchId}:`.length);
           if (
-            task.status === "completed" ||
-            task.status === "failed" ||
-            task.status === "cancelled"
+            dispatchId !== task.dispatchId ||
+            task.takeoverState === "stopping" ||
+            task.mergeState === "merging" ||
+            (kind === "stuck" &&
+              (task.status !== "stuck" || suffix !== (task.lastActivityAt ?? task.updatedAt))) ||
+            (kind === "stuck-rewake" &&
+              (task.status !== "stuck" ||
+                task.stuckNotifiedAt === null ||
+                !suffix.startsWith(`${task.stuckNotifiedAt}:`))) ||
+            (kind === "work-limit" && task.status !== "running" && task.status !== "stuck")
           )
             continue;
-          stateKey = `${kind}:${task.id}`;
+          stateKey = `${kind === "work-limit" ? kind : "stuck"}:${task.id}`;
+        } else if (kind === "escalate") {
+          continue;
         }
       }
       if (stateKey !== undefined) {

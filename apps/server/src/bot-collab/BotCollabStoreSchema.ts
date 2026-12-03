@@ -271,6 +271,11 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
       ON bot_collab_outbox (status, next_attempt_at_ms ASC)
     `;
     yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_task_wakes
+      ON bot_collab_outbox (task_id, created_at)
+      WHERE kind = 'coordinator_wake' AND task_id IS NOT NULL
+    `;
+    yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_queue_check
       ON bot_collab_outbox (message_id)
       WHERE status = 'delivered' AND queue_noticed_at IS NULL

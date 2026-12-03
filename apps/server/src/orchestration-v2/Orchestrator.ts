@@ -176,7 +176,7 @@ import {
   isBufferedProviderNotification,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
-import { EventSinkV2 } from "./EventSink.ts";
+import { EventSinkV2, type EventSinkV2Error } from "./EventSink.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -236,6 +236,7 @@ import {
   endRunlessRootTurns,
   makeSubagentChildThread,
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
+  subagentHoldsCompletion,
   subagentResultForRun,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
@@ -248,6 +249,7 @@ import {
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import { allowTaskTransition, type TaskLifecycleState } from "./taskLifecycle.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -436,6 +438,10 @@ export interface OrchestratorV2DispatchResult {
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
+  readonly delegatedTaskTerminals: (input?: {
+    readonly threadId?: ThreadId;
+    readonly afterSequence?: number;
+  }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
     options?: { readonly sourceRunId?: RunId; readonly completedRunId?: RunId },
@@ -1194,6 +1200,23 @@ function selectDelegatedCompletionTasks(
     }
   }
   return { ready, nextDeadline };
+}
+
+function delegatedLifecycleState(status: OrchestrationV2Subagent["status"]): TaskLifecycleState {
+  switch (status) {
+    case "pending":
+    case "idle":
+      return "queued";
+    case "waiting":
+      return "waiting_question";
+    case "interrupted":
+      return "cancelled";
+    case "running":
+    case "completed":
+    case "failed":
+    case "cancelled":
+      return status;
+  }
 }
 
 function delegatedTaskTerminalStatus(
@@ -16270,7 +16293,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         controls.runsFloor !== undefined &&
         (progress.resultRun === undefined || !ranSince(progress.resultRun, controls.runsFloor))
       ) {
-        const all = yield* withHeldMessages(yield* readAllDelegatedChildControls(childThreadId));
+        const all: DelegatedChildControls = yield* withHeldMessages(
+          yield* readAllDelegatedChildControls(childThreadId),
+        );
         return { controls: all, progress: delegatedTaskProgress(all, options) };
       }
       return { controls, progress };
@@ -16322,6 +16347,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? "waiting"
               : "running";
         if (task.result !== null || task.status === status) return;
+        const from = delegatedLifecycleState(task.status);
+        const to = delegatedLifecycleState(status);
+        if (from !== to && !(yield* allowTaskTransition(task.id, from, to))) return;
         const parent = yield* projectionStore.getThreadRecords(
           childControls.thread.lineage.parentThreadId,
           ["nodes", "turnItems"],
@@ -16446,9 +16474,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           candidate.origin === "app_owned" &&
           candidate.childThreadId === childThreadId,
       );
-      if (task === undefined) {
-        return;
-      }
+      if (task === undefined) return;
       // A cancelled task's completed run ends it interrupted, as does one whose provider turn its
       // parent's Stop interrupted to kill background work. Stop's marker on an idle run names no
       // provider turn and interrupted nothing.
@@ -16475,12 +16501,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (transfer.sourcePoint.runId === childRun.id ||
             (options.task.id === forkedFrom.nodeId && transfer.sourcePoint.runId === undefined)),
       );
-      if (existingResultTransfer !== undefined) {
-        return;
+      if (terminalStatus === "completed" || terminalStatus === "failed") {
+        const { runtimeRequests } = yield* projectionStore.getThreadRecords(
+          childThreadId,
+          ["runtimeRequests"],
+          {
+            runtimeRequestStatuses: ["pending"],
+          },
+        );
+        if (runtimeRequests.some((request) => request.status === "pending")) return;
       }
+      const report = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const output = childRun.output;
+      const noOutput =
+        terminalStatus === "completed" &&
+        report.messageId === null &&
+        report.turnItemId === null &&
+        output === undefined;
+      if (noOutput) terminalStatus = "failed";
+      const result =
+        report.messageId !== null || report.turnItemId !== null || outcome !== "completed"
+          ? report
+          : {
+              ...report,
+              text:
+                output === undefined
+                  ? "The delegated task's run ended without producing a result."
+                  : "The delegated task returned structured output.",
+            };
+      const from = delegatedLifecycleState(task.status);
+      const to = delegatedLifecycleState(terminalStatus);
+      if (task.result !== null && isTerminalDelegatedTaskStatus(task.status)) return;
+      if (from !== to && !(yield* allowTaskTransition(task.id, from, to))) return;
 
       const now = yield* DateTime.now;
-      const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task.runId,
@@ -16510,11 +16564,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedTask,
         now,
       });
-      const resultTransferId = yield* idAllocator.allocate.contextTransfer({
-        sourceThreadId: childThreadId,
-        targetThreadId: parentThreadId,
-        type: "subagent_result",
-      });
+      const resultTransferId =
+        existingResultTransfer?.id ??
+        (yield* idAllocator.allocate.contextTransfer({
+          sourceThreadId: childThreadId,
+          targetThreadId: parentThreadId,
+          type: "subagent_result",
+        }));
       const resultTransfer: OrchestrationV2ContextTransfer = {
         id: resultTransferId,
         type: "subagent_result",
@@ -16591,14 +16647,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
               },
             ]),
-        {
-          type: "context-transfer.created",
-          threadId: parentThreadId,
-          ...(parentRun === undefined ? {} : { runId: parentRun.id }),
-          providerInstanceId: childRun.providerInstanceId,
-          occurredAt: now,
-          payload: resultTransfer,
-        },
+        ...(existingResultTransfer === undefined
+          ? [
+              {
+                type: "context-transfer.created" as const,
+                threadId: parentThreadId,
+                ...(parentRun === undefined ? {} : { runId: parentRun.id }),
+                providerInstanceId: childRun.providerInstanceId,
+                occurredAt: now,
+                payload: resultTransfer,
+              },
+            ]
+          : []),
       ];
       yield* writeSystemEvents(completionEvents, [], { updateDelegatedCompletionOnly: true });
       yield* releaseFinishedDelegateSessions(childThreadId, childRun.id, task.id);
@@ -16617,6 +16677,81 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run.status === "waiting" ? { ...run, status: "completed" as const } : run,
       ),
     });
+
+  const settleDelegatedTaskWithoutRun = Effect.fn("Orchestrator.settleDelegatedTaskWithoutRun")(
+    function* (task: OrchestrationV2Subagent) {
+      const now = yield* DateTime.now;
+      if (DateTime.toEpochMillis(now) - DateTime.toEpochMillis(task.updatedAt) < 30_000) return;
+      if (!(yield* allowTaskTransition(task.id, delegatedLifecycleState(task.status), "failed")))
+        return;
+      const { nodes, turnItems } = yield* projectionStore.getThreadRecords(
+        task.threadId,
+        ["nodes", "turnItems"],
+        {
+          nodeIds: [task.id],
+          turnItemNodeIds: [task.id],
+          turnItemTypes: ["subagent"],
+        },
+      );
+      const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
+        task.threadId,
+        task.runId,
+      );
+      const result = "The delegated task's thread has no run to complete.";
+      const plan = yield* planDelegatedCompletionDelivery({
+        parentProjection,
+        parentRun,
+        now,
+        updatedTask: { ...task, status: "failed", result, completedAt: now, updatedAt: now },
+      });
+      const scope = {
+        threadId: task.threadId,
+        ...(task.runId === null ? {} : { runId: task.runId }),
+        nodeId: task.id,
+        providerInstanceId: task.providerInstanceId,
+        occurredAt: now,
+      };
+      const node = nodes.find((entry) => entry.id === task.id);
+      const item = turnItems.find(
+        (entry) => entry.type === "subagent" && entry.subagentId === task.id,
+      );
+      yield* writeSystemEvents(
+        [
+          { ...scope, type: "subagent.updated", payload: plan.task },
+          ...delegatedCompletionPlanEvents(task.threadId, plan, task.providerInstanceId, now),
+          ...(node === undefined
+            ? []
+            : [
+                {
+                  ...scope,
+                  type: "node.updated" as const,
+                  payload: { ...node, status: "failed" as const, completedAt: now },
+                },
+              ]),
+          ...(item === undefined
+            ? []
+            : [
+                {
+                  ...scope,
+                  type: "turn-item.updated" as const,
+                  payload: {
+                    ...item,
+                    status: "failed" as const,
+                    result,
+                    completedAt: now,
+                    updatedAt: now,
+                  },
+                },
+              ]),
+        ],
+        [],
+        { updateDelegatedCompletionOnly: true },
+      );
+      if (plan.offer && plan.parentRun !== undefined) {
+        yield* offerDelegatedCompletionDelivery(task.threadId, plan.parentRun.id);
+      }
+    },
+  );
 
   const finalizeAppOwnedSubagent = Effect.fn("Orchestrator.finalizeAppOwnedSubagent")(function* (
     childThreadId: ThreadId,
@@ -16645,7 +16780,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (task) =>
         task.origin === "app_owned" &&
         task.childThreadId === childThreadId &&
-        !(task.result !== null && resultSent),
+        !(isTerminalDelegatedTaskStatus(task.status) && task.result !== null && resultSent),
     );
     const { controls: childControls, progress } = yield* readDelegatedChildControls(
       childThreadId,
@@ -16657,6 +16792,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     );
     const cancelAwaitsWork = progress.state === "working" && !progress.onlyAwaitsUserRun;
+    const hasNoRun =
+      childControls.runs.length === 0 &&
+      childControls.runsFloor === undefined &&
+      !childControls.subagents.some(subagentHoldsCompletion) &&
+      !childControls.providerThreads.some((thread) =>
+        backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+      );
+    if (hasNoRun) {
+      const shell = yield* projectionStore.getThreadShell(childThreadId);
+      if (!shell || shell.pendingRuntimeRequest !== null || shell.activeRunId !== null) return;
+      for (const task of openTasks) {
+        if (isOrchestrationV2WorkActive(task.status)) yield* settleDelegatedTaskWithoutRun(task);
+      }
+      return;
+    }
     for (const task of openTasks) {
       // A cancelled task does not wait for the work its cancel is stopping.
       const cancelled = task.cancelledRunId !== undefined;
@@ -18278,6 +18428,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.forkScoped,
   );
 
+  const reconcileDelegatedTaskResults = Effect.fn("Orchestrator.reconcileDelegatedTaskResults")(
+    function* () {
+      yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(
+        Effect.tap((threadIds) =>
+          Effect.annotateCurrentSpan("recovery.subagentResultThreads", threadIds.length),
+        ),
+        Effect.flatMap((threadIds) =>
+          Effect.forEach(
+            threadIds,
+            (threadId) =>
+              Effect.gen(function* () {
+                const thread = yield* projectionStore.getThreadShell(threadId);
+                const parentThreadId = thread?.lineage.parentThreadId;
+                if (parentThreadId === undefined || parentThreadId === null) return;
+                yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
+              }).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Failed to recover terminal app-owned subagent", {
+                    childThreadId: threadId,
+                    cause,
+                  }),
+                ),
+              ),
+            { concurrency: 8, discard: true },
+          ),
+        ),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to inspect app-owned subagents during recovery", {
+            cause,
+          }),
+        ),
+      );
+    },
+  );
+
+  yield* Effect.forever(
+    Effect.sleep("30 seconds").pipe(Effect.andThen(reconcileDelegatedTaskResults())),
+  ).pipe(Effect.forkScoped);
+
   const recoverDelegatedTasks = Effect.gen(function* () {
     yield* projectionStore.getRecoveryThreadIds("delegated-group-notifications").pipe(
       Effect.flatMap((threadIds) =>
@@ -18290,36 +18479,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.logWarning("Unable to recover delegated group notifications", { cause }),
       ),
     );
-    yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(
-      Effect.tap((threadIds) =>
-        Effect.annotateCurrentSpan("recovery.subagentResultThreads", threadIds.length),
-      ),
-      Effect.flatMap((threadIds) =>
-        Effect.forEach(
-          threadIds,
-          (threadId) =>
-            Effect.gen(function* () {
-              const thread = yield* projectionStore.getThreadShell(threadId);
-              const parentThreadId = thread?.lineage.parentThreadId;
-              if (parentThreadId === undefined || parentThreadId === null) return;
-              yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
-            }).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Failed to recover terminal app-owned subagent", {
-                  childThreadId: threadId,
-                  cause,
-                }),
-              ),
-            ),
-          { concurrency: 8, discard: true },
-        ),
-      ),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to inspect app-owned subagents during recovery", {
-          cause,
-        }),
-      ),
-    );
+    yield* reconcileDelegatedTaskResults();
     yield* projectionStore.getRecoveryThreadIds("delegated-completions").pipe(
       Effect.tap((threadIds) =>
         Effect.annotateCurrentSpan("recovery.delegatedCompletionThreads", threadIds.length),
@@ -18564,6 +18724,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     recoverBotStartup,
     resumeQueuedRuns,
     recoverDelegatedTasks,
+    delegatedTaskTerminals: (input) =>
+      eventSink
+        .stream({ ...input, eventType: "subagent.updated", bounded: false })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.origin === "app_owned" &&
+              isTerminalDelegatedTaskStatus(event.payload.status) &&
+              event.payload.result !== null &&
+              event.payload.groupTerminalNotified !== true &&
+              event.payload.completedAt !== null &&
+              DateTime.toEpochMillis(event.payload.completedAt) ===
+                DateTime.toEpochMillis(event.occurredAt),
+          ),
+        ),
     recoverDelegatedTask,
     cancelDelegatedTask,
     delegatedTaskResultPending,

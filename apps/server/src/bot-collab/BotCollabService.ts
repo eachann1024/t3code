@@ -62,6 +62,8 @@ import {
 } from "@t3tools/shared/botItemStatus";
 import { modelSelectionsEqual, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentProjection";
 import { LEADING_ORDER_TIER, pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -431,9 +433,9 @@ function buildWorkerPreamble(input: {
         ]
       : [
           ws.worktreePath !== undefined && ws.worktreePath !== ws.repoPath
-            ? `- Work only in your own folder ${ws.worktreePath}: a git worktree of ${ws.repoPath} at the latest \`${ws.targetBranch}\` (detached HEAD). Commit there. Do NOT edit ${ws.repoPath} itself, do NOT create branches or worktrees, NEVER force-push, and NEVER bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`). When you call \`bot_worker_done\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, re-runs the pre-commit hook, and merges them; other workers run at the same time in their own folders.`
+            ? `- Work only in your own folder ${ws.worktreePath}: a git worktree of ${ws.repoPath} at the latest \`${ws.targetBranch}\` (detached HEAD). Commit there. Do NOT edit ${ws.repoPath} itself, do NOT create branches or worktrees, NEVER force-push, and NEVER bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`). When your run ends, T3 commits remaining task changes, rebases your commits onto the latest \`${ws.targetBranch}\`, re-runs the pre-commit hook, and merges them; other workers run at the same time in their own folders.`
             : `- Work directly in ${ws.repoPath} on the current branch \`${ws.targetBranch}\`. NEVER create a new branch, NEVER create a git worktree, NEVER switch branches, NEVER force-push, and NEVER bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`).`,
-          `- When committing, stage ONLY the files you changed. If you leave your own changes uncommitted when calling \`bot_worker_done\`, T3 will commit only your changed files after verifying hooks.`,
+          `- When committing, stage ONLY the files you changed. If you leave your changes uncommitted, T3 will commit them after your run ends.`,
           ...(protectedFiles.length > 0
             ? [
                 `- IMPORTANT: The owner has uncommitted changes in these protected files. DO NOT touch, revert, or stage them, and NEVER run \`git add -A\`, \`git add .\`, or \`git commit -a\`: ${protectedFiles.slice(0, 20).join(", ")}${protectedFiles.length > 20 ? ` (+${protectedFiles.length - 20} more)` : ""}`,
@@ -452,7 +454,8 @@ function buildWorkerPreamble(input: {
     ...folderLines,
     `- Do not start subagents unless explicitly asked.`,
     `- To ask the coordinator, call \`bot_ask\` (if MCP tools are deferred, \`tool_search("bot")\` first), then end your turn.`,
-    `- When finished, call \`bot_worker_done\` once, whether you succeeded or failed.`,
+    `- T3 settles the task after your run ends. You can call \`bot_worker_done\` once to attach a summary and result.`,
+    `- Optionally attach \`board\` in \`bot_worker_done\` for ≥3 metrics/comparisons/trends, and set \`needsCoordinator: true\` for important owner notices even when the task succeeded.`,
     ``,
     input.spec,
   ].join("\n");
@@ -734,7 +737,7 @@ function buildCombinedReplyText(
     `[Reply from ${answeredBy}]`,
     ...blocks,
     ``,
-    `Continue your task and call \`bot_worker_done\` once finished.`,
+    `Continue your task. You can use \`bot_worker_done\` to attach a report before your run ends.`,
   ].join("\n");
 }
 
@@ -1659,8 +1662,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const takeoverUnreadIds = new Set<string>();
   /** Takeovers a coordinator is running now. Only that call settles them. */
   const liveTakeoverIds = new Set<string>();
-  /** Tasks whose ended turn could not be judged because a read failed. */
-  const turnUnreadIds = new Set<string>();
   const withKeyedLock = <A, E, R>(
     locks: Map<string, Semaphore.Semaphore>,
     key: string,
@@ -1677,8 +1678,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const repoLandLocks = new Map<string, Semaphore.Semaphore>();
   const taskWorktreePathFor = (taskId: string) =>
     BotTaskWorktree.taskWorktreePath(pathService, serverConfig.worktreesDir, taskId);
-  /** Merge conflicts a worker already retried once; the next one goes to the coordinator. */
-  const mergeConflictTries = new Map<string, number>();
+  const workerLandings = new Set<string>();
   const taskBaselines = new Map<string, BotRepoWorkspace.RepoDirtyBaseline>();
   const loadTaskBaseline = Effect.fn("BotCollabService.loadTaskBaseline")(function* (
     taskId: string,
@@ -2212,14 +2212,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
     function* (input: {
       readonly task: BotTaskRecord;
       readonly run: BotRunRecord;
-      readonly failureId: string;
       readonly reason: string;
       readonly nextStep: string;
       readonly now: string;
     }) {
       const { task, run } = input;
       return yield* makeOutboxInput({
-        dedupeKey: `fail:${task.id}:${task.dispatchId ?? input.failureId}`,
+        dedupeKey: `task-terminal:${task.id}:${task.dispatchId ?? "queued"}`,
         kind: "coordinator_wake",
         runId: run.id,
         taskId: task.id,
@@ -2372,17 +2371,23 @@ const make = Effect.fn("BotCollabService.make")(function* (
             continue;
           }
           if (item.kind === "worker_reply" && item.taskId !== null) {
+            if (item.dedupeKey.startsWith("report-reminder:")) {
+              yield* store.markOutboxDead(item.id, "Worker completion is handled by the runtime.");
+              continue;
+            }
             const task = yield* store.getTask(item.taskId);
             if (
               !task ||
               task.status === "completed" ||
               task.status === "failed" ||
               task.status === "cancelled" ||
+              task.workerThreadId !== item.targetThreadId ||
               !workIsWithWorker(task)
             ) {
-              yield* store.markOutboxDead(item.id, "Worker task is already settled.");
+              yield* store.markOutboxDead(item.id, "Worker attempt is no longer current.");
               continue;
             }
+            if (task.takeoverState === "stopping") continue;
           }
 
           const read = yield* readThreadShell(item.targetThreadId);
@@ -3632,7 +3637,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
       outbox: yield* makeWorkerFailureOutbox({
         task: activeTask,
         run,
-        failureId: activeDispatchId,
         reason: `The worker could not start. ${clipText(String(Cause.squash(exit.cause)), 300)}`,
         nextStep: "Check the worker model and workspace, then retry the task when ready.",
         now: failNow,
@@ -3914,7 +3918,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
                   outbox: yield* makeWorkerFailureOutbox({
                     task,
                     run,
-                    failureId: task.updatedAt,
                     reason,
                     nextStep: "Choose an available worker model before retrying the task.",
                     now,
@@ -4447,6 +4450,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (batch.outcome === "existing") {
         return { run: batch.run, tasks: yield* store.listTasksByRun(batch.run.id) };
       }
+      if (batch.outcome === "duplicate") {
+        return yield* makeBotCollabError(
+          "invalid_state",
+          `Item ${batch.itemId} already has this task queued. Existing taskId: ${batch.taskId}.`,
+        );
+      }
       if (batch.outcome === "rejected") {
         return yield* makeBotCollabError(
           batch.reason === "closed" ? "invalid_state" : "item_not_found",
@@ -4896,300 +4905,229 @@ const make = Effect.fn("BotCollabService.make")(function* (
       callerThreadId: input.callerThreadId,
       taskId: input.taskId,
       dispatchId: input.dispatchId,
-      allowedStatuses: ["running", "stuck"],
+      allowedStatuses: ["running", "stuck", "waiting_reply"],
     });
-    if (!workIsWithWorker(task)) {
-      return yield* makeBotCollabError(
-        "already_submitted",
-        `worker_done was already submitted for task ${task.id} at ${task.workerDoneSubmittedAt}.`,
-      );
-    }
-
-    const writeTask = isRepoWriteTask(task) && task.repoPath !== null && task.targetBranch !== null;
-    let changedFiles = [...(input.changedFiles ?? [])];
-    let committedOutcome: Extract<
-      BotRepoWorkspace.FinalizeMainRepoOutcome,
-      { readonly kind: "committed" }
-    > | null = null;
-    let commitNote: string | null = null;
-
-    if (input.status === "completed" && writeTask && BotTaskWorktree.hasOwnWorktree(task)) {
-      const repoPath = task.repoPath!;
-      const targetBranch = task.targetBranch!;
-      const worktreePath = task.worktreePath!;
-      // Only this step is serialized per repository: the merge queue.
-      const outcome = yield* withKeyedLock(
-        repoLandLocks,
-        repoLockKey(task),
-        BotTaskWorktree.landTaskWorktree(gitDriver, {
-          repoPath,
-          targetBranch,
-          worktreePath,
-          commitTitle: task.title,
-        }),
-      );
-      if (outcome.kind === "not_ready") {
-        return yield* makeBotCollabError("worktree_not_ready", outcome.reason);
-      }
-      if (outcome.kind === "hook_failed") {
-        return yield* makeBotCollabError(
-          "pre_commit_failed",
-          `${outcome.reason} Fix it in ${worktreePath}, commit, then call \`bot_worker_done\` again.`,
-        );
-      }
-      if (outcome.kind === "conflict") {
-        const tries = (mergeConflictTries.get(task.id) ?? 0) + 1;
-        if (tries === 1) {
-          mergeConflictTries.set(task.id, tries);
-          yield* store.setTaskQueue({
-            taskId: task.id,
-            queue: { reason: "conflict", waitingOn: [] },
-            now: yield* nowIso,
-          });
-          yield* publishSnapshot;
-          return yield* makeBotCollabError(
-            "merge_conflict",
-            `${outcome.reason} Retry once yourself: in ${worktreePath} run \`git rebase ${targetBranch}\`, resolve the conflicts keeping both sides' intent (leave the owner's uncommitted files alone), commit with hooks passing, then call \`bot_worker_done\` again. If it still does not merge, the task goes to the coordinator.`,
-          );
-        }
-        mergeConflictTries.delete(task.id);
-        return yield* workerDone({
-          ...input,
-          status: "failed",
-          needsCoordinator: true,
-          needsCoordinatorReason: `Still does not merge after one retry: ${outcome.reason}`.slice(
-            0,
-            500,
-          ),
-          result: [
-            input.result ?? "",
-            `Merge conflict after one retry. The work is kept in ${worktreePath}. ${outcome.reason}`,
-          ]
-            .filter(Boolean)
-            .join("\n\n"),
-        });
-      }
-      mergeConflictTries.delete(task.id);
-      yield* store.setTaskQueue({ taskId: task.id, queue: null, now: yield* nowIso });
-      if (outcome.kind === "committed") {
-        committedOutcome = outcome;
-        if (outcome.changedFiles.length > 0) changedFiles = [...outcome.changedFiles];
-        const outside = BotRepoWorkspace.filesOutsideScope(outcome.changedFiles, task.scope);
-        commitNote =
-          outside.length > 0
-            ? `Files outside scope: ${outside.slice(0, 10).join(", ")}${outside.length > 10 ? ` (+${outside.length - 10} more)` : ""}`
-            : null;
-      }
-    } else if (input.status === "completed" && writeTask) {
-      const repoPath = task.repoPath!;
-      const targetBranch = task.targetBranch!;
-      const outcome = yield* withKeyedLock(
-        repoLandLocks,
-        repoLockKey(task),
-        Effect.gen(function* () {
-          const baseline = yield* loadTaskBaseline(task.id);
-          return yield* BotRepoWorkspace.finalizeMainRepoTask(gitDriver, fs, pathService, {
-            repoPath,
-            targetBranch,
-            baseline,
-            fallbackBaseHead: task.mergeExpectedTip ?? null,
-            commitTitle: task.title,
-          });
-        }),
-      );
-
-      if (outcome.kind === "not_ready") {
-        return yield* makeBotCollabError("worktree_not_ready", outcome.reason);
-      }
-      if (outcome.kind === "owner_conflict") {
-        return yield* makeBotCollabError(
-          "owner_conflict",
-          `${outcome.reason} Do NOT overwrite the owner's uncommitted files; revert your edits to those files or call \`bot_ask\` to alert the owner.`,
-        );
-      }
-      if (outcome.kind === "hook_failed") {
-        return yield* makeBotCollabError("pre_commit_failed", outcome.reason);
-      }
-
-      yield* clearTaskBaseline(task.id);
-      if (outcome.kind === "committed") {
-        committedOutcome = outcome;
-        if (outcome.changedFiles.length > 0) {
-          changedFiles = [...outcome.changedFiles];
-        }
-        const notes: Array<string> = [];
-        if (outcome.autoCommitted) {
-          notes.push("Auto-committed worker changes on main checkout.");
-        }
-        if (outcome.baseHead !== null && task.scope.length > 0) {
-          const diffFiles =
-            outcome.changedFiles.length > 0
-              ? outcome.changedFiles
-              : yield* BotRepoWorkspace.changedFilesBetween(
-                  gitDriver,
-                  repoPath,
-                  outcome.baseHead,
-                  outcome.commitSha,
-                );
-          const outside = BotRepoWorkspace.filesOutsideScope(diffFiles, task.scope);
-          if (outside.length > 0) {
-            notes.push(
-              `Files outside scope: ${outside.slice(0, 10).join(", ")}${outside.length > 10 ? ` (+${outside.length - 10} more)` : ""}`,
-            );
-          }
-        }
-        commitNote = notes.length > 0 ? notes.join(" ") : null;
-      }
-    } else if (input.status === "failed" && writeTask) {
-      yield* rollbackAndMaybeClearBaseline(task);
-    } else if (changedFiles.length === 0 && task.worktreePath) {
-      const status = yield* gitDriver
-        .status({ cwd: task.worktreePath })
-        .pipe(Effect.orElseSucceed(() => null));
-      if (status && status.workingTree.files.length > 0) {
-        changedFiles = status.workingTree.files.map((file) => file.path);
-      }
-    }
-
-    const now = yield* nowIso;
-    // A worker can paste a key into its report; blank it before the database and the wake message.
     const redact = yield* Effect.promise(() => BotVault.secretRedactor());
-    const safeSummary = redact(input.summary.trim());
-    changedFiles = changedFiles.map(redact);
-    const safeResult = input.result?.trim() ? redact(input.result.trim()) : null;
-    const needsCoordinator = input.needsCoordinator === true;
-    const safeNeedsReason =
-      needsCoordinator && input.needsCoordinatorReason?.trim()
-        ? redact(input.needsCoordinatorReason.trim()).slice(0, 500)
-        : null;
-    const boardRes = yield* resolveOptionalBoard(
+    const board = yield* resolveOptionalBoard(
       `worker:${task.id}:${task.dispatchId!}`,
       input.board,
       redact,
     );
-    const accepted = yield* store.submitWorkerDoneOnce({
+    const updated = yield* store.saveWorkerReport({
       taskId: task.id,
       workerThreadId: input.callerThreadId,
       dispatchId: task.dispatchId!,
-      resultStatus: input.status,
-      summary: safeSummary,
-      result: safeResult,
-      board: boardRes.provided ? boardRes.board : null,
+      summary: redact(input.summary.trim()),
+      result: input.result?.trim() ? redact(input.result.trim()) : null,
+      board: board.provided ? board.board : null,
+      changedFiles: (input.changedFiles ?? []).map(redact),
+      needsCoordinator: input.needsCoordinator === true,
+      needsCoordinatorReason:
+        input.needsCoordinator && input.needsCoordinatorReason?.trim()
+          ? redact(input.needsCoordinatorReason.trim()).slice(0, 500)
+          : null,
+      now: yield* nowIso,
+    });
+    if (updated === null)
+      return yield* makeBotCollabError("invalid_state", `Task ${task.id} is already settling.`);
+    yield* publishSnapshot;
+    const run = yield* store.getRun(task.runId);
+    return { task: updated, runStatus: run?.status ?? "active" };
+  });
+
+  const finishWorkerTurn = Effect.fn("BotCollabService.finishWorkerTurn")(function* (input: {
+    readonly task: BotTaskRecord;
+    readonly run: BotRunRecord;
+    readonly latestRunId: RunId | null;
+    readonly providerCompleted: boolean;
+    readonly runtimeFailure: string;
+  }) {
+    const { task, run, latestRunId } = input;
+    if (task.dispatchId === null || task.workerThreadId === null) return;
+    const dispatchId = task.dispatchId;
+    const workerThreadId = task.workerThreadId;
+    const writeTask = isRepoWriteTask(task) && task.targetBranch !== null;
+    const reason = input.providerCompleted
+      ? "The worker turn ended without a result."
+      : input.runtimeFailure || "The worker turn ended before producing a result.";
+    const message = yield* workerLastMessage(workerThreadId, latestRunId);
+    if (message === null) return;
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+    let failure: string | null = null;
+    let preCommitExitCode: number | null = null;
+    let committed: Extract<BotTaskWorktree.LandOutcome, { kind: "committed" }> | null = null;
+    const repoPath = task.repoPath;
+    const targetBranch = task.targetBranch;
+    const runCheck = (cwd: string, base: string | null, command: string) =>
+      Effect.promise(
+        () =>
+          BotVault.startRepoCommand(
+            cwd,
+            "/bin/sh",
+            ["-c", command.replaceAll("{since}", base ?? "")],
+            15 * 60_000,
+          ).result,
+      );
+    if (writeTask && repoPath !== null && targetBranch !== null) {
+      const settings = yield* repoSettingsFor(repoPath);
+      const attempt = yield* withKeyedLock(
+        repoLandLocks,
+        repoLockKey(task),
+        Effect.gen(function* () {
+          const claimed = yield* store.beginWorkerLanding({
+            taskId: task.id,
+            workerThreadId,
+            dispatchId,
+            latestRunId,
+            now: yield* nowIso,
+          });
+          if (!claimed) return null;
+          yield* publishSnapshot;
+          const check =
+            settings.checkCommand === ""
+              ? undefined
+              : (cwd: string, base: string | null) => runCheck(cwd, base, settings.checkCommand);
+          if (BotTaskWorktree.hasOwnWorktree(task)) {
+            return yield* BotTaskWorktree.landTaskWorktree(gitDriver, {
+              repoPath,
+              targetBranch,
+              worktreePath: task.worktreePath!,
+              commitTitle: task.title,
+              check,
+            });
+          }
+          const baseline = yield* loadTaskBaseline(task.id);
+          const landed = yield* BotRepoWorkspace.finalizeMainRepoTask(gitDriver, fs, pathService, {
+            repoPath,
+            targetBranch,
+            baseline,
+            commitTitle: task.title,
+            verifiedCommitSha: task.mergedCommitSha ?? task.mergeVerifiedSha,
+          });
+          if (landed.kind === "committed") {
+            // Save the proven SHA before checking so startup can resume from this exact commit.
+            yield* store.recordTaskCommit({
+              taskId: task.id,
+              expectedDispatchId: dispatchId,
+              commitSha: landed.commitSha,
+              changedFiles: landed.changedFiles,
+              note: null,
+              now: yield* nowIso,
+            });
+            if (check !== undefined) {
+              const result = yield* check(repoPath, landed.baseHead);
+              if (!result.ok)
+                return {
+                  kind: "check_failed" as const,
+                  commit: landed,
+                  reason: `Repository check failed (exit ${result.exitCode}). ${clipText(result.output, 600)}`,
+                };
+            }
+          }
+          return landed;
+        }),
+      );
+      if (attempt === null) return;
+      if (attempt.kind === "committed") {
+        committed = attempt;
+        preCommitExitCode =
+          attempt.autoCommitted || ("hookVerified" in attempt && attempt.hookVerified)
+            ? 0
+            : (task.preCommitExitCode ?? null);
+      } else if (attempt.kind === "check_failed") {
+        committed = attempt.commit;
+        preCommitExitCode =
+          committed?.autoCommitted === true || committed?.hookVerified === true
+            ? 0
+            : (task.preCommitExitCode ?? null);
+        failure = attempt.reason;
+      } else {
+        if (attempt.kind === "hook_failed") preCommitExitCode = attempt.exitCode;
+        failure =
+          attempt.kind === "nothing"
+            ? "The worker turn ended without repository changes."
+            : attempt.reason;
+      }
+    } else if (!input.providerCompleted || message === "") {
+      failure = reason;
+    }
+
+    const now = yield* nowIso;
+    const status = failure === null ? "completed" : "failed";
+    const summary = redact(
+      (failure ?? task.summary ?? clipText(message, 300)) || "The worker changes landed.",
+    );
+    const result = task.result ?? (message === "" ? null : redact(message));
+    const changedFiles = (committed?.changedFiles ?? (writeTask ? [] : task.changedFiles)).map(
+      redact,
+    );
+    const needsCoordinator = failure !== null || task.needsCoordinator === true;
+    const needsReason = failure === null ? (task.needsCoordinatorReason ?? null) : summary;
+    const outside = BotRepoWorkspace.filesOutsideScope(changedFiles, task.scope);
+    const mergeNote =
+      outside.length > 0 ? `Files outside scope: ${outside.slice(0, 10).join(", ")}` : null;
+    const settings =
+      committed && status === "completed" && repoPath ? yield* repoSettingsFor(repoPath) : null;
+    const outbox = yield* makeOutboxInput({
+      dedupeKey: `task-terminal:${task.id}:${dispatchId}`,
+      kind: "coordinator_wake",
+      runId: run.id,
+      taskId: task.id,
+      projectId: run.projectId,
+      targetThreadId: run.coordinatorThreadId,
+      senderThreadId: workerThreadId,
+      text: [
+        `[Bot Worker Done] ${task.id} (${task.title}): ${status}`,
+        ...workerDoneDetailLines({ taskId: task.id, changedFiles, summary, result }),
+        ...(committed ? [`Commit: ${committed.commitSha}`] : []),
+        ...(needsReason ? [`Coordinator action: ${needsReason}`] : []),
+        ...(outside.length > 0 ? [`Files outside scope: ${outside.slice(0, 10).join(", ")}`] : []),
+        `Thread: ${workerThreadLink(workerThreadId, task.title)}`,
+      ].join("\n"),
+      mode: "queue",
+      createdAt: now,
+    });
+    const accepted = yield* store.settleWorkerTask({
+      taskId: task.id,
+      workerThreadId,
+      dispatchId,
+      resultStatus: status,
+      summary,
+      result,
+      board: task.board ?? null,
       changedFiles,
       needsCoordinator,
-      needsCoordinatorReason: safeNeedsReason,
+      needsCoordinatorReason: needsReason,
+      settlement: {
+        latestRunId,
+        commitSha: committed?.commitSha ?? null,
+        preCommitExitCode,
+        outbox,
+        mergeNote,
+        ...(settings &&
+        (settings.installCommand !== "" || settings.prebuildCommand !== "") &&
+        repoPath &&
+        targetBranch
+          ? { enqueuePostMerge: { repoPath, targetBranch } }
+          : {}),
+      },
       now,
     });
-    if (!accepted) {
-      return yield* makeBotCollabError(
-        "already_submitted",
-        `worker_done was already submitted for task ${task.id}.`,
-      );
-    }
+    if (!accepted) return;
 
+    if (committed && status === "completed") yield* clearTaskBaseline(task.id);
     yield* releaseItemsFromEndedTask(task, now);
-
-    const run = yield* store.getRun(task.runId);
-    let shouldTriggerPostMerge = false;
-    if (committedOutcome !== null && task.repoPath !== null && task.targetBranch !== null) {
-      const repoSettings = yield* repoSettingsFor(task.repoPath);
-      const shouldEnqueuePostMerge =
-        run !== null && (repoSettings.checkCommand !== "" || repoSettings.installCommand !== "");
-      yield* store.recordTaskCommit({
-        taskId: task.id,
-        expectedDispatchId: task.dispatchId!,
-        commitSha: committedOutcome.commitSha,
-        changedFiles,
-        note: commitNote,
-        ...(shouldEnqueuePostMerge
-          ? {
-              enqueuePostMerge: {
-                repoPath: task.repoPath,
-                targetBranch: task.targetBranch,
-                runId: run.id,
-                projectId: run.projectId,
-                coordinatorThreadId: run.coordinatorThreadId,
-              },
-            }
-          : {}),
-        now,
-      });
-      shouldTriggerPostMerge = shouldEnqueuePostMerge;
-    }
-
     yield* scheduleRepoWaiters(task);
-    if (shouldTriggerPostMerge && task.repoPath !== null) {
-      yield* maybeTriggerPostMergeForRepo(task.repoPath);
+    yield* recomputeRunStatus(task.runId);
+    if (isPatrolWorkerTask(task)) {
+      const updatedTask = (yield* store.getTask(task.id)) ?? task;
+      yield* finishPatrolWorker({ task: updatedTask, run, status, summary });
     }
-    const runStatus = yield* recomputeRunStatus(task.runId);
-    const updatedTask = (yield* store.getTask(task.id)) ?? task;
-    if (run && isPatrolWorkerTask(task)) {
-      yield* finishPatrolWorker({
-        task: updatedTask,
-        run,
-        status: input.status,
-        summary: safeSummary,
-        needsCoordinator,
-        needsReason: safeNeedsReason,
-      });
-      yield* flushOutbox;
-      yield* publishSnapshot;
-      return { task: updatedTask, runStatus };
-    }
-    const quiet = run
-      ? yield* isQuietCompletion(updatedTask, run, { requireLinkedItems: true })
-      : false;
-    if (run && quiet) {
-      yield* recordQuiet({
-        threadId: run.coordinatorThreadId,
-        dedupeKey: `done:${task.id}:${task.dispatchId!}`,
-        line: `Worker "${task.title}" (${task.id}) finished: ${safeSummary.slice(0, 300)}`,
-      });
-    } else if (run) {
-      const notify = (folder: ReadonlyArray<string>) =>
-        enqueueWake({
-          run,
-          taskId: task.id,
-          text: [
-            `[Bot Worker Done]`,
-            `Task: ${task.id} (${task.title})`,
-            `Status: ${input.status}`,
-            ...(committedOutcome ? [`Commit: ${committedOutcome.commitSha}`] : []),
-            ...(task.worktreePath ? [`Worktree: ${task.worktreePath}`] : []),
-            ...folder,
-            ...(needsCoordinator
-              ? [`Worker asks you to act: ${safeNeedsReason ?? "(no reason given)"}`]
-              : []),
-            ...workerDoneDetailLines({
-              taskId: task.id,
-              changedFiles,
-              summary: safeSummary,
-              result: safeResult,
-            }),
-            `Run Status: ${runStatus}`,
-          ].join("\n"),
-          dedupeKey: `done:${task.id}:${task.dispatchId!}`,
-          senderThreadId: task.workerThreadId,
-        });
-      yield* notify([]);
-    }
-    // Not delivered yet, so an Item this report closes can ride along in the same wake.
     yield* maybeAutoCloseItemsForTask(task.id);
-    const shouldDeferWakeFlush =
-      run !== null &&
-      !quiet &&
-      input.status === "completed" &&
-      !needsCoordinator &&
-      (yield* store.listTasksByRun(task.runId)).some(
-        (sibling) =>
-          sibling.id !== task.id && (sibling.status === "running" || sibling.status === "stuck"),
-      );
-    if (!shouldDeferWakeFlush) {
-      yield* flushOutbox;
-    }
+    yield* maybeTriggerPostMergeForRepo(repoPath);
+    yield* flushOutbox;
     yield* publishSnapshot;
-    if (run) yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
-    return { task: updatedTask, runStatus };
+    yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
   });
 
   const SETTLED_TASK_STATUSES = new Set<BotTaskRecord["status"]>([
@@ -5286,6 +5224,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       // This task's own report is usually still queued: say it there, and send nothing extra.
       const attached = yield* store.appendLineToPendingWake({
         dedupeKeys: [
+          `task-terminal:${task.id}:${task.dispatchId ?? "queued"}`,
           `done:${task.id}:${task.dispatchId ?? ""}`,
           `done:${task.id}:${task.dispatchId ?? ""}:merged`,
         ],
@@ -5844,38 +5783,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     },
   );
 
-  /**
-   * A clean landing the Bot has nothing to do about: its owner already sees the worker's own
-   * summary, and every Item it touches closes by itself. Anything else still wakes the Bot.
-   */
-  const isQuietCompletion = Effect.fn("BotCollabService.isQuietCompletion")(function* (
-    task: BotTaskRecord,
-    run: BotRunRecord,
-    options?: { readonly requireLinkedItems?: boolean },
-  ) {
-    if (task.needsCoordinator === true || task.resultStatus !== "completed") return false;
-    const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
-    if (!bot || bot.deletedAt !== null) return false;
-    if (task.dispatchId) {
-      const questions = yield* store.listQuestionsByDispatch({
-        taskId: task.id,
-        dispatchId: task.dispatchId,
-      });
-      if (
-        questions.some(
-          (question) =>
-            question.status === "pending" ||
-            question.answer === BotCollabStore.SETTLED_BEFORE_REPLY_ANSWER,
-        )
-      ) {
-        return false;
-      }
-    }
-    const items = yield* store.listOpenItemsForTask({ botId: bot.id, taskId: task.id });
-    if (options?.requireLinkedItems === true && items.length === 0) return false;
-    return items.every((item) => item.autoClose === true);
-  });
-
   const gateCreate: BotCollabService["Service"]["gateCreate"] = Effect.fn(
     "BotCollabService.gateCreate",
   )(function* (input) {
@@ -6062,7 +5969,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     if (!cancelled.updated || !cancelled.task) {
       return yield* makeBotCollabError(
         "already_settled",
-        `Task ${input.taskId} is already in terminal status "${task.status}" and cannot be cancelled.`,
+        `Task ${input.taskId} cannot be cancelled while landing or after it has settled.`,
       );
     }
     if (cancelled.task.workerThreadId) {
@@ -6187,7 +6094,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           `[Bot Merge Returned]`,
           `Task: ${task.id} (${task.title})`,
           task.mergeNote ?? "The merge did not land.",
-          `Your owner asked you to fix it. In your worktree ${task.worktreePath}: run \`git rebase ${target}\`, resolve any conflicts, make sure the pre-commit hook passes (install dependencies first if they are missing), commit, then call \`bot_worker_done\` again with the same taskId and dispatchId.`,
+          `Your owner asked you to fix it. In your worktree ${task.worktreePath}: run \`git rebase ${target}\`, resolve any conflicts, make sure the pre-commit hook passes (install dependencies first if they are missing), then commit. You can use \`bot_worker_done\` to attach an updated report.`,
         ].join("\n"),
         mode: "queue",
         createdAt: now,
@@ -7245,13 +7152,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
   );
 
   const handleTerminalWorkerRun = Effect.fn("BotCollabService.handleTerminalWorkerRun")(
-    function* (input: {
-      readonly task: BotTaskRecord;
-      readonly runId: string;
-      readonly runStatus: "failed" | "interrupted" | "completed";
-    }) {
+    function* (input: { readonly task: BotTaskRecord; readonly eventRunId?: string }) {
       const { task } = input;
-      if (!workIsWithWorker(task)) {
+      if (!workIsWithWorker(task) && task.mergeState !== "merging") {
         if (
           task.status === "completed" ||
           task.status === "failed" ||
@@ -7266,7 +7169,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       // The copy on the event can predate a takeover. A replaced worker must not fail the new one.
       const liveTask = yield* store.getTask(task.id);
       if (!liveTask || liveTask.takeoverState === "stopping") return;
-      if (!workIsWithWorker(liveTask)) return;
+      if (!workIsWithWorker(liveTask) && liveTask.mergeState !== "merging") return;
       if (
         liveTask.workerThreadId !== task.workerThreadId ||
         liveTask.dispatchId !== task.dispatchId
@@ -7274,277 +7177,218 @@ const make = Effect.fn("BotCollabService.make")(function* (
         return;
       }
       if (liveTask.status !== "running" && liveTask.status !== "stuck") return;
-      // Waiting on the owner: the turn that reported the conflict always ends after this.
+      if (liveTask.dispatchId === null || liveTask.workerThreadId === null) return;
+      const { dispatchId, workerThreadId } = liveTask;
+      const workerRead = yield* readThreadShell(workerThreadId);
+      if (workerRead._tag !== "present") return;
+      const workerShell = workerRead.shell;
+      if (
+        workerShell.deletedAt !== null ||
+        workerShell.activeRunId !== null ||
+        workerShell.pendingRuntimeRequest !== null ||
+        backgroundWorkHoldsCompletion(workerShell.pendingBackgroundTasks ?? [])
+      )
+        return;
+      const records = yield* readThreadRecords(
+        threadManagement.getThreadRecords(
+          ThreadId.make(workerThreadId),
+          ["runs", "subagents", "runtimeRequests"],
+          {
+            latestRunLimit: 1,
+            runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
+            runtimeRequestStatuses: ["pending"],
+            omitSettledSubagents: true,
+          },
+        ),
+      );
+      if (records._tag === "unread") return;
+      if (
+        records.value.runtimeRequests.length > 0 ||
+        records.value.subagents.some(subagentHoldsCompletion)
+      )
+        return;
+      const [latestRun] = records.value.runs;
+      if (
+        records.value.runs.some(
+          (run) =>
+            run.status === "queued" ||
+            run.status === "preparing" ||
+            run.status === "starting" ||
+            run.status === "running" ||
+            run.status === "waiting",
+        )
+      )
+        return;
+      const runId = latestRun?.id ?? null;
+      if (input.eventRunId !== undefined && input.eventRunId !== runId) return;
+      if (
+        runId !== null &&
+        (yield* hasRunningWorkerTool(ThreadId.make(workerThreadId), runId)) !== false
+      )
+        return;
+      if (yield* store.hasPendingWorkerReply({ taskId: task.id, dispatchId })) return;
 
+      const nowMs = yield* Clock.currentTimeMillis;
+      // A thread can be attached just before its initial turn is queued.
+      if (
+        runId === null &&
+        nowMs - Date.parse(liveTask.updatedAt) < readPrepWatchdogTimeoutMs(readWatchdogTimeoutMs())
+      )
+        return;
+      const run = yield* store.getRun(task.runId);
+      if (!run) return;
       const now = yield* nowIso;
-      if (input.runStatus === "failed" || input.runStatus === "interrupted") {
-        let runtimeFailureText = "";
-        if (input.runStatus === "failed" && task.workerThreadId) {
-          const workerRead = yield* readThreadShell(task.workerThreadId);
-          if (workerRead._tag === "unread") {
-            turnUnreadIds.add(task.id);
-            return;
-          }
-          const workerShell = workerRead._tag === "present" ? workerRead.shell : null;
-          runtimeFailureText = [
-            workerShell?.lastErrorClass ?? "",
-            workerShell?.lastErrorCode ?? "",
-            workerShell?.lastError ?? "",
-          ]
-            .filter(Boolean)
-            .join(" | ");
+      const runtimeFailureText = [
+        workerShell.lastErrorClass,
+        workerShell.lastErrorCode,
+        workerShell.lastError,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+      if (latestRun?.status === "failed" && liveTask.mergeState !== "merging") {
+        const patrol = isPatrolWorkerTask(liveTask);
+        let patrolStartupFailure = false;
+        if (patrol && (liveTask.modelFallbackCount ?? 0) === 0) {
+          const failureRecords = yield* readThreadRecords(
+            threadManagement.getThreadRecords(ThreadId.make(workerThreadId), ["turnItems"], {
+              turnItemRunIds: [latestRun.id],
+            }),
+          );
+          if (failureRecords._tag === "unread") return;
+          const items = failureRecords.value.turnItems;
+          patrolStartupFailure =
+            isBotStartupFailure(latestRootProviderFailure(latestRun, items) ?? undefined) &&
+            !items.some(
+              (item) =>
+                item.type !== "user_message" &&
+                item.type !== "error" &&
+                item.type !== "system_notice" &&
+                item.type !== "handoff",
+            );
         }
-
-        const run = yield* store.getRun(task.runId);
-        if (input.runStatus === "failed" && run) {
-          const patrol = isPatrolWorkerTask(task);
-          let startupFailure = false;
-          if (patrol && task.workerThreadId !== null && (task.modelFallbackCount ?? 0) === 0) {
-            const records = yield* threadManagement
-              .getThreadRecords(ThreadId.make(task.workerThreadId), ["runs", "turnItems"], {
-                runIds: [RunId.make(input.runId)],
-                turnItemRunIds: [RunId.make(input.runId)],
-              })
-              .pipe(Effect.orElseSucceed(() => null));
-            startupFailure =
-              records !== null &&
-              isBotStartupFailure(
-                latestRootProviderFailure(records.runs[0] ?? null, records.turnItems) ?? undefined,
-              ) &&
-              !records.turnItems.some(
-                (item) =>
-                  item.type !== "user_message" &&
-                  item.type !== "error" &&
-                  item.type !== "system_notice" &&
-                  item.type !== "handoff",
-              );
+        const classified = patrol
+          ? patrolStartupFailure
+            ? { category: "provider startup", detail: "provider could not start this turn" }
+            : null
+          : latestRun.startedAt === null
+            ? classifyRetryableModelError(runtimeFailureText)
+            : null;
+        if (classified !== null) {
+          const coordinatorRead = yield* readThreadShell(run.coordinatorThreadId);
+          if (coordinatorRead._tag === "unread") return;
+          const coordinatorShell =
+            coordinatorRead._tag === "present" ? coordinatorRead.shell : null;
+          const fallbackReason = `${classified.category}: ${classified.detail}`;
+          const failedSelection =
+            task.providerInstanceId && task.model
+              ? { instanceId: task.providerInstanceId, model: task.model }
+              : null;
+          if (failedSelection !== null) {
+            yield* recordWorkerModelCooldown({
+              instanceId: failedSelection.instanceId,
+              model: failedSelection.model,
+              reason: fallbackReason,
+            });
           }
-          const classified = patrol
-            ? startupFailure
-              ? { category: "provider startup", detail: "provider could not start this turn" }
-              : null
-            : classifyRetryableModelError(runtimeFailureText);
-          if (classified !== null) {
-            const coordinatorRead = yield* readThreadShell(run.coordinatorThreadId);
-            if (coordinatorRead._tag === "unread") {
-              turnUnreadIds.add(task.id);
-              return;
-            }
-            const coordinatorShell =
-              coordinatorRead._tag === "present" ? coordinatorRead.shell : null;
-            const fallbackReason = `${classified.category}: ${classified.detail}`;
-            const failedSelection =
-              task.providerInstanceId && task.model
-                ? { instanceId: task.providerInstanceId, model: task.model }
-                : null;
-            if (failedSelection !== null) {
-              yield* recordWorkerModelCooldown({
-                instanceId: failedSelection.instanceId,
-                model: failedSelection.model,
+          const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
+          const isBotOwner = coordinatorBot !== null && coordinatorBot.deletedAt === null;
+          if (coordinatorShell && coordinatorShell.deletedAt === null && isBotOwner) {
+            const activeLimit = yield* DispatchModeLimit;
+            const failedKey = failedSelection ? workerModelKey(failedSelection) : "__unknown__";
+            const nextTried = [...(task.modelTried ?? []), ...(failedSelection ? [failedKey] : [])];
+            const { candidates, preferQueueOrder } = yield* buildWorkerCandidates({
+              projectId: ProjectId.make(run.projectId),
+              task: { ...task, modelTried: nextTried },
+              saved: coordinatorBot.workerModelSelection,
+              session: coordinatorShell.modelSelection,
+              isBotOwner: true,
+              patrolBot: coordinatorBot,
+              parentRuntimeMode: BOT_RUNTIME_MODE,
+              parentInteractionMode: minInteractionMode(
+                coordinatorShell.interactionMode,
+                activeLimit?.interactionMode,
+              ),
+            });
+            const orderedUntried = orderUntriedCandidates(candidates, nextTried, preferQueueOrder);
+            const cooldowns = yield* activeCooldownMap;
+            const nextPick = selectCandidateFromCooldowns(orderedUntried, cooldowns);
+            if (nextPick.kind !== "exhausted") {
+              const currentModelKey = `${task.providerInstanceId ?? ""} / ${task.model ?? ""}`;
+              const nextModelLabel = nextPick.candidate.selection
+                ? formatWorkerModelLabel(nextPick.candidate.selection)
+                : "next available model";
+              const reset = yield* store.recordTaskModelFallback({
+                taskId: task.id,
+                from: currentModelKey,
+                to: nextModelLabel,
                 reason: fallbackReason,
+                resetForRelaunch: true,
+                expectedCount: task.modelFallbackCount ?? 0,
+                ...(task.dispatchId ? { expectedDispatchId: task.dispatchId } : {}),
+                ...(failedSelection ? { triedKey: failedKey } : {}),
+                now,
               });
-            }
-            const coordinatorBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
-            const isBotOwner = coordinatorBot !== null && coordinatorBot.deletedAt === null;
-            if (coordinatorShell && coordinatorShell.deletedAt === null && isBotOwner) {
-              const activeLimit = yield* DispatchModeLimit;
-              const failedKey = failedSelection ? workerModelKey(failedSelection) : "__unknown__";
-              const nextTried = [
-                ...(task.modelTried ?? []),
-                ...(failedSelection ? [failedKey] : []),
-              ];
-              const { candidates, preferQueueOrder } = yield* buildWorkerCandidates({
-                projectId: ProjectId.make(run.projectId),
-                task: { ...task, modelTried: nextTried },
-                saved: coordinatorBot.workerModelSelection,
-                session: coordinatorShell.modelSelection,
-                isBotOwner: true,
-                patrolBot: coordinatorBot,
-                parentRuntimeMode: BOT_RUNTIME_MODE,
-                parentInteractionMode: minInteractionMode(
-                  coordinatorShell.interactionMode,
-                  activeLimit?.interactionMode,
-                ),
-              });
-              const orderedUntried = orderUntriedCandidates(
-                candidates,
-                nextTried,
-                preferQueueOrder,
-              );
-              const cooldowns = yield* activeCooldownMap;
-              const nextPick = selectCandidateFromCooldowns(orderedUntried, cooldowns);
-              if (nextPick.kind !== "exhausted") {
-                const currentModelKey = `${task.providerInstanceId ?? ""} / ${task.model ?? ""}`;
-                const nextModelLabel = nextPick.candidate.selection
-                  ? formatWorkerModelLabel(nextPick.candidate.selection)
-                  : "next available model";
-                const reset = yield* store.recordTaskModelFallback({
-                  taskId: task.id,
-                  from: currentModelKey,
-                  to: nextModelLabel,
-                  reason: fallbackReason,
-                  resetForRelaunch: true,
-                  expectedCount: task.modelFallbackCount ?? 0,
-                  ...(task.dispatchId ? { expectedDispatchId: task.dispatchId } : {}),
-                  ...(failedSelection ? { triedKey: failedKey } : {}),
-                  now,
+              if (reset) {
+                const line =
+                  nextPick.kind === "ready"
+                    ? `Task ${task.id} (${task.title}) is still in progress: T3 moved the same task to ${nextModelLabel} and it continues there with a new worker. Do not dispatch it again. Its previous worker stopped on ${currentModelKey} (${fallbackReason}); that does not count as a failure.`
+                    : `Task ${task.id} (${task.title}) is still in progress: its previous worker stopped on ${currentModelKey} (${fallbackReason}); all fallback models are cooling down so T3 queued it to continue on ${nextModelLabel} once cooldown ends. Do not dispatch it again; that does not count as a failure.`;
+                yield* recordQuiet({
+                  threadId: run.coordinatorThreadId,
+                  dedupeKey: `worker-model-fallback-runtime:${task.id}:${task.dispatchId ?? ""}:${currentModelKey}`,
+                  line,
                 });
-                if (reset) {
-                  const line =
-                    nextPick.kind === "ready"
-                      ? `Task ${task.id} (${task.title}) is still in progress: T3 moved the same task to ${nextModelLabel} and it continues there with a new worker. Do not dispatch it again. Its previous worker stopped on ${currentModelKey} (${fallbackReason}); that does not count as a failure.`
-                      : `Task ${task.id} (${task.title}) is still in progress: its previous worker stopped on ${currentModelKey} (${fallbackReason}); all fallback models are cooling down so T3 queued it to continue on ${nextModelLabel} once cooldown ends. Do not dispatch it again; that does not count as a failure.`;
-                  yield* recordQuiet({
-                    threadId: run.coordinatorThreadId,
-                    dedupeKey: `worker-model-fallback-runtime:${task.id}:${task.dispatchId ?? ""}:${currentModelKey}`,
-                    line,
-                  });
-                  yield* scheduleReadyTasks(task.runId);
-                  yield* publishSnapshot;
-                  return;
-                }
+                yield* scheduleReadyTasks(task.runId);
+                yield* publishSnapshot;
+                return;
               }
             }
           }
         }
-
-        const reason = runtimeFailureText
-          ? `Worker run ended with status "${input.runStatus}": ${runtimeFailureText.slice(0, 300)}`
-          : `Worker run ended with status "${input.runStatus}".`;
-        const failOutbox = run
-          ? yield* makeWorkerFailureOutbox({
-              task,
-              run,
-              failureId: input.runId,
-              reason,
-              nextStep: `Read thread ${task.workerThreadId} to see why before you decide what to do.`,
-              now,
-            })
-          : undefined;
-        const failed = yield* store.failTaskFromNonTerminal({
-          taskId: task.id,
-          expectedStatuses: ["running", "stuck"],
-          ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
-          summary: reason,
-          errorMessage: reason,
-          now,
-          eventType: "task.failed",
-          payload: { reason, workerRunId: input.runId },
-          outbox: failOutbox,
-        });
-        if (failed) {
-          yield* rollbackAndMaybeClearBaseline(task);
-          yield* releaseItemsFromEndedTask(task, now);
-          yield* scheduleReadyTasks(task.runId);
-          yield* maybeTriggerPostMergeForRepo(task.repoPath);
-          yield* maybeAutoCloseItemsForTask(task.id);
-          yield* flushOutbox;
-          yield* publishSnapshot;
-          if (run) yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
-        }
-        return;
       }
 
-      const run = yield* store.getRun(task.runId);
-      if (!run || task.dispatchId === null) return;
-      // The caller's copy may be older than the last event: only a task still running counts.
-      const current = yield* store.getTask(task.id);
-      if (
-        !current ||
-        current.dispatchId !== task.dispatchId ||
-        !workIsWithWorker(current) ||
-        (current.status !== "running" && current.status !== "stuck")
-      ) {
-        return;
-      }
-
-      // A turn that asked a question ends on purpose, whether or not the coordinator has already
-      // answered: the answer starts the next turn, and that turn is judged on its own.
-      const questions = yield* store.listQuestionsByDispatch({
-        taskId: task.id,
-        dispatchId: task.dispatchId,
-      });
-      if (questions.some((question) => question.originRunId === input.runId)) return;
-      if (yield* store.hasPendingWorkerReply({ taskId: task.id, dispatchId: task.dispatchId })) {
-        return;
-      }
-      // The worker already has a newer turn than the one that ended, so this is stale.
-      if (task.workerThreadId !== null) {
-        const workerThreadId = ThreadId.make(task.workerThreadId);
-        const shellRead = yield* readThreadShell(task.workerThreadId);
-        if (shellRead._tag === "unread") {
-          turnUnreadIds.add(task.id);
-          return;
-        }
-        if (shellRead._tag === "present" && shellRead.shell.deletedAt === null) {
-          if (
-            shellRead.shell.activeRunId != null &&
-            String(shellRead.shell.activeRunId) !== input.runId
-          ) {
-            return;
-          }
-          const latestRead = yield* readThreadRecords(
-            threadManagement.getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 1 }),
-          );
-          if (latestRead._tag === "unread") {
-            turnUnreadIds.add(task.id);
-            return;
-          }
-          const latest = latestRead.value.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
-          if (latest !== undefined && String(latest.id) !== input.runId) return;
-        }
-      }
-
-      // One automatic reminder per dispatch. Its turn is judged on its own: a worker that reports
-      // after it is done; one that ends that turn silent too, or never starts it, wakes the coordinator.
-      const reminderKey = `report-reminder:${task.id}:${task.dispatchId}`;
-      const reminder = yield* store.getOutboxByDedupeKey(reminderKey);
-      if (reminder === null) {
-        const wake = yield* makeOutboxInput({
-          dedupeKey: reminderKey,
-          kind: "worker_reply",
-          runId: run.id,
-          taskId: task.id,
-          projectId: run.projectId,
-          targetThreadId: task.workerThreadId ?? run.coordinatorThreadId,
-          senderThreadId: run.coordinatorThreadId,
-          waitForRunId: input.runId,
-          text: `[Bot Report Reminder]\nTask: ${task.id} (${task.title})\nYour turn ended without calling \`bot_worker_done\` or \`bot_ask\`. If the work is finished, call \`bot_worker_done\` now (taskId "${task.id}", dispatchId "${task.dispatchId}") with status, summary, result and changedFiles. If you are blocked, call \`bot_ask\`. If you are not done, carry on and report when you are.`,
-          mode: "queue",
-          createdAt: yield* nowIso,
-        });
-        yield* store.enqueueOutbox(wake);
-        yield* flushOutbox;
-        return;
-      }
-      let reason = "did not answer a reminder";
-      if (reminder.status === "dead") {
-        reason = `could not be reminded (${reminder.lastError ?? "undeliverable"})`;
-      } else if (reminder.waitForRunId === input.runId) {
-        // This is still the turn that was reminded about; give the reminder time to start a new one.
-        const deliveredMs =
-          reminder.deliveredAt === null ? Number.NaN : Date.parse(reminder.deliveredAt);
-        const nowMs = yield* Clock.currentTimeMillis;
-        if (!Number.isFinite(deliveredMs) || nowMs - deliveredMs < readWatchdogTimeoutMs()) return;
-        reason = "did not start a new turn after a reminder";
-      }
-
-      const snapshot = yield* workerTurnSnapshot(task.workerThreadId, input.runId);
-      yield* enqueueAndFlushWake({
+      yield* finishWorkerTurn({
+        task: liveTask,
         run,
-        taskId: task.id,
-        text: [
-          `[Bot Worker Escalation]`,
-          `Task ${task.id} (${task.title}) ended its turn without calling \`bot_ask\` or \`bot_worker_done\`, and ${reason}.`,
-          `Last tool: ${snapshot.lastTool}`,
-          `Last message: ${snapshot.lastMessage}`,
-          `Thread: ${workerThreadLink(task.workerThreadId, task.title)}`,
-        ].join("\n"),
-        dedupeKey: `escalate:${task.id}:${input.runId}`,
-        senderThreadId: task.workerThreadId,
+        latestRunId: runId,
+        providerCompleted: latestRun?.status === "completed",
+        runtimeFailure: latestRun?.status === "failed" ? runtimeFailureText : "",
       });
     },
   );
+
+  const queueWorkerTurnSettlement = Effect.fn("BotCollabService.queueWorkerTurnSettlement")(
+    function* (input: Parameters<typeof handleTerminalWorkerRun>[0]) {
+      const key = `${input.task.id}:${input.task.dispatchId}`;
+      if (workerLandings.has(key)) return;
+      workerLandings.add(key);
+      yield* handleTerminalWorkerRun(input).pipe(
+        Effect.ignoreCause({ log: true }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            workerLandings.delete(key);
+          }),
+        ),
+        Effect.forkIn(serviceScope),
+      );
+    },
+  );
+
+  const workerLastMessage = Effect.fn("BotCollabService.workerLastMessage")(function* (
+    threadId: string,
+    runId: RunId | null,
+  ) {
+    if (runId === null) return "";
+    const records = yield* threadManagement
+      .getThreadRecords(ThreadId.make(threadId), ["messages"], {
+        messageRoles: ["assistant"],
+        messageRunIds: [runId],
+      })
+      .pipe(Effect.option);
+    if (Option.isNone(records)) return null;
+    const last = records.value.messages.findLast((message) => message.text.trim() !== "");
+    return last?.text.trim() ?? "";
+  });
 
   /** Tool items that mean a worker is still doing something, not just thinking or silent. */
   const WORKER_TOOL_ITEM_TYPES = ["command_execution", "dynamic_tool", "subagent"] as const;
@@ -9010,7 +8854,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
         ? yield* makeWorkerFailureOutbox({
             task,
             run,
-            failureId: task.workerThreadId,
             reason,
             nextStep: "Check any work left by the worker and retry the task if it is still needed.",
             now,
@@ -9523,7 +9366,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
       return;
     }
 
-    if (event.type === "turn-item.updated" || event.type === "message.updated") {
+    if (
+      event.type === "turn-item.updated" ||
+      event.type === "message.updated" ||
+      event.type === "provider-turn.updated" ||
+      event.type === "subagent.updated"
+    ) {
       const res = yield* store.touchTaskActivity({
         taskId: task.id,
         dispatchId: task.dispatchId,
@@ -9549,17 +9397,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (
         event.payload.status === "failed" ||
         event.payload.status === "interrupted" ||
+        event.payload.status === "cancelled" ||
+        event.payload.status === "rolled_back" ||
         event.payload.status === "completed"
       ) {
         yield* drainVaultLogPass;
-        yield* flushOutbox;
         const refreshedTask = yield* store.getTask(task.id);
         if (!refreshedTask) return;
-        yield* handleTerminalWorkerRun({
-          task: refreshedTask,
-          runId: event.payload.id,
-          runStatus: event.payload.status,
-        });
+        yield* queueWorkerTurnSettlement({ task: refreshedTask, eventRunId: event.payload.id });
       }
     }
   });
@@ -9840,6 +9685,21 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
   }).pipe(Effect.ignoreCause({ log: true }));
 
+  const reconcileIdleWorker = Effect.fn("BotCollabService.reconcileIdleWorker")(function* (
+    task: BotTaskRecord,
+    now: string,
+  ) {
+    if (task.takeoverState === "stopping" || task.workerThreadId === null) return;
+    if (task.status !== "running" && task.status !== "stuck") return;
+    const read = yield* readThreadShell(task.workerThreadId);
+    if (read._tag === "unread") return;
+    if (read._tag === "absent" || read.shell.deletedAt !== null) {
+      yield* failDeletedWorkerTask(task, now);
+    } else if (read.shell.activeRunId === null) {
+      yield* queueWorkerTurnSettlement({ task });
+    }
+  });
+
   const runWatchdogPass = Effect.gen(function* () {
     yield* drainVaultLogPass;
     yield* archiveFinishedThreads;
@@ -9874,43 +9734,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (outcome === "relaunched") yield* scheduleReadyTasks(task.runId);
     }
 
-    // The loop over running tasks below judges its own; a stuck task has no other second look.
-    // Judging can add an id back, so this pass works on a copy.
-    const turnsToJudge = Array.from(turnUnreadIds);
-    for (const taskId of turnsToJudge) {
-      const task = yield* store.getTask(taskId);
-      if (!task || task.status !== "stuck" || task.workerThreadId === null) {
-        turnUnreadIds.delete(taskId);
-        continue;
-      }
-      if (task.takeoverState === "stopping") continue;
-      const shellRead = yield* readThreadShell(task.workerThreadId);
-      if (shellRead._tag === "unread") continue;
-      if (shellRead._tag === "absent" || shellRead.shell.deletedAt !== null) {
-        turnUnreadIds.delete(taskId);
-        yield* failDeletedWorkerTask(task, now);
-        continue;
-      }
-      if (shellRead.shell.activeRunId !== null) {
-        turnUnreadIds.delete(taskId);
-        continue;
-      }
-      const recordsRead = yield* readThreadRecords(
-        threadManagement.getThreadRecords(ThreadId.make(task.workerThreadId), ["runs"], {
-          latestRunLimit: 3,
-        }),
-      );
-      if (recordsRead._tag === "unread") continue;
-      turnUnreadIds.delete(taskId);
-      const latestRun = recordsRead.value.runs[0];
-      if (
-        latestRun &&
-        (latestRun.status === "failed" ||
-          latestRun.status === "interrupted" ||
-          latestRun.status === "completed")
-      ) {
-        yield* handleTerminalWorkerRun({ task, runId: latestRun.id, runStatus: latestRun.status });
-      }
+    for (const task of activeTasks) {
+      yield* reconcileIdleWorker(task, now);
     }
 
     // A worker that finished keeps its folder until its turn ends, so this catches the ones
@@ -9949,9 +9774,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
 
     const queuedRunIds = new Set(
-      activeTasks
-        .filter((t) => t.status === "queued" && t.queue === null && t.dispatchId === null)
-        .map((t) => t.runId),
+      activeTasks.filter((t) => t.status === "queued" && t.dispatchId === null).map((t) => t.runId),
     );
     for (const queuedRunId of queuedRunIds) {
       if (!cooldownRetryTimers.has(queuedRunId)) {
@@ -9962,7 +9785,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     for (const task of activeTasks) {
       if (!isRunningTaskStatus(task.status)) continue;
       // Takeover owns this run until it has stopped. Silence must not fail it or start another.
-      if (task.takeoverState === "stopping") continue;
+      if (task.takeoverState === "stopping" || task.mergeState === "merging") continue;
       const anchorStr = task.lastActivityAt ?? task.updatedAt;
       const lastMs = Date.parse(anchorStr);
 
@@ -10051,21 +9874,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         shell.activeRunId !== null
           ? records.runs.find((r) => r.id === shell.activeRunId)
           : undefined;
-      if (shell.activeRunId === null && records.runs[0]) {
-        const latestRun = records.runs[0];
-        if (
-          latestRun.status === "failed" ||
-          latestRun.status === "interrupted" ||
-          latestRun.status === "completed"
-        ) {
-          yield* handleTerminalWorkerRun({
-            task,
-            runId: latestRun.id,
-            runStatus: latestRun.status,
-          });
-          continue;
-        }
-      }
+      if (shell.activeRunId === null) continue;
 
       // A reply on its way to the worker is not the worker's silence.
       const replyWaiting =
@@ -10165,7 +9974,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
     // so a restart does not send the earlier notices again and does not forget the last one.
     for (const task of activeTasks) {
       if (task.status !== "stuck") continue;
-      if (task.takeoverState === "stopping" || task.dispatchId === null) continue;
+      if (
+        task.takeoverState === "stopping" ||
+        task.mergeState === "merging" ||
+        task.dispatchId === null
+      )
+        continue;
       const notifiedMs = Date.parse(task.stuckNotifiedAt ?? "");
       if (!Number.isFinite(notifiedMs)) continue;
       const bucket = Math.floor((nowMs - notifiedMs) / BOT_STUCK_REWAKE_MS);
@@ -10190,7 +10004,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     let flushedLimit = false;
     const workLimitByRun = new Map<string, number>();
     for (const task of activeTasks) {
-      if (task.takeoverState === "stopping") continue;
+      if (task.takeoverState === "stopping" || task.mergeState === "merging") continue;
       let workLimitMs = workLimitByRun.get(task.runId);
       if (workLimitMs === undefined) {
         const limitRun = yield* store.getRun(task.runId);
@@ -10212,7 +10026,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const outbox =
           facts && run
             ? yield* makeOutboxInput({
-                dedupeKey: `work-limit:${task.id}:${bucket}`,
+                dedupeKey: `work-limit:${task.id}:${task.dispatchId}:${bucket}`,
                 kind: "coordinator_wake",
                 runId: run.id,
                 taskId: task.id,
@@ -10289,45 +10103,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
         if (outcome !== "active") continue;
       }
-      if (isRunningTaskStatus(task.status) && task.workerThreadId) {
-        const workerThreadId = ThreadId.make(task.workerThreadId);
-        const shellRead = yield* readThreadShell(task.workerThreadId);
-        if (shellRead._tag === "unread") {
-          turnUnreadIds.add(task.id);
-          continue;
-        }
-        const shell = shellRead._tag === "present" ? shellRead.shell : null;
-        if (shell === null || shell.deletedAt !== null) {
-          yield* failDeletedWorkerTask(task, now);
-          continue;
-        }
-        if (
-          task.status !== "waiting_reply" &&
-          shell.activeRunId === null &&
-          workIsWithWorker(task)
-        ) {
-          const recordsRead = yield* readThreadRecords(
-            threadManagement.getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 3 }),
-          );
-          if (recordsRead._tag === "unread") {
-            turnUnreadIds.add(task.id);
-            continue;
-          }
-          const latestRun = recordsRead.value.runs[0];
-          if (
-            latestRun &&
-            (latestRun.status === "failed" ||
-              latestRun.status === "interrupted" ||
-              latestRun.status === "completed")
-          ) {
-            yield* handleTerminalWorkerRun({
-              task,
-              runId: latestRun.id,
-              runStatus: latestRun.status,
-            });
-          }
-        }
-      }
+      yield* reconcileIdleWorker(task, now);
     }
 
     for (const runId of runIds) {
@@ -10760,8 +10536,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     readonly run: BotRunRecord;
     readonly status: "completed" | "failed";
     readonly summary: string;
-    readonly needsCoordinator: boolean;
-    readonly needsReason: string | null;
   }) {
     const { task, run } = input;
     const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
@@ -10791,26 +10565,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       });
       return;
     }
-    if (input.needsCoordinator) {
-      yield* enqueueAndFlushWake({
-        run,
-        taskId: task.id,
-        dedupeKey,
-        senderThreadId: task.workerThreadId,
-        text: [
-          `[Patrol Report]`,
-          `A patrol worker looked around and found something that needs you: ${input.needsReason ?? clipText(input.summary, 240)}`,
-          `Details: ${clipText(input.summary, 400)}`,
-        ].join("\n"),
-      });
-      return;
-    }
-    yield* recordQuiet({
-      threadId: run.coordinatorThreadId,
-      dedupeKey,
-      line: `Patrol checked by worker: ${clipText(input.summary, 200)}`,
-    });
-    yield* parkPatrolIfIdle(bot.id).pipe(Effect.ignoreCause({ log: true }));
+    if (task.needsCoordinator !== true)
+      yield* parkPatrolIfIdle(bot.id).pipe(Effect.ignoreCause({ log: true }));
   });
 
   const routeEventToBot: BotCollabService["Service"]["routeEventToBot"] = Effect.fn(

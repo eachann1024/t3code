@@ -389,7 +389,7 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
     readonly repoPath: string;
     readonly targetBranch: string;
     readonly baseline: RepoDirtyBaseline | null;
-    readonly fallbackBaseHead?: string | null | undefined;
+    readonly verifiedCommitSha?: string | null | undefined;
     readonly commitTitle: string;
   },
 ): Effect.fn.Return<FinalizeMainRepoOutcome> {
@@ -436,17 +436,7 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
         reason: `Workspace dirty-file baseline is missing; refusing to auto-commit uncommitted file(s) without knowing which belong to the owner: ${files.slice(0, 10).join(", ")}.`,
       };
     }
-    const baseHead = input.fallbackBaseHead ?? null;
-    if (currentHead !== null && baseHead !== null && currentHead === baseHead) {
-      return { kind: "nothing", changedFiles: [] };
-    }
-    const committedFiles =
-      currentHead !== null ? yield* changedFilesFromBase(git, repoPath, baseHead, currentHead) : [];
-    return {
-      kind: "owner_conflict",
-      files: committedFiles,
-      reason: `Workspace dirty-file baseline is missing and HEAD cannot be verified unchanged; refusing to accept unguarded commits${committedFiles.length > 0 ? `: ${committedFiles.slice(0, 10).join(", ")}` : ""}.`,
-    };
+    return { kind: "nothing", changedFiles: [] };
   }
 
   const currentByPath = new Map<string, string>();
@@ -457,26 +447,47 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
     }
   }
 
-  const committedFiles =
-    currentHead !== null && currentHead !== baseline.baseHead
-      ? yield* changedFilesFromBase(git, repoPath, baseline.baseHead, currentHead)
-      : [];
+  // A shared branch may move independently of this task. Attribute only an exact recorded SHA.
+  const verifiedSha = input.verifiedCommitSha ?? null;
+  const verified =
+    verifiedSha !== null &&
+    verifiedSha !== baseline.baseHead &&
+    (yield* isAncestor(git, repoPath, verifiedSha, `refs/heads/${targetBranch}`)) === true;
+  const verifiedBase = verified
+    ? yield* run(git, repoPath, ["rev-parse", "--verify", `${verifiedSha}^`])
+    : null;
+  const committedFiles = verified
+    ? yield* changedFilesFromBase(
+        git,
+        repoPath,
+        verifiedBase?.ok ? verifiedBase.stdout : null,
+        verifiedSha,
+      )
+    : [];
 
-  // 1A protection: never overwrite, stage, or commit owner files that were already dirty at start.
-  const conflictFiles = new Set<string>();
-  for (const file of committedFiles) {
-    if (baseline.dirtyFiles.has(file)) {
-      conflictFiles.add(file);
-    }
-  }
+  // A clean path may be the owner's own commit. Compare its working contents to the baseline.
+  const branchChanges =
+    currentHead !== null && currentHead !== baseline.baseHead
+      ? new Set(yield* changedFilesFromBase(git, repoPath, baseline.baseHead, currentHead))
+      : new Set<string>();
+  const conflictFiles = new Set(committedFiles.filter((file) => baseline.dirtyFiles.has(file)));
   for (const [relPath, expectedFp] of baseline.dirtyFiles) {
     const currentXy = currentByPath.get(relPath);
-    if (currentXy === undefined) {
-      conflictFiles.add(relPath);
-      continue;
-    }
-    const currentFp = yield* fingerprintPath(git, fs, pathService, repoPath, relPath, currentXy);
-    if (currentFp !== expectedFp) {
+    if (currentXy === undefined && branchChanges.has(relPath)) continue;
+    const currentFp = yield* fingerprintPath(
+      git,
+      fs,
+      pathService,
+      repoPath,
+      relPath,
+      currentXy ?? "  ",
+    );
+    const contents = (fp: string) => fp.slice(2).replace(/^\|idx:[^|]+/, "");
+    if (
+      currentXy === undefined
+        ? contents(currentFp) !== contents(expectedFp)
+        : currentFp !== expectedFp
+    ) {
       conflictFiles.add(relPath);
     }
   }
@@ -500,18 +511,16 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
   }
   const workerPaths = [...workerPathsSet];
 
-  if (currentHead === baseline.baseHead && workerPaths.length === 0) {
-    return { kind: "nothing", changedFiles: [] };
-  }
-
-  if (currentHead !== null && currentHead !== baseline.baseHead && workerPaths.length === 0) {
-    return {
-      kind: "committed",
-      commitSha: currentHead,
-      baseHead: baseline.baseHead,
-      changedFiles: committedFiles,
-      autoCommitted: false,
-    };
+  if (workerPaths.length === 0) {
+    return verified
+      ? {
+          kind: "committed",
+          commitSha: verifiedSha,
+          baseHead: verifiedBase?.ok ? verifiedBase.stdout : null,
+          changedFiles: committedFiles,
+          autoCommitted: false,
+        }
+      : { kind: "nothing", changedFiles: [] };
   }
 
   // 2A/3A: path-scoped add + commit ensures pre-staged owner files are never swept into the commit.
@@ -541,15 +550,19 @@ export const finalizeMainRepoTask = Effect.fn("BotRepoWorkspace.finalizeMainRepo
     };
   }
 
-  const newHead = yield* readHeadSha(git, repoPath);
+  const made = /^\[[^\n]*\s([0-9a-f]{7,64})\]/m.exec(commit.stdout)?.[1];
+  const resolved = made ? yield* run(git, repoPath, ["rev-parse", "--verify", made]) : null;
+  const newHead = resolved?.ok ? resolved.stdout : null;
   if (newHead === null) {
-    return { kind: "not_ready", reason: `Could not read HEAD after commit in ${repoPath}.` };
+    return { kind: "not_ready", reason: `Could not verify the worker commit in ${repoPath}.` };
   }
-  const allChangedFiles = yield* changedFilesFromBase(git, repoPath, baseline.baseHead, newHead);
+  const parent = yield* run(git, repoPath, ["rev-parse", "--verify", `${newHead}^`]);
+  const baseHead = parent.ok ? parent.stdout : currentHead;
+  const allChangedFiles = yield* changedFilesFromBase(git, repoPath, baseHead, newHead);
   return {
     kind: "committed",
     commitSha: newHead,
-    baseHead: baseline.baseHead,
+    baseHead,
     changedFiles: allChangedFiles,
     autoCommitted: true,
   };

@@ -14,6 +14,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { inferBotOverrides } from "./BotGlobalDefaults.ts";
+import type { TaskLifecycleState } from "../orchestration-v2/taskLifecycle.ts";
 import {
   type BotAvatarSpec,
   type BotCollabEventRecord,
@@ -377,11 +378,36 @@ export interface DispatchItemLink {
 export type DispatchBatchResult =
   | { readonly outcome: "created"; readonly itemLinks: ReadonlyArray<DispatchItemLink> }
   | { readonly outcome: "existing"; readonly run: BotRunRecord }
+  | { readonly outcome: "duplicate"; readonly itemId: string; readonly taskId: string }
   | {
       readonly outcome: "rejected";
       readonly itemId: string;
       readonly reason: "not_found" | "closed";
     };
+
+export function botTaskLifecycleState(
+  task: Pick<BotTaskRecord, "status" | "mergeState">,
+): TaskLifecycleState {
+  switch (task.status) {
+    case "running":
+    case "stuck":
+      return task.mergeState === "merging" ? "landing" : "running";
+    case "waiting_reply":
+      return "waiting_question";
+    default:
+      return task.status;
+  }
+}
+
+export function taskAlertPrefixes(dedupeKey: string): ReadonlyArray<string> {
+  if (dedupeKey.startsWith("stuck:") || dedupeKey.startsWith("stuck-rewake:")) {
+    return ["stuck:", "stuck-rewake:"];
+  }
+  if (dedupeKey.startsWith("fail:")) return ["fail:"];
+  if (dedupeKey.startsWith("work-limit:")) return ["work-limit:"];
+  if (dedupeKey.startsWith("escalate:")) return ["escalate:"];
+  return [];
+}
 
 export function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;

@@ -95,6 +95,8 @@ export const makeMergeOps = (ctx: StoreCtx) => {
                 WHERE id = ${input.taskId}
                   AND COALESCE(model_fallback_count, 0) = ${input.expectedCount}
                   AND status IN ('running', 'stuck')
+                  AND takeover_state IS NULL
+                  AND COALESCE(merge_state, '') != 'merging'
                   AND (${input.expectedDispatchId ?? null} IS NULL OR dispatch_id = ${input.expectedDispatchId ?? null})
                 RETURNING *
               `

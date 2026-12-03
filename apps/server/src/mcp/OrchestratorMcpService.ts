@@ -2044,9 +2044,16 @@ const make = Effect.gen(function* () {
         { ...childProjection, runs: run.id === taskResultRun?.id ? reportRuns : [] },
         run,
       ).text;
-    const workState =
-      task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
     const runStatus = taskStatusForRun(taskResultRun ?? childRun);
+    const waitingForQuestion =
+      (runStatus === "completed" || runStatus === "failed") &&
+      childControls.runtimeRequests.some((request) => request.status === "pending");
+    const workState =
+      task.result !== null
+        ? "result_available"
+        : heldForRestart || waitingForQuestion
+          ? "working"
+          : taskWorkState;
     const status =
       task.result !== null
         ? taskStatusForRun(

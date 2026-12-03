@@ -574,7 +574,26 @@ export class BotCollabStore extends Context.Service<
       readonly now: string;
       readonly removedPaths: ReadonlyArray<string>;
     }) => Effect.Effect<BotTaskRecord | null>;
-    readonly submitWorkerDoneOnce: (input: {
+    readonly saveWorkerReport: (input: {
+      readonly taskId: string;
+      readonly workerThreadId: string;
+      readonly dispatchId: string;
+      readonly summary: string;
+      readonly result: string | null;
+      readonly board: BotBoard | null;
+      readonly changedFiles: ReadonlyArray<string>;
+      readonly needsCoordinator: boolean;
+      readonly needsCoordinatorReason: string | null;
+      readonly now: string;
+    }) => Effect.Effect<BotTaskRecord | null>;
+    readonly beginWorkerLanding: (input: {
+      readonly taskId: string;
+      readonly workerThreadId: string;
+      readonly dispatchId: string;
+      readonly latestRunId: string | null;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
+    readonly settleWorkerTask: (input: {
       readonly taskId: string;
       readonly workerThreadId: string;
       readonly dispatchId: string;
@@ -586,6 +605,14 @@ export class BotCollabStore extends Context.Service<
       /** The worker asks to be reported to the coordinator even though it landed cleanly. */
       readonly needsCoordinator?: boolean | undefined;
       readonly needsCoordinatorReason?: string | null | undefined;
+      readonly settlement: {
+        readonly commitSha: string | null;
+        readonly preCommitExitCode: number | null;
+        readonly latestRunId: string | null;
+        readonly outbox: NewOutboxInput;
+        readonly enqueuePostMerge?: { readonly repoPath: string; readonly targetBranch: string };
+        readonly mergeNote: string | null;
+      };
       readonly now: string;
     }) => Effect.Effect<boolean>;
     /** Records why a ready task still waits; returns whether anything changed. */

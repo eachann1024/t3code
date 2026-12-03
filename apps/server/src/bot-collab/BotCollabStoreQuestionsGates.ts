@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import { allowTaskTransition } from "../orchestration-v2/taskLifecycle.ts";
 import { workIsWithWorker, type BotTaskRecord } from "./types.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
@@ -6,6 +7,7 @@ import {
   type RawTaskRow,
   type RawQuestionRow,
   type RawGateRow,
+  botTaskLifecycleState,
   type RawOutboxRow,
   type RawCountRow,
   encodeJson,
@@ -135,6 +137,18 @@ export const makeQuestionsGatesOps = (
     sql
       .withTransaction(
         Effect.gen(function* () {
+          const task = yield* getTask(input.question.taskId);
+          if (
+            !task ||
+            (task.status !== "waiting_reply" &&
+              !(yield* allowTaskTransition(
+                task.id,
+                botTaskLifecycleState(task),
+                "waiting_question",
+              )))
+          ) {
+            return { ok: false, task: null, question: input.question };
+          }
           const taskRows = yield* sql<RawTaskRow>`
             UPDATE bot_collab_tasks
             SET
@@ -145,7 +159,9 @@ export const makeQuestionsGatesOps = (
             WHERE id = ${input.question.taskId}
               AND worker_thread_id = ${input.question.workerThreadId}
               AND dispatch_id = ${input.question.dispatchId}
-              AND status IN ('running', 'waiting_reply')
+              AND status IN ('running', 'stuck', 'waiting_reply')
+              AND takeover_state IS NULL
+              AND COALESCE(merge_state, '') != 'merging'
               AND (worker_done_submitted_at IS NULL OR merge_state = 'conflict')
             RETURNING *
           `;
@@ -219,7 +235,16 @@ export const makeQuestionsGatesOps = (
 
           let resumed = false;
           let updatedTask: BotTaskRecord | null = yield* getTask(qRow.task_id);
-          if (remainingPending === 0 && updatedTask !== null && workIsWithWorker(updatedTask)) {
+          if (
+            remainingPending === 0 &&
+            updatedTask?.status === "waiting_reply" &&
+            workIsWithWorker(updatedTask) &&
+            (yield* allowTaskTransition(
+              updatedTask.id,
+              botTaskLifecycleState(updatedTask),
+              "running",
+            ))
+          ) {
             const batchRows = yield* sql<RawQuestionRow>`
               SELECT * FROM bot_collab_questions
               WHERE task_id = ${qRow.task_id}

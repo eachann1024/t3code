@@ -1,11 +1,13 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { allowTaskTransition } from "../orchestration-v2/taskLifecycle.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import {
   type RawItemRow,
   type RawRunRow,
   type RawTaskRow,
+  botTaskLifecycleState,
   encodeJson,
   decodeItem,
   decodeRun,
@@ -19,6 +21,11 @@ class DispatchItemRejected extends Schema.TaggedError<DispatchItemRejected>()(
     reason: Schema.Literals(["not_found", "closed"]),
   },
 ) {}
+
+class DuplicateQueuedTask extends Schema.TaggedError<DuplicateQueuedTask>()("DuplicateQueuedTask", {
+  itemId: Schema.String,
+  taskId: Schema.String,
+}) {}
 
 export const makeTasksOps = (ctx: StoreCtx) => {
   const { sql, bumpSnapshot, bumpSnapshotIf, insertEventRow } = ctx;
@@ -222,6 +229,28 @@ export const makeTasksOps = (ctx: StoreCtx) => {
             if (item.state === "done" || item.state === "dropped") {
               return yield* new DispatchItemRejected({ itemId: link.itemId, reason: "closed" });
             }
+            const duplicate = yield* sql<{ readonly id: string }>`
+              SELECT task.id
+              FROM bot_collab_tasks task
+              WHERE task.status IN ('queued', 'waiting_gate')
+                AND (task.id = ${item.worker_task_id}
+                  OR task.id IN (SELECT value FROM json_each(${item.worker_task_ids_json ?? "[]"})))
+                AND EXISTS (
+                  SELECT 1 FROM json_each(${encodeJson(
+                    input.tasks.filter((task) => link.taskIds.includes(task.id)),
+                  )}) requested
+                  WHERE json_extract(requested.value, '$.title') = task.title
+                    AND json_extract(requested.value, '$.spec') = task.spec
+                )
+              ORDER BY task.created_at, task.id
+              LIMIT 1
+            `;
+            if (duplicate[0]) {
+              return yield* new DuplicateQueuedTask({
+                itemId: link.itemId,
+                taskId: duplicate[0].id,
+              });
+            }
           }
           if (input.createRun) {
             const run = input.createRun;
@@ -371,6 +400,8 @@ export const makeTasksOps = (ctx: StoreCtx) => {
         Effect.catchTags({
           DispatchItemRejected: ({ itemId, reason }) =>
             Effect.succeed({ outcome: "rejected" as const, itemId, reason }),
+          DuplicateQueuedTask: ({ itemId, taskId }) =>
+            Effect.succeed({ outcome: "duplicate" as const, itemId, taskId }),
         }),
         Effect.orDie,
       );
@@ -381,7 +412,11 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       .withTransaction(
         Effect.gen(function* () {
           const candidate = yield* getTask(input.taskId);
-          if (!candidate) return null;
+          if (
+            !candidate ||
+            !(yield* allowTaskTransition(candidate.id, botTaskLifecycleState(candidate), "running"))
+          )
+            return null;
           const rows = yield* sql<RawTaskRow>`
       UPDATE bot_collab_tasks
       SET

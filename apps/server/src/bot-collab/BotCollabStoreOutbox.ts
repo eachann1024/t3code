@@ -6,6 +6,8 @@ import {
   type RawOutboxRow,
   type RawCheckpointRow,
   decodeOutbox,
+  encodeJson,
+  taskAlertPrefixes,
 } from "./BotCollabStoreShared.ts";
 
 export const makeOutboxOps = (ctx: StoreCtx) => {
@@ -122,15 +124,82 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
     );
 
   const claimOutboxSend: BotCollabStore["Service"]["claimOutboxSend"] = (id) =>
-    sql<{ readonly text: string }>`
-      UPDATE bot_collab_outbox
-      SET send_attempted = 1
-      WHERE id = ${id} AND status = 'pending'
-      RETURNING text
-    `.pipe(
-      Effect.map((rows) => rows[0]?.text ?? null),
-      Effect.orDie,
-    );
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [item] = yield* sql<RawOutboxRow>`
+        SELECT * FROM bot_collab_outbox WHERE id = ${id} AND status = 'pending'
+      `;
+          if (!item) return null;
+          if (item.task_id !== null && item.dedupe_key.startsWith("task-terminal:")) {
+            const expectedAttempt = item.dedupe_key.split(":")[2];
+            const [current] = yield* sql<{ readonly id: string }>`
+          SELECT id FROM bot_collab_tasks
+          WHERE id = ${item.task_id} AND COALESCE(dispatch_id, 'queued') = ${expectedAttempt ?? null}
+            AND status IN ('completed', 'failed', 'cancelled')
+        `;
+            if (!current) {
+              yield* sql`UPDATE bot_collab_outbox SET status = 'dead', last_error = 'Worker attempt superseded.' WHERE id = ${id}`;
+              return null;
+            }
+          }
+          const prefixes = taskAlertPrefixes(item.dedupe_key);
+          if (item.task_id !== null && prefixes.length > 0) {
+            const [kind, , dispatchId] = item.dedupe_key.split(":");
+            const keySuffix = item.dedupe_key.slice(
+              `${kind}:${item.task_id}:${dispatchId}:`.length,
+            );
+            const [current] = yield* sql<{ readonly id: string }>`
+          SELECT task.id FROM bot_collab_tasks task
+          WHERE task.id = ${item.task_id}
+            AND task.takeover_state IS NULL
+            AND COALESCE(task.merge_state, '') != 'merging'
+            AND task.dispatch_id = ${dispatchId ?? null}
+            AND (${item.sender_thread_id} IS NULL OR task.worker_thread_id = ${item.sender_thread_id})
+            AND CASE ${kind ?? ""}
+              WHEN 'fail' THEN task.status = 'failed'
+              WHEN 'stuck' THEN task.status = 'stuck'
+                AND COALESCE(task.last_activity_at, task.updated_at) = ${keySuffix}
+              WHEN 'stuck-rewake' THEN task.status = 'stuck'
+                AND ${keySuffix} GLOB task.stuck_notified_at || ':*'
+              WHEN 'work-limit' THEN task.status IN ('running', 'stuck')
+              ELSE 0
+            END
+            AND NOT EXISTS (
+              SELECT 1 FROM bot_collab_outbox newer
+              WHERE newer.task_id = task.id AND newer.kind = 'coordinator_wake'
+                AND (newer.created_at, newer.rowid) > (${item.created_at},
+                  (SELECT rowid FROM bot_collab_outbox WHERE id = ${id}))
+                AND EXISTS (SELECT 1 FROM json_each(${encodeJson(prefixes)})
+                  WHERE newer.dedupe_key GLOB value || '*')
+                AND substr(newer.dedupe_key, instr(newer.dedupe_key, ':') + 1)
+                  GLOB ${`${item.task_id}:${dispatchId ?? ""}:*`}
+            )
+        `;
+            if (!current) {
+              yield* sql`
+            UPDATE bot_collab_outbox SET status = 'dead', last_error = 'Alert superseded.'
+            WHERE id = ${id}
+          `;
+              return null;
+            }
+          }
+          const rows = yield* sql<{ readonly text: string }>`
+        UPDATE bot_collab_outbox SET send_attempted = 1 WHERE id = ${id} RETURNING text
+      `;
+          const text = rows[0]?.text;
+          if (text === undefined) return null;
+          // Older versions appended watchdog wakes to other pending messages without their own row.
+          return text
+            .split(/\n\n(?=\[)/)
+            .filter(
+              (section, index) =>
+                index === 0 || !/^\[Bot (?:Watchdog Alert|Worker Escalation)\]/.test(section),
+            )
+            .join("\n\n");
+        }),
+      )
+      .pipe(Effect.orDie);
 
   const markOutboxDelivered: BotCollabStore["Service"]["markOutboxDelivered"] = (id, now) =>
     sql`

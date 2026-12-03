@@ -682,7 +682,7 @@ export interface BotRulesInput {
 
 /** A Bot worker's standing note: its assignment is the first message, and T3's general guidance is left out. */
 export function botWorkerRulesText(): string {
-  return "You are a Bot worker. Follow the first message's assignment. Use `bot_ask` for questions and `bot_worker_done` to report. Find deferred tools with `tool_search`.";
+  return "You are a Bot worker. Follow the first message's assignment. Use `bot_ask` for questions. You can use `bot_worker_done` to attach a report before your run ends. Find deferred tools with `tool_search`.";
 }
 
 /**
@@ -882,7 +882,7 @@ export function buildPatrolWorkerSpec(input: {
     "1. Verify each finding above with read-only commands (git status/log, ls, reading files). Drop the ones that turn out fine.",
     "2. Do not edit files, commit, merge, push, clean up folders, or dispatch anything.",
     "3. Call `bot_patrol_report` with `{ lookedAt: <integer places checked>, found: <integer real problems>, summary: <short plain summary> }`.",
-    '4. Then call `bot_worker_done`. Set `needsCoordinator: true` with a ONE-sentence `needsCoordinatorReason` (the conclusion, in the language the owner uses) only when a decision or action is needed: an Item is stuck with nobody on it, a worker failed or is stuck, or the owner must handle something. Routine findings and everything-is-fine reports must NOT set it. Use `status: "failed"` only if you could not finish the checks.',
+    "4. Put your conclusion in your final message. You can also attach it with `bot_worker_done`. Set `needsCoordinator: true` with a one-sentence `needsCoordinatorReason` in the owner's language when an Item is stuck with nobody on it, a worker failed or is stuck, or the owner must handle something.",
   ].join("\n");
 }
 
