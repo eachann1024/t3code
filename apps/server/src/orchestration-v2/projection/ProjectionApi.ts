@@ -815,6 +815,8 @@ export type ProjectionWindow = Omit<
   readonly historyAnchor?: { readonly threadId: ThreadId; readonly itemId: TurnItemId } | undefined;
 };
 
+export const ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION = 2;
+
 export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
   Pick<
     OrchestrationV2ThreadShell,
