@@ -18,6 +18,7 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   RunId,
@@ -217,3 +218,10 @@ export interface OrchestratorV2Shape {
   }) => Stream.Stream<OrchestrationV2StoredEvent, OrchestratorV2Error>;
   readonly streamDomainEvents: Stream.Stream<OrchestrationV2DomainEvent, OrchestratorV2Error>;
 }
+
+export type DispatchWithReceiptEffect = (
+  command: OrchestrationV2ServerCommand,
+  sideChatIds?: ReadonlyArray<ThreadId>,
+  cancelledTask?: OrchestrationV2Subagent,
+  skipQueueStart?: boolean,
+) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
