@@ -38,6 +38,7 @@ import { type makeBotOutbox } from "./BotCollabServiceOutbox.ts";
 
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isBotEventRouteRejected = Schema.is(ScheduledTaskService.BotEventRouteRejected);
+const isBotEventRoutePaused = Schema.is(ScheduledTaskService.BotEventRoutePaused);
 
 export const makeBotDomainEvents = (
   deps: {
@@ -870,7 +871,9 @@ export const makeBotDomainEvents = (
         });
       }
       if (bot.paused) {
-        return yield* new ScheduledTaskError({ message: "The target Bot is paused." });
+        return yield* new ScheduledTaskService.BotEventRoutePaused({
+          message: "The target Bot is paused.",
+        });
       }
 
       const notice = input.gateNotice?.trim();
@@ -975,7 +978,9 @@ export const makeBotDomainEvents = (
         if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
         const error = Cause.squash(cause);
         return Effect.fail(
-          isScheduledTaskError(error) || isBotEventRouteRejected(error)
+          isScheduledTaskError(error) ||
+            isBotEventRouteRejected(error) ||
+            isBotEventRoutePaused(error)
             ? error
             : new ScheduledTaskError({
                 message: "The Bot could not accept the event.",
