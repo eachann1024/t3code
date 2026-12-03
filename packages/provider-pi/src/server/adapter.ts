@@ -3343,6 +3343,25 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           ),
       );
 
+      // Re-attaching the live session file rebuilds Pi's runtime, which re-reads models.json.
+      const reloadModelCatalog = Effect.fnUntraced(function* () {
+        if (pendingWake !== null) return false;
+        const sessionFile = recordString(yield* request({ type: "get_state" }), "sessionFile");
+        if (sessionFile === undefined) return false;
+        const result = yield* lifecycleRequest({
+          type: "switch_session",
+          sessionPath: sessionFile,
+        });
+        if (recordField(result, "cancelled") === true) return false;
+        // The rebuilt runtime restores the session's own model, thinking level and extension state.
+        appliedModel = null;
+        appliedThinking = null;
+        serviceTierMayBeSet = true;
+        systemContextMayBeSet = true;
+        yield* discoverModels();
+        return true;
+      });
+
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
         // pi.setModel and /preset can change the model without an RPC event.
@@ -3384,17 +3403,33 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           if (findReportedPiModel(modelSelection.model, discoveredModels) === undefined) {
             yield* discoverModels();
           }
+          // A running Pi keeps the models.json it loaded at startup; reattach to reload it.
+          if (findReportedPiModel(modelSelection.model, discoveredModels) === undefined) {
+            yield* reloadModelCatalog();
+          }
           const parsed = resolvePiModelSlug(modelSelection.model, discoveredModels);
           if (parsed === null) {
             return yield* protocolError(
               `Pi model '${modelSelection.model}' must use provider/model format`,
             );
           }
-          const selectedModel = yield* request({
+          const setModel = request({
             type: "set_model",
             provider: parsed.provider,
             modelId: parsed.modelId,
           });
+          const selectedModel = yield* setModel.pipe(
+            Effect.catchIf(
+              (error) =>
+                error._tag === "PiRpcError" &&
+                error.operation === "set_model" &&
+                /Model not found/u.test(error.detail ?? ""),
+              (error) =>
+                reloadModelCatalog().pipe(
+                  Effect.flatMap((reloaded) => (reloaded ? setModel : Effect.fail(error))),
+                ),
+            ),
+          );
           // Pi resets thinking to the target model's configured default on set_model.
           appliedThinking = null;
           contextWindow = rememberModelContextWindow(selectedModel);
