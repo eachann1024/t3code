@@ -112,7 +112,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. Read-only tasks (`investigate`/`review`) run concurrently with zero isolation; write tasks queue per repository and work directly on the main branch. `dependsOn` also makes a task wait. `repo` (absolute path of a git repository) picks the repository to work in. `scope` is a label only; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have finished. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target`, the Bot's worker model is used, or the Bot's own model when none is set; a model table the owner configured by `kind` (implement, fix, investigate, chore, review, web, design, hard) only adds fallbacks. `target` wins and `targetReason` says why. Change a task that exists with `bot_task`.",
+    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. Tasks start at once, up to the global parallel limit (Bots settings, default 16). Read-only tasks (`investigate`/`review`) read the repository in place; write tasks each work in their own git worktree of `repo` (absolute path of a git repository) and T3 merges them one at a time onto the latest branch when they finish: a merge conflict goes back to that worker once, then to you. `dependsOn` also makes a task wait. `scope` (paths a task will change) is optional; a write task waits only while a running write task in the same repo declared an overlapping `scope`, so declare it only when tasks really touch the same files; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have finished. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target`, the Bot's worker model is used, or the Bot's own model when none is set; a model table the owner configured by `kind` (implement, fix, investigate, chore, review, web, design, hard) only adds fallbacks. `target` wins and `targetReason` says why. Change a task that exists with `bot_task`.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -235,7 +235,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, `demandCount` and `demands` (one per Item, with iteration count and status; finished ones only the newest 20: use these, never count tasks), repo HEADs and wrap-up diagnostics. A task's `state` line says whether it runs, waits (and why: parallel limit, `dependsOn`), merges, conflicts or was cancelled.",
+    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, `demandCount` and `demands` (one per Item, with iteration count and status; finished ones only the newest 20: use these, never count tasks), repo HEADs and wrap-up diagnostics. A task's `state` line says whether it runs, waits (and why: parallel limit, overlapping `scope`, `dependsOn`), is retrying after a merge conflict, or was cancelled.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
     /** Reads one task, including its full stored `result` that the wake message leaves out. */
@@ -683,9 +683,16 @@ function describeTaskState(task: {
         return `queued: parallel limit reached (running: ${names}; can amend/cancel/reorder via bot_task)`;
       case "depends":
         return `queued: waiting for dependsOn ${names} (can amend/cancel/reorder via bot_task)`;
+      case "scope":
+        return `queued: declared scope overlaps running write task ${names} (can amend scope/cancel/reorder via bot_task)`;
       case "repo":
         return `queued: waiting for write task in same repo ${names} (can amend/cancel/reorder via bot_task)`;
+      case "conflict":
+        return "queued: retrying after a merge conflict";
     }
+  }
+  if (task.status === "running" && task.queue?.reason === "conflict") {
+    return "running: merge conflict with the latest branch, the worker is rebasing and retrying once (next failure goes to the coordinator)";
   }
   if (task.status === "queued") {
     return "queued (can amend/cancel/reorder via bot_task)";

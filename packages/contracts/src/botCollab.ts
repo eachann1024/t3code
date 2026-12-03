@@ -533,6 +533,8 @@ export const BOT_OVERRIDE_KEYS = [
 ] as const;
 export type BotOverrideKey = (typeof BOT_OVERRIDE_KEYS)[number];
 
+export const BOT_MAX_PARALLEL_WORKERS_MAX = 64;
+
 export interface BotGlobalDefaults {
   readonly workerModelSelection: ModelSelection | null;
   readonly patrol: Pick<
@@ -544,6 +546,8 @@ export interface BotGlobalDefaults {
   readonly wrapUp: BotWrapUpSettings;
   /** 0 turns the limit off. */
   readonly workLimitMinutes: number;
+  /** Workers of one run that may work at once; the rest wait their turn. */
+  readonly maxParallelWorkers: number;
   readonly repoDefaults: {
     readonly checkCommand: string;
     readonly installCommand: string;
@@ -568,6 +572,7 @@ export const DEFAULT_BOT_GLOBAL_DEFAULTS: BotGlobalDefaults = {
   staleItems: DEFAULT_BOT_STALE_ITEMS,
   wrapUp: DEFAULT_BOT_WRAP_UP,
   workLimitMinutes: 0,
+  maxParallelWorkers: 16,
   repoDefaults: { checkCommand: "", installCommand: "", prebuildCommand: "" },
 };
 
@@ -585,6 +590,10 @@ export function decodeBotGlobalDefaults(raw: unknown): BotGlobalDefaults {
       typeof raw.workLimitMinutes === "number" && Number.isFinite(raw.workLimitMinutes)
         ? Math.min(1440, Math.max(0, Math.round(raw.workLimitMinutes)))
         : DEFAULT_BOT_GLOBAL_DEFAULTS.workLimitMinutes,
+    maxParallelWorkers:
+      typeof raw.maxParallelWorkers === "number" && Number.isFinite(raw.maxParallelWorkers)
+        ? Math.min(BOT_MAX_PARALLEL_WORKERS_MAX, Math.max(1, Math.round(raw.maxParallelWorkers)))
+        : DEFAULT_BOT_GLOBAL_DEFAULTS.maxParallelWorkers,
     repoDefaults: {
       checkCommand: command(repo.checkCommand),
       installCommand: command(repo.installCommand),
@@ -608,6 +617,7 @@ export function applyBotGlobalDefaultsPatch(
     staleItems: { ...current.staleItems, ...patch.staleItems },
     wrapUp: { ...current.wrapUp, ...patch.wrapUp },
     workLimitMinutes: patch.workLimitMinutes ?? current.workLimitMinutes,
+    maxParallelWorkers: patch.maxParallelWorkers ?? current.maxParallelWorkers,
     repoDefaults: { ...current.repoDefaults, ...patch.repoDefaults },
   });
 }

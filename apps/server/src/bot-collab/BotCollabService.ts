@@ -120,6 +120,7 @@ import * as BotLegacyMigration from "./BotLegacyMigration.ts";
 import { ownerStartedTurn } from "./BotTurnOrigin.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotRepoWorkspace from "./BotRepoWorkspace.ts";
+import * as BotTaskWorktree from "./BotTaskWorktree.ts";
 import * as BotWrapUp from "./BotWrapUp.ts";
 import {
   classifyBotTask,
@@ -209,7 +210,7 @@ const RUNNING_TOOL_WATCHDOG_MIN_MS = 45 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
 /** A finished worker or upkeep thread stays listed this long, then is archived. */
 const FINISHED_THREAD_ARCHIVE_MS = 0;
-const DEFAULT_MAX_PARALLEL_TASKS = 8;
+const DEFAULT_MAX_PARALLEL_TASKS = 16;
 // A finished worker's folder that could not be reclaimed is retried after 1, 2, 4, 8 minutes,
 // then left to bot_cleanup and wrap-up.
 const RECLAIM_MAX_ATTEMPTS = 5;
@@ -284,10 +285,10 @@ function readWatchdogTimeoutMs(): number {
   return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : DEFAULT_WATCHDOG_TIMEOUT_MS;
 }
 
-/** How many workers of one run may work at once; `T3_FORK_BOT_MAX_PARALLEL` overrides 8. */
-function readMaxParallelTasks(): number {
+/** How many workers of one run may work at once: the global Bot setting, or `T3_FORK_BOT_MAX_PARALLEL` over it. */
+function readMaxParallelTasks(fromSettings: number = DEFAULT_MAX_PARALLEL_TASKS): number {
   const parsed = Number(process.env["T3_FORK_BOT_MAX_PARALLEL"]);
-  return Number.isInteger(parsed) && parsed >= 1 ? parsed : DEFAULT_MAX_PARALLEL_TASKS;
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : fromSettings;
 }
 
 function readPrepWatchdogTimeoutMs(execTimeoutMs: number): number {
@@ -404,6 +405,8 @@ function buildWorkerPreamble(input: {
         readonly targetBranch: string;
         readonly readOnly: boolean;
         readonly protectedOwnerFiles?: ReadonlyArray<string> | undefined;
+        /** The task's own worktree; T3 merges it into `targetBranch` when the worker is done. */
+        readonly worktreePath?: string | undefined;
         readonly installStep?: boolean | undefined;
       }
     | undefined;
@@ -416,7 +419,9 @@ function buildWorkerPreamble(input: {
           `- This is a read-only investigation/review task in ${ws.repoPath} (branch \`${ws.targetBranch}\`). Do NOT edit files, do NOT create branches or worktrees, and do NOT commit.`,
         ]
       : [
-          `- Work directly in ${ws.repoPath} on the current branch \`${ws.targetBranch}\`. NEVER create a new branch, NEVER create a git worktree, NEVER switch branches, NEVER force-push, and NEVER bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`).`,
+          ws.worktreePath !== undefined && ws.worktreePath !== ws.repoPath
+            ? `- Work only in your own folder ${ws.worktreePath}: a git worktree of ${ws.repoPath} at the latest \`${ws.targetBranch}\` (detached HEAD). Commit there. Do NOT edit ${ws.repoPath} itself, do NOT create branches or worktrees, NEVER force-push, and NEVER bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`). When you call \`bot_worker_done\`, T3 rebases your commits onto the latest \`${ws.targetBranch}\`, re-runs the pre-commit hook, and merges them; other workers run at the same time in their own folders.`
+            : `- Work directly in ${ws.repoPath} on the current branch \`${ws.targetBranch}\`. NEVER create a new branch, NEVER create a git worktree, NEVER switch branches, NEVER force-push, and NEVER bypass git hooks (\`--no-verify\`, \`-n\`, \`HUSKY=0\`).`,
           `- When committing, stage ONLY the files you changed. If you leave your own changes uncommitted when calling \`bot_worker_done\`, T3 will commit only your changed files after verifying hooks.`,
           ...(protectedFiles.length > 0
             ? [
@@ -455,7 +460,10 @@ function isOccupyingTask(task: BotTaskRecord): boolean {
   );
 }
 
-/** Why a ready task must still wait: its run's parallel cap or another active write task in the same repo. */
+/**
+ * Why a ready task must still wait: its run's parallel cap, or an active write task in the same repo
+ * whose declared `scope` overlaps its own. Write tasks work in their own worktrees otherwise.
+ */
 function queueBlockers(
   task: BotTaskRecord,
   occupying: ReadonlyArray<BotTaskRecord>,
@@ -469,11 +477,14 @@ function queueBlockers(
   if (isRepoWriteTask(task)) {
     const taskRepoId = BotRepoWorkspace.repoIdentity(task);
     if (taskRepoId !== null) {
-      const sameRepoWriters = others.filter(
-        (other) => isRepoWriteTask(other) && BotRepoWorkspace.repoIdentity(other) === taskRepoId,
+      const overlapping = others.filter(
+        (other) =>
+          isRepoWriteTask(other) &&
+          BotRepoWorkspace.repoIdentity(other) === taskRepoId &&
+          BotTaskWorktree.scopesOverlap(task.scope, other.scope),
       );
-      if (sameRepoWriters.length > 0) {
-        return { reason: "repo", waitingOn: describe(sameRepoWriters) };
+      if (overlapping.length > 0) {
+        return { reason: "scope", waitingOn: describe(overlapping) };
       }
     }
   }
@@ -1636,18 +1647,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
   };
   // Held while a write task finalizes or is cancelled in a repo so commits and cancels stay serialized.
   const repoLandLocks = new Map<string, Semaphore.Semaphore>();
+  const taskWorktreePathFor = (taskId: string) =>
+    BotTaskWorktree.taskWorktreePath(pathService, serverConfig.worktreesDir, taskId);
+  /** Merge conflicts a worker already retried once; the next one goes to the coordinator. */
+  const mergeConflictTries = new Map<string, number>();
   const taskBaselines = new Map<string, BotRepoWorkspace.RepoDirtyBaseline>();
-  const saveTaskBaseline = Effect.fn("BotCollabService.saveTaskBaseline")(function* (
-    taskId: string,
-    baseline: BotRepoWorkspace.RepoDirtyBaseline,
-  ) {
-    taskBaselines.set(taskId, baseline);
-    yield* store.setTaskWorkspaceBaseline({
-      taskId,
-      baselineJson: BotRepoWorkspace.serializeRepoBaseline(baseline),
-      now: yield* nowIso,
-    });
-  });
   const loadTaskBaseline = Effect.fn("BotCollabService.loadTaskBaseline")(function* (
     taskId: string,
   ) {
@@ -3053,38 +3057,41 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (activeTask.repoPath !== null && activeTask.targetBranch !== null) {
           const readOnly = BotRepoWorkspace.isReadOnlyTaskKind(activeTask.kind);
           let protectedOwnerFiles: ReadonlyArray<string> = [];
-          if (!readOnly) {
-            const existingBaseline = yield* loadTaskBaseline(activeTask.id);
-            if (existingBaseline !== null) {
-              protectedOwnerFiles = Array.from(existingBaseline.dirtyFiles.keys());
-            } else {
-              const captured = yield* BotRepoWorkspace.captureRepoBaseline(
-                gitDriver,
-                fs,
-                pathService,
-                {
-                  repoPath: activeTask.repoPath,
-                  targetBranch: activeTask.targetBranch,
-                },
-              );
-              if (!captured.ok) {
-                return yield* makeBotCollabError("worktree_not_ready", captured.reason);
-              }
-              yield* saveTaskBaseline(activeTask.id, captured.baseline);
-              protectedOwnerFiles = Array.from(captured.baseline.dirtyFiles.keys());
-            }
+          let folder = activeTask.repoPath;
+          const existingBaseline = readOnly ? null : yield* loadTaskBaseline(activeTask.id);
+          // A write task gets its own worktree; one started on the checkout itself keeps it.
+          if (!readOnly && existingBaseline === null) {
+            folder = BotTaskWorktree.hasOwnWorktree(activeTask)
+              ? activeTask.worktreePath!
+              : BotTaskWorktree.taskWorktreePath(
+                  pathService,
+                  serverConfig.worktreesDir,
+                  activeTask.id,
+                );
+            const made = yield* BotTaskWorktree.ensureTaskWorktree(gitDriver, fs, pathService, {
+              repoPath: activeTask.repoPath,
+              targetBranch: activeTask.targetBranch,
+              worktreePath: folder,
+            });
+            if (!made.ok) return yield* makeBotCollabError("worktree_not_ready", made.reason);
+            protectedOwnerFiles = yield* BotTaskWorktree.ownerDirtyFiles(
+              gitDriver,
+              activeTask.repoPath,
+            );
+          } else if (existingBaseline !== null) {
+            protectedOwnerFiles = Array.from(existingBaseline.dirtyFiles.keys());
           }
           const repoSettings = yield* repoSettingsFor(activeTask.repoPath);
           taskWorkspace = {
             repoPath: activeTask.repoPath,
             targetBranch: activeTask.targetBranch,
-            worktreePath: activeTask.repoPath,
-            branch: activeTask.targetBranch,
+            worktreePath: folder,
+            branch: folder === activeTask.repoPath ? activeTask.targetBranch : null,
             readOnly,
             protectedOwnerFiles,
             installStep: repoSettings.installCommand !== "",
           };
-          workspaceStrategy = { type: "existing_worktree", worktreePath: activeTask.repoPath };
+          workspaceStrategy = { type: "existing_worktree", worktreePath: folder };
         } else {
           workspaceStrategy = { type: "root" };
         }
@@ -3490,7 +3497,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           const taskById = new Map(tasks.map((task) => [task.id, task]));
           const gateById = new Map(gates.map((gate) => [gate.id, gate]));
           const now = yield* nowIso;
-          const maxParallel = readMaxParallelTasks();
+          const maxParallel = readMaxParallelTasks((yield* readGlobalDefaults).maxParallelWorkers);
           const occupying = (yield* store.listActiveTasks()).filter(isOccupyingTask);
           const launching: Array<BotTaskRecord> = [];
           const cooldowns = yield* activeCooldownMap;
@@ -3597,19 +3604,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
             const blocked = queueBlockers(task, occupying, maxParallel);
             if (blocked !== null) {
               yield* store.setTaskQueue({ taskId: task.id, queue: blocked, now });
-              continue;
-            }
-            // A post-merge check runs in the repo folder itself; a gate approved mid-check must wait for it.
-            if (
-              isRepoWriteTask(task) &&
-              task.repoPath !== null &&
-              postMergeRunningThreadByRepo.has(task.repoPath)
-            ) {
-              yield* store.setTaskQueue({
-                taskId: task.id,
-                queue: { reason: "repo", waitingOn: [] },
-                now,
-              });
               continue;
             }
 
@@ -4628,7 +4622,74 @@ const make = Effect.fn("BotCollabService.make")(function* (
     > | null = null;
     let commitNote: string | null = null;
 
-    if (input.status === "completed" && writeTask) {
+    if (input.status === "completed" && writeTask && BotTaskWorktree.hasOwnWorktree(task)) {
+      const repoPath = task.repoPath!;
+      const targetBranch = task.targetBranch!;
+      const worktreePath = task.worktreePath!;
+      // Only this step is serialized per repository: the merge queue.
+      const outcome = yield* withKeyedLock(
+        repoLandLocks,
+        repoLockKey(task),
+        BotTaskWorktree.landTaskWorktree(gitDriver, {
+          repoPath,
+          targetBranch,
+          worktreePath,
+          commitTitle: task.title,
+        }),
+      );
+      if (outcome.kind === "not_ready") {
+        return yield* makeBotCollabError("worktree_not_ready", outcome.reason);
+      }
+      if (outcome.kind === "hook_failed") {
+        return yield* makeBotCollabError(
+          "pre_commit_failed",
+          `${outcome.reason} Fix it in ${worktreePath}, commit, then call \`bot_worker_done\` again.`,
+        );
+      }
+      if (outcome.kind === "conflict") {
+        const tries = (mergeConflictTries.get(task.id) ?? 0) + 1;
+        if (tries === 1) {
+          mergeConflictTries.set(task.id, tries);
+          yield* store.setTaskQueue({
+            taskId: task.id,
+            queue: { reason: "conflict", waitingOn: [] },
+            now: yield* nowIso,
+          });
+          yield* publishSnapshot;
+          return yield* makeBotCollabError(
+            "merge_conflict",
+            `${outcome.reason} Retry once yourself: in ${worktreePath} run \`git rebase ${targetBranch}\`, resolve the conflicts keeping both sides' intent (leave the owner's uncommitted files alone), commit with hooks passing, then call \`bot_worker_done\` again. If it still does not merge, the task goes to the coordinator.`,
+          );
+        }
+        mergeConflictTries.delete(task.id);
+        return yield* workerDone({
+          ...input,
+          status: "failed",
+          needsCoordinator: true,
+          needsCoordinatorReason: `Still does not merge after one retry: ${outcome.reason}`.slice(
+            0,
+            500,
+          ),
+          result: [
+            input.result ?? "",
+            `Merge conflict after one retry. The work is kept in ${worktreePath}. ${outcome.reason}`,
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        });
+      }
+      mergeConflictTries.delete(task.id);
+      yield* store.setTaskQueue({ taskId: task.id, queue: null, now: yield* nowIso });
+      if (outcome.kind === "committed") {
+        committedOutcome = outcome;
+        if (outcome.changedFiles.length > 0) changedFiles = [...outcome.changedFiles];
+        const outside = BotRepoWorkspace.filesOutsideScope(outcome.changedFiles, task.scope);
+        commitNote =
+          outside.length > 0
+            ? `Files outside scope: ${outside.slice(0, 10).join(", ")}${outside.length > 10 ? ` (+${outside.length - 10} more)` : ""}`
+            : null;
+      }
+    } else if (input.status === "completed" && writeTask) {
       const repoPath = task.repoPath!;
       const targetBranch = task.targetBranch!;
       const outcome = yield* withKeyedLock(
@@ -6807,7 +6868,15 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const scratchRoot = yield* fs
       .realPath(pathService.resolve(serverConfig.baseDir, "scratch"))
       .pipe(Effect.orElseSucceed(() => null));
-    if (scratchRoot !== null && pathService.dirname(folder) === scratchRoot) {
+    // A write task's own worktree goes the same way once its commits are in the target branch.
+    const botWorktreesRoot = yield* fs
+      .realPath(pathService.dirname(taskWorktreePathFor(task.id)))
+      .pipe(Effect.orElseSucceed(() => null));
+    const parent = pathService.dirname(folder);
+    if (
+      (scratchRoot !== null && parent === scratchRoot) ||
+      (botWorktreesRoot !== null && parent === botWorktreesRoot)
+    ) {
       const reclaim = yield* BotRepoWorkspace.reclaimScratchFolder(gitDriver, {
         fs,
         pathService,

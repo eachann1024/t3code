@@ -303,7 +303,7 @@ export interface BotTaskRecord {
 }
 
 export interface BotTaskQueue {
-  readonly reason: "limit" | "depends" | "repo";
+  readonly reason: "limit" | "depends" | "scope" | "conflict" | "repo";
   readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 

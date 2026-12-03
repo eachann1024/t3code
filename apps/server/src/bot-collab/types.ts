@@ -428,8 +428,12 @@ export type BotTaskMergeState = "merging" | "conflict" | "merged";
 export type BotTaskMergeStage = "checking" | "landing";
 
 export interface BotTaskQueue {
-  /** limit: the run is at its parallel cap; depends: dependsOn; repo: another write task is running in the same repo. */
-  readonly reason: "limit" | "depends" | "repo";
+  /**
+   * limit: the run is at its parallel cap; depends: dependsOn; scope: a running write task in the
+   * same repo declared an overlapping `scope`; conflict: the change did not merge onto the latest
+   * branch and is back with its worker; repo: legacy rows from the one-writer-per-repo queue.
+   */
+  readonly reason: "limit" | "depends" | "scope" | "conflict" | "repo";
   readonly waitingOn: ReadonlyArray<{ readonly taskId: string; readonly title: string }>;
 }
 

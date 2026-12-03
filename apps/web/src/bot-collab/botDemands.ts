@@ -116,6 +116,14 @@ function stepLine(task: BotTaskRecord, resolve: MessageResolver): string | null 
   }
   if (task.status === "queued") {
     const waitingOn = task.queue?.waitingOn[0]?.title.trim();
+    if (waitingOn && task.queue?.reason === "scope") {
+      return resolve(
+        msg("Waiting: it changes the same files as “{title}”.", {
+          $context: "Bot step status",
+          title: waitingOn,
+        }),
+      );
+    }
     if (waitingOn) {
       return resolve(
         msg("Queued until “{title}” is done.", { $context: "Bot step status", title: waitingOn }),
@@ -125,6 +133,13 @@ function stepLine(task: BotTaskRecord, resolve: MessageResolver): string | null 
       return resolve(msg("Waiting for another task in this repo", { $context: "Bot step status" }));
     }
     return resolve(msg("Queued; it has not started yet.", { $context: "Bot step status" }));
+  }
+  if (task.status === "running" && task.queue?.reason === "conflict") {
+    return resolve(
+      msg("Its change clashed with newer work; it is updating and trying again.", {
+        $context: "Bot step status",
+      }),
+    );
   }
   if (task.status === "running" && (task.modelFallbackCount ?? 0) > 0) {
     const from = task.modelFallbackFrom?.split("/").at(-1)?.trim();

@@ -1084,6 +1084,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     providerSettingsOnly: true,
   },
   {
+    id: "bot-max-parallel",
+    title: msg("Parallel workers"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot maximum parallel workers concurrency queue limit")],
+    providerSettingsOnly: true,
+  },
+  {
     id: "bot-work-limit",
     title: msg("Work time limit"),
     to: "/settings/bots",

@@ -7,6 +7,7 @@ import {
   BOT_STALE_AFTER_DAYS_MAX,
   BOT_STALE_AFTER_DAYS_MIN,
   BOT_WEEKDAY_ORDER_MON_FIRST,
+  BOT_MAX_PARALLEL_WORKERS_MAX,
   type BotGlobalDefaults,
   type BotWeekday,
   type EnvironmentId,
@@ -600,6 +601,22 @@ export function BotGlobalDefaultsSettings({
             disabled={readOnly}
             ariaLabel={searchableSetting("bot-work-limit").title}
             onCommit={(workLimitMinutes) => save({ workLimitMinutes })}
+          />
+        }
+      />
+
+      <SettingsRow
+        {...searchableSetting("bot-max-parallel")}
+        description={gt("Workers that may work at once; the rest wait their turn")}
+        control={
+          <NumberField
+            key={defaults.maxParallelWorkers}
+            value={defaults.maxParallelWorkers}
+            min={1}
+            max={BOT_MAX_PARALLEL_WORKERS_MAX}
+            disabled={readOnly}
+            ariaLabel={searchableSetting("bot-max-parallel").title}
+            onCommit={(maxParallelWorkers) => save({ maxParallelWorkers })}
           />
         }
       />
