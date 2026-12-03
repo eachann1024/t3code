@@ -168,8 +168,7 @@ export function useChatWorkspace(
       return typeof value === "string" && value.length > 0 ? value : null;
     },
   });
-  const botCollabSettled =
-    botCollab.connected || (botCollab.snapshot.version ?? 0) > 0 || botCollab.error !== null;
+  const botCollabSettled = botCollab.connected;
   const allowedChildThreadParam =
     childThreadParam !== null &&
     activeBot !== null &&

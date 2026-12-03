@@ -2794,10 +2794,15 @@ function attachBotTimelineRows(
   const indexByMessageId = new Map<string, number>();
   const assistantMetaIndexByMessageId = new Map<string, number>();
   const lastAssistantIndexByRunId = new Map<string, number>();
-  const rowTimes: Array<number | null> = [];
+  const timestampedSlots: Array<{ at: number; slot: number }> = [];
+  let latestRowMs: number | null = null;
 
   for (const [index, row] of rows.entries()) {
-    rowTimes.push(timelineRowTimestampMs(row.createdAt));
+    const at = timelineRowTimestampMs(row.createdAt);
+    if (at !== null) {
+      timestampedSlots.push({ at, slot: index + 1 });
+      if (latestRowMs === null || at > latestRowMs) latestRowMs = at;
+    }
     const runId = rowRunId(row);
     if (runId !== null) {
       lastIndexByRunId.set(runId, index);
@@ -2815,15 +2820,29 @@ function attachBotTimelineRows(
     }
   }
 
+  let sortedSlots: typeof timestampedSlots | undefined;
   const slotAfterTimestamp = (createdAt: string): number => {
     const targetMs = timelineRowTimestampMs(createdAt);
     if (targetMs === null) return rows.length;
-    let slot = 0;
-    for (let index = 0; index < rowTimes.length; index += 1) {
-      const rowMs = rowTimes[index] ?? null;
-      if (rowMs !== null && rowMs <= targetMs) slot = index + 1;
+    if (sortedSlots === undefined) {
+      // Timeline rows can be displayed out of timestamp order, so keep the last row reached.
+      let maxSlot = 0;
+      sortedSlots = timestampedSlots
+        .toSorted((a, b) => a.at - b.at)
+        .map(({ at, slot }) => {
+          maxSlot = Math.max(maxSlot, slot);
+          return { at, slot: maxSlot };
+        });
     }
-    return slot;
+    let from = 0;
+    let to = sortedSlots.length;
+    while (from < to) {
+      const middle = Math.floor((from + to) / 2);
+      const entry = sortedSlots[middle];
+      if (entry && entry.at <= targetMs) from = middle + 1;
+      else to = middle;
+    }
+    return sortedSlots[from - 1]?.slot ?? 0;
   };
 
   const pending: PendingBotSlotItem[] = [];
@@ -3007,11 +3026,6 @@ function attachBotTimelineRows(
     : undefined;
   const anchorByKey = new Map(demandAnchors.map((anchor) => [anchor.key, anchor]));
 
-  let latestRowMs: number | null = null;
-  for (const timeMs of rowTimes) {
-    if (timeMs === null) continue;
-    if (latestRowMs === null || timeMs > latestRowMs) latestRowMs = timeMs;
-  }
   if (rows.length === 0) {
     for (const item of pending) {
       const itemMs = timelineRowTimestampMs(item.createdAt);

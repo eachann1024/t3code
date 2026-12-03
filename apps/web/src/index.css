@@ -227,9 +227,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
      compositor updates discrete frames instead of every vsync. */
   --animate-status-pulse: status-pulse 2s infinite;
   --animate-status-ping: status-ping 2s infinite;
-  --animate-bot-takeover-ping: bot-takeover-ping 2.4s cubic-bezier(0.2, 0.7, 0.2, 1) infinite;
-  --animate-bot-takeover-sheen: bot-takeover-sheen 3.8s ease-in-out infinite;
-  --animate-bot-takeover-glow: bot-takeover-glow 3.2s ease-in-out infinite;
+  --animate-bot-takeover-ping: bot-takeover-ping 2.4s cubic-bezier(0.2, 0.7, 0.2, 1) 2;
+  --animate-bot-takeover-sheen: bot-takeover-sheen 3.8s ease-in-out 2;
+  --animate-bot-takeover-glow: bot-takeover-glow 3.2s ease-in-out 2;
   /* Stash pulses hold a highlight for 1.2s; the row then eases back over 200ms, the count snaps.
      The row alternates two identical keyframes so each stash restarts it without a remount. */
   --animate-stash-pulse-row: stash-pulse-row 1400ms;

@@ -339,7 +339,7 @@ export function useChatSend(
         scrollToEnd();
       } else {
         useRightPanelStore.getState().openBotQuickAsk(routeThreadRef, activeBot.id, "ask");
-        requestBotQuickAskFocus(activeBot.id);
+        requestBotQuickAskFocus(environmentId, activeBot.id);
       }
       return;
     }

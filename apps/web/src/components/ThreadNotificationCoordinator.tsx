@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 
 import { readBotCollabSnapshot, subscribeBotCollab } from "../bot-collab/botCollabClient";
-import { isBotOwnedThreadId } from "../bot-collab/botSelectors";
+import { getBotOwnedThreadIds, isBotOwnedThreadId } from "../bot-collab/botSelectors";
 import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
 import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
@@ -122,7 +122,12 @@ export function startThreadNotifications(
           ? shell.snapshot.value.threads
           : undefined;
     }
-    return isBotOwnedThreadId(readBotCollabSnapshot(environmentId), resolvedThreads, threadId);
+    return isBotOwnedThreadId(
+      readBotCollabSnapshot(environmentId),
+      environmentId,
+      resolvedThreads,
+      threadId,
+    );
   };
 
   // A notification shown before the tag filter turned on must not stay on screen. While hiding,
@@ -268,8 +273,13 @@ export function startThreadNotifications(
     );
     const delegatedUnderParent = registry.get(environmentThreadShells.delegatedUnderParentAtom);
     const changed: Array<[NotificationState | undefined, NotificationState]> = [];
+    const ownedThreadIds = getBotOwnedThreadIds(
+      readBotCollabSnapshot(environmentId),
+      environmentId,
+      threads,
+    );
     for (const rawThread of threads) {
-      if (isBotOwned(environmentId, rawThread.id, threads)) {
+      if (ownedThreadIds.has(rawThread.id)) {
         continue;
       }
       if (
@@ -377,7 +387,18 @@ export function startThreadNotifications(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
     );
+    let lastBotSnapshot = readBotCollabSnapshot(environmentId);
     const unsubscribeBots = subscribeBotCollab(environmentId, () => {
+      const previous = lastBotSnapshot;
+      const snapshot = readBotCollabSnapshot(environmentId);
+      lastBotSnapshot = snapshot;
+      if (
+        snapshot.bots === previous.bots &&
+        snapshot.ownedThreads === previous.ownedThreads &&
+        snapshot.runs === previous.runs &&
+        snapshot.tasks === previous.tasks
+      )
+        return;
       reobserve();
       closeHiddenPending();
     });

@@ -59,7 +59,7 @@ function withUniqueKeys<T>(
     const base = baseKey(item);
     const count = (seen.get(base) ?? 0) + 1;
     seen.set(base, count);
-    return { key: count === 1 ? base : `${base}#${count}`, item };
+    return { key: JSON.stringify([base, count]), item };
   });
 }
 
@@ -235,10 +235,11 @@ function LineBlock(props: {
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
+  const xCount = block.x.length;
   let minVal = Number.POSITIVE_INFINITY;
   let maxVal = Number.NEGATIVE_INFINITY;
   for (const s of block.series) {
-    for (const v of s.vals) {
+    for (const v of s.vals.slice(0, xCount)) {
       if (!Number.isFinite(v)) continue;
       if (v < minVal) minVal = v;
       if (v > maxVal) maxVal = v;
@@ -247,23 +248,24 @@ function LineBlock(props: {
   if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
     minVal = 0;
     maxVal = 1;
-  } else if (minVal === maxVal) {
-    const pad = Math.abs(minVal) * 0.1 || 1;
-    minVal -= pad;
-    maxVal += pad;
   }
-
-  const range = maxVal - minVal;
-  const xCount = block.x.length;
+  const scale = Math.max(Math.abs(minVal), Math.abs(maxVal)) || 1;
+  const min = minVal / scale;
+  const max = maxVal / scale;
+  const range = max - min;
   const xAt = (i: number) =>
     xCount <= 1 ? padLeft + plotW / 2 : padLeft + (i / (xCount - 1)) * plotW;
-  const yAt = (v: number) => padTop + plotH - ((v - minVal) / range) * plotH;
+  const yAt = (value: number) =>
+    range === 0 ? padTop + plotH / 2 : padTop + plotH - ((value / scale - min) / range) * plotH;
 
-  const yTicks = [
-    { key: "max", value: maxVal },
-    { key: "mid", value: minVal + range / 2 },
-    { key: "min", value: minVal },
-  ];
+  const yTicks =
+    range === 0
+      ? [{ key: "mid", value: minVal, y: padTop + plotH / 2 }]
+      : [
+          { key: "max", value: maxVal, y: padTop },
+          { key: "mid", value: (min + range / 2) * scale, y: padTop + plotH / 2 },
+          { key: "min", value: minVal, y: padTop + plotH },
+        ];
   const labelStep = xCount > 7 ? Math.ceil(xCount / 6) : 1;
 
   const keyedSeries = withUniqueKeys(block.series, (s) => s.name).map((entry, idx) => ({
@@ -307,7 +309,7 @@ function LineBlock(props: {
           aria-label={block.title}
         >
           {yTicks.map((tick) => {
-            const y = yAt(tick.value);
+            const { y } = tick;
             return (
               <g key={tick.key}>
                 <line
@@ -411,7 +413,7 @@ function TableBlock(props: {
       }),
   }));
 
-  const rows = withUniqueKeys(block.rows, (row) => row.map(String).join("|"));
+  const rows = withUniqueKeys(block.rows, (row) => JSON.stringify(row));
 
   return (
     <div className="flex flex-col gap-2">

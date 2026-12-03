@@ -39,6 +39,8 @@ function stepStateLabel(gt: Gt, step: BotDemandStep): string {
       return gt("Working", { $context: "Bot step status" });
     case "stuck":
       return gt("Stuck", { $context: "Bot step status" });
+    case "failed":
+      return gt("Failed", { $context: "Bot step status" });
     case "wait":
       return gt("Waiting for you", { $context: "Bot step status" });
     case "retried":
@@ -88,16 +90,18 @@ export function BotDemandDetailPane(props: {
   readonly title: string;
 }) {
   const gt = useGT();
-  const { snapshot, loading, error } = useBotCollabState(props.environmentId);
+  const { snapshot, hasSnapshot, connected, loading, error } = useBotCollabState(
+    props.environmentId,
+  );
   const bot = getBotForHomeThread(snapshot, props.threadRef.threadId);
   const { all } = useBotDemands(props.environmentId, bot);
   const demand = all.find((entry) => entry.key === props.demandKey) ?? null;
   if (!demand || !bot) {
     const detail =
-      (snapshot.version ?? 0) > 0
-        ? gt("This item is no longer here.")
-        : error !== null && !loading
-          ? gt("This item could not be loaded.")
+      error !== null && !loading
+        ? gt("This item could not be loaded.")
+        : hasSnapshot && connected
+          ? gt("This item is no longer here.")
           : gt("Loading this item.");
     return (
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -110,6 +114,7 @@ export function BotDemandDetailPane(props: {
   }
   return (
     <DemandDetailBody
+      key={props.demandKey}
       environmentId={props.environmentId}
       bot={bot}
       demand={demand}
@@ -163,10 +168,18 @@ function DemandDetailBody(props: {
 
   const review = demand.status === "accepted" ? demand.review : null;
 
-  const groups =
-    demand.iterations.length > 1
+  const groups = (() => {
+    if (demand.iterations.length <= 1) {
+      return [{ number: 1, title: null, conclusion: null, steps: demand.steps }];
+    }
+    const groupedIds = new Set(
+      demand.iterations.flatMap((group) => group.steps.map((step) => step.task.id)),
+    );
+    const ungrouped = demand.steps.filter((step) => !groupedIds.has(step.task.id));
+    return ungrouped.length === 0
       ? demand.iterations
-      : [{ number: 1, title: null, conclusion: null, steps: demand.steps }];
+      : [...demand.iterations, { number: null, title: null, conclusion: null, steps: ungrouped }];
+  })();
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -230,7 +243,7 @@ function DemandDetailBody(props: {
             </div>
           ) : item &&
             demand.status !== "accepted" &&
-            demand.steps.every((step) => step.state !== "run") ? (
+            demand.steps.every((step) => step.state !== "run" && step.state !== "failed") ? (
             <div className="flex items-center gap-2 pt-1">
               <Button
                 size="sm"
@@ -274,8 +287,8 @@ function DemandDetailBody(props: {
           <section className="px-4 py-3.5">
             <p className="mb-2 text-xs font-medium text-muted-foreground">{gt("Steps")}</p>
             {groups.map((group) => (
-              <div key={group.number} className="flex flex-col gap-1.5">
-                {group.title ? (
+              <div key={group.number ?? "ungrouped"} className="flex flex-col gap-1.5">
+                {group.title && group.number !== null ? (
                   <p className="pt-1.5 text-2xs font-medium text-muted-foreground">
                     {gt("Round {number}: {title}", { number: group.number, title: group.title })}
                   </p>

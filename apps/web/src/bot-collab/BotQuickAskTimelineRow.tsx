@@ -1,12 +1,10 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { Loader2Icon } from "lucide-react";
-import { useState } from "react";
-
 import { Button } from "../components/ui/button";
-import { toastManager } from "../components/ui/toast";
 import { escalateBotQuickAsk } from "./botCollabClient";
 import type { BotTimelineRecord } from "./types";
+import { useBotAction } from "./useBotAction";
 
 export function BotQuickAskTimelineRow(props: {
   readonly environmentId: EnvironmentId;
@@ -14,26 +12,14 @@ export function BotQuickAskTimelineRow(props: {
 }) {
   const { environmentId, record } = props;
   const gt = useGT();
-  const [sending, setSending] = useState(false);
-
-  const handleEscalate = async () => {
-    if (sending) return;
-    setSending(true);
-    try {
+  const { busy: sending, run } = useBotAction(gt("Failed to send to main"));
+  const handleEscalate = () =>
+    run(async () => {
       await escalateBotQuickAsk(environmentId, {
         botId: record.botId,
         timelineRecordId: record.id,
       });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt("Failed to send to main"),
-        description: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setSending(false);
-    }
-  };
+    });
 
   return (
     <div className="flex flex-col gap-3">

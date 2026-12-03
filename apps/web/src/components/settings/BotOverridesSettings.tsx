@@ -3,7 +3,12 @@ import { T, msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
 import { BotAvatar } from "../../bot-collab/BotAvatar";
-import { resetBotOverrides, useBotCollabState } from "../../bot-collab/botCollabClient";
+import {
+  reloadBotSnapshot,
+  resetBotOverrides,
+  useBotCollabSelector,
+} from "../../bot-collab/botCollabClient";
+import { shallow } from "zustand/shallow";
 import { useEnvironments } from "../../state/environments";
 import {
   AlertDialog,
@@ -43,26 +48,45 @@ export function BotOverridesSettings({
   const gt = useGT();
   const m = useMessages();
   const searchableSetting = useSearchableSetting();
-  const { snapshot, connected } = useBotCollabState(environmentId);
+  const {
+    bots: records,
+    hasSnapshot,
+    error,
+  } = useBotCollabSelector(
+    environmentId,
+    (state) => ({ bots: state.snapshot.bots, hasSnapshot: state.hasSnapshot, error: state.error }),
+    shallow,
+  );
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{
     readonly title: string;
     readonly message: string;
     readonly botId: string | undefined;
+    readonly reloadOnly?: true;
   } | null>(null);
   const { environments } = useEnvironments();
   const environment = environments.find((candidate) => candidate.environmentId === environmentId);
   const environmentName = environment
     ? settingsScopeEnvironmentLabel(environment, environments)
     : environmentId;
-  const liveBots = (snapshot.bots ?? []).filter((bot) => bot.deletedAt === null);
+  const liveBots = (records ?? []).filter((bot) => bot.deletedAt === null);
   const inheritanceUnsupported = unsupported || liveBots.some((bot) => bot.overrides === null);
   const bots = inheritanceUnsupported
     ? []
     : liveBots.flatMap((bot) =>
         bot.overrides && bot.overrides.length > 0 ? [{ ...bot, overrides: bot.overrides }] : [],
       );
+
+  const reload = () => {
+    setBusy(true);
+    void reloadBotSnapshot(environmentId).then((message) => {
+      setBusy(false);
+      setFailure((current) =>
+        message !== null && current?.reloadOnly ? { ...current, message } : null,
+      );
+    });
+  };
 
   const reset = (botId?: string) => {
     setBusy(true);
@@ -75,6 +99,7 @@ export function BotOverridesSettings({
             title: gt("Reset saved, but the Bot list could not be refreshed"),
             message: result.refreshError,
             botId,
+            reloadOnly: true,
           });
         }
       },
@@ -113,8 +138,8 @@ export function BotOverridesSettings({
               type="button"
               size="xs"
               variant="outline"
-              disabled={readOnly || busy}
-              onClick={() => reset(failure.botId)}
+              disabled={busy || (readOnly && !failure.reloadOnly)}
+              onClick={() => (failure.reloadOnly ? reload() : reset(failure.botId))}
             >
               {gt("Retry")}
             </Button>
@@ -126,9 +151,11 @@ export function BotOverridesSettings({
       ) : bots.length === 0 ? (
         <SettingsRow
           title={
-            connected || snapshot.bots?.length
+            hasSnapshot
               ? gt("All Bots follow the global defaults")
-              : gt("Loading Bots…")
+              : error !== null
+                ? gt("Could not load Bots")
+                : gt("Loading Bots…")
           }
         />
       ) : (

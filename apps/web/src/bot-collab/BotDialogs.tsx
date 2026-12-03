@@ -75,7 +75,7 @@ import {
   undoBotMemoryBatch,
   undoBotTeamChange,
   updateBot,
-  useBotCollabState,
+  useBotCollabSelector,
   writeBotFiles,
 } from "./botCollabClient";
 import {
@@ -316,9 +316,9 @@ export function NewBotDialog({
 }) {
   const gt = useGT();
   const locale = useLocale();
-  const existingBots = (useBotCollabState(environmentId).snapshot.bots ?? []).filter(
-    (bot) => bot.deletedAt === null,
-  );
+  const existingBots = (
+    useBotCollabSelector(open ? environmentId : null, ({ snapshot }) => snapshot.bots) ?? []
+  ).filter((bot) => bot.deletedAt === null);
   const envProjects = projects
     .filter(
       (project) =>
@@ -669,7 +669,15 @@ function BotSettingsForm({
   const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
-  const botState = useBotCollabState(environmentId);
+  const teamChanges = useBotCollabSelector(environmentId, ({ snapshot }) => snapshot.teamChanges);
+  const botMemoryLines = useBotCollabSelector(
+    environmentId,
+    ({ snapshot }) => snapshot.memoryLines,
+  );
+  const botMemoryBatches = useBotCollabSelector(
+    environmentId,
+    ({ snapshot }) => snapshot.memoryBatches,
+  );
   const serverConfig = useServerConfigs().get(environmentId);
   const supportsCustomRoutine =
     serverConfig !== undefined
@@ -763,7 +771,7 @@ function BotSettingsForm({
     };
   }, [environmentId, bot.id]);
 
-  const leadChanges = (botState.snapshot.teamChanges ?? []).filter(
+  const leadChanges = (teamChanges ?? []).filter(
     (change) =>
       change.targetBotId === bot.id && change.kind === "update" && change.undoneAt === null,
   );
@@ -811,8 +819,8 @@ function BotSettingsForm({
     await discardReplacedEdits((change as { readonly before?: ReplacedBotValues }).before ?? {});
     setUndoingChangeId(null);
   };
-  const memoryLines = (botState.snapshot.memoryLines ?? []).filter((line) => line.botId === bot.id);
-  const memoryBatches = (botState.snapshot.memoryBatches ?? [])
+  const memoryLines = (botMemoryLines ?? []).filter((line) => line.botId === bot.id);
+  const memoryBatches = (botMemoryBatches ?? [])
     .filter((batch) => batch.botId === bot.id)
     .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
   const liveDiffBatch = diffBatch
@@ -1579,6 +1587,7 @@ export function BotSettingsDialog({
   readonly initialTab?: BotSettingsTab | undefined;
 }) {
   const [colorPreview, setColorPreview] = useState<{
+    readonly environmentId: EnvironmentId;
     readonly botId: string;
     readonly baseColor: BotAvatarColor;
     readonly color: BotAvatarColor;
@@ -1587,7 +1596,10 @@ export function BotSettingsDialog({
   if (!bot) return null;
 
   const previewColor =
-    colorPreview && colorPreview.botId === bot.id && colorPreview.baseColor === bot.avatar.color
+    colorPreview &&
+    colorPreview.environmentId === environmentId &&
+    colorPreview.botId === bot.id &&
+    colorPreview.baseColor === bot.avatar.color
       ? colorPreview.color
       : bot.avatar.color;
 
@@ -1603,12 +1615,17 @@ export function BotSettingsDialog({
         className="h-[min(42rem,calc(100dvh-2rem))] max-w-4xl overflow-hidden"
       >
         <BotSettingsForm
-          key={bot.id}
+          key={`${environmentId}:${bot.id}`}
           bot={bot}
           botModelSelection={botModelSelection}
           environmentId={environmentId}
           onColorPreviewChange={(nextColor) =>
-            setColorPreview({ botId: bot.id, baseColor: bot.avatar.color, color: nextColor })
+            setColorPreview({
+              environmentId,
+              botId: bot.id,
+              baseColor: bot.avatar.color,
+              color: nextColor,
+            })
           }
           onClose={() => handleOpenChange(false)}
           initialTab={initialTab}

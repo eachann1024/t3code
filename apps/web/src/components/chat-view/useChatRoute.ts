@@ -115,7 +115,12 @@ export function useChatRoute(props: ChatViewProps) {
   const botHomeThreadKey = activeBot
     ? scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(activeBot.homeThreadId)))
     : null;
-  const isBotOwnedThread = isBotOwnedThreadId(botCollab.snapshot, allThreadShells, threadId);
+  const isBotOwnedThread = isBotOwnedThreadId(
+    botCollab.snapshot,
+    environmentId,
+    allThreadShells,
+    threadId,
+  );
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;

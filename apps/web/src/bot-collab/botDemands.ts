@@ -1,10 +1,11 @@
 import {
   botAcceptedListedUntilMs,
+  botFailedNeedsOwner,
   botItemPublicStatus,
   botItemTaskIds,
+  botQuestionNeedsOwner,
   botStuckNeedsOwner,
   botTasksNeedOwner,
-  botTaskTrouble,
   isBotDemandListed,
   type BotPublicStatus,
 } from "@t3tools/shared/botItemStatus";
@@ -33,7 +34,7 @@ export function botDemandTabTitle(snapshot: BotCollabSnapshot, demandKey: string
 }
 
 /** How one worker task reads inside a demand: done, working, stuck, or waiting on the owner. */
-export type BotStepState = "done" | "run" | "stuck" | "wait" | "retried";
+export type BotStepState = "done" | "run" | "stuck" | "wait" | "retried" | "failed";
 
 export interface BotDemandStep {
   readonly task: BotTaskRecord;
@@ -167,21 +168,50 @@ export interface BotDemands {
 
 const STATUS_ORDER: Record<BotPublicStatus, number> = { needs_you: 0, in_progress: 1, accepted: 2 };
 
+export interface BotDemandSource {
+  readonly items: ReadonlyArray<BotItemRecord>;
+  readonly tasks: ReadonlyArray<BotTaskRecord>;
+  readonly ownedTasks: ReadonlyArray<BotTaskRecord>;
+  readonly questions: ReadonlyArray<BotQuestionRecord>;
+}
+
+export function botDemandSource(snapshot: BotCollabSnapshot, bot: BotRecord): BotDemandSource {
+  const runIds = new Set(
+    snapshot.runs
+      .filter((run) => run.coordinatorThreadId === bot.homeThreadId)
+      .map((run) => run.id),
+  );
+  const items = (snapshot.items ?? []).filter((item) => item.botId === bot.id);
+  const ownedTasks = snapshot.tasks.filter((task) => runIds.has(task.runId));
+  const taskIds = new Set([...items.flatMap(botItemTaskIds), ...ownedTasks.map((task) => task.id)]);
+  return {
+    items,
+    ownedTasks,
+    tasks: snapshot.tasks.filter((task) => taskIds.has(task.id)),
+    questions: snapshot.questions.filter(
+      (question) => question.status === "pending" && taskIds.has(question.taskId),
+    ),
+  };
+}
+
 export function selectBotDemands(
-  snapshot: BotCollabSnapshot,
-  bot: BotRecord,
+  source: BotDemandSource,
   nowMs: number,
   resolve: MessageResolver = m,
 ): BotDemands {
-  const runIds = new Set(
-    snapshot.runs.filter((run) => run.coordinatorThreadId === bot.homeThreadId).map((r) => r.id),
-  );
-  const botTasks = snapshot.tasks.filter((task) => runIds.has(task.runId));
+  const { items, tasks, ownedTasks, questions } = source;
   const inChatTaskIds = new Set(
-    botTasks.filter((task) => task.workerThreadId !== null).map((t) => t.id),
+    ownedTasks.filter((task) => task.workerThreadId !== null).map((task) => task.id),
   );
-  const tasksById = new Map(snapshot.tasks.map((task) => [task.id, task] as const));
-  const questions = snapshot.questions;
+  const tasksById = new Map(tasks.map((task) => [task.id, task] as const));
+  const pendingByTaskId = new Map<string, BotQuestionRecord[]>();
+  for (const question of questions) {
+    const queued = pendingByTaskId.get(question.taskId);
+    if (queued) queued.push(question);
+    else pendingByTaskId.set(question.taskId, [question]);
+  }
+  const questionsFor = (tasks: ReadonlyArray<BotTaskRecord>) =>
+    tasks.flatMap((task) => pendingByTaskId.get(task.id) ?? []);
   let nextDueAtMs: number | null = null;
   const due = (ms: number | null) => {
     if (ms !== null && ms > nowMs)
@@ -189,15 +219,12 @@ export function selectBotDemands(
   };
 
   const decisionFor = (tasks: ReadonlyArray<BotTaskRecord>): BotDecision | null => {
-    const ids = new Set(tasks.map((task) => task.id));
-    const question = questions
-      .filter((q) => q.status === "pending" && ids.has(q.taskId))
+    const question = questionsFor(tasks)
+      .filter((question) => botQuestionNeedsOwner(question, nowMs))
       .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
     if (question) return { kind: "question", question };
-    for (const task of tasks) {
-      const trouble = botTaskTrouble(task, tasks);
-      if (trouble !== null) return { kind: trouble, task };
-    }
+    const failed = tasks.find((task) => botFailedNeedsOwner(task, tasks, nowMs));
+    if (failed) return { kind: "failed", task: failed };
     const stuck = tasks.find((task) => botStuckNeedsOwner(task, tasks, nowMs));
     if (stuck) return { kind: "stuck", task: stuck };
     return null;
@@ -240,7 +267,9 @@ export function selectBotDemands(
             ? "retried"
             : task.status === "stuck"
               ? "stuck"
-              : "run";
+              : task.status === "failed"
+                ? "failed"
+                : "run";
       // A failure the Bot is still handling, or already replaced, is not the owner's to read.
       const hidden = task.status === "failed" && state !== "wait";
       return { task, state, line: hidden ? null : stepLine(task, resolve) };
@@ -249,23 +278,23 @@ export function selectBotDemands(
   const demands: Array<BotDemand> = [];
   const itemTaskIds = new Set<string>();
 
-  for (const item of snapshot.items ?? []) {
-    if (item.botId !== bot.id) continue;
-    for (const id of botItemTaskIds(item)) itemTaskIds.add(id);
-    const { status, nextDueAtMs: itemDue } = botItemPublicStatus({
-      item,
-      tasksById,
-      questions,
-      nowMs,
-    });
-    due(itemDue);
-    if (status === null) continue;
-    const tasks = botItemTaskIds(item)
+  for (const item of items) {
+    const ids = botItemTaskIds(item);
+    for (const id of ids) itemTaskIds.add(id);
+    const tasks = ids
       .flatMap((id) => {
         const task = tasksById.get(id);
         return task ? [task] : [];
       })
       .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const { status, nextDueAtMs: itemDue } = botItemPublicStatus({
+      item,
+      tasksById,
+      questions: questionsFor(tasks),
+      nowMs,
+    });
+    due(itemDue);
+    if (status === null) continue;
     const inChat = tasks.some((task) => inChatTaskIds.has(task.id));
     const itemDecision: BotDecision | null =
       item.state === "waiting"
@@ -273,7 +302,7 @@ export function selectBotDemands(
         : item.state === "stale"
           ? { kind: "stale", item }
           : null;
-    const decision = status === "needs_you" ? (decisionFor(tasks) ?? itemDecision) : null;
+    const decision = status === "needs_you" ? (itemDecision ?? decisionFor(tasks)) : null;
     const steps = stepsFor(tasks, tasks, decision);
     const stepByTask = new Map(steps.map((step) => [step.task.id, step] as const));
     const iterations: ReadonlyArray<BotDemandIteration> =
@@ -294,12 +323,10 @@ export function selectBotDemands(
           })
         : [];
     const liveSteps = steps.filter((step) => step.state !== "retried");
-    const newestDone = liveSteps
-      .filter((step) => step.state === "done")
-      .toSorted((a, b) => b.task.createdAt.localeCompare(a.task.createdAt))[0];
-    const newestDoneWithBoard = liveSteps
-      .filter((step) => step.state === "done" && (step.task.board ?? null) !== null)
-      .toSorted((a, b) => b.task.createdAt.localeCompare(a.task.createdAt))[0];
+    const newestDone = steps.findLast((step) => step.state === "done");
+    const newestDoneWithBoard = steps.findLast(
+      (step) => step.state === "done" && step.task.board != null,
+    );
     // A queue says where the demand stands only while nothing of it runs.
     const running = liveSteps.filter(
       (step) => (step.state === "run" || step.state === "stuck") && step.task.status !== "queued",
@@ -346,13 +373,13 @@ export function selectBotDemands(
   }
 
   // A worker task no Item holds still has to be seen while it works or waits for the owner.
-  for (const task of botTasks) {
-    if (itemTaskIds.has(task.id) || task.workerThreadId === null) continue;
+  for (const task of ownedTasks) {
+    if (itemTaskIds.has(task.id)) continue;
     const settled = task.status === "completed" || task.status === "cancelled";
     if (settled || isCancelledTask(task)) continue;
     const { needsOwner, nextDueAtMs: taskDue } = botTasksNeedOwner({
       tasks: [task],
-      questions,
+      questions: pendingByTaskId.get(task.id) ?? [],
       nowMs,
     });
     due(taskDue);
@@ -365,7 +392,7 @@ export function selectBotDemands(
       title: task.title,
       status: needsOwner ? "needs_you" : "in_progress",
       tasks: [task],
-      inChat: true,
+      inChat: task.workerThreadId !== null,
       iterations: [],
       steps,
       decision,

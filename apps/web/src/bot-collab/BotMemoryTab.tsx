@@ -251,7 +251,10 @@ export function BotMemoryTab({
           const isEditing = editingLineId === line.id;
           const isPointer = line.source === "topic_pointer" && line.topic !== null;
           return (
-            <li key={line.id} className="group/mem-row flex items-center gap-2.5 px-3.5 py-2.5">
+            <li
+              key={line.id}
+              className="group/mem-row flex items-center gap-2.5 px-3.5 py-2.5 [contain-intrinsic-block-size:auto_52px] [content-visibility:auto]"
+            >
               {isEditing ? (
                 <div className="flex flex-1 items-center gap-2">
                   <Input

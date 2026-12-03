@@ -24,7 +24,14 @@ export function BotThreadApprovals({ threadRef }: { readonly threadRef: ScopedTh
 
   if (threadRef === null) return null;
 
-  if (isBotOwnedThreadId(botState.snapshot, allThreadShells, threadRef.threadId)) {
+  if (
+    isBotOwnedThreadId(
+      botState.snapshot,
+      threadRef.environmentId,
+      allThreadShells,
+      threadRef.threadId,
+    )
+  ) {
     return null;
   }
 

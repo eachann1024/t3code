@@ -171,7 +171,8 @@ import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { SidebarBotsSection } from "../bot-collab/SidebarBotsSection";
 import { compareBotSidebarOrder } from "../bot-collab/botSidebarOrder";
 import { getBotManagedThreadKeys } from "../bot-collab/botSelectors";
-import { useBotCollabState } from "../bot-collab/botCollabClient";
+import { useBotCollabSelector } from "../bot-collab/botCollabClient";
+import { shallow } from "zustand/shallow";
 import {
   buildThreadRouteParams,
   resolveActiveThreadRouteRef,
@@ -1056,8 +1057,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const botCollabState = useBotCollabState(primaryEnvironmentId);
-  const activeBots = botCollabState.snapshot.bots ?? [];
+  const botSnapshot = useBotCollabSelector(
+    primaryEnvironmentId,
+    ({ snapshot }) => ({
+      bots: snapshot.bots,
+      ownedThreads: snapshot.ownedThreads,
+      runs: snapshot.runs,
+      tasks: snapshot.tasks,
+      items: snapshot.items,
+    }),
+    shallow,
+  );
+  const activeBots = botSnapshot.bots ?? [];
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
@@ -1390,7 +1401,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
 
   const botManagedThreadKeys = getBotManagedThreadKeys(
     primaryEnvironmentId,
-    botCollabState.snapshot,
+    botSnapshot,
     listedThreads,
   );
 
@@ -1505,7 +1516,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           const haystack = [
             bot.name,
             bot.description,
-            ...(botCollabState.snapshot.items ?? [])
+            ...(botSnapshot.items ?? [])
               .filter((item) => item.botId === bot.id)
               .map((item) => item.title),
           ]
@@ -3586,6 +3597,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ) : null}
           {!isSearchingThreads ? (
             <SidebarBotsSection
+              key={primaryEnvironmentId}
               environmentId={primaryEnvironmentId}
               threadsByKey={threadByKey}
               projects={projects}

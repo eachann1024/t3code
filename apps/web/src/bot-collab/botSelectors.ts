@@ -10,6 +10,7 @@ export function isCancelledTask(task: BotTaskRecord): boolean {
 
 export interface ThreadHierarchyLike {
   readonly id: string;
+  readonly environmentId?: EnvironmentId | undefined;
   readonly parentThreadId?: string | null | undefined;
   readonly lineage?:
     | {
@@ -28,71 +29,70 @@ export function getBotForHomeThread(
   return bots.find((bot) => bot.deletedAt === null && bot.homeThreadId === threadId) ?? null;
 }
 
-/**
- * Collects every thread id owned by any active Bot: the Bot's home conversation,
- * every worker and memory upkeep thread the server lists for it, every worker
- * thread in the loaded runs, and any nested subagents spawned underneath them.
- */
-function getAllBotOwnedThreadIds(
-  snapshot: BotCollabSnapshot,
+export interface BotThreadOwnership {
+  readonly bots?: BotCollabSnapshot["bots"];
+  readonly ownedThreads?: BotCollabSnapshot["ownedThreads"];
+  readonly runs: BotCollabSnapshot["runs"];
+  readonly tasks: BotCollabSnapshot["tasks"];
+}
+
+/** A Bot owns its home conversation, listed workers and upkeep, and nested subagents. */
+export function getBotOwnedThreadIds(
+  snapshot: BotThreadOwnership,
+  environmentId: EnvironmentId,
   threads?: ReadonlyArray<ThreadHierarchyLike>,
 ): ReadonlySet<string> {
   const owned = new Set<string>();
-  const botHomeIds = new Set<string>();
+  const liveBotIds = new Set<string>();
   for (const bot of snapshot.bots ?? []) {
     if (bot.deletedAt !== null) continue;
     owned.add(bot.homeThreadId);
-    botHomeIds.add(bot.homeThreadId);
+    liveBotIds.add(bot.id);
   }
-  const liveBotIds = new Set(
-    (snapshot.bots ?? []).filter((bot) => bot.deletedAt === null).map((bot) => bot.id),
-  );
+  if (owned.size > 0) {
+    const botRunIds = new Set(
+      snapshot.runs.filter((run) => owned.has(run.coordinatorThreadId)).map((run) => run.id),
+    );
+    for (const task of snapshot.tasks) {
+      if (botRunIds.has(task.runId) && task.workerThreadId !== null) owned.add(task.workerThreadId);
+    }
+  }
   for (const entry of snapshot.ownedThreads ?? []) {
     if (liveBotIds.has(entry.botId)) owned.add(entry.threadId);
   }
-  if (botHomeIds.size > 0) {
-    const botRunIds = new Set<string>();
-    for (const run of snapshot.runs) {
-      if (botHomeIds.has(run.coordinatorThreadId)) {
-        botRunIds.add(run.id);
-      }
+  if (threads && owned.size > 0) {
+    const childrenByParent = new Map<string, string[]>();
+    for (const thread of threads) {
+      if (thread.environmentId !== undefined && thread.environmentId !== environmentId) continue;
+      if (thread.lineage?.relationshipToParent !== "subagent") continue;
+      const parentId = thread.parentThreadId ?? thread.lineage.parentThreadId ?? null;
+      if (parentId === null) continue;
+      const children = childrenByParent.get(parentId);
+      if (children) children.push(thread.id);
+      else childrenByParent.set(parentId, [thread.id]);
     }
-    for (const task of snapshot.tasks) {
-      if (botRunIds.has(task.runId) && task.workerThreadId !== null) {
-        owned.add(task.workerThreadId);
-      }
-    }
-  }
-  if (threads && threads.length > 0 && owned.size > 0) {
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const thread of threads) {
-        // A fork or side chat is the owner's own conversation, not the Bot's work.
-        if (thread.lineage?.relationshipToParent !== "subagent") continue;
-        const parentId = thread.parentThreadId ?? thread.lineage.parentThreadId ?? null;
-        if (parentId !== null && owned.has(parentId) && !owned.has(thread.id)) {
-          owned.add(thread.id);
-          changed = true;
-        }
-      }
+    for (const id of owned) {
+      for (const childId of childrenByParent.get(id) ?? []) owned.add(childId);
     }
   }
   return owned;
 }
 
 export function isBotOwnedThreadId(
-  snapshot: BotCollabSnapshot,
+  snapshot: BotThreadOwnership,
+  environmentId: EnvironmentId | null,
   threads: ReadonlyArray<ThreadHierarchyLike> | undefined,
   threadId: string,
 ): boolean {
-  return getAllBotOwnedThreadIds(snapshot, threads).has(threadId);
+  return (
+    environmentId !== null && getBotOwnedThreadIds(snapshot, environmentId, threads).has(threadId)
+  );
 }
 
 /** Returns every scoped thread key owned by the Bots section (homes, workers, and descendants). */
 export function getBotManagedThreadKeys(
   environmentId: EnvironmentId | null,
-  snapshot: BotCollabSnapshot,
+  snapshot: BotThreadOwnership,
   threads: ReadonlyArray<EnvironmentThreadShell>,
 ): ReadonlySet<string> {
   const keys = new Set<string>();
@@ -102,7 +102,7 @@ export function getBotManagedThreadKeys(
     }
   }
   if (environmentId === null) return keys;
-  for (const id of getAllBotOwnedThreadIds(snapshot, threads)) {
+  for (const id of getBotOwnedThreadIds(snapshot, environmentId, threads)) {
     keys.add(scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(id))));
   }
   return keys;

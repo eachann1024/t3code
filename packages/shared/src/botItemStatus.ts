@@ -44,7 +44,11 @@ export interface BotStatusQuestionLike {
 }
 
 export function botItemTaskIds(item: BotStatusItemLike): ReadonlyArray<string> {
-  return item.workerTaskIds ?? (item.workerTaskId ? [item.workerTaskId] : []);
+  return item.workerTaskIds?.length
+    ? item.workerTaskIds
+    : item.workerTaskId
+      ? [item.workerTaskId]
+      : [];
 }
 
 function isCancelled(task: BotStatusTaskLike): boolean {
@@ -77,9 +81,8 @@ export function botStuckNeedsOwner(
   tasks: ReadonlyArray<BotStatusTaskLike>,
   nowMs: number,
 ): boolean {
-  if (replacedByLaterTask(task, tasks)) return false;
   const at = botStuckEscalatesAtMs(task);
-  return at !== null && at <= nowMs;
+  return at !== null && at <= nowMs && !replacedByLaterTask(task, tasks);
 }
 
 /** How a task is stuck for good: failed, and nobody started the same job again. */
@@ -89,6 +92,42 @@ export function botTaskTrouble(
 ): "failed" | null {
   if (task.status !== "failed" || isCancelled(task)) return null;
   return replacedByLaterTask(task, tasks) ? null : "failed";
+}
+
+function ownerDueAtMs(timestamp: string, graceMs: number): number {
+  const ms = Date.parse(timestamp);
+  return Number.isFinite(ms) ? ms + graceMs : Number.NEGATIVE_INFINITY;
+}
+
+function questionOwnerDueAtMs(question: BotStatusQuestionLike): number | null {
+  return question.status === "pending"
+    ? ownerDueAtMs(question.createdAt, BOT_OWNER_GRACE_MS)
+    : null;
+}
+
+export function botQuestionNeedsOwner(question: BotStatusQuestionLike, nowMs: number): boolean {
+  const dueAt = questionOwnerDueAtMs(question);
+  return dueAt !== null && dueAt <= nowMs;
+}
+
+function failureOwnerWindow(task: BotStatusTaskLike) {
+  const dueAt = ownerDueAtMs(task.updatedAt, BOT_AUTO_HANDLING_MS);
+  return {
+    dueAt,
+    expiresAt: Number.isFinite(dueAt)
+      ? dueAt - BOT_AUTO_HANDLING_MS + FAILED_ASKS_MS
+      : Number.POSITIVE_INFINITY,
+  };
+}
+
+export function botFailedNeedsOwner(
+  task: BotStatusTaskLike,
+  tasks: ReadonlyArray<BotStatusTaskLike>,
+  nowMs: number,
+): boolean {
+  if (botTaskTrouble(task, tasks) === null) return false;
+  const { dueAt, expiresAt } = failureOwnerWindow(task);
+  return dueAt <= nowMs && nowMs < expiresAt;
 }
 
 /**
@@ -102,36 +141,34 @@ export function botTasksNeedOwner(input: {
   readonly nowMs: number;
 }): { readonly needsOwner: boolean; readonly nextDueAtMs: number | null } {
   const { tasks, nowMs } = input;
+  if (tasks.length === 0) return { needsOwner: false, nextDueAtMs: null };
   const ids = new Set(tasks.map((task) => task.id));
   let nextDueAtMs: number | null = null;
-  const due = (createdAt: string, graceMs: number): boolean => {
-    const createdMs = Date.parse(createdAt);
-    if (!Number.isFinite(createdMs)) return true;
-    const dueMs = createdMs + graceMs;
-    if (dueMs <= nowMs) return true;
-    nextDueAtMs = nextDueAtMs === null ? dueMs : Math.min(nextDueAtMs, dueMs);
-    return false;
+  const schedule = (at: number) => {
+    if (Number.isFinite(at) && at > nowMs) {
+      nextDueAtMs = nextDueAtMs === null ? at : Math.min(nextDueAtMs, at);
+    }
   };
   let needsOwner = false;
   for (const question of input.questions) {
-    if (question.status === "pending" && ids.has(question.taskId)) {
-      if (due(question.createdAt, BOT_OWNER_GRACE_MS)) needsOwner = true;
-    }
+    if (!ids.has(question.taskId)) continue;
+    const at = questionOwnerDueAtMs(question);
+    if (at === null) continue;
+    if (at <= nowMs) needsOwner = true;
+    else schedule(at);
   }
   for (const task of tasks) {
-    const trouble = botTaskTrouble(task, tasks);
-    if (trouble === null) {
-      const escalatesAt = botStuckEscalatesAtMs(task);
-      if (escalatesAt === null || replacedByLaterTask(task, tasks)) continue;
+    const escalatesAt = botStuckEscalatesAtMs(task);
+    if (escalatesAt !== null && !replacedByLaterTask(task, tasks)) {
       if (escalatesAt <= nowMs) needsOwner = true;
-      else nextDueAtMs = nextDueAtMs === null ? escalatesAt : Math.min(nextDueAtMs, escalatesAt);
-      continue;
+      else schedule(escalatesAt);
     }
-    const settledMs = Date.parse(task.updatedAt);
-    if (trouble === "failed" && Number.isFinite(settledMs) && nowMs - settledMs > FAILED_ASKS_MS) {
-      continue;
-    }
-    if (due(task.updatedAt, BOT_AUTO_HANDLING_MS)) needsOwner = true;
+    if (botTaskTrouble(task, tasks) === null) continue;
+    const { dueAt, expiresAt } = failureOwnerWindow(task);
+    if (nowMs >= expiresAt) continue;
+    if (nowMs >= dueAt) needsOwner = true;
+    else schedule(dueAt);
+    schedule(expiresAt);
   }
   return { needsOwner, nextDueAtMs };
 }

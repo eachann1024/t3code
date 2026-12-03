@@ -296,6 +296,7 @@ export default function ChatView(props: ChatViewProps) {
     timelineEntriesInput,
     draftTimelineEntries,
     timelineEntries,
+    botChatDemands,
     displayedTimelineKey,
     displayedThreadRef,
     worktreeSetup,
@@ -828,9 +829,7 @@ export default function ChatView(props: ChatViewProps) {
                         botPeerRequests: botCollab.snapshot.peerRequests,
                         botTasks: botCollab.snapshot.tasks,
                         botItemRunLinks: botCollab.snapshot.itemRunLinks,
-                        botDemands: botDemands.all.filter(
-                          (demand) => demand.inChat || demand.decision !== null,
-                        ),
+                        botDemands: botChatDemands,
                         ...(botHomeThreadKey ? { botHomeThreadKey } : {}),
                         botMemoryLines: botCollab.snapshot.memoryLines,
                         bots: botCollab.snapshot.bots,

@@ -48,7 +48,7 @@ import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets
 import { AttachmentImage } from "../media/AttachmentImage";
 import { parseBotWorkerAssignment } from "../../bot-collab/botNotice";
 import type { BotWorkerAssignment } from "../../bot-collab/botNotice";
-import { useBotCollabState } from "../../bot-collab/botCollabClient";
+import { useBotCollabSelector } from "../../bot-collab/botCollabClient";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
 import {
   buildAttachmentVideoAsset,
@@ -322,21 +322,22 @@ function WorkerAssignmentRow({
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
   const revealRef = findRevealRef(() => setExpanded(true));
-  const { snapshot } = useBotCollabState(ctx.activeThreadEnvironmentId);
-  const botName = (() => {
+  const botName = useBotCollabSelector(ctx.activeThreadEnvironmentId, ({ snapshot }) => {
     const workerThreadId = ctx.threadRef?.threadId;
-    const run = snapshot.runs.find((candidate) =>
-      snapshot.tasks.some(
-        (task) =>
-          task.runId === candidate.id &&
-          (task.id === assignment.taskId ||
-            (workerThreadId !== undefined && task.workerThreadId === workerThreadId)),
-      ),
-    );
+    const task =
+      snapshot.tasks.find((entry) => entry.id === assignment.taskId) ??
+      (workerThreadId !== undefined
+        ? snapshot.tasks.find((entry) => entry.workerThreadId === workerThreadId)
+        : undefined);
+    const run = task ? snapshot.runs.find((entry) => entry.id === task.runId) : undefined;
     const coordinatorThreadId =
       run?.coordinatorThreadId ?? assignment.coordinatorThreadId ?? row.message.senderThreadId;
-    return snapshot.bots?.find((bot) => bot.homeThreadId === coordinatorThreadId)?.name ?? null;
-  })();
+    return (
+      snapshot.bots?.find(
+        (bot) => bot.deletedAt === null && bot.homeThreadId === coordinatorThreadId,
+      )?.name ?? null
+    );
+  });
   const bodyMounted = expanded || ctx.findActive;
   return (
     <div className="group flex flex-col items-end gap-1" data-user-message-attribution="automation">

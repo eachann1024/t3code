@@ -478,7 +478,7 @@ function ClosedItemsDialog({
                   return (
                     <li
                       key={item.id}
-                      className="group relative rounded-xl transition-colors hover:bg-muted/45"
+                      className="group relative rounded-xl transition-colors hover:bg-muted/45 [contain-intrinsic-block-size:auto_46px] [content-visibility:auto]"
                     >
                       <button
                         type="button"

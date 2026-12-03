@@ -72,6 +72,7 @@ export function useChatTimeline(
     | "environmentId"
     | "threadId"
     | "botCollab"
+    | "botDemands"
     | "activeBot"
     | "isBotOwnedThread"
     | "draftId"
@@ -136,6 +137,7 @@ export function useChatTimeline(
     environmentId,
     threadId,
     botCollab,
+    botDemands,
     activeBot,
     isBotOwnedThread,
     draftId,
@@ -455,6 +457,22 @@ export function useChatTimeline(
   const timelineMessages = timelineEntries.flatMap((entry) =>
     entry.kind === "message" ? [entry.message] : [],
   );
+  const botChatDemands = (() => {
+    if (!activeBot) return undefined;
+    const visibleRunIds = new Set<string>();
+    for (const message of timelineMessages) {
+      if (message.runId) visibleRunIds.add(message.runId);
+    }
+    if (activeRuntime?.activeRunId) visibleRunIds.add(activeRuntime.activeRunId);
+    const linkedItems = new Set<string>();
+    for (const link of botCollab.snapshot.itemRunLinks ?? []) {
+      if (link.botId === activeBot.id && visibleRunIds.has(link.runId))
+        linkedItems.add(link.itemId);
+    }
+    return botDemands.all.filter(
+      (demand) => demand.inChat || demand.decision !== null || linkedItems.has(demand.key),
+    );
+  })();
   const timelineEmpty = timelineEntries.length === 0 && !hasStreamedTimelineRows;
   const displayedTimelineKey = activeThreadKey ?? routeThreadKey;
   const displayedThreadRef = parseScopedThreadKey(displayedTimelineKey);
@@ -616,6 +634,7 @@ export function useChatTimeline(
     draftTimelineEntries,
     timelineEntries,
     timelineMessages,
+    botChatDemands,
     displayedTimelineKey,
     displayedThreadRef,
     worktreeSetup,

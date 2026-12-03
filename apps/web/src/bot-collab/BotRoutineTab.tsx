@@ -69,7 +69,7 @@ import {
   shortWeekdayToggleLabel,
   timelinePercent,
 } from "./botRoutine.logic";
-import { useBotCollabState } from "./botCollabClient";
+import { useBotCollabSelector } from "./botCollabClient";
 import type { BotOverrideKey, BotRecord } from "./types";
 
 function isModelSelectionUnavailable(
@@ -519,7 +519,7 @@ export function BotRoutineTab({
   const gt = useGT();
   const locale = useLocale();
   const messages = useMessages();
-  const botState = useBotCollabState(environmentId);
+  const serverTimeZone = useBotCollabSelector(environmentId, ({ snapshot }) => snapshot.timeZone);
   const nowIso = useNowMinute();
   const nowMs = Date.parse(`${nowIso}Z`);
   const settings = useEnvironmentSettings(environmentId);
@@ -534,7 +534,6 @@ export function BotRoutineTab({
 
   const [newPatrolTime, setNewPatrolTime] = useState("21:00");
 
-  const serverTimeZone = botState.snapshot.timeZone;
   const { ianaTimeZone, label: timeZoneLabel } = resolveBotTimeZoneInfo(serverTimeZone, nowIso);
   const { weekday: todayWeekday, minutes: nowMinutes } = getWallClockInTimeZone(
     nowMs,

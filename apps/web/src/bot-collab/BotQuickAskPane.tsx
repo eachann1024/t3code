@@ -1,4 +1,5 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import { type EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import {
@@ -17,8 +18,10 @@ import { Button } from "../components/ui/button";
 import { toastManager } from "../components/ui/toast";
 import { cn } from "../lib/utils";
 import { type BotQuickAskMode, useRightPanelStore } from "../rightPanelStore";
+import { useThreadShell } from "../state/entities";
 import { runBotQuickAsk, triggerBotWrapUp, useBotCollabState } from "./botCollabClient";
 import { openBotDemand } from "./BotDemandCard";
+import { botLiveStateLabel, botPublicStatusLabel } from "./botStatusWords";
 import { useBotDemands } from "./useBotDemands";
 
 interface BotQuickAskEntry {
@@ -46,14 +49,45 @@ const EMPTY_SESSION: BotQuickAskSessionState = {
 
 const sessions = new Map<string, BotQuickAskSessionState>();
 const listeners = new Map<string, Set<() => void>>();
+const MAX_CACHED_SESSIONS = 24;
+const MAX_RECENT_ANSWERS = 40;
+
+function quickAskSessionKey(environmentId: EnvironmentId, botId: string): string {
+  return JSON.stringify([environmentId, botId]);
+}
+
+function trimSessions(recentKey?: string): void {
+  for (const [key, session] of sessions) {
+    if (sessions.size <= MAX_CACHED_SESSIONS) break;
+    if (
+      key === recentKey ||
+      listeners.has(key) ||
+      session.entries.some((entry) => entry.status === "loading")
+    )
+      continue;
+    sessions.delete(key);
+  }
+}
 
 function getSession(botId: string): BotQuickAskSessionState {
   return sessions.get(botId) ?? EMPTY_SESSION;
 }
 
-function emitSession(botId: string, next: BotQuickAskSessionState): void {
-  sessions.set(botId, next);
-  const set = listeners.get(botId);
+function emitSession(key: string, next: BotQuickAskSessionState): void {
+  const recent = new Array<BotQuickAskEntry>();
+  let settled = 0;
+  for (const entry of next.entries.toReversed()) {
+    if (entry.status === "loading") {
+      recent.push(entry);
+    } else if (settled < MAX_RECENT_ANSWERS) {
+      recent.push(entry);
+      settled += 1;
+    }
+  }
+  sessions.delete(key);
+  sessions.set(key, { ...next, entries: recent.reverse() });
+  trimSessions(key);
+  const set = listeners.get(key);
   if (!set) return;
   for (const listener of set) {
     listener();
@@ -69,28 +103,35 @@ function subscribeSession(botId: string, listener: () => void): () => void {
   set.add(listener);
   return () => {
     set.delete(listener);
-    if (set.size === 0) listeners.delete(botId);
+    if (set.size === 0) {
+      listeners.delete(botId);
+      trimSessions();
+    }
   };
 }
 
-export function requestBotQuickAskFocus(botId: string): void {
-  const current = getSession(botId);
-  emitSession(botId, {
+export function requestBotQuickAskFocus(environmentId: EnvironmentId, botId: string): void {
+  const key = quickAskSessionKey(environmentId, botId);
+  const current = getSession(key);
+  emitSession(key, {
     ...current,
     focusNonce: current.focusNonce + 1,
   });
 }
 
 export async function submitBotQuickAsk(
-  environmentId: EnvironmentId | null,
+  environmentId: EnvironmentId,
   botId: string,
   rawPrompt: string,
 ): Promise<void> {
   const prompt = rawPrompt.trim();
   if (!prompt) return;
   const entryId = `qa:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
-  const current = getSession(botId);
-  emitSession(botId, {
+  const key = quickAskSessionKey(environmentId, botId);
+  const current = getSession(key);
+  if (current.entries.some((entry) => entry.status === "loading" && entry.prompt === prompt))
+    return;
+  emitSession(key, {
     ...current,
     entries: [
       ...current.entries,
@@ -108,12 +149,12 @@ export async function submitBotQuickAsk(
   });
   try {
     const result = await runBotQuickAsk(environmentId, { botId, prompt });
-    const latest = getSession(botId);
+    const latest = getSession(key);
     const nextLatestSnapshotAt =
       !latest.latestSnapshotAt || result.snapshotAt > latest.latestSnapshotAt
         ? result.snapshotAt
         : latest.latestSnapshotAt;
-    emitSession(botId, {
+    emitSession(key, {
       ...latest,
       latestSnapshotAt: nextLatestSnapshotAt,
       entries: latest.entries.map((entry) =>
@@ -131,8 +172,8 @@ export async function submitBotQuickAsk(
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const latest = getSession(botId);
-    emitSession(botId, {
+    const latest = getSession(key);
+    emitSession(key, {
       ...latest,
       entries: latest.entries.map((entry) =>
         entry.id === entryId
@@ -147,16 +188,17 @@ export async function submitBotQuickAsk(
   }
 }
 
-function useBotQuickAskSession(botId: string): BotQuickAskSessionState {
+function useBotQuickAskSession(key: string): BotQuickAskSessionState {
   return useSyncExternalStore(
-    (listener) => subscribeSession(botId, listener),
-    () => getSession(botId),
+    (listener) => subscribeSession(key, listener),
+    () => getSession(key),
     () => EMPTY_SESSION,
   );
 }
 
 function formatShortTime(iso: string | null): string {
-  const date = iso ? new Date(iso) : new Date();
+  if (iso === null) return "--:--";
+  const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "--:--";
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
@@ -170,10 +212,14 @@ export function BotQuickAskPane(props: {
 }) {
   const { environmentId, threadRef, botId, mode, onClose } = props;
   const gt = useGT();
-  const { snapshot } = useBotCollabState(environmentId);
-  const bot = (snapshot.bots ?? []).find((entry) => entry.id === botId) ?? null;
+  const { snapshot, connected, error } = useBotCollabState(environmentId);
+  const bot =
+    snapshot.bots?.find((entry) => entry.id === botId && entry.deletedAt === null) ?? null;
+  const canAsk = bot !== null;
   const demands = useBotDemands(environmentId, bot);
-  const session = useBotQuickAskSession(botId);
+  const sessionKey = quickAskSessionKey(environmentId, botId);
+  const session = useBotQuickAskSession(sessionKey);
+  const homeThread = useThreadShell(threadRef);
   const [draft, setDraft] = useState("");
   const [wrapUpBusy, setWrapUpBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -190,16 +236,26 @@ export function BotQuickAskPane(props: {
       task.status === "running" ||
       task.status === "queued" ||
       task.status === "waiting_reply" ||
-      task.status === "waiting_gate",
+      task.status === "waiting_gate" ||
+      task.status === "stuck",
   );
-  const recentTasks = botTasks.slice(0, 20);
+  const recentTasks = botTasks
+    .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 20);
   const openQuestions = snapshot.questions.filter(
     (question) => botRunIds.has(question.runId) && question.status === "pending",
   );
   const openGates = snapshot.gates.filter(
     (gate) => botRunIds.has(gate.runId) && gate.status === "pending",
   );
-  const openItems = demands.all;
+  const openItems = demands.all.filter((demand) => demand.status !== "accepted");
+  const liveState = bot?.paused
+    ? "paused"
+    : openItems.some((demand) => demand.status === "needs_you")
+      ? "needs_you"
+      : threadRuntimeIsActive(homeThread?.runtime) || activeRun || activeTasks.length > 0
+        ? "working"
+        : "idle";
   const homeThreadKey = bot
     ? scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(bot.homeThreadId)))
     : null;
@@ -208,10 +264,11 @@ export function BotQuickAskPane(props: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the quick-ask DOM input when /ask opens without a prompt
   useEffect(() => {
-    if (mode === "ask" && session.focusNonce > 0) {
-      inputRef.current?.focus();
+    if (canAsk && mode === "ask" && session.focusNonce > 0 && inputRef.current) {
+      inputRef.current.focus();
+      emitSession(sessionKey, { ...getSession(sessionKey), focusNonce: 0 });
     }
-  }, [mode, session.focusNonce]);
+  }, [canAsk, mode, session.focusNonce, sessionKey]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the quick-ask DOM list to the newest answer
   useEffect(() => {
@@ -227,7 +284,7 @@ export function BotQuickAskPane(props: {
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed) return;
+    if (bot === null || !trimmed) return;
     setDraft("");
     void submitBotQuickAsk(environmentId, botId, trimmed);
   };
@@ -264,11 +321,13 @@ export function BotQuickAskPane(props: {
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 text-xs font-medium">{gt("Ask aside")}</span>
-          <span className="truncate rounded-full border border-border bg-muted/40 px-2 py-0.5 text-2xs text-muted-foreground">
-            {gt("Snapshot {time} · Read-only · Summary syncs to main chat", {
-              time: snapshotTime,
-            })}
-          </span>
+          {session.latestSnapshotAt !== null ? (
+            <span className="truncate rounded-full border border-border bg-muted/40 px-2 py-0.5 text-2xs text-muted-foreground">
+              {gt("Snapshot {time} · Read-only · Summary syncs to main chat", {
+                time: snapshotTime,
+              })}
+            </span>
+          ) : null}
         </div>
         <Button
           type="button"
@@ -321,14 +380,20 @@ export function BotQuickAskPane(props: {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {mode === "status" ? (
+        {bot === null ? (
+          <p className="px-3 py-6 text-center text-sm text-muted-foreground">
+            {connected
+              ? gt("This Bot is no longer here.")
+              : error
+                ? gt("Could not load this Bot.")
+                : gt("Loading this Bot.")}
+          </p>
+        ) : mode === "status" ? (
           <div className="flex flex-col gap-3">
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-lg border border-border bg-background/60 p-2.5">
                 <div className="text-2xs text-muted-foreground">{gt("Bot state")}</div>
-                <div className="mt-1 text-sm font-medium">
-                  {activeRun ? gt("Running") : gt("Idle")}
-                </div>
+                <div className="mt-1 text-sm font-medium">{botLiveStateLabel(gt, liveState)}</div>
               </div>
               <div className="rounded-lg border border-border bg-background/60 p-2.5">
                 <div className="text-2xs text-muted-foreground">{gt("Active items")}</div>
@@ -362,12 +427,12 @@ export function BotQuickAskPane(props: {
           </div>
         ) : mode === "items" ? (
           <div className="flex flex-col gap-1.5">
-            {demands.all.length === 0 ? (
+            {openItems.length === 0 ? (
               <div className="rounded-lg border border-border bg-background/40 px-3 py-6 text-center text-xs text-muted-foreground">
                 {gt("No active items")}
               </div>
             ) : (
-              demands.all.map((demand) => (
+              openItems.map((demand) => (
                 <button
                   key={demand.key}
                   type="button"
@@ -378,7 +443,7 @@ export function BotQuickAskPane(props: {
                 >
                   <span className="truncate text-xs font-medium">{demand.title}</span>
                   <span className="shrink-0 rounded-full border border-border px-1.5 py-0.5 text-3xs text-muted-foreground">
-                    {demand.status}
+                    {botPublicStatusLabel(gt, demand.status)}
                   </span>
                 </button>
               ))
@@ -462,7 +527,7 @@ export function BotQuickAskPane(props: {
         )}
       </div>
 
-      {mode === "ask" ? (
+      {mode === "ask" && bot !== null ? (
         <form
           onSubmit={handleSubmit}
           className="flex shrink-0 items-center gap-2 border-t border-border px-3 py-2"

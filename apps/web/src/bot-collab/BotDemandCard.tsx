@@ -71,7 +71,7 @@ export function BotStepIcon(props: {
           className={cn(
             "size-3 rounded-full border-2 bg-background",
             props.state === "run" && (props.queued ? "border-muted-foreground/40" : "border-info"),
-            props.state === "stuck" && "border-destructive",
+            (props.state === "stuck" || props.state === "failed") && "border-destructive",
             props.state === "wait" && "border-warning",
             props.state === "retried" && "border-muted-foreground/40",
           )}
@@ -90,8 +90,17 @@ export function BotDecisionOptions(props: {
 }) {
   const gt = useGT();
   const { busy, run } = useBotAction();
-  const [draft, setDraft] = useState("");
   const { decision, environmentId } = props;
+  const decisionId =
+    decision.kind === "question"
+      ? `${environmentId}:question:${decision.question.id}`
+      : decision.kind === "waiting"
+        ? `${environmentId}:waiting:${decision.item.id}`
+        : null;
+  const [draftState, setDraftState] = useState<{ id: string | null; text: string } | null>(null);
+  const draft = draftState?.id === decisionId ? draftState.text : "";
+  const clearDraft = () =>
+    setDraftState((current) => (current?.id === decisionId ? null : current));
   const compact = props.layout === "compact";
 
   const options = ((): ReadonlyArray<{
@@ -184,12 +193,12 @@ export function BotDecisionOptions(props: {
             if (decision.kind === "question") {
               void run(async () => {
                 await replyBotQuestion(environmentId, decision.question.id, answer);
-                setDraft("");
+                clearDraft();
               });
             } else if (decision.kind === "waiting") {
               void run(async () => {
                 await continueBotItem(environmentId, decision.item.id, answer);
-                setDraft("");
+                clearDraft();
               });
             }
           }}
@@ -204,7 +213,7 @@ export function BotDecisionOptions(props: {
                 : gt("Type your answer and press Enter")
             }
             aria-label={decision.kind === "waiting" ? gt("Your decision") : gt("Your answer")}
-            onChange={(event) => setDraft(event.currentTarget.value)}
+            onChange={(event) => setDraftState({ id: decisionId, text: event.currentTarget.value })}
           />
         </form>
       ) : null}

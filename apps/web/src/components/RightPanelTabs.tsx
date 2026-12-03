@@ -14,7 +14,7 @@ import {
   useServerConfigs,
   useThreadShells,
 } from "~/state/entities";
-import { useBotCollabState } from "~/bot-collab/botCollabClient";
+import { useBotCollabSelector } from "~/bot-collab/botCollabClient";
 import { botDemandTabTitle } from "~/bot-collab/botDemands";
 import { isBotOwnedThreadId } from "~/bot-collab/botSelectors";
 import {
@@ -786,9 +786,10 @@ function SideChatTabIcon(props: { environmentId: EnvironmentId | null; threadId:
   const shell = useQuietThreadShell(
     props.environmentId === null ? null : scopeThreadRef(props.environmentId, props.threadId),
   );
-  const botCollab = useBotCollabState(props.environmentId);
   const allThreadShells = useQuietThreadShells();
-  const isBotOwned = isBotOwnedThreadId(botCollab.snapshot, allThreadShells, props.threadId);
+  const isBotOwned = useBotCollabSelector(props.environmentId, ({ snapshot }) =>
+    isBotOwnedThreadId(snapshot, props.environmentId, allThreadShells, props.threadId),
+  );
   const state = sideChatTabState(shell, isBotOwned);
   const Icon = shell !== null && shell.lineage.sideChat !== true ? Bot : MessagesSquare;
   return (
@@ -1068,14 +1069,18 @@ function RightPanelTab(
       ? scopeThreadRef(props.environmentId, surface.threadId)
       : null,
   );
-  const botCollab = useBotCollabState(props.environmentId);
   const allThreadShells = useQuietThreadShells();
-  const isBotOwned =
-    surface.kind === "thread"
-      ? isBotOwnedThreadId(botCollab.snapshot, allThreadShells, surface.threadId)
-      : false;
-  const demandTitle =
-    surface.kind === "bot-demand" ? botDemandTabTitle(botCollab.snapshot, surface.demandKey) : null;
+  const isBotOwned = useBotCollabSelector(
+    surface.kind === "thread" ? props.environmentId : null,
+    ({ snapshot }) =>
+      surface.kind === "thread" &&
+      isBotOwnedThreadId(snapshot, props.environmentId, allThreadShells, surface.threadId),
+  );
+  const demandTitle = useBotCollabSelector(
+    surface.kind === "bot-demand" ? props.environmentId : null,
+    ({ snapshot }) =>
+      surface.kind === "bot-demand" ? botDemandTabTitle(snapshot, surface.demandKey) : null,
+  );
   const title =
     demandTitle ??
     (sideChatShell === null
