@@ -258,11 +258,15 @@ export function planFold(input: {
       // Open work keeps its whole trail, even where a closed Item overlaps it.
       for (const item of open) openRuns.set(item.id, [...(openRuns.get(item.id) ?? []), run]);
     } else if (owners.length > 0) {
-      // A run shared by closed Items folds into the one that opened last before it.
-      const owner = owners.toSorted(
-        (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
-      )[0]!;
-      closedRuns.set(owner.id, [...(closedRuns.get(owner.id) ?? []), run]);
+      if (!isLooseFoldable(run)) {
+        keptLoose.push(run);
+      } else {
+        // A run shared by closed Items folds into the one that opened last before it.
+        const owner = owners.toSorted(
+          (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
+        )[0]!;
+        closedRuns.set(owner.id, [...(closedRuns.get(owner.id) ?? []), run]);
+      }
     } else if (input.foldLoose === true && isLooseFoldable(run)) {
       looseFolded.push(run);
     } else {
@@ -800,6 +804,7 @@ export interface WrapUpPayload {
   readonly foldableTokens: number;
   readonly beforeTokens: number | null;
   readonly afterTokens: number | null;
+  readonly estimatedAfterTokens?: number | null | undefined;
   readonly maxTokens: number | null;
   readonly estimated?: boolean | undefined;
   readonly commits: ReadonlyArray<string>;
@@ -1282,14 +1287,20 @@ const prepareFold = Effect.fn("BotWrapUp.prepareFold")(function* (
         )
       : null;
   const looseRuns = looseRunsOf(plan);
+  const beforeTokens = usage?.used ?? null;
+  const estimatedAfterTokens =
+    beforeTokens !== null && plan.foldableTokens > 0
+      ? Math.max(0, beforeTokens - plan.foldableTokens)
+      : null;
   const payload: WrapUpPayload = {
     mode: input.mode,
     reason,
     cards: plan.cards,
     ...(looseRuns === undefined ? {} : { looseRuns }),
     foldableTokens: plan.foldableTokens,
-    beforeTokens: usage?.used ?? null,
+    beforeTokens,
     afterTokens: null,
+    estimatedAfterTokens,
     maxTokens: usage?.max ?? null,
     ...(usage?.estimated ? { estimated: true } : {}),
     commits: commits.lines,

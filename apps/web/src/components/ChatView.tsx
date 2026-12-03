@@ -7,6 +7,7 @@ import { BotSettingsDialog } from "../bot-collab/BotDialogs";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { openBotDemand } from "../bot-collab/BotDemandCard";
 import { isBotNoticeText } from "../bot-collab/botNotice";
+import { parseBotWrapUpDetail } from "../bot-collab/botWrapUp";
 import { requestBotQuickAskFocus, submitBotQuickAsk } from "../bot-collab/BotQuickAskPane";
 import { triggerBotWrapUp } from "../bot-collab/botCollabClient";
 import type { BotSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -1743,13 +1744,19 @@ export default function ChatView(props: ChatViewProps) {
         ? null
         : runlessWorkStartedAt,
   });
-  const botWrapUpReady =
-    activeBot !== undefined &&
-    activeBot !== null &&
-    botCollab.snapshot.timelineRecords?.some(
-      (record) =>
-        record.kind === "wrap_up" && record.status === "ready" && record.botId === activeBot.id,
-    );
+  const latestBotWrapUpRecord =
+    activeBot !== undefined && activeBot !== null
+      ? botCollab.snapshot.timelineRecords?.findLast(
+          (record) => record.kind === "wrap_up" && record.botId === activeBot.id,
+        )
+      : undefined;
+  const botWrapUpReady = latestBotWrapUpRecord?.status === "ready";
+  const botWrapUpReadyNotice = botWrapUpReady
+    ? {
+        estimatedAfterTokens: parseBotWrapUpDetail(latestBotWrapUpRecord.detail)
+          .estimatedAfterTokens,
+      }
+    : null;
   const activeContextWindow = deriveLatestContextWindowSnapshot(
     serverVisibleTurnItems ?? [],
     activeThreadLiveTokenUsage,
@@ -3000,6 +3007,7 @@ export default function ChatView(props: ChatViewProps) {
     const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
     const extensionStatusBanner = extensionStatusBannerItem(
       deriveProviderExtensionStatuses(serverProjection),
+      activeContextWindow,
     );
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
@@ -4548,6 +4556,11 @@ export default function ChatView(props: ChatViewProps) {
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
                   }}
+                  onCompactContext={
+                    !activeBot && manualCompactionProviderAvailable && !compactDisabled
+                      ? onCompactContext
+                      : undefined
+                  }
                   taskList={findLatestTaskList(serverProjection)}
                   {...(activeBot
                     ? {
@@ -4557,6 +4570,7 @@ export default function ChatView(props: ChatViewProps) {
                           homeThreadKey: botHomeThreadKey ?? "",
                           patrolNextRunAt:
                             botCollab.snapshot.patrolNextRunByBotId?.[activeBot.id] ?? null,
+                          wrapUpReady: botWrapUpReadyNotice,
                           isWorking,
                           onOpenSettings: openBotSettingsStable,
                         },

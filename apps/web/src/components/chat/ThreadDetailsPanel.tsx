@@ -103,6 +103,7 @@ interface ThreadDetailsPanelProps extends Pick<
   onUpdateProjectScript: ComponentProps<typeof ProjectScriptsControl>["onUpdateScript"];
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
   usage: ThreadDetailsUsageInput;
+  onCompactContext?: (() => void) | undefined;
   taskList: TaskListPlan | null;
   /** Set on a Bot's home thread, which shows the Bot's own set of details. */
   bot?: {
@@ -111,6 +112,7 @@ interface ThreadDetailsPanelProps extends Pick<
     demands: ReadonlyArray<BotDemand>;
     homeThreadKey: string;
     patrolNextRunAt?: string | null;
+    wrapUpReady?: { readonly estimatedAfterTokens: number | null } | null;
     isWorking: boolean;
     onOpenSettings: () => void;
   };
@@ -383,7 +385,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           ) : null,
           context:
             visible.context && props.usage.contextWindow ? (
-              <ThreadDetailsContext usage={props.usage.contextWindow} />
+              <ThreadDetailsContext
+                usage={props.usage.contextWindow}
+                wrapUpNotice={bot?.wrapUpReady ?? null}
+                onCompact={bot ? undefined : props.onCompactContext}
+              />
             ) : null,
           machineLoad: visible.machineLoad ? (
             <ThreadDetailsMachineLoad environmentId={props.environmentId} />

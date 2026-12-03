@@ -25,6 +25,7 @@ export interface BotWrapUpDetail {
   readonly commits: number;
   readonly beforeTokens: number | null;
   readonly afterTokens: number | null;
+  readonly estimatedAfterTokens: number | null;
 }
 
 function parseCard(raw: unknown): BotWrapUpCardView | null {
@@ -65,6 +66,7 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
     commits: 0,
     beforeTokens: null,
     afterTokens: null,
+    estimatedAfterTokens: null,
   };
   if (!detail) return empty;
   try {
@@ -76,10 +78,20 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
       readonly commits?: unknown;
       readonly beforeTokens?: unknown;
       readonly afterTokens?: unknown;
+      readonly estimatedAfterTokens?: unknown;
     };
     const cards = Array.isArray(parsed.cards)
       ? parsed.cards.map(parseCard).filter((card): card is BotWrapUpCardView => card !== null)
       : [];
+    const beforeTokens = typeof parsed.beforeTokens === "number" ? parsed.beforeTokens : null;
+    const afterTokens = typeof parsed.afterTokens === "number" ? parsed.afterTokens : null;
+    const foldedTokens = cards.reduce((sum, card) => sum + card.foldedTokens, 0);
+    const estimatedAfterTokens =
+      typeof parsed.estimatedAfterTokens === "number"
+        ? parsed.estimatedAfterTokens
+        : beforeTokens !== null && foldedTokens > 0
+          ? Math.max(0, beforeTokens - foldedTokens)
+          : null;
     return {
       summary:
         typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : null,
@@ -89,8 +101,9 @@ export function parseBotWrapUpDetail(detail: string | null): BotWrapUpDetail {
         : [],
       throughOrdinal: typeof parsed.throughOrdinal === "number" ? parsed.throughOrdinal : null,
       commits: Array.isArray(parsed.commits) ? parsed.commits.length : 0,
-      beforeTokens: typeof parsed.beforeTokens === "number" ? parsed.beforeTokens : null,
-      afterTokens: typeof parsed.afterTokens === "number" ? parsed.afterTokens : null,
+      beforeTokens,
+      afterTokens,
+      estimatedAfterTokens,
     };
   } catch {
     return empty;

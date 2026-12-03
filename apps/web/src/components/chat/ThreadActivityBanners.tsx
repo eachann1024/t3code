@@ -5,6 +5,7 @@ import type {
   OrchestrationV2ProviderSession,
   ThreadId,
 } from "@t3tools/contracts";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   presentPendingBackgroundWork,
@@ -28,6 +29,7 @@ import {
 } from "lucide-react";
 import { Fragment } from "react";
 import { m, type MessageResolver } from "~/i18n/messages";
+import { formatContextWindowTokens } from "~/lib/contextWindow";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
 import { Button, InlineButton } from "../ui/button";
@@ -36,15 +38,48 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import type { ThreadNowItem } from "./ThreadNow";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
+const HANDOFF_PREVIEW_RE = /待接管|已接管|handoff|pending|→/i;
+const ESTIMATE_MARKER_RE = /约|预计|est\.|~/i;
+const ZH_REMAINING_TOKENS_RE = /(会话剩余)(?:约\s*)?[\d.]+[kKmM]?\s*\/\s*[\d.]+[kKmM]?\s*tokens/gi;
+const EN_REMAINING_TOKENS_RE = /~?[\d.]+[kKmM]?\s*\/\s*[\d.]+[kKmM]?\s*tokens\s*remaining/gi;
+
+function alignExtensionStatusText(
+  text: string,
+  contextWindow?: ContextWindowSnapshot | null,
+): string {
+  if (HANDOFF_PREVIEW_RE.test(text)) {
+    if (ESTIMATE_MARKER_RE.test(text)) return text;
+    return text
+      .replace(/会话剩余\s+(?=[\d.])/g, "会话剩余预计 ")
+      .replace(/(?=[\d.]+[kKmM]?\s*\/\s*[\d.]+[kKmM]?\s*tokens\s*remaining)/gi, "est. ");
+  }
+  if (
+    !contextWindow ||
+    contextWindow.maxTokens == null ||
+    contextWindow.maxTokens <= 0 ||
+    contextWindow.remainingTokens === null
+  ) {
+    return text;
+  }
+  const rem = formatContextWindowTokens(contextWindow.remainingTokens);
+  const max = formatContextWindowTokens(contextWindow.maxTokens);
+  return text
+    .replace(ZH_REMAINING_TOKENS_RE, `$1 ${rem} / ${max} tokens`)
+    .replace(EN_REMAINING_TOKENS_RE, `${rem} / ${max} tokens remaining`);
+}
+
 export function extensionStatusBannerItem(
   statuses: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>,
+  contextWindow?: ContextWindowSnapshot | null,
 ): ComposerBannerStackItem | null {
   if (statuses.length === 0) return null;
   return {
     id: "pi-extension-status",
     variant: "default",
     icon: <span>▸</span>,
-    title: <output>{`Pi · ${statuses.map((status) => status.text).join(" · ")}`}</output>,
+    title: (
+      <output>{`Pi · ${statuses.map((status) => alignExtensionStatusText(status.text, contextWindow)).join(" · ")}`}</output>
+    ),
   };
 }
 

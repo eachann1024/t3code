@@ -177,8 +177,20 @@ function UsageAccessRow({
   );
 }
 
+export interface ThreadDetailsContextWrapUpNotice {
+  readonly estimatedAfterTokens: number | null;
+}
+
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+export function ThreadDetailsContext({
+  usage,
+  wrapUpNotice = null,
+  onCompact,
+}: {
+  readonly usage: ContextWindowSnapshot;
+  readonly wrapUpNotice?: ThreadDetailsContextWrapUpNotice | null;
+  readonly onCompact?: (() => void) | undefined;
+}) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
@@ -240,6 +252,21 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
           }
         />
       </div>
+      {wrapUpNotice ? (
+        <div className="px-2.5 pt-1 text-2xs text-muted-foreground tabular-nums">
+          {wrapUpNotice.estimatedAfterTokens !== null
+            ? gt("Fold ready · applies next turn (~{after})", {
+                after: formatContextWindowTokens(wrapUpNotice.estimatedAfterTokens),
+              })
+            : gt("Fold ready · applies next turn")}
+        </div>
+      ) : onCompact && usage.usedTokens >= 20_000 ? (
+        <div className="flex justify-end px-2.5 pt-1">
+          <Button size="micro" variant="outline" onClick={onCompact}>
+            {gt("Compact")}
+          </Button>
+        </div>
+      ) : null}
     </ThreadDetailsSection>
   );
 }

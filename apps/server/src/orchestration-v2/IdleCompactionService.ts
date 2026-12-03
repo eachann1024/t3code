@@ -4,6 +4,7 @@ import {
   MessageId,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
+  type ProviderInstanceId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -11,8 +12,10 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
+import { BotCollabStore } from "../bot-collab/BotCollabStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
@@ -29,20 +32,39 @@ export const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const botCollabStoreOption = yield* Effect.serviceOption(BotCollabStore);
+
+  const isIdleCompactionAllowed = (
+    current: Effect.Success<typeof settings.getSettings>,
+    providerInstanceId: ProviderInstanceId,
+  ) => {
+    const driver = Object.hasOwn(current.providerInstances, providerInstanceId)
+      ? current.providerInstances[providerInstanceId]?.driver
+      : providerInstanceId === "claudeAgent" || providerInstanceId === "pi"
+        ? providerInstanceId
+        : undefined;
+    if (driver === "claudeAgent") {
+      return resolveIdleCompaction(current, providerInstanceId) === "beforeCacheExpires";
+    }
+    if (driver === "pi") {
+      return resolveIdleCompaction(current, providerInstanceId) !== "off";
+    }
+    return false;
+  };
 
   const compactWhenDue = Effect.fn("IdleCompactionService.compactWhenDue")(
     function* (threadId: ThreadId, completedRunId: RunId) {
+      if (Option.isSome(botCollabStoreOption)) {
+        const bot = yield* botCollabStoreOption.value.getBotByHomeThread(threadId);
+        if (bot !== null) return;
+      }
       let runId = completedRunId;
       // Loops after the wait or a retarget: the thread may have moved on.
       while (true) {
         const current = yield* settings.getSettings;
         const thread = yield* projections.getThread(threadId);
-        const claudeInstance = Object.hasOwn(current.providerInstances, thread.providerInstanceId)
-          ? current.providerInstances[thread.providerInstanceId]?.driver === "claudeAgent"
-          : thread.providerInstanceId === "claudeAgent";
         if (
-          !claudeInstance ||
-          resolveIdleCompaction(current, thread.providerInstanceId) !== "beforeCacheExpires" ||
+          !isIdleCompactionAllowed(current, thread.providerInstanceId) ||
           !resolveProjectProviderInstanceEnabled(
             current,
             thread.projectId,
@@ -79,8 +101,7 @@ export const make = Effect.gen(function* () {
           },
         );
         if (
-          resolveIdleCompaction(current, records.thread.providerInstanceId) !==
-            "beforeCacheExpires" ||
+          !isIdleCompactionAllowed(current, records.thread.providerInstanceId) ||
           !resolveProjectProviderInstanceEnabled(
             current,
             records.thread.projectId,

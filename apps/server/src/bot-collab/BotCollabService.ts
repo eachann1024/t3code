@@ -4005,11 +4005,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (coordinatorIsBot) {
         const readyWrapUp = yield* store.getReadyWrapUpForThread(coordinatorBot.homeThreadId);
         if (readyWrapUp !== null) {
-          yield* store.discardReadyWrapUp({
-            recordId: readyWrapUp.id,
-            reason: "Superseded by a new dispatch.",
-            now,
-          });
+          const threadRecords = yield* threadManagement
+            .getThreadRecords(ThreadId.make(coordinatorBot.homeThreadId), ["runs"])
+            .pipe(Effect.orElseSucceed(() => null));
+          const claimedByRun = (threadRecords?.runs ?? []).some(
+            (r) =>
+              BotWrapUp.wrapUpRecordId(r.contextHandoffId) === readyWrapUp.id &&
+              r.status !== "cancelled" &&
+              r.status !== "failed",
+          );
+          if (!claimedByRun) {
+            yield* store.discardReadyWrapUp({
+              recordId: readyWrapUp.id,
+              reason: "Superseded by a new dispatch.",
+              now,
+            });
+          }
         }
       }
 
@@ -6996,13 +7007,67 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const readContextUsage = Effect.fn("BotCollabService.readContextUsage")(function* (
     threadId: string,
+    options?: { readonly targetRunId?: string; readonly allowEstimate?: boolean },
   ) {
+    const shell = yield* threadManagement
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const activeProviderThreadId = shell?.activeProviderThreadId ?? null;
+
+    if (options?.targetRunId !== undefined) {
+      const targetRunId = options.targetRunId;
+      const records = yield* threadManagement
+        .getThreadRecords(ThreadId.make(threadId), ["attempts", "providerTurns"])
+        .pipe(Effect.orElseSucceed(() => null));
+      const targetAttempts = (records?.attempts ?? []).filter(
+        (attempt) => String(attempt.runId) === targetRunId,
+      );
+      const targetAttemptIds = new Set(targetAttempts.map((attempt) => attempt.id));
+      const targetTurnIds = new Set(
+        targetAttempts.flatMap((attempt) =>
+          attempt.providerTurnId === null ? [] : [attempt.providerTurnId],
+        ),
+      );
+      const usage = (records?.providerTurns ?? [])
+        .filter(
+          (turn) =>
+            (activeProviderThreadId === null || turn.providerThreadId === activeProviderThreadId) &&
+            ((turn.runAttemptId !== null && targetAttemptIds.has(turn.runAttemptId)) ||
+              targetTurnIds.has(turn.id)),
+        )
+        .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
+        .toSorted((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
+      if (!usage) return null;
+      const max =
+        usage.maxTokens !== undefined && usage.maxTokens !== null && usage.maxTokens > 0
+          ? usage.maxTokens
+          : shell
+            ? knownModelContextWindowTokens(
+                shell.modelSelection.model,
+                shell.modelSelection.options,
+              )
+            : null;
+      return {
+        used: usage.usedTokens,
+        max,
+        percent: max !== null && max > 0 ? (usage.usedTokens / max) * 100 : null,
+        estimated: false,
+      };
+    }
+
     const records = yield* threadManagement
       .getThreadRecords(ThreadId.make(threadId), ["providerTurns"], {
+        ...(activeProviderThreadId === null
+          ? {}
+          : { providerTurnThreadIds: [activeProviderThreadId] }),
         latestProviderTurnUsageOnly: true,
       })
       .pipe(Effect.orElseSucceed(() => null));
     const usage = (records?.providerTurns ?? [])
+      .filter(
+        (turn) =>
+          activeProviderThreadId === null || turn.providerThreadId === activeProviderThreadId,
+      )
       .flatMap((turn) => (turn.tokenUsage === undefined ? [] : [turn.tokenUsage]))
       .toSorted((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
     if (usage && usage.maxTokens !== undefined && usage.maxTokens !== null && usage.maxTokens > 0) {
@@ -7013,11 +7078,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
         estimated: false,
       };
     }
+    if (options?.allowEstimate === false) return null;
 
     // Fallback when provider (e.g. Antigravity) omits tokenUsage or maxTokens: estimate from known model capacity.
-    const shell = yield* threadManagement
-      .getThreadShell(ThreadId.make(threadId))
-      .pipe(Effect.orElseSucceed(() => null));
     const estimatedMax = shell
       ? knownModelContextWindowTokens(shell.modelSelection.model, shell.modelSelection.options)
       : null;
@@ -7427,7 +7490,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         const record = yield* latestWrapUp(bot.id, "rebuilding");
         if (!record || record.id !== recordId) return;
         if (runStatus === "completed") {
-          const usage = yield* readContextUsage(bot.homeThreadId);
+          const usage = yield* readContextUsage(bot.homeThreadId, { targetRunId: runId });
           yield* settleWrapUpRecord(record, "completed", { afterTokens: usage?.used ?? null });
           return;
         }
@@ -8694,10 +8757,18 @@ const make = Effect.fn("BotCollabService.make")(function* (
             const recordId = BotWrapUp.wrapUpRecordId(event.payload.contextHandoffId);
             if (event.payload.status === "completed" && recordId !== null) {
               const record = yield* store.getTimelineRecord(recordId);
-              if (record?.botId === homeBot.id && record.status === "ready") {
-                const usage = yield* readContextUsage(homeBot.homeThreadId);
+              if (
+                record?.botId === homeBot.id &&
+                (record.status === "ready" ||
+                  (record.status === "failed" &&
+                    readWrapUpPayload(record)?.error === "Superseded by a new dispatch."))
+              ) {
+                const usage = yield* readContextUsage(homeBot.homeThreadId, {
+                  targetRunId: finishedRunId,
+                });
                 yield* settleWrapUpRecord(record, "completed", {
                   afterTokens: usage?.used ?? null,
+                  error: null,
                 });
               }
             }

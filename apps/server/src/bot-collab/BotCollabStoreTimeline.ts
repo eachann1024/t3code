@@ -151,27 +151,39 @@ export const makeTimelineOps = (ctx: StoreCtx) => {
   const updateSafeTimelineRecord = (
     input: Parameters<BotCollabStore["Service"]["updateTimelineRecord"]>[0],
   ) =>
-    sql<RawTimelineRow>`
-      UPDATE bot_collab_timeline
-      SET anchor_run_id = CASE WHEN ${input.anchorRunId !== undefined ? 1 : 0} = 1 THEN ${input.anchorRunId ?? null} ELSE anchor_run_id END,
-          title = COALESCE(${input.title ?? null}, title),
-          detail = CASE WHEN ${input.detail !== undefined ? 1 : 0} = 1 THEN ${input.detail ?? null} ELSE detail END,
-          secondary_detail = CASE WHEN ${input.secondaryDetail !== undefined ? 1 : 0} = 1 THEN ${input.secondaryDetail ?? null} ELSE secondary_detail END,
-          status = COALESCE(${input.status ?? null}, status),
-          no_action_needed = CASE WHEN ${input.noActionNeeded !== undefined ? 1 : 0} = 1 THEN ${input.noActionNeeded ? 1 : 0} ELSE no_action_needed END,
-          looked_at = CASE WHEN ${input.lookedAt !== undefined ? 1 : 0} = 1 THEN ${input.lookedAt ?? null} ELSE looked_at END,
-          found = CASE WHEN ${input.found !== undefined ? 1 : 0} = 1 THEN ${input.found ?? null} ELSE found END,
-          related_batch_id = CASE WHEN ${input.relatedBatchId !== undefined ? 1 : 0} = 1 THEN ${input.relatedBatchId ?? null} ELSE related_batch_id END,
-          updated_at = ${input.now}
-      WHERE id = ${input.id}
-      RETURNING *
-    `.pipe(
-      Effect.map((rows) => {
-        if (rows[0]) bumpVersion();
-        return rows[0] ? decodeTimeline(rows[0]) : null;
-      }),
-      Effect.orDie,
-    );
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTimelineRow>`
+            UPDATE bot_collab_timeline
+            SET anchor_run_id = CASE WHEN ${input.anchorRunId !== undefined ? 1 : 0} = 1 THEN ${input.anchorRunId ?? null} ELSE anchor_run_id END,
+                title = COALESCE(${input.title ?? null}, title),
+                detail = CASE WHEN ${input.detail !== undefined ? 1 : 0} = 1 THEN ${input.detail ?? null} ELSE detail END,
+                secondary_detail = CASE WHEN ${input.secondaryDetail !== undefined ? 1 : 0} = 1 THEN ${input.secondaryDetail ?? null} ELSE secondary_detail END,
+                status = COALESCE(${input.status ?? null}, status),
+                no_action_needed = CASE WHEN ${input.noActionNeeded !== undefined ? 1 : 0} = 1 THEN ${input.noActionNeeded ? 1 : 0} ELSE no_action_needed END,
+                looked_at = CASE WHEN ${input.lookedAt !== undefined ? 1 : 0} = 1 THEN ${input.lookedAt ?? null} ELSE looked_at END,
+                found = CASE WHEN ${input.found !== undefined ? 1 : 0} = 1 THEN ${input.found ?? null} ELSE found END,
+                related_batch_id = CASE WHEN ${input.relatedBatchId !== undefined ? 1 : 0} = 1 THEN ${input.relatedBatchId ?? null} ELSE related_batch_id END,
+                updated_at = ${input.now}
+            WHERE id = ${input.id}
+            RETURNING *
+          `;
+          if (input.status !== undefined && input.status !== "ready") {
+            yield* sql`
+              DELETE FROM bot_collab_pending_wrap_ups WHERE ready_record_id = ${input.id}
+            `;
+          }
+          return rows[0] ? decodeTimeline(rows[0]) : null;
+        }),
+      )
+      .pipe(
+        Effect.tap((row) => {
+          if (row) bumpVersion();
+          return Effect.void;
+        }),
+        Effect.orDie,
+      );
 
   const findTimelineByTaskAndKind: BotCollabStore["Service"]["findTimelineByTaskAndKind"] = (
     input,
