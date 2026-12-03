@@ -3,7 +3,11 @@ import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import { type RawPeerRequestRow, decodePeerRequest } from "./BotCollabStoreShared.ts";
 
-export const makePeersOps = (ctx: StoreCtx, openItem: BotCollabStore["Service"]["openItem"]) => {
+export const makePeersOps = (
+  ctx: StoreCtx,
+  openItem: BotCollabStore["Service"]["openItem"],
+  insertTimelineRecord: BotCollabStore["Service"]["insertTimelineRecord"],
+) => {
   const { sql, bumpSnapshotIf, insertOutboxRow } = ctx;
 
   const createPeerRequest: BotCollabStore["Service"]["createPeerRequest"] = (input) =>
@@ -33,6 +37,7 @@ export const makePeersOps = (ctx: StoreCtx, openItem: BotCollabStore["Service"][
         )
       `;
           if (input.makeOutbox) yield* insertOutboxRow(input.makeOutbox(item));
+          for (const record of input.makeTimeline(item)) yield* insertTimelineRecord(record);
           return { request: req, item };
         }),
       )

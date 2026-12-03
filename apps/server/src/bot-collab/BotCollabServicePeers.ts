@@ -217,34 +217,45 @@ export const makeBotPeers = (
       .getThreadShell(ThreadId.make(callerBot.homeThreadId))
       .pipe(Effect.orElseSucceed(() => null));
 
+    const handover = input.action === "handover";
+    const timelineBase = {
+      kind: "peer_request" as const,
+      anchorMessageId: null,
+      detail: title,
+      noActionNeeded: true,
+      relatedTaskId: null,
+      relatedPeerRequestId: requestId,
+      relatedBatchId: null,
+      lookedAt: null,
+      found: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const callerTimeline = {
+      ...timelineBase,
+      id: yield* newId("bottl"),
+      botId: callerBot.id,
+      threadId: callerBot.homeThreadId,
+      anchorRunId: callerShell?.activeRunId ?? null,
+      relatedPeerBotId: targetBot.id,
+    };
     if (targetBot.paused) {
-      const refusalReason = `${targetBot.name} is switched off and cannot accept ${input.action === "handover" ? "handovers" : "requests"} right now.`;
+      const refusalReason = redact(
+        `${targetBot.name} is switched off and cannot accept ${handover ? "handovers" : "requests"} right now.`,
+      );
       const recorded = yield* store.createPeerRequest({
         request: { ...request, status: "refused", refusalReason, resolvedAt: now },
         rateLimit,
+        makeTimeline: () => [
+          {
+            ...callerTimeline,
+            title: `${targetBot.name} refused ${handover ? "handover" : "request"}`,
+            secondaryDetail: refusalReason,
+            status: "refused",
+          },
+        ],
       });
       if (!recorded) return yield* rateLimited();
-      yield* store.insertTimelineRecord({
-        id: yield* newId("bottl"),
-        botId: callerBot.id,
-        threadId: callerBot.homeThreadId,
-        kind: "peer_request",
-        anchorRunId: callerShell?.activeRunId ?? null,
-        anchorMessageId: null,
-        title: `${targetBot.name} refused ${input.action === "handover" ? "handover" : "request"}`,
-        detail: title,
-        secondaryDetail: refusalReason,
-        status: "refused",
-        noActionNeeded: true,
-        relatedTaskId: null,
-        relatedPeerBotId: targetBot.id,
-        relatedPeerRequestId: requestId,
-        relatedBatchId: null,
-        lookedAt: null,
-        found: null,
-        createdAt: now,
-        updatedAt: now,
-      });
       yield* publishSnapshot;
       return {
         requestId,
@@ -254,8 +265,11 @@ export const makeBotPeers = (
       };
     }
 
-    const handover = input.action === "handover";
     const status = handover ? "accepted" : "pending";
+    const targetShell = yield* threadManagement
+      .getThreadShell(ThreadId.make(targetBot.homeThreadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const targetTimelineId = yield* newId("bottl");
     const outbox = yield* makeOutboxInput({
       dedupeKey: `peer-wake:${requestId}`,
       kind: "coordinator_wake",
@@ -288,6 +302,27 @@ export const makeBotPeers = (
             },
           }
         : {}),
+      makeTimeline: (item) => [
+        {
+          ...callerTimeline,
+          title: handover ? `Handed over to ${targetBot.name}` : `Asked ${targetBot.name}`,
+          secondaryDetail: null,
+          status,
+        },
+        {
+          ...timelineBase,
+          id: targetTimelineId,
+          botId: targetBot.id,
+          threadId: targetBot.homeThreadId,
+          anchorRunId: targetShell?.activeRunId ?? null,
+          relatedPeerBotId: callerBot.id,
+          title: item
+            ? `Handover from ${callerBot.name} (#${item.number})`
+            : `Request from ${callerBot.name}`,
+          secondaryDetail: null,
+          status,
+        },
+      ],
       makeOutbox: (item) => ({
         ...outbox,
         text: redact(
@@ -299,63 +334,7 @@ export const makeBotPeers = (
     });
     if (!created) return yield* rateLimited();
     const handedItemId = created.item?.id ?? null;
-    const handedItemNumber = created.item?.number ?? null;
     yield* wakePatrol(targetBot.id).pipe(Effect.ignoreCause({ log: true }));
-
-    const targetShell = yield* threadManagement
-      .getThreadShell(ThreadId.make(targetBot.homeThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
-
-    yield* store.insertTimelineRecord({
-      id: yield* newId("bottl"),
-      botId: callerBot.id,
-      threadId: callerBot.homeThreadId,
-      kind: "peer_request",
-      anchorRunId: callerShell?.activeRunId ?? null,
-      anchorMessageId: null,
-      title:
-        input.action === "handover"
-          ? `Handed over to ${targetBot.name}`
-          : `Asked ${targetBot.name}`,
-      detail: title,
-      secondaryDetail: null,
-      status,
-      noActionNeeded: true,
-      relatedTaskId: null,
-      relatedPeerBotId: targetBot.id,
-      relatedPeerRequestId: requestId,
-      relatedBatchId: null,
-      lookedAt: null,
-      found: null,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    yield* store.insertTimelineRecord({
-      id: yield* newId("bottl"),
-      botId: targetBot.id,
-      threadId: targetBot.homeThreadId,
-      kind: "peer_request",
-      anchorRunId: targetShell?.activeRunId ?? null,
-      anchorMessageId: null,
-      title:
-        input.action === "handover"
-          ? `Handover from ${callerBot.name}${handedItemNumber ? ` (#${handedItemNumber})` : ""}`
-          : `Request from ${callerBot.name}`,
-      detail: title,
-      secondaryDetail: null,
-      status,
-      noActionNeeded: true,
-      relatedTaskId: null,
-      relatedPeerBotId: callerBot.id,
-      relatedPeerRequestId: requestId,
-      relatedBatchId: null,
-      lookedAt: null,
-      found: null,
-      createdAt: now,
-      updatedAt: now,
-    });
-
     yield* flushOutbox;
     yield* publishSnapshot;
     const current = yield* store.getPeerRequest(requestId);

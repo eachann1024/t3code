@@ -323,6 +323,7 @@ export class BotCollabStore extends Context.Service<
       readonly request: BotPeerRequestRecord;
       readonly handoverItem?: OpenItemInput;
       readonly makeOutbox?: (item: BotItemRecord | null) => NewOutboxInput;
+      readonly makeTimeline: (item: BotItemRecord | null) => ReadonlyArray<BotTimelineRecord>;
       readonly rateLimit: { readonly sinceIso: string; readonly max: number };
     }) => Effect.Effect<{
       readonly request: BotPeerRequestRecord;
@@ -959,8 +960,8 @@ const make = Effect.gen(function* () {
   const bots = makeBotsOps(ctx);
   const items = makeItemsOps(ctx);
   const memory = makeMemoryOps(ctx);
-  const peers = makePeersOps(ctx, items.openItem);
   const timeline = makeTimelineOps(ctx);
+  const peers = makePeersOps(ctx, items.openItem, timeline.insertTimelineRecord);
   const tasks = makeTasksOps(ctx);
   const taskLifecycle = makeTaskLifecycleOps(ctx, { getTask: tasks.getTask });
   const merge = makeMergeOps(ctx);
