@@ -27,16 +27,18 @@ const NO_ANCHORS: ReadonlyArray<BotDemandAnchor> = [];
 export function useStableBotDemandAnchors(
   demands: ReadonlyArray<BotDemand> | undefined,
 ): ReadonlyArray<BotDemandAnchor> {
+  // An open demand's sortAt moves on every update; only the accepted time affects the rows.
+  const acceptedAt = (demand: BotDemand) =>
+    demand.status === "accepted" ? demand.sortAt : undefined;
   const signature = (demands ?? [])
-    .map((demand) => `${demand.key}@${demand.anchorAt}@${demand.status}@${demand.sortAt}`)
+    .map((demand) => `${demand.key}@${demand.anchorAt}@${acceptedAt(demand) ?? ""}`)
     .join("\n");
   const [state, setState] = useState({ signature: "", anchors: NO_ANCHORS });
   if (state.signature === signature) return state.anchors;
   const anchors = (demands ?? []).map((demand) => ({
     key: demand.key,
     anchorAt: demand.anchorAt,
-    status: demand.status,
-    sortAt: demand.sortAt,
+    acceptedAt: acceptedAt(demand),
   }));
   setState({ signature, anchors });
   return anchors;

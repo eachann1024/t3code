@@ -1996,7 +1996,9 @@ function BotMemoryNoteTimelineRow({
       linesById={ctx.botMemoryLinesById}
       batch={row.batch}
       batches={row.batches}
-      undoing={ctx.undoingBotMemoryBatchId === row.batch.id}
+      undoing={(row.batches ?? [row.batch]).some(
+        (batch) => batch.id === ctx.undoingBotMemoryBatchId,
+      )}
       onUndo={ctx.onUndoBotMemoryBatch}
       onOpenMemory={ctx.onOpenBotMemory}
     />

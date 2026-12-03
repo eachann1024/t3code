@@ -785,8 +785,8 @@ export interface BotFoldedProcessMessage {
 export interface BotDemandAnchor {
   readonly key: string;
   readonly anchorAt: string;
-  readonly status?: "needs_you" | "in_progress" | "accepted" | undefined;
-  readonly sortAt?: string | undefined;
+  /** Set only once the demand is accepted; history folding ages it from here. */
+  readonly acceptedAt?: string | undefined;
 }
 
 export interface StableMessagesTimelineRowsState {
@@ -2990,11 +2990,9 @@ function attachBotTimelineRows(
     : undefined;
   const anchorByKey = new Map(demandAnchors.map((anchor) => [anchor.key, anchor]));
 
-  let firstRowMs: number | null = null;
   let latestRowMs: number | null = null;
   for (const timeMs of rowTimes) {
     if (timeMs === null) continue;
-    if (firstRowMs === null) firstRowMs = timeMs;
     if (latestRowMs === null || timeMs > latestRowMs) latestRowMs = timeMs;
   }
   if (rows.length === 0) {
@@ -3016,61 +3014,7 @@ function attachBotTimelineRows(
       return cmp !== 0 ? cmp : a.order - b.order;
     });
 
-    let slot0FoldRow: Extract<MessagesTimelineRow, { kind: "bot-history-fold" }> | null = null;
-    let remaining = sorted;
-    if (slot === 0 && rows.length > 0) {
-      const foldable: PendingBotSlotItem[] = [];
-      for (const item of sorted) {
-        if (item.kind !== "row") continue;
-        if (
-          item.row.kind === "bot-demand" &&
-          anchorByKey.get(item.row.demandKey)?.status === "accepted"
-        ) {
-          foldable.push(item);
-        } else if (
-          item.row.kind === "bot-memory-note" &&
-          !hasPendingMemorySuggestions(item.row.batch, lineById)
-        ) {
-          foldable.push(item);
-        }
-      }
-      const shouldFold =
-        foldable.length >= 2 ||
-        (foldable.length === 1 &&
-          (() => {
-            const itemMs = timelineRowTimestampMs(foldable[0]!.createdAt);
-            return (
-              itemMs !== null &&
-              ((staleCutoffMs !== null && itemMs < staleCutoffMs) ||
-                (firstRowMs !== null && itemMs < firstRowMs))
-            );
-          })());
-      if (shouldFold) {
-        const foldableSet = new Set(foldable);
-        remaining = sorted.filter((item) => !foldableSet.has(item));
-        const byTime = [...foldable].toSorted((a, b) => {
-          const cmp = a.createdAt.localeCompare(b.createdAt);
-          return cmp !== 0 ? cmp : a.order - b.order;
-        });
-        const demandKeys: string[] = [];
-        const memoryBatches: BotMemoryBatchRecord[] = [];
-        for (const item of byTime) {
-          if (item.kind !== "row") continue;
-          if (item.row.kind === "bot-demand") demandKeys.push(item.row.demandKey);
-          else if (item.row.kind === "bot-memory-note") memoryBatches.push(item.row.batch);
-        }
-        slot0FoldRow = {
-          kind: "bot-history-fold",
-          id: "bot-history-fold:slot-0",
-          createdAt: byTime[0]!.createdAt,
-          latestAt: byTime[byTime.length - 1]!.createdAt,
-          demandKeys,
-          memoryBatches,
-        };
-      }
-    }
-
-    const emitted: MessagesTimelineRow[] = slot0FoldRow ? [slot0FoldRow] : [];
+    const emitted: MessagesTimelineRow[] = [];
     let quietGroup: BotTimelineRecord[] = [];
     const flushQuiet = () => {
       if (quietGroup.length === 0) return;
@@ -3083,7 +3027,7 @@ function attachBotTimelineRows(
       });
       quietGroup = [];
     };
-    for (const item of remaining) {
+    for (const item of sorted) {
       if (item.kind === "quiet") {
         quietGroup.push(item.record);
       } else {
@@ -3220,11 +3164,9 @@ function foldStaleBotHistoryRows(
 
   const isStaleFoldableRow = (row: MessagesTimelineRow): boolean => {
     if (row.kind === "bot-demand") {
-      const anchor = anchorByKey.get(row.demandKey);
-      if (anchor?.status !== "accepted") return false;
-      const timeMs =
-        timelineRowTimestampMs(anchor.sortAt ?? row.createdAt) ??
-        timelineRowTimestampMs(row.createdAt);
+      const acceptedAt = anchorByKey.get(row.demandKey)?.acceptedAt;
+      if (acceptedAt === undefined) return false;
+      const timeMs = timelineRowTimestampMs(acceptedAt);
       return timeMs !== null && timeMs < staleCutoffMs;
     }
     if (row.kind === "bot-memory-note") {
@@ -3261,7 +3203,8 @@ function foldStaleBotHistoryRows(
     }
     output.push({
       kind: "bot-history-fold",
-      id: `bot-history-fold:${run[0]!.id}`,
+      // Keyed by the newest member: loading older pages only prepends, so the row keeps its key.
+      id: `bot-history-fold:${run[run.length - 1]!.id}`,
       createdAt: earliestAt,
       latestAt,
       demandKeys,
@@ -3298,13 +3241,15 @@ function mergeAdjacentBotMemoryNotes(
       return;
     }
     const first = run[0]!;
+    // Keyed by the row it follows, so undoing any one note keeps the group mounted with its drafts.
+    const previousId = output.at(-1)?.id ?? "start";
     const batches: BotMemoryBatchRecord[] = [];
     for (const item of run) {
       batches.push(...(item.batches ?? [item.batch]));
     }
     output.push({
       kind: "bot-memory-note",
-      id: first.id,
+      id: `bot-memory-group:${previousId}`,
       createdAt: first.createdAt,
       batch: first.batch,
       batches,

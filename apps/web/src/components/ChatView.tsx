@@ -4092,8 +4092,13 @@ export default function ChatView(props: ChatViewProps) {
                         undoingBotMemoryBatchId,
                         onUndoBotMemoryBatch: handleUndoBotMemoryBatchStable,
                         onOpenBotPeerThread: handleOpenBotPeerThreadStable,
-                        onOpenBotMemory: openBotMemoryStable,
-                        onOpenBotClosedItems: openBotClosedItemsStable,
+                        // Embedded views mount neither dialog, so their entries stay hidden.
+                        ...(embedded
+                          ? {}
+                          : {
+                              onOpenBotMemory: openBotMemoryStable,
+                              onOpenBotClosedItems: openBotClosedItemsStable,
+                            }),
                       }
                     : {})}
                 />
