@@ -6,15 +6,39 @@ const NOTICE_HEADERS = new Set([
   "[Bot Worker Done]",
   "[Bot Worker Failed]",
   "[Bot Worker Escalation]",
+  "[Bot Worker Question]",
+  "[Bot Worker Gate]",
   "[Bot Watchdog Alert]",
   "[Bot Merge Conflict]",
+  "[Bot Merge Returned]",
   "[Bot Post-Merge Check & Install]",
+  "[Bot Post-Merge Still Running]",
+  "[Bot Post-Merge Interrupted]",
+  "[Bot Work Limit]",
+  "[Bot Report Reminder]",
+  "[Patrol Report]",
+  "[Peer Bot Request Closed]",
 ]);
+
+const NOTICE_HEADER_PREFIXES = [
+  "[Decision Gate ",
+  "[Peer Bot Reply from ",
+  "[Peer Bot Handover from ",
+  "[Peer Bot Ask from ",
+  "[Wrap-up blocked ",
+  "[Wrap-up · ",
+  "[Event: ",
+];
 
 export function isBotNoticeText(text: string): boolean {
   const trimmed = text.trimStart();
-  if (!trimmed.startsWith("[Bot ")) return false;
-  return NOTICE_HEADERS.has(trimmed.slice(0, trimmed.indexOf("]") + 1));
+  const closeIdx = trimmed.indexOf("]");
+  if (!trimmed.startsWith("[") || closeIdx <= 1) return false;
+  const header = trimmed.slice(0, closeIdx + 1);
+  if (header.includes("\n")) return false;
+  return (
+    NOTICE_HEADERS.has(header) || NOTICE_HEADER_PREFIXES.some((prefix) => header.startsWith(prefix))
+  );
 }
 
 export interface BotWorkerAssignment {
