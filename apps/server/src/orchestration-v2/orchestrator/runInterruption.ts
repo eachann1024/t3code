@@ -38,7 +38,7 @@ import type {
 } from "../EffectOutbox.ts";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { type ProjectionStoreV2, type ProjectionRecords } from "../ProjectionStore.ts";
-import * as RunExecutionService from "../RunExecutionService.ts";
+import type * as RunExecutionService from "../RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "../runInterruptResult.ts";
 import { type ProviderSessionManagerV2 } from "../ProviderSessionManager.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "../QueuedRunOrder.ts";
@@ -68,6 +68,7 @@ import type { makeQueueEdits } from "./queueEdits.ts";
 import type { makeRunWaits } from "./runWaits.ts";
 
 export function makeRunInterruption({
+  cascadeTerminalizeRunOwnedSubagents,
   awaitsRestartContinuation,
   closePendingLinkRequests,
   commandPolicy,
@@ -83,6 +84,7 @@ export function makeRunInterruption({
   providerSessions,
   stopReachedRun,
 }: {
+  readonly cascadeTerminalizeRunOwnedSubagents: typeof RunExecutionService.cascadeTerminalizeRunOwnedSubagents;
   readonly awaitsRestartContinuation: ReturnType<typeof makeRunWaits>["awaitsRestartContinuation"];
   readonly closePendingLinkRequests: ReturnType<
     typeof makeCommandProjection
@@ -424,7 +426,7 @@ export function makeRunInterruption({
         turnItemStatuses: ["waiting"],
       })
       .pipe(mapDispatchError(input.command));
-    const cascaded = yield* RunExecutionService.cascadeTerminalizeRunOwnedSubagents({
+    const cascaded = yield* cascadeTerminalizeRunOwnedSubagents({
       run,
       status: "interrupted",
       completedAt: input.now,

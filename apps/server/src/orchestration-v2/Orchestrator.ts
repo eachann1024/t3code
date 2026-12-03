@@ -25,6 +25,7 @@ import { EventSinkV2 } from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as RunExecutionService from "./RunExecutionService.ts";
 import { type RuntimeModeCeiling } from "./DispatchModeLimit.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
@@ -328,6 +329,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     stopRunForQueuedCommand,
     writeAppOwnedTask,
   } = makeRunInterruption({
+    cascadeTerminalizeRunOwnedSubagents: RunExecutionService.cascadeTerminalizeRunOwnedSubagents,
     awaitsRestartContinuation,
     closePendingLinkRequests,
     commandPolicy,
