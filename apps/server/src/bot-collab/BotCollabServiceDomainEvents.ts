@@ -1,13 +1,17 @@
 import {
   CommandId,
   MessageId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
+  ScheduledTaskError,
   ScheduledTaskId,
   ThreadId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -31,6 +35,9 @@ import { type makeBotActivity } from "./BotCollabServiceActivity.ts";
 import { type makeBotProfiles } from "./BotCollabServiceProfiles.ts";
 import { type makeBotWorkerLifecycle } from "./BotCollabServiceWorkerLifecycle.ts";
 import { type makeBotOutbox } from "./BotCollabServiceOutbox.ts";
+
+const isScheduledTaskError = Schema.is(ScheduledTaskError);
+const isBotEventRouteRejected = Schema.is(ScheduledTaskService.BotEventRouteRejected);
 
 export const makeBotDomainEvents = (
   deps: {
@@ -857,12 +864,13 @@ export const makeBotDomainEvents = (
         return { tier: "dispatch_worker" as const, wouldWakeCoordinator: false };
       }
       const bot = yield* store.getBot(input.botId);
-      if (!bot || bot.deletedAt !== null || bot.paused || deletedBotIds.has(input.botId)) {
-        return {
-          tier: "archive" as const,
-          wouldWakeCoordinator: false,
-          ...(input.dryRun ? { previewText: "" } : {}),
-        };
+      if (!bot || bot.deletedAt !== null || deletedBotIds.has(input.botId)) {
+        return yield* new ScheduledTaskService.BotEventRouteRejected({
+          message: "The target Bot no longer exists.",
+        });
+      }
+      if (bot.paused) {
+        return yield* new ScheduledTaskError({ message: "The target Bot is paused." });
       }
 
       const notice = input.gateNotice?.trim();
@@ -875,6 +883,16 @@ export const makeBotDomainEvents = (
       const effectivePayload = gatePrefix
         ? `${gatePrefix.trimEnd()}\n${input.payloadText}`
         : input.payloadText;
+
+      const wakeText = `[Event: ${input.title}]\n${effectivePayload}`;
+      if (
+        input.tier === "wake_coordinator" &&
+        wakeText.trim().length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+      ) {
+        return yield* new ScheduledTaskService.BotEventRouteRejected({
+          message: "The Bot wake message is too long.",
+        });
+      }
 
       if (input.dryRun) {
         return {
@@ -891,6 +909,7 @@ export const makeBotDomainEvents = (
           runId: activeRun?.id ?? `event:${bot.id}`,
           taskId: null,
           eventType: "bot.event.archived",
+          dedupeKey: input.dedupeKey,
           payload: {
             botId: bot.id,
             dedupeKey: input.dedupeKey,
@@ -929,6 +948,10 @@ export const makeBotDomainEvents = (
         return { tier: "dispatch_worker" as const, wouldWakeCoordinator: false };
       }
 
+      const home = yield* threadManagement.getThreadShell(ThreadId.make(bot.homeThreadId));
+      if (home === null || home.deletedAt !== null || home.archivedAt !== null) {
+        return yield* new ScheduledTaskError({ message: "The target Bot thread is unavailable." });
+      }
       const now = yield* nowIso;
       const activeRun = yield* store.getActiveRunByCoordinator(bot.homeThreadId);
       const outbox = yield* makeOutboxInput({
@@ -939,7 +962,7 @@ export const makeBotDomainEvents = (
         projectId: bot.projectId,
         targetThreadId: bot.homeThreadId,
         senderThreadId: null,
-        text: `[Event: ${input.title}]\n${effectivePayload}`,
+        text: wakeText,
         mode: "queue",
         createdAt: now,
       });
@@ -947,21 +970,19 @@ export const makeBotDomainEvents = (
       yield* flushOutbox;
       return { tier: "wake_coordinator" as const, wouldWakeCoordinator: true };
     },
-    (effect, input) =>
-      Effect.catch(effect, (error) =>
-        Effect.logWarning("BotCollabService.routeEventToBot failed; falling back to archive", {
-          botId: input.botId,
-          tier: input.tier,
-          dedupeKey: input.dedupeKey,
-          error: String(error),
-        }).pipe(
-          Effect.as({
-            tier: "archive" as const,
-            wouldWakeCoordinator: false,
-            ...(input.dryRun ? { previewText: "" } : {}),
-          }),
-        ),
-      ),
+    (effect) =>
+      Effect.catchCause(effect, (cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+        const error = Cause.squash(cause);
+        return Effect.fail(
+          isScheduledTaskError(error) || isBotEventRouteRejected(error)
+            ? error
+            : new ScheduledTaskError({
+                message: "The Bot could not accept the event.",
+                cause: error,
+              }),
+        );
+      }),
   );
 
   return { handleDomainEvent, routeEventToBot };

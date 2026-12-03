@@ -32,6 +32,7 @@ export interface DiffPollInput {
   readonly itemsPath?: string | null;
   readonly idPath?: string | null;
   readonly cursorPath?: string | null;
+  readonly usesCursor?: boolean;
   readonly hasMorePath?: string | null;
   readonly watermarkPath?: string | null;
   readonly maxItems?: number | null;
@@ -52,6 +53,19 @@ export interface DiffPollOutput {
   };
   readonly cursor: string | null;
   readonly watermark: string | null;
+}
+
+export function pollFilterPayload(
+  poll: Pick<
+    DiffPollOutput,
+    "added" | "updated" | "truncated" | "cursor" | "watermark" | "unchangedCount"
+  >,
+) {
+  const { added, updated, truncated, cursor, watermark, unchangedCount } = poll;
+  return {
+    event: { added, updated, truncated, cursor, watermark, count: added.length + updated.length },
+    diff: { added, updated, unchangedCount, truncated },
+  };
 }
 
 function extractPath(value: unknown, dotPath: string): unknown {
@@ -221,26 +235,25 @@ export function diffPollResult(input: DiffPollInput): DiffPollOutput {
   const prevSeen = new Map(Object.entries(input.prevState?.seenHashes ?? {}));
   const nextSeen = new Map(prevSeen);
 
+  const currentItems = new Map<string, PolledEventItem>();
+  for (const data of items) {
+    const hash = computeContentHash(data);
+    const id = extractItemId(data, input.idPath, hash);
+    currentItems.set(id, { id, hash, data });
+  }
+
   const addedAll: PolledEventItem[] = [];
   const updatedAll: PolledEventItem[] = [];
   let unchangedCount = 0;
-  const sampleIds: string[] = [];
-
-  for (const item of items) {
-    const hash = computeContentHash(item);
-    const id = extractItemId(item, input.idPath, hash);
-    if (sampleIds.length < SAMPLE_IDS_LIMIT) {
-      sampleIds.push(id);
-    }
-
-    if (isBaseline || prevSeen.get(id) === hash) {
+  for (const item of currentItems.values()) {
+    if (isBaseline || prevSeen.get(item.id) === item.hash) {
       if (!isBaseline) unchangedCount += 1;
-      nextSeen.delete(id);
-      nextSeen.set(id, hash);
-    } else if (prevSeen.has(id)) {
-      updatedAll.push({ id, hash, data: item });
+      nextSeen.delete(item.id);
+      nextSeen.set(item.id, item.hash);
+    } else if (prevSeen.has(item.id)) {
+      updatedAll.push(item);
     } else {
-      addedAll.push({ id, hash, data: item });
+      addedAll.push(item);
     }
   }
 
@@ -257,17 +270,27 @@ export function diffPollResult(input: DiffPollInput): DiffPollOutput {
 
   const snapshotSummary = {
     itemCount: items.length,
-    sampleIds,
+    sampleIds: [...currentItems.keys()].slice(0, SAMPLE_IDS_LIMIT),
   };
 
   const cursor = extractedCursor ?? input.prevState?.cursor ?? null;
   const watermark = extractedWatermark ?? input.prevState?.watermark ?? null;
+  // Forget history only after the whole response is acknowledged, and always keep that response.
+  const keptHashes = [...nextSeen].slice(
+    localTruncation ? 0 : -Math.max(MAX_SEEN_HASHES, currentItems.size),
+  );
+  const lastSnapshotJson =
+    added.length + updated.length === 0
+      ? (input.prevState?.lastSnapshotJson ?? JSON.stringify(snapshotSummary))
+      : JSON.stringify(
+          pollFilterPayload({ added, updated, unchangedCount, truncated, cursor, watermark }),
+        );
   const nextState: EventSourceStateRow = {
     sourceId: input.sourceId ?? input.prevState?.sourceId ?? "",
     cursor: localTruncation ? (input.prevState?.cursor ?? null) : cursor,
     watermark: localTruncation ? (input.prevState?.watermark ?? null) : watermark,
-    seenHashes: Object.fromEntries([...nextSeen].slice(localTruncation ? 0 : -MAX_SEEN_HASHES)),
-    lastSnapshotJson: JSON.stringify(snapshotSummary),
+    seenHashes: Object.fromEntries(keptHashes),
+    lastSnapshotJson,
     consecutiveErrors: 0,
     lastHealthyAt: input.nowIso,
     truncated,
@@ -280,7 +303,9 @@ export function diffPollResult(input: DiffPollInput): DiffPollOutput {
     updated,
     unchangedCount,
     truncated,
-    hasMore: localTruncation || (remoteHasMore && cursor !== (input.prevState?.cursor ?? null)),
+    hasMore:
+      localTruncation ||
+      (input.usesCursor !== false && remoteHasMore && cursor !== (input.prevState?.cursor ?? null)),
     nextState,
     snapshotSummary,
     cursor,

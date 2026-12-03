@@ -30,6 +30,7 @@ import {
 } from "../delegatedTaskModes.ts";
 import { assertTargetWithinLimits, type CallerLimits } from "../threadAccess.ts";
 import type * as BotCollabStore from "../../bot-collab/BotCollabStore.ts";
+import { BOT_RUNTIME_MODE } from "../../bot-collab/BotCollabServiceShared.ts";
 import { failure, threadManagementFailure, stableCommandId } from "./OrchestratorMcpShared.ts";
 import type { OrchestratorMcpServiceShape } from "./OrchestratorMcpServiceShape.ts";
 import type { makeOrchestratorMcpContext } from "./OrchestratorMcpContext.ts";
@@ -234,7 +235,7 @@ export function makeScheduledTaskTools({
   )(function* (
     scope: McpInvocationScope,
     limits: CallerLimits,
-    input: Pick<ScheduledTaskUpsertInput, "eventSource" | "targetBotId">,
+    input: Pick<ScheduledTaskUpsertInput, "eventSource" | "targetBotId" | "botActionTier">,
     existing?: ScheduledTask,
   ) {
     const eventSource = input.eventSource === undefined ? existing?.eventSource : input.eventSource;
@@ -252,6 +253,11 @@ export function makeScheduledTaskTools({
 
     const targetBotId = input.targetBotId === undefined ? existing?.targetBotId : input.targetBotId;
     if (targetBotId == null) return;
+    const tier = input.botActionTier === undefined ? existing?.botActionTier : input.botActionTier;
+    if (tier !== "archive") {
+      yield* resolveRuntimeMode(limits.runtimeMode, BOT_RUNTIME_MODE);
+      yield* resolveRuntimeMode(scope.runtimeModeCeiling ?? "full-access", BOT_RUNTIME_MODE);
+    }
     const { thread } = yield* requireThreadScope(scope, "Binding a scheduled task to a Bot");
     if (Option.isNone(botStore)) {
       return yield* failure("orchestration_error", "Bot settings are unavailable on this server.");
@@ -274,6 +280,7 @@ export function makeScheduledTaskTools({
       return yield* failure("invalid_request", `Bot ${targetBotId} has no available home thread.`);
     }
     yield* assertTargetWithinLimits(limits, targetThread);
+    yield* resolveRuntimeMode(scope.runtimeModeCeiling ?? "full-access", targetThread.runtimeMode);
   });
 
   const findScheduledTask = Effect.fn("OrchestratorMcpService.findScheduledTask")(function* (
@@ -348,6 +355,9 @@ export function makeScheduledTaskTools({
           ? undefined
           : yield* findScheduledTask(ScheduledTaskService.scheduledTaskIdForCommand(commandId));
       if (replayed !== undefined) yield* requireScheduledTaskWithinLimits(replayed, limits);
+      if (input.targetBotId !== undefined || replayed?.targetBotId != null) {
+        if (parent !== undefined) yield* assertLiveCaller(scope, parent);
+      }
       yield* requireScheduledTaskEventAccess(scope, limits, input, replayed);
       const upsertInput: ScheduledTaskUpsertInput = {
         ...Struct.pick(input, ORCHESTRATOR_MCP_SCHEDULED_TASK_EVENT_KEYS),
@@ -406,6 +416,9 @@ export function makeScheduledTaskTools({
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        if (input.targetBotId !== undefined || existing.targetBotId != null) {
+          if (parent !== undefined) yield* assertLiveCaller(scope, parent);
+        }
         yield* requireScheduledTaskEventAccess(scope, limits, input, existing);
         if (
           input.bindToCurrentThread === true &&
@@ -451,6 +464,7 @@ export function makeScheduledTaskTools({
           schedule: input.schedule ?? existing.schedule,
           projectId: existing.projectId,
           threadId,
+          ...(input.bindToCurrentThread === false ? { unbindThread: true } : {}),
           threadMode:
             input.freshSession === undefined && input.bindToCurrentThread === undefined
               ? scheduledTaskThreadMode(existing)

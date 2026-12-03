@@ -14,6 +14,7 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
+import type * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as BotHome from "./BotHome.ts";
 import { type BotModelRoutingReadResult } from "./BotModelRouting.ts";
 import { type BotRepoSettings } from "./types.ts";
@@ -308,6 +309,8 @@ export class BotCollabService extends Context.Service<
       },
       BotCollabError
     >;
-    readonly routeEventToBot: (input: BotEventRouteInput) => Effect.Effect<BotEventRouteResult>;
+    readonly routeEventToBot: (
+      input: BotEventRouteInput,
+    ) => Effect.Effect<BotEventRouteResult, ScheduledTaskService.BotEventRouteError>;
   }
 >()("t3/bot-collab/BotCollabService") {}

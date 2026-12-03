@@ -2,7 +2,6 @@ import {
   CommandId,
   EventId,
   MessageId,
-  ProjectId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -318,7 +317,7 @@ export const makeBotOutbox = (
 
           const sendExit = yield* threadManagement
             .sendToThread({
-              projectId: ProjectId.make(item.projectId),
+              projectId: shell.projectId,
               commandId: CommandId.make(item.commandId),
               threadId: ThreadId.make(item.targetThreadId),
               ...(item.senderThreadId

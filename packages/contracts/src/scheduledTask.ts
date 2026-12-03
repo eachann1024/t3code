@@ -406,8 +406,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
   eventSource: Schema.optional(Schema.NullOr(ScheduledTaskEventSource)),
-  eventFilters: Schema.optional(ScheduledTaskWebhookFilters),
-  eventFilterCombinator: Schema.optional(ScheduledTaskFilterCombinator),
+  eventFilters: Schema.optional(Schema.NullOr(ScheduledTaskWebhookFilters)),
+  eventFilterCombinator: Schema.optional(Schema.NullOr(ScheduledTaskFilterCombinator)),
   cooldownSeconds: Schema.optional(
     Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 5, maximum: 86_400 }))),
   ),

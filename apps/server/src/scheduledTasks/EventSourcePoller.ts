@@ -397,7 +397,8 @@ export class EventSourcePoller extends Context.Service<
           const diff = diffPollResult({
             sourceId: input.sourceId,
             rawData: fetchResult.success,
-            prevState,
+            prevState: prevState?.lastHealthyAt == null ? null : prevState,
+            usesCursor: input.source.kind === "mcp_poll" && !!input.source.cursorArg,
             ...(input.source.itemsPath !== undefined ? { itemsPath: input.source.itemsPath } : {}),
             ...(input.source.idPath !== undefined ? { idPath: input.source.idPath } : {}),
             ...(input.source.cursorPath !== undefined

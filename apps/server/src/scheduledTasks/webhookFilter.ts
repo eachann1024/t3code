@@ -225,11 +225,7 @@ export function findFailedTaskEventFilter(
   input: FilterableEventInput,
 ): FailedWebhookFilter | null {
   const scheduleFilters = task.schedule.type === "webhook" ? (task.schedule.filters ?? []) : [];
-  const failedScheduleFilter = findFailedWebhookFilter(
-    scheduleFilters,
-    input,
-    task.eventFilterCombinator,
-  );
+  const failedScheduleFilter = findFailedWebhookFilter(scheduleFilters, input);
   if (failedScheduleFilter !== null) return failedScheduleFilter;
   const failedEventFilter = findFailedWebhookFilter(
     task.eventFilters ?? [],

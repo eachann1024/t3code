@@ -19,11 +19,30 @@ export const makeOutboxOps = (
 ) => {
   const { sql, bumpSnapshot, bumpSnapshotIf, insertEventRow, insertOutboxRow } = ctx;
 
-  const appendEvent: BotCollabStore["Service"]["appendEvent"] = (input) =>
-    insertEventRow(input).pipe(
-      Effect.tap(() => bumpSnapshot),
-      Effect.orDie,
-    );
+  const appendEvent: BotCollabStore["Service"]["appendEvent"] = (input) => {
+    const insert = insertEventRow(input);
+    if (input.dedupeKey === undefined)
+      return insert.pipe(
+        Effect.tap(() => bumpSnapshot),
+        Effect.orDie,
+      );
+    const { dedupeKey } = input;
+    return sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [existing] = yield* sql`
+            SELECT 1 FROM bot_collab_events
+            WHERE event_type = ${input.eventType}
+              AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.dedupeKey') END = ${dedupeKey}
+            LIMIT 1
+          `;
+          if (existing !== undefined) return false;
+          yield* insert;
+          return true;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.asVoid, Effect.orDie);
+  };
 
   const enqueueOutbox: BotCollabStore["Service"]["enqueueOutbox"] = (input) =>
     insertOutboxRow(input).pipe(Effect.orDie);

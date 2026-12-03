@@ -874,6 +874,7 @@ export class BotCollabStore extends Context.Service<
       readonly runId: string;
       readonly taskId?: string | null;
       readonly eventType: string;
+      readonly dedupeKey?: string;
       readonly payload: unknown;
       readonly createdAt: string;
     }) => Effect.Effect<void>;
