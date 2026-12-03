@@ -81,7 +81,7 @@ export interface EventSourcePollSuccess {
 export interface EventSourcePollFailure {
   readonly ok: false;
   readonly error: string;
-  readonly consecutiveErrors: number;
+  readonly acknowledge?: Effect.Effect<void, SqlError>;
 }
 
 export type EventSourcePollResult = EventSourcePollSuccess | EventSourcePollFailure;
@@ -208,11 +208,8 @@ export class EventSourcePoller extends Context.Service<
         `.pipe(Effect.ignore);
       });
 
-      const recordError = Effect.fn("EventSourcePoller.recordError")(function* (
-        sourceId: string,
-        nowIso: string,
-      ) {
-        yield* sql`
+      const recordError = (sourceId: string, nowIso: string) =>
+        sql`
             INSERT INTO event_source_state (
               source_id,
               cursor,
@@ -237,11 +234,7 @@ export class EventSourcePoller extends Context.Service<
             ON CONFLICT(source_id) DO UPDATE SET
               consecutive_errors = consecutive_errors + 1,
               updated_at = excluded.updated_at
-          `.pipe(Effect.ignore);
-
-        const updated = yield* getState(sourceId);
-        return updated?.consecutiveErrors ?? 1;
-      });
+          `.pipe(Effect.asVoid);
 
       const saveState = (state: EventSourceStateRow) =>
         sql`
@@ -339,7 +332,6 @@ export class EventSourcePoller extends Context.Service<
             return {
               ok: false,
               error: "Could not read event source progress.",
-              consecutiveErrors: 1,
             } satisfies EventSourcePollFailure;
           }
           const prevState = previous.success;
@@ -383,14 +375,10 @@ export class EventSourcePoller extends Context.Service<
           }).pipe(Effect.result);
 
           if (fetchResult._tag === "Failure") {
-            const errorMessage = fetchResult.failure;
-            const consecutiveErrors = dryRun
-              ? (prevState?.consecutiveErrors ?? 0) + 1
-              : yield* recordError(input.sourceId, nowIso);
             return {
               ok: false,
-              error: errorMessage,
-              consecutiveErrors,
+              error: fetchResult.failure,
+              acknowledge: dryRun ? Effect.void : recordError(input.sourceId, nowIso),
             } satisfies EventSourcePollFailure;
           }
 

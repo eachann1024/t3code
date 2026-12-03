@@ -381,7 +381,7 @@ export function makeScheduledTaskTools({
         ...(commandId === undefined ? {} : { commandId }),
       };
       const { task } = yield* scheduledTasks
-        .upsert(upsertInput)
+        .upsert(upsertInput, { expectedAccess: replayed ?? null })
         .pipe(
           Effect.mapError((error) =>
             failure("orchestration_error", `Could not schedule task: ${error.message}`),
@@ -485,7 +485,7 @@ export function makeScheduledTaskTools({
           creationSource: existing.creationSource,
         };
         const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
+          .upsert(upsertInput, { expectedAccess: existing })
           .pipe(
             Effect.mapError((error) =>
               failure("orchestration_error", `Could not update scheduled task: ${error.message}`),

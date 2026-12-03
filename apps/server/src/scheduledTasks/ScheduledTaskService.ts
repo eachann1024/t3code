@@ -4,7 +4,7 @@ import {
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type BotEventActionTier,
   type ModelSelection,
-  type ProjectId,
+  ProjectId,
   ScheduledTask,
   ScheduledTaskError,
   ScheduledTaskId,
@@ -362,10 +362,26 @@ function encodeEventPipelineJson(task: EventPipelineStored): string | null {
   return Object.keys(payload).length === 0 ? null : JSON.stringify(payload);
 }
 
-function samePollSource(left: ScheduledTask, right: ScheduledTask) {
+function samePollSource(
+  left: Pick<ScheduledTask, "projectId" | "eventSource">,
+  right: Pick<ScheduledTask, "projectId" | "eventSource">,
+) {
   return (
     left.projectId === right.projectId &&
     safeJsonStringify(left.eventSource ?? null) === safeJsonStringify(right.eventSource ?? null)
+  );
+}
+
+function sameScheduledTaskAccess(left: ScheduledTask | null, right: ScheduledTask | null) {
+  if (left === null || right === null) return left === right;
+  return (
+    left.createdAt === right.createdAt &&
+    left.threadId === right.threadId &&
+    left.runtimeMode === right.runtimeMode &&
+    left.interactionMode === right.interactionMode &&
+    (left.targetBotId ?? null) === (right.targetBotId ?? null) &&
+    (left.botActionTier ?? null) === (right.botActionTier ?? null) &&
+    samePollSource(left, right)
   );
 }
 
@@ -460,6 +476,7 @@ export type ScheduledTaskPromptResolver = (
 
 export interface ScheduledTaskInternalMutationOptions {
   readonly allowBotOwned?: boolean | undefined;
+  readonly expectedAccess?: ScheduledTask | null;
 }
 
 const BOT_OWNED_TASK_PREFIXES = ["bot-patrol:", "bot-tidy:"] as const;
@@ -1341,7 +1358,7 @@ export const layer = Layer.effect(
         UPDATE scheduled_task_webhook_deliveries
         SET outcome = ${outcome}, error = ${error ?? null}
         WHERE delivery_id = ${deliveryId}
-      `.pipe(Effect.ignore);
+      `;
 
     const resolveGateModel = Effect.fn("ScheduledTaskService.resolveGateModel")(function* (
       task: ScheduledTask,
@@ -1596,6 +1613,10 @@ export const layer = Layer.effect(
             options?: {
               readonly markTriggered?: boolean;
               readonly deferPoll?: { readonly prompt: string; readonly dueAt: number };
+              readonly webhookOutcome?: {
+                readonly outcome: ScheduledTaskWebhookDeliveryOutcome;
+                readonly error?: string | null;
+              };
             },
           ) {
             const completedAt = yield* localNow;
@@ -1607,14 +1628,18 @@ export const layer = Layer.effect(
                   const [row] = yield* getRows(active.id);
                   if (row === undefined) return false;
                   const current = yield* decodeRow(row, origin);
-                  next =
-                    pending?.kind === "poll"
-                      ? current.nextRunAt
-                      : nextRunAfterRun(
-                          { ...current, lastRunAt: startedAtIso },
-                          completedAt,
-                          morePollEvents || status === "failed",
-                        );
+                  const sourceChanged =
+                    pending === undefined &&
+                    active.eventSource != null &&
+                    (current.schedule.type === "webhook" || !samePollSource(active, current));
+                  const keepNextRunAt = pending?.kind === "poll" || sourceChanged;
+                  next = keepNextRunAt
+                    ? current.nextRunAt
+                    : nextRunAfterRun(
+                        { ...current, lastRunAt: startedAtIso },
+                        completedAt,
+                        morePollEvents || status === "failed",
+                      );
                   const completed = yield* markCompleted({
                     id: active.id,
                     completedAtIso: iso(completedAt),
@@ -1622,16 +1647,12 @@ export const layer = Layer.effect(
                     status,
                     error,
                     startedAtIso,
-                    keepNextRunAt: pending?.kind === "poll",
+                    keepNextRunAt,
                     countRun: status === "succeeded" || pending === undefined,
                   });
-                  if (!completed || status === "failed") return completed;
-                  if (
-                    pending === undefined &&
-                    active.eventSource != null &&
-                    !samePollSource(active, current)
-                  )
-                    return true;
+                  if (!completed || sourceChanged) return completed;
+                  yield* acknowledgePoll;
+                  if (status === "failed") return true;
                   if (options?.deferPoll !== undefined) {
                     yield* enqueuePoll(
                       active,
@@ -1640,11 +1661,17 @@ export const layer = Layer.effect(
                       "dispatching",
                     );
                   }
-                  yield* acknowledgePoll;
                   if (options?.markTriggered === true) {
                     yield* recordTriggered(active, startedAt);
                   }
                   if (pending !== undefined) {
+                    if (pending.kind === "webhook" && options?.webhookOutcome !== undefined) {
+                      yield* updateDeliveryOutcome(
+                        pending.deliveryId,
+                        options.webhookOutcome.outcome,
+                        options.webhookOutcome.error,
+                      );
+                    }
                     yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'completed' WHERE delivery_id = ${pending.deliveryId}`;
                   }
                   return true;
@@ -1703,6 +1730,11 @@ export const layer = Layer.effect(
             projectId: active.projectId,
             source: toPollConfig(active.eventSource),
           });
+          acknowledgePoll = (pollRes.acknowledge ?? Effect.void).pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not save event source progress.", { taskId: active.id, cause }),
+            ),
+          );
           if (!pollRes.ok) {
             yield* recordPipelineAudit({
               taskId: active.id,
@@ -1713,11 +1745,6 @@ export const layer = Layer.effect(
             });
             return yield* finishWithoutThread("failed", pollRes.error);
           }
-          acknowledgePoll = pollRes.acknowledge.pipe(
-            Effect.mapError((cause) =>
-              taskError("Could not save event source progress.", { taskId: active.id, cause }),
-            ),
-          );
           morePollEvents = pollRes.hasMore;
           if (pollRes.isBaseline) {
             yield* recordPipelineAudit({
@@ -1879,16 +1906,17 @@ export const layer = Layer.effect(
 
           if (!shouldPassSemanticGate(gateRes)) {
             if (pending?.kind === "webhook") {
-              yield* updateDeliveryOutcome(pending.deliveryId, "gated_out", gateRes.reason);
-            } else {
-              yield* recordPipelineAudit({
-                taskId: active.id,
-                receivedAt: startedAtIso,
-                outcome: "gated_out",
-                renderedPrompt: resolvedPrompt,
-                error: gateRes.reason,
+              return yield* finishWithoutThread("succeeded", null, {
+                webhookOutcome: { outcome: "gated_out", error: gateRes.reason },
               });
             }
+            yield* recordPipelineAudit({
+              taskId: active.id,
+              receivedAt: startedAtIso,
+              outcome: "gated_out",
+              renderedPrompt: resolvedPrompt,
+              error: gateRes.reason,
+            });
             return yield* finishWithoutThread("succeeded", null);
           }
 
@@ -1898,7 +1926,11 @@ export const layer = Layer.effect(
             const degradedOutcome: ScheduledTaskWebhookDeliveryOutcome =
               gateRes.outcome === "gray_pass" ? "gray_passed" : "gate_error_passed";
             if (pending?.kind === "webhook") {
-              yield* updateDeliveryOutcome(pending.deliveryId, degradedOutcome, gateRes.reason);
+              yield* updateDeliveryOutcome(
+                pending.deliveryId,
+                degradedOutcome,
+                gateRes.reason,
+              ).pipe(Effect.ignore);
             } else {
               yield* recordPipelineAudit({
                 taskId: active.id,
@@ -1946,16 +1978,18 @@ export const layer = Layer.effect(
           }
           const routedOutcome = botTierToDeliveryOutcome(routeRes.tier);
           if (pending?.kind === "webhook") {
-            yield* updateDeliveryOutcome(pending.deliveryId, routedOutcome, gateNotice ?? null);
-          } else {
-            yield* recordPipelineAudit({
-              taskId: active.id,
-              receivedAt: startedAtIso,
-              outcome: routedOutcome,
-              renderedPrompt: payloadText,
-              ...(gateNotice !== undefined ? { error: gateNotice } : {}),
+            return yield* finishWithoutThread("succeeded", null, {
+              markTriggered: true,
+              webhookOutcome: { outcome: routedOutcome, error: gateNotice ?? null },
             });
           }
+          yield* recordPipelineAudit({
+            taskId: active.id,
+            receivedAt: startedAtIso,
+            outcome: routedOutcome,
+            renderedPrompt: payloadText,
+            ...(gateNotice !== undefined ? { error: gateNotice } : {}),
+          });
           return yield* finishWithoutThread("succeeded", null, { markTriggered: true });
         }
 
@@ -2431,6 +2465,12 @@ export const layer = Layer.effect(
       // keep their run history, and so real load failures propagate instead
       // of silently resetting an existing row.
       const existingTask = yield* findTask(id);
+      const expectedAccess = options?.expectedAccess;
+      const accessChanged = () =>
+        taskError("Schedule task access changed. Read the task and retry.", { taskId: id });
+      if (expectedAccess !== undefined && !sameScheduledTaskAccess(existingTask, expectedAccess)) {
+        return yield* accessChanged();
+      }
       const threadMode = resolveThreadMode(input, existingTask);
       const keptThreadId =
         input.threadId ?? (input.unbindThread === true ? null : (existingTask?.threadId ?? null));
@@ -2598,6 +2638,11 @@ export const layer = Layer.effect(
       yield* sql
         .withTransaction(
           Effect.gen(function* () {
+            const [previous] = yield* getRows(id);
+            if (expectedAccess !== undefined) {
+              const current = previous === undefined ? null : yield* decodeRow(previous);
+              if (!sameScheduledTaskAccess(current, expectedAccess)) return yield* accessChanged();
+            }
             yield* saveTask(
               task,
               input.requireExisting === true,
@@ -2607,7 +2652,16 @@ export const layer = Layer.effect(
                 : null,
               webhook,
             );
-            if (existingTask === null || !samePollSource(existingTask, task)) {
+            if (
+              previous === undefined ||
+              !samePollSource(
+                {
+                  projectId: ProjectId.make(previous.project_id),
+                  ...parseEventPipelineJson(previous.event_pipeline_json),
+                },
+                task,
+              )
+            ) {
               yield* sql`DELETE FROM event_source_state WHERE source_id = ${`task:${id}`}`;
             }
           }),
@@ -3571,13 +3625,23 @@ export const layer = Layer.effect(
         const run = yield* runPendingDelivery(prepared.task, entry, prompt);
         if (run.outcome === "busy") return;
         if (run.outcome === "retry") {
-          yield* markDeliveryFailed(
-            entry.delivery_id,
-            "The run failed to start. It will be retried.",
-          );
           const retryAt = DateTime.toEpochMillis(yield* localNow) + PENDING_RETRY_MS;
-          yield* sql`UPDATE scheduled_task_webhook_pending SET due_at = ${retryAt}
-            WHERE delivery_id = ${entry.delivery_id} AND state IN ('running', 'dispatching')`;
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* markDeliveryFailed(
+                entry.delivery_id,
+                "The run failed to start. It will be retried.",
+              );
+              yield* sql`UPDATE scheduled_task_webhook_pending SET due_at = ${retryAt}
+                WHERE delivery_id = ${entry.delivery_id} AND state IN ('running', 'dispatching')`;
+              if (isPoll) {
+                // Keep later batches behind this retry even if it failed before entering running.
+                yield* sql`UPDATE scheduled_task_webhook_pending SET due_at = ${retryAt}
+                  WHERE task_id = ${taskId} AND coalesce_key = ${POLL_COOLDOWN_KEY}
+                    AND state IN ('pending', 'dispatching') AND due_at < ${retryAt}`;
+              }
+            }),
+          );
           return;
         }
         if (run.outcome === "skipped") yield* discardPendingDelivery(entry.delivery_id, run.reason);
