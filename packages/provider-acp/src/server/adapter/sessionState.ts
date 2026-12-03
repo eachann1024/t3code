@@ -193,7 +193,7 @@ export type AcpCarryoverSubagents = {
 };
 
 /** Writers update `order` and `messages` in place; readers copy them out. */
-interface SnapshotMessageState {
+export interface SnapshotMessageState {
   readonly order: Array<string>;
   readonly messages: Map<string, OrchestrationV2ConversationMessage>;
   /** Messages loaded from thought chunks; `messages` stores them as assistant text. */
