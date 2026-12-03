@@ -411,18 +411,6 @@
       "types": "./src/HostProcess.ts",
       "import": "./src/HostProcess.ts"
     },
-    "./testing/gitRepositoryEnv": {
-      "types": "./src/testing/gitRepositoryEnv.ts",
-      "import": "./src/testing/gitRepositoryEnv.ts"
-    },
-    "./testing/longTempDir": {
-      "types": "./src/testing/longTempDir.ts",
-      "import": "./src/testing/longTempDir.ts"
-    },
-    "./testing/symlinks": {
-      "types": "./src/testing/symlinks.ts",
-      "import": "./src/testing/symlinks.ts"
-    },
     "./databaseMigrationLog": {
       "types": "./src/databaseMigrationLog.ts",
       "import": "./src/databaseMigrationLog.ts"
@@ -635,10 +623,6 @@
       "types": "./src/cloneUrl.ts",
       "import": "./src/cloneUrl.ts"
     },
-    "./speech": {
-      "types": "./src/speech.ts",
-      "import": "./src/speech.ts"
-    },
     "./pinOrderKey": {
       "types": "./src/pinOrderKey.ts",
       "import": "./src/pinOrderKey.ts"
@@ -650,10 +634,6 @@
     "./usageFormatCopy": {
       "types": "./src/usageFormatCopy.ts",
       "import": "./src/usageFormatCopy.ts"
-    },
-    "./speechCopy": {
-      "types": "./src/speechCopy.ts",
-      "import": "./src/speechCopy.ts"
     },
     "./threadLinksCopy": {
       "types": "./src/threadLinksCopy.ts",
@@ -744,12 +724,9 @@
     "yaml": "catalog:"
   },
   "devDependencies": {
-    "@effect/platform-node": "catalog:",
-    "@effect/vitest": "catalog:",
     "@types/hast": "^3.0.5",
     "@types/mdast": "^4.0.4",
     "@types/node": "catalog:",
-    "hast-util-to-html": "^9.0.5",
     "micromark-util-types": "catalog:",
     "vite-plus": "catalog:"
   }

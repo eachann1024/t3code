@@ -54,8 +54,7 @@ export default defineConfig({
   run: {
     tasks: {
       build: {
-        command:
-          "node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && vp pack",
+        command: "node scripts/build-preview-annotation-css.mjs && vp pack",
         dependsOn: ["t3#build"],
         cache: false,
       },
@@ -66,13 +65,12 @@ export default defineConfig({
       },
       dev: {
         command:
-          "node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && cross-env T3CODE_DESKTOP_DEV=1 vp pack --watch",
+          "node scripts/build-preview-annotation-css.mjs && cross-env T3CODE_DESKTOP_DEV=1 vp pack --watch",
         dependsOn: ["t3#build"],
         cache: false,
       },
       "dev:bundle": {
-        command:
-          "node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && vp pack --watch",
+        command: "node scripts/build-preview-annotation-css.mjs && vp pack --watch",
         cache: false,
       },
       "dev:electron": {
@@ -198,11 +196,6 @@ export default defineConfig({
           name: "unit",
           include: [...defaultInclude],
           exclude: ["**/node_modules/**", ...domTests],
-          setupFiles: [
-            "../../packages/shared/src/testing/longTempDir.ts",
-            "../../packages/shared/src/testing/providerEnv.ts",
-            "../../packages/shared/src/testing/gitEnv.ts",
-          ],
         },
       },
       {
@@ -212,10 +205,6 @@ export default defineConfig({
           include: domTests,
           // Guest preloads run in the page; these tests drive them against a DOM.
           environment: "jsdom",
-          setupFiles: [
-            "../../packages/shared/src/testing/providerEnv.ts",
-            "../../packages/shared/src/testing/gitEnv.ts",
-          ],
         },
       },
     ],

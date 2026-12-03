@@ -211,10 +211,6 @@
       "types": "./src/providerSubProviders.ts",
       "default": "./src/providerSubProviders.ts"
     },
-    "./voice-input": {
-      "types": "./src/voice-input/index.ts",
-      "default": "./src/voice-input/index.ts"
-    },
     "./t3ToolSummary": {
       "types": "./src/t3ToolSummary.ts",
       "default": "./src/t3ToolSummary.ts"
@@ -702,12 +698,7 @@
     "unbash": "^5.0.0"
   },
   "devDependencies": {
-    "@effect/vitest": "catalog:",
-    "@types/mdast": "^4.0.4",
     "@types/three": "0.180.0",
-    "remark-gfm": "catalog:",
-    "remark-parse": "catalog:",
-    "unified": "catalog:",
     "vite-plus": "catalog:"
   }
 }

@@ -3,11 +3,10 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import type { EnvironmentId, PullRequestDetailView, PullRequestRef } from "@t3tools/contracts";
 import { SendIcon } from "lucide-react";
 import { msg, T, useGT } from "gt-react";
-import { useEffect, useState, type RefObject } from "react";
+import { useState, type RefObject } from "react";
 
 import { m } from "~/i18n/messages";
 
-import { TextFieldSpeechControls, useTextFieldSpeech } from "~/speech/useTextFieldSpeech";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 
 import { Button } from "../ui/button";
@@ -51,20 +50,7 @@ export function PullRequestCommentForm({
   const [body, setBody] = useState("");
   const [submitting, setSubmitting] = useState<"comment" | "close" | "reopen" | null>(null);
   const locked = submitting !== null || actionPending;
-  const speech = useTextFieldSpeech({
-    environmentId,
-    projectId: reference.projectId,
-    ownerKey: JSON.stringify(["pr-comment", environmentId, reference]),
-    text: body,
-    textareaRef,
-    onTextChange: setBody,
-    disabled: !active || locked,
-  });
-  const { cancel } = speech;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- discards a recording when the hidden form can no longer be submitted
-  useEffect(() => {
-    if (!active) cancel();
-  }, [active, cancel]);
+  void active;
   const postComment = useAtomCommand(pullRequestEnvironment.comment, {
     reportFailure: false,
   });
@@ -110,10 +96,7 @@ export function PullRequestCommentForm({
     onClose();
     onCommented();
   };
-  const submitAfterDictation = (action: "comment" | "close" | "reopen") =>
-    speech.submitAfterDictation((text) => void submit(action, text));
-  const submitDisabled =
-    speech.preparing || (body.trim().length === 0 && !speech.blocksSubmission) || locked;
+  const submitDisabled = body.trim().length === 0 || locked;
 
   return (
     <div className="space-y-2">
@@ -122,7 +105,6 @@ export function PullRequestCommentForm({
         completionScope={pullRequestCompletionScope(detail, environmentId, reference)}
         // Lock while posting because success clears the draft.
         disabled={locked}
-        readOnly={speech.freezesEditor}
         value={body}
         rows={3}
         placeholder={gt("Leave a comment")}
@@ -143,20 +125,19 @@ export function PullRequestCommentForm({
           ) {
             event.preventDefault();
             event.stopPropagation();
-            if (!event.repeat) submitAfterDictation("comment");
+            if (!event.repeat) void submit("comment", body);
           }
         }}
       />
       <div className="flex flex-wrap items-center justify-end gap-2">
-        <TextFieldSpeechControls speech={speech} disabled={locked} />
         {followUpAction === null ? null : (
           <Button
             size="xs"
             variant={followUpAction === "close" ? "destructive-outline" : "outline"}
             disabled={submitDisabled}
             {...(followUpAction === "close"
-              ? inlineConfirm.props("close", () => submitAfterDictation("close"))
-              : { onClick: () => submitAfterDictation("reopen") })}
+              ? inlineConfirm.props("close", () => void submit("close", body))
+              : { onClick: () => void submit("reopen", body) })}
           >
             {followUpAction === "close" ? (
               <PullRequestGlyph.closed className="size-3.5" />
@@ -188,7 +169,7 @@ export function PullRequestCommentForm({
           size="xs"
           variant="outline"
           disabled={submitDisabled}
-          onClick={() => submitAfterDictation("comment")}
+          onClick={() => void submit("comment", body)}
         >
           <SendIcon className="size-3.5" />
           {submitting === "comment"

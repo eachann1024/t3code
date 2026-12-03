@@ -55,12 +55,6 @@ const hostPlatform = NodeOS.platform();
 const parentPid = process.ppid;
 const parentWatchIntervalMs = 1_000;
 
-NodeChildProcess.execFileSync(
-  process.execPath,
-  [NodePath.join(desktopDir, "scripts/build-apple-speech.mjs")],
-  { stdio: "inherit" },
-);
-
 await waitForResources({
   baseDir: desktopDir,
   files: requiredFiles,

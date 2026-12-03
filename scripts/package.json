@@ -16,7 +16,6 @@
     "plist": "catalog:"
   },
   "devDependencies": {
-    "@effect/vitest": "catalog:",
     "@types/plist": "catalog:",
     "postject": "1.0.0-alpha.6",
     "typescript-legacy": "npm:typescript@~6.0.3",
