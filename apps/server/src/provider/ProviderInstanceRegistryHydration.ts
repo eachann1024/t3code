@@ -28,6 +28,7 @@ import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestra
 import * as ProviderHostLive from "./ProviderHostLive.ts";
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import type * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
 
@@ -44,6 +45,7 @@ type ProviderInstanceRegistryHydrationEnv =
   | FileSystem.FileSystem
   // Secret provider reads.
   | SecureRandom.SecureRandom
+  | ServerSecretStore.ServerSecretStore
   | PortScanner.PortDiscovery
   // Adapter ids read which subagent threads predate short ids.
   | SqlClient.SqlClient;
@@ -178,9 +180,4 @@ export const layer: Layer.Layer<
       Layer.provideMerge(layerMutable),
     );
   }),
-) as Layer.Layer<
-  | ProviderInstanceRegistry.ProviderInstanceRegistry
-  | ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
-  never,
-  ProviderInstanceRegistryHydrationEnv
->;
+);

@@ -327,7 +327,15 @@ export const makeCliproxyApi = Effect.gen(function* () {
       const body = yield* apiCall(
         hub,
         account,
-        CODEX_HUB.header(account),
+        {
+          Authorization: "Bearer $TOKEN$",
+          "Content-Type": "application/json",
+          "OpenAI-Beta": "codex-1",
+          Originator: "Codex Desktop",
+          ...(account.id_token?.chatgpt_account_id
+            ? { "Chatgpt-Account-Id": account.id_token.chatgpt_account_id }
+            : {}),
+        },
         `${CREDIT_URL}/consume`,
         {
           redeem_request_id: yield* creditRedeemRequestId(

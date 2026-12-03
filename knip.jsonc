@@ -1,7 +1,8 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
   // Exported types are part of our contracts even before they have consumers.
-  "rules": { "types": "off", "nsTypes": "off" },
+  // Fork: test files are removed, so test-only exports are no longer referenced.
+  "rules": { "types": "off", "nsTypes": "off", "exports": "off", "nsExports": "off" },
   // These executables are supplied by the OS or installed separately from npm.
   "ignoreBinaries": ["file", "mkfifo", "pkill", "pkg-config", "plutil", "sips"],
   "workspaces": {
