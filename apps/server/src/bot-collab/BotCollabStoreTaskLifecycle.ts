@@ -448,6 +448,8 @@ export const makeTaskLifecycleOps = (
       UPDATE bot_collab_tasks
       SET
         takeover_state = 'stopping',
+        work_elapsed_ms = COALESCE(work_elapsed_ms, 0) + COALESCE(
+          MAX(0, round((julianday(${input.now}) - julianday(work_counting_since)) * 86400000)), 0),
         work_counting_since = NULL,
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
@@ -1024,7 +1026,8 @@ export const makeTaskLifecycleOps = (
           const rows = yield* sql<{ readonly id: string }>`
         UPDATE bot_collab_tasks SET merge_state = 'merging', merge_stage = 'landing',
           merge_started_at = COALESCE(merge_started_at, ${input.now}), merge_retry_at = NULL,
-          updated_at = ${input.now}
+          work_elapsed_ms = ${settleWorkElapsedMs(task.workElapsedMs ?? null, task.workCountingSince ?? null, input.now)},
+          work_counting_since = NULL, updated_at = ${input.now}
         WHERE id = ${input.taskId} AND (worker_done_submitted_at IS NULL OR merge_state = 'merging')
           ${idleWorker(input)}
         RETURNING id

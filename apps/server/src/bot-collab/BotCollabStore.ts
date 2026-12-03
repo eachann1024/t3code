@@ -414,6 +414,13 @@ export class BotCollabStore extends Context.Service<
       readonly dispatchId: string;
       readonly now: string;
     }) => Effect.Effect<BotTaskRecord | null>;
+    readonly getLaunchedWorker: (
+      taskId: string,
+      dispatchId: string,
+    ) => Effect.Effect<{
+      readonly threadId: string;
+      readonly commandId: string;
+    } | null>;
     readonly attachWorkerThread: (input: {
       readonly taskId: string;
       readonly dispatchId: string;

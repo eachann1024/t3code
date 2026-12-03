@@ -120,6 +120,32 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
+  const getLaunchedWorker: BotCollabStore["Service"]["getLaunchedWorker"] = (
+    taskId,
+    dispatchId,
+  ) => {
+    const prefix = `bot:launch:${taskId}:${dispatchId}`;
+    return sql<{ readonly command_id: string; readonly aggregate_id: string }>`
+      SELECT command_id, aggregate_id FROM orchestration_command_receipts AS receipt
+      WHERE status = 'accepted' AND (
+        command_id = ${prefix} OR command_id GLOB ${`${prefix}:attempt:*`}
+        OR command_id = ${`${prefix}:initial-message`}
+      ) AND command_type IN ('thread.create', 'message.dispatch')
+      AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = receipt.aggregate_id)
+      ORDER BY accepted_at DESC LIMIT 1
+    `.pipe(
+      Effect.map(([row]) =>
+        row
+          ? {
+              threadId: row.aggregate_id,
+              commandId: row.command_id.replace(/:initial-message$/, ""),
+            }
+          : null,
+      ),
+      Effect.orDie,
+    );
+  };
+
   const listTasksByRun: BotCollabStore["Service"]["listTasksByRun"] = (runId) =>
     sql<RawTaskRow>`
       SELECT * FROM bot_collab_tasks
@@ -478,6 +504,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
     getTaskWorkspaceBaseline,
     setTaskWorkspaceBaseline,
     getTaskByWorkerThread,
+    getLaunchedWorker,
     listTasksByRun,
     listActiveTasks,
     listUncleanedFinishedTasks,
