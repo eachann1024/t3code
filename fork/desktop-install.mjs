@@ -346,19 +346,50 @@ function bundleSignedBy(bundlePath, identity) {
 /**
  * Re-sign a macOS .app with a stable local certificate (falls back to the existing ad-hoc signature).
  */
-export function signMacBundleStable(bundlePath) {
+export function signMacBundleStable(bundlePath, { preserveExisting = false } = {}) {
   if (HOST_PLATFORM !== "darwin") return false;
   const identity = resolveStableSignIdentity();
   if (!identity) return false;
   if (bundleSignedBy(bundlePath, identity)) return true;
-  runChecked("codesign", [
-    "--force",
-    "--deep",
-    "--sign",
-    identity.hash,
-    "--timestamp=none",
-    bundlePath,
-  ]);
+  const sign = (path) => {
+    runChecked("codesign", [
+      "--force",
+      "--deep",
+      "--sign",
+      identity.hash,
+      "--timestamp=none",
+      path,
+    ]);
+    verifyMacBundleSignature(path);
+  };
+  if (!preserveExisting) {
+    sign(bundlePath);
+    return true;
+  }
+
+  const staging = NodeFS.mkdtempSync(NodePath.join(NodePath.dirname(bundlePath), ".stable-sign-"));
+  const signed = NodePath.join(staging, "signed.app");
+  const original = NodePath.join(staging, "original.app");
+  try {
+    cloneOrCopyBundle(bundlePath, signed);
+    sign(signed);
+    NodeFS.renameSync(bundlePath, original);
+    try {
+      NodeFS.renameSync(signed, bundlePath);
+    } catch (error) {
+      try {
+        NodeFS.renameSync(original, bundlePath);
+      } catch {
+        throw new Error(`Could not restore ${bundlePath}; original bundle is at ${original}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    NodeFS.rmSync(original, { recursive: true, force: true });
+  } finally {
+    if (!pathExists(original)) NodeFS.rmSync(staging, { recursive: true, force: true });
+  }
   return true;
 }
 

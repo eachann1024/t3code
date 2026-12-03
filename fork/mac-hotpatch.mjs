@@ -197,6 +197,7 @@ export function hotPatchMacDesktopApp({
   prevWebHash,
   outputAppPath,
   appVersion,
+  signBundle,
 }) {
   const releaseDir = NodePath.dirname(outputAppPath);
   NodeFS.mkdirSync(releaseDir, { recursive: true });
@@ -209,8 +210,8 @@ export function hotPatchMacDesktopApp({
   try {
     cloneDirectorySync(baseAppPath, tempAppPath);
 
-    // Drop stale precompiled server bytecode if server chunks changed; keep it otherwise.
-    if (serverHash !== baseServerHash) {
+    const reuseServer = Boolean(serverHash) && serverHash === baseServerHash;
+    if (!reuseServer) {
       NodeFS.rmSync(NodePath.join(tempAppPath, "Contents/Resources/server-compile-cache"), {
         recursive: true,
         force: true,
@@ -415,11 +416,18 @@ export function hotPatchMacDesktopApp({
       appsNode.files.server = serverNode;
       const serverDistNode = { files: Object.create(null) };
       serverNode.files.dist = serverDistNode;
-      addDiskDirectory(
-        NodePath.join(repoRoot, "apps/server/dist"),
-        serverDistNode,
-        new Set(["client"]),
-      );
+      // Keep the exact ASAR server bytes used to generate the base's compile cache.
+      if (reuseServer) {
+        const baseServerDist = baseArchive.header.files.apps.files.server.files.dist;
+        const { client: _client, ...serverFiles } = baseServerDist.files;
+        copyTreeFromArchive({ files: serverFiles }, serverDistNode, baseFd, baseArchive.dataStart);
+      } else {
+        addDiskDirectory(
+          NodePath.join(repoRoot, "apps/server/dist"),
+          serverDistNode,
+          new Set(["client"]),
+        );
+      }
 
       // 3c. apps/server/dist/client (splice from prev app if web unchanged, else read apps/web/dist)
       const clientNode = { files: Object.create(null) };
@@ -505,6 +513,7 @@ export function hotPatchMacDesktopApp({
       const detail = `${signResult.stderr ?? ""}${signResult.stdout ?? ""}`.trim();
       throw new Error(`codesign failed for ${tempAppPath}: ${detail}`);
     }
+    signBundle?.(tempAppPath);
 
     const oldPath = NodePath.join(
       releaseDir,

@@ -1,10 +1,19 @@
 // User-wide ~/.pi/agent state makes continuation identity use default instance grouping.
-import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
+import {
+  PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
+  ProviderDriverKind,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import { PiSettings } from "../settings.ts";
+import type * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -20,6 +29,7 @@ import {
   discoverPiCommandsForCwd,
   enrichPiSnapshot,
 } from "./status.ts";
+import type { PiDiscoveredCommands } from "./commands.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import {
   defaultProviderContinuationIdentity,
@@ -42,6 +52,7 @@ import {
 const decodePiSettings = Schema.decodeSync(PiSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("pi");
+const MAX_COMMAND_CATALOGS = 17;
 const UPDATE = makePackageManagedProviderMaintenanceResolver({
   provider: DRIVER_KIND,
   npmPackageName: "@earendil-works/pi-coding-agent",
@@ -147,16 +158,67 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       host.compatibility,
     );
 
-    const checkProvider = fileSystem
-      .makeDirectory(probeCwd, { recursive: true })
-      .pipe(
-        Effect.ignore,
-        Effect.andThen(
-          checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, host.compatibility),
-        ),
-        Effect.map(stampIdentity),
+    const scope = yield* Effect.scope;
+    const workspaceRescans = yield* Effect.acquireRelease(
+      Queue.unbounded<string, Cause.Done>(),
+      Queue.end,
+    );
+    const commandCatalogs = new Map<
+      string,
+      { readonly commands: PiDiscoveredCommands; readonly checkedAt: number }
+    >();
+    const commandScans = new Map<string, Deferred.Deferred<PiDiscoveredCommands | undefined>>();
+    const scanCommands = Effect.fn("PiDriver.scanCommands")(function* (cwd: string) {
+      const checkedAt = yield* Clock.currentTimeMillis;
+      const inFlight = commandScans.get(cwd);
+      if (inFlight !== undefined) return inFlight;
+      const completion = Deferred.makeUnsafe<PiDiscoveredCommands | undefined>();
+      commandScans.set(cwd, completion);
+      yield* discoverPiCommandsForCwd(effectiveConfig, processEnv, cwd).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.tap((commands) =>
+          Effect.sync(() => {
+            commandCatalogs.delete(cwd);
+            commandCatalogs.set(cwd, { commands, checkedAt });
+            const oldest = commandCatalogs.keys().next().value;
+            if (commandCatalogs.size > MAX_COMMAND_CATALOGS && oldest !== undefined) {
+              commandCatalogs.delete(oldest);
+            }
+          }),
+        ),
+        Effect.catch((error) =>
+          Effect.logDebug("Pi command discovery failed", { errorTag: error._tag }).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+        Effect.onExit((exit) =>
+          Effect.sync(() => commandScans.delete(cwd)).pipe(
+            Effect.andThen(Deferred.done(completion, exit)),
+          ),
+        ),
+        Effect.tap((commands) =>
+          commands !== undefined && cwd !== probeCwd
+            ? Queue.offer(workspaceRescans, cwd)
+            : Effect.void,
+        ),
+        Effect.forkIn(scope),
       );
+      return completion;
+    }, Effect.uninterruptible);
+
+    const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
+      Effect.ignore,
+      Effect.andThen(
+        checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, host.compatibility),
+      ),
+      Effect.map((provider) =>
+        stampIdentity({
+          ...provider,
+          ...(provider.installed ? commandCatalogs.get(probeCwd)?.commands : undefined),
+        }),
+      ),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<PiSettings>>({
@@ -167,8 +229,17 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       initialSnapshot: (settings) =>
         buildInitialPiProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
-      enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
-        resolveMaintenance().pipe(
+      enrichSnapshot: Effect.fn("PiDriver.enrichSnapshot")(function* ({
+        settings,
+        snapshot: currentSnapshot,
+        getSnapshot,
+        publishSnapshot,
+      }) {
+        const commandScan =
+          currentSnapshot.installed && currentSnapshot.auth.status !== "unknown"
+            ? yield* scanCommands(probeCwd)
+            : undefined;
+        yield* resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>
             enrichPiSnapshot({
               snapshot: currentSnapshot,
@@ -179,7 +250,14 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
           ),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
-        ),
+        );
+        if (commandScan !== undefined) {
+          const commands = yield* Deferred.await(commandScan);
+          if (commands !== undefined) {
+            yield* publishSnapshot({ ...(yield* getSnapshot), ...commands });
+          }
+        }
+      }),
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -192,6 +270,8 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       ),
     );
 
+    // Concurrent manual refreshes share a probe. The next request still reads the current models.json.
+    const refresh = yield* Effect.cachedWithTTL(snapshot.refresh, 0);
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -199,31 +279,28 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       displayName,
       accentColor,
       enabled,
-      snapshot,
-      snapshotForCwd: (workspaceCwd) =>
-        !effectiveConfig.enabled
-          ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              discoverPiCommandsForCwd(effectiveConfig, processEnv, workspaceCwd).pipe(
-                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderDriverError({
-                      driver: DRIVER_KIND,
-                      instanceId,
-                      detail: "Failed to discover Pi workspace commands.",
-                      cause,
-                    }),
-                ),
-              ),
-            ]).pipe(
-              Effect.map(([machineSnapshot, commands]) => ({
-                ...machineSnapshot,
-                ...commands,
-                slashCommandsPending: false,
-              })),
-            ),
+      snapshot: { ...snapshot, refresh },
+      snapshotForCwd: Effect.fn("PiDriver.snapshotForCwd")(function* (workspaceCwd) {
+        const machineSnapshot = yield* snapshot.getSnapshot;
+        if (!effectiveConfig.enabled) return machineSnapshot;
+        const cached = commandCatalogs.get(workspaceCwd);
+        const now = yield* Clock.currentTimeMillis;
+        const stale =
+          cached === undefined || now - cached.checkedAt >= PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS;
+        if (stale) yield* scanCommands(workspaceCwd);
+        // Serve the current fallback so a changed catalog invalidates the client's fetched snapshot.
+        return {
+          ...machineSnapshot,
+          ...cached?.commands,
+          slashCommandsPending: false,
+        };
+      }),
+      workspaceRescans: Stream.fromQueue(workspaceRescans),
+      invalidateCaches: Effect.sync(() => {
+        for (const [cwd, cached] of commandCatalogs) {
+          commandCatalogs.set(cwd, { ...cached, checkedAt: -Infinity });
+        }
+      }),
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

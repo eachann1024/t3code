@@ -17,6 +17,9 @@ import {
   OrchestrationV2DispatchCommandResult,
   ThreadId,
   RunId,
+  CheckpointScopeId,
+  OrchestrationV2Checkpoint,
+  OrchestrationV2CheckpointFileSummary,
   NonNegativeInt,
   ProjectId,
   clampedPositiveInt,
@@ -221,6 +224,67 @@ const ThreadSearchTool = Tool.make("t3_thread_search", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
 
+const ThreadCheckpointsTool = Tool.make("t3_thread_checkpoints", {
+  ...commandTool,
+  description:
+    "List a thread's recorded Git checkpoints, newest turn first. Omit `threadId` for this thread. Returns the turn number, capture time, folder, changed files (Git repository-relative paths), and saved commit SHA if available. Continue with `nextCursor`. Turn 0 is before the first turn.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    cursor: Schema.optional(NonNegativeInt),
+    limit: Schema.optional(clampedPositiveInt(100)),
+  }),
+  success: Schema.Struct({
+    threadId: ThreadId,
+    checkpoints: Schema.Array(
+      Schema.Struct({
+        runOrdinal: NonNegativeInt,
+        runId: Schema.NullOr(RunId),
+        scopeId: CheckpointScopeId,
+        cwd: Schema.String,
+        capturedAt: IsoDateTime,
+        status: OrchestrationV2Checkpoint.fields.status,
+        files: Schema.Array(OrchestrationV2CheckpointFileSummary),
+        commitSha: Schema.NullOr(Schema.String),
+      }),
+    ),
+    nextCursor: Schema.NullOr(NonNegativeInt),
+  }),
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+
+const ThreadCheckpointFileTool = Tool.make("t3_thread_checkpoint_file", {
+  ...commandTool,
+  description:
+    "Preview the difference from a disk file to its most recent saved version in this thread's Git checkpoints, even if the checkpoint lists no changes. Set `runOrdinal` to select a specific turn. Omit `threadId` for this thread. Use a path relative to the thread folder, or an absolute path in one of its checkpoint folders. `apply: true` writes that one file with full-access/default permission and refuses if the disk version changed during the call. Pass the preview's `currentSha256` as `expectedCurrentSha256` (null for a missing file) to detect changes since that preview. Content lost before a snapshot was saved cannot be recovered.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
+    runOrdinal: Schema.optional(NonNegativeInt),
+    apply: Schema.optional(Schema.Boolean),
+    expectedCurrentSha256: Schema.optional(
+      Schema.NullOr(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
+    ),
+  }),
+  success: Schema.Struct({
+    threadId: ThreadId,
+    path: Schema.String,
+    runOrdinal: NonNegativeInt,
+    capturedAt: IsoDateTime,
+    commitSha: Schema.String,
+    currentSha256: Schema.NullOr(Schema.String),
+    currentBytes: Schema.NullOr(NonNegativeInt),
+    savedBytes: NonNegativeInt,
+    diff: Schema.NullOr(Schema.String),
+    diffTruncated: Schema.Boolean,
+    binary: Schema.Boolean,
+    changed: Schema.Boolean,
+    applied: Schema.Boolean,
+  }),
+}).annotate(Tool.Destructive, true);
+
 const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
   ...commandTool,
   description:
@@ -259,6 +323,8 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
 export const ThreadToolkit = Toolkit.make(
   ScheduledTaskRunTool,
   ThreadSearchTool,
+  ThreadCheckpointsTool,
+  ThreadCheckpointFileTool,
   ThreadConfigureTool,
   ThreadTransferTool,
   ThreadOrganizeTool,

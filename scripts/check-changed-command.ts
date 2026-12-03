@@ -5,6 +5,7 @@ export function vitePlusCommand(
   args: ReadonlyArray<string>,
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass the platform explicitly.
   platform: NodeJS.Platform = process.platform,
+  localBin = "vp",
 ): [command: string, args: Array<string>] {
   // Windows cannot spawn the package manager's vp.cmd shim without a shell.
   // Use Vite+'s exported JS entry with this Node instead, keeping paths and
@@ -15,5 +16,5 @@ export function vitePlusCommand(
       [NodeURL.fileURLToPath(import.meta.resolve("vite-plus/bin")), ...args],
     ];
   }
-  return ["vp", [...args]];
+  return [localBin, [...args]];
 }

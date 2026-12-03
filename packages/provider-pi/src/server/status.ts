@@ -50,11 +50,7 @@ import {
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import { EMPTY_PI_MODEL_CAPABILITIES, piModelCapabilities } from "./modelCapabilities.ts";
-import {
-  parsePiDiscoveredCommands,
-  withPiBuiltinSlashCommands,
-  type PiDiscoveredCommands,
-} from "./commands.ts";
+import { parsePiDiscoveredCommands, withPiBuiltinSlashCommands } from "./commands.ts";
 
 const PI_PRESENTATION = {
   displayName: "Pi",
@@ -78,7 +74,7 @@ const PI_DEFAULT_MODEL: ServerProviderModel = {
   capabilities: EMPTY_PI_MODEL_CAPABILITIES,
 };
 
-interface PiDiscovery extends PiDiscoveredCommands {
+interface PiDiscovery {
   readonly models: ReadonlyArray<ServerProviderModel>;
   readonly authenticated: boolean;
   /** Pi's active model when Pi lists no model of its provider, so it cannot start a turn. */
@@ -180,10 +176,24 @@ const PI_LOGGED_RPC_OPERATIONS = new Set([
   "terminate",
   "get_state",
   "get_available_models",
-  "get_commands",
 ]);
 
 const PI_PROJECT_TRUST_ARGUMENTS = new Set(["--approve", "-a", "--no-approve", "-na"]);
+
+const withPiProjectTrustFallback = <A, R>(
+  launchArgs: ReadonlyArray<string>,
+  read: (args: ReadonlyArray<string>) => Effect.Effect<A, PiRpcError | PiRpcTimeoutError, R>,
+) =>
+  read(launchArgs).pipe(
+    // Pi reads RPC only after session_start. A project trust prompt prevents it from answering.
+    Effect.catchTags({
+      PiRpcError: (error) =>
+        (error.operation === "read" || error.operation === "exit") &&
+        !launchArgs.some((arg) => PI_PROJECT_TRUST_ARGUMENTS.has(arg))
+          ? read([...launchArgs, "--no-approve"])
+          : Effect.fail(error),
+    }),
+  );
 
 const readPiInventory = Effect.fn("PiProviderStatus.readPiInventory")(function* (
   piSettings: PiSettings,
@@ -195,10 +205,7 @@ const readPiInventory = Effect.fn("PiProviderStatus.readPiInventory")(function* 
   const connection = yield* makePiDiscoveryConnection(piSettings, environment, launchArgs, cwd);
   const stateData = yield* connection.request({ type: "get_state" }, timeoutMs);
   const modelsData = yield* connection.request({ type: "get_available_models" }, timeoutMs);
-  const commandsData = yield* connection
-    .request({ type: "get_commands" }, timeoutMs)
-    .pipe(Effect.orElseSucceed(() => undefined));
-  return { stateData, modelsData, commandsData };
+  return { stateData, modelsData };
 }, Effect.scoped);
 
 // Text generation runs Pi with --no-extensions, so it cannot load models that an
@@ -230,12 +237,13 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
   cwd?: string,
 ) {
   const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
+  const modelLaunchArgs = [...launchArgs, "--no-skills", "--no-prompt-templates"];
   // This optional probe must finish before the normal discovery deadline so
   // it cannot discard an otherwise usable catalog and authentication state.
   const textGenerationModelSlugsFiber = yield* discoverPiTextGenerationModelSlugs(
     piSettings,
     environment,
-    launchArgs,
+    modelLaunchArgs,
     cwd,
   ).pipe(
     // Pi exits before answering when launch args name a provider only an extension registers.
@@ -251,27 +259,10 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
     }),
     Effect.forkScoped,
   );
-  const { stateData, modelsData, commandsData } = yield* readPiInventory(
-    piSettings,
-    environment,
-    launchArgs,
-    timeoutMs,
-    cwd,
-  ).pipe(
-    // Pi's RPC mode reads stdin only after session_start, so a startup dialog (an MCP adapter asking
-    // to approve a project server) can never be answered and Pi exits. Retry declining project trust
-    // unless the user chose a trust mode, so trusted projects keep their project-local models.
-    Effect.catchIf(
-      (error) =>
-        error._tag === "PiRpcError" &&
-        (error.operation === "read" || error.operation === "exit") &&
-        !launchArgs.some((arg) => PI_PROJECT_TRUST_ARGUMENTS.has(arg)),
-      () =>
-        readPiInventory(piSettings, environment, [...launchArgs, "--no-approve"], timeoutMs, cwd),
-    ),
+  const { stateData, modelsData } = yield* withPiProjectTrustFallback(modelLaunchArgs, (args) =>
+    readPiInventory(piSettings, environment, args, timeoutMs, cwd),
   );
   const discoveredModels = yield* Effect.fromResult(parseDiscoveredModels(modelsData, stateData));
-  const { slashCommands, skills } = parsePiDiscoveredCommands(commandsData);
   const textGenerationModelSlugs = yield* Fiber.join(textGenerationModelSlugsFiber);
   // Pi lists only models of providers it holds credentials for, including extension, virtual and
   // --api-key ones. Turns need only the provider's credentials, so uncatalogued model ids still run.
@@ -287,8 +278,6 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
               ? model
               : { ...model, supportsTextGeneration: false },
           ),
-    slashCommands: withPiBuiltinSlashCommands(slashCommands),
-    skills,
     authenticated: discoveredModels.length > 0,
     unavailableActiveModel:
       activeProvider !== undefined &&
@@ -306,21 +295,24 @@ export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
     if (!launchArgs.ok) {
       return yield* new PiRpcError({ operation: "launch", detail: launchArgs.message });
     }
-    const connection = yield* makePiDiscoveryConnection(
-      piSettings,
-      providerProbeEnvironment(environment),
-      launchArgs.args,
-      cwd,
+    const probeEnvironment = providerProbeEnvironment(environment);
+    const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
+    const commandsData = yield* withPiProjectTrustFallback(launchArgs.args, (args) =>
+      makePiDiscoveryConnection(piSettings, probeEnvironment, args, cwd).pipe(
+        Effect.flatMap((connection) => connection.request({ type: "get_commands" }, timeoutMs)),
+        Effect.scoped,
+      ),
     );
-    // A failed read must not replace a previously usable workspace catalog with an empty one.
-    const commandsData = yield* connection.request(
-      { type: "get_commands" },
-      resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment),
-    );
+    // Keep the previous catalog if Pi did not return a command list.
+    if (!Array.isArray(recordField(commandsData, "commands"))) {
+      return yield* new PiRpcError({
+        operation: "get_commands",
+        detail: "Invalid command inventory",
+      });
+    }
     const { slashCommands, skills } = parsePiDiscoveredCommands(commandsData);
     return { slashCommands: withPiBuiltinSlashCommands(slashCommands), skills };
   },
-  Effect.scoped,
   (effect, _settings, environment) => {
     const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
     return effect.pipe(
@@ -605,7 +597,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         status: "ready",
         auth: { status: "unknown" },
         message:
-          "Pi is available, but T3 Code could not refresh its models and commands. The live session will retry startup.",
+          "Pi is available, but T3 Code could not refresh its models. The live session will retry startup.",
       },
     });
   }
@@ -621,7 +613,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         status: "ready",
         auth: { status: "unknown" },
         message:
-          "Pi is available, but model and command discovery needs interactive input. The live session will handle it.",
+          "Pi is available, but model discovery needs interactive input. The live session will handle it.",
       },
     });
   }
@@ -644,8 +636,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
       enabled: piSettings.enabled,
       checkedAt,
       models,
-      slashCommands: discovery.slashCommands,
-      skills: discovery.skills,
+      slashCommands: withPiBuiltinSlashCommands([]),
       probe: {
         installed: true,
         version,

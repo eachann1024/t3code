@@ -8,6 +8,7 @@ import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import * as Predicate from "effect/Predicate";
 import {
   ProviderDriverKind,
+  ProviderSetupError,
   type ChatAttachment,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
@@ -370,6 +371,89 @@ type PiMessageTokenUsage = Pick<
   "inputTokens" | "cachedInputTokens" | "outputTokens"
 >;
 
+type PiFailureStage = "startup" | "first-request" | "mid-run";
+
+function piFailureMessage(stage: PiFailureStage, model: string, reason: string): string {
+  const safeModel =
+    /^[\w][\w./:@+-]{0,255}$/u.test(model) &&
+    !model.includes("://") &&
+    !/\bsk-[A-Za-z0-9_-]{16,}\b/u.test(model)
+      ? model
+      : "unknown";
+  return `Pi [stage=${stage} model=${safeModel}] ${reason}`;
+}
+
+// Pi and provider SDKs wrap the same HTTP status differently. Keep only the status and known reasons.
+function piFailureReason(error: unknown): string | undefined {
+  const raw = recordField(error, "cause") ?? error;
+  const body = recordField(raw, "error");
+  const text = (
+    typeof raw === "string"
+      ? raw
+      : (recordString(body, "message") ??
+        recordString(raw, "message") ??
+        recordString(error, "detail") ??
+        "")
+  ).slice(0, 8_192);
+  const status =
+    recordNumber(raw, "status") ??
+    recordNumber(raw, "statusCode") ??
+    recordNumber(body, "code") ??
+    Number(
+      /^\s*([45]\d{2})\b/u.exec(text)?.[1] ??
+        /\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?|error)\s*[:=]?\s*\(?([45]\d{2})\b/iu.exec(
+          text,
+        )?.[1] ??
+        /"(?:status(?:Code)?|code)"\s*:\s*"?([45]\d{2})\b/iu.exec(text)?.[1],
+    );
+  const modelMissing =
+    /\b(?:model_not_found|unknown model|no such model|no endpoints found)\b|\bmodel\b[^\r\n]{0,160}\b(?:not found|does not exist|not available|not supported)\b/iu.test(
+      text,
+    ) || recordString(body, "code") === "model_not_found";
+  switch (status) {
+    case 401:
+      return "The provider rejected the credentials (HTTP 401).";
+    case 403:
+      return "The provider denied access (HTTP 403).";
+    case 404:
+      return modelMissing
+        ? "Model not found at the provider endpoint (HTTP 404)."
+        : "The provider endpoint was not found (HTTP 404).";
+    case 413:
+      return "The request exceeded the provider's size limit (HTTP 413).";
+    case 429:
+      return "The provider rate limit was reached (HTTP 429).";
+  }
+  if (Number.isInteger(status) && status >= 400 && status < 600) {
+    return `The model provider returned HTTP ${status}.`;
+  }
+  if (
+    recordString(error, "_tag") === "PiRpcTimeoutError" ||
+    /\b(?:timed out|timeout|ETIMEDOUT)\b/iu.test(text)
+  ) {
+    return "The Pi request timed out.";
+  }
+  if (recordString(error, "reason") === "previous_turn_active") {
+    return "The previous Pi turn is still running.";
+  }
+  if (recordString(error, "detail") === "Pi model IDs must use provider/model format.") {
+    return "Pi model IDs must use provider/model format.";
+  }
+  if (recordString(error, "operation") === "set_model" && modelMissing) {
+    return "Model not found in Pi's local catalog.";
+  }
+  if (modelMissing) return "Model not found at the provider endpoint.";
+  if (/\b(?:no API key|missing API key|no credentials|invalid API key)\b/iu.test(text)) {
+    return "The model provider's credentials are missing or invalid.";
+  }
+  if (
+    /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|fetch failed|connection error)\b/iu.test(text)
+  ) {
+    return "Pi could not connect to the model provider.";
+  }
+  return undefined;
+}
+
 interface ActivePiTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurn: OrchestrationV2ProviderTurn;
@@ -384,6 +468,7 @@ interface ActivePiTurn {
   interrupted: boolean;
   nativeAborted: boolean;
   sawAgentActivity: boolean;
+  sawModelOutput: boolean;
   adoptedWake: boolean;
   promptMayBeCommandOnly: boolean;
   latestCompactionAfterTokens: number | null;
@@ -489,6 +574,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       ...(payload === undefined ? {} : { payload }),
     });
 
+  const startupFailure = (model: string, reason: string, cause: unknown) =>
+    new ProviderSetupError({
+      instanceId: options.instanceId,
+      operation: "session",
+      detail: piFailureMessage("startup", model, piFailureReason(cause) ?? reason),
+      cause,
+    });
+
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: PI_PROVIDER,
@@ -503,26 +596,28 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
     ) {
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
+      const openSessionFailure = (reason: string, cause: unknown) =>
+        new ProviderAdapter.ProviderAdapterOpenSessionError({
+          driver: PI_PROVIDER,
+          providerSessionId: input.providerSessionId,
+          cause: startupFailure(input.modelSelection.model, reason, cause),
+        });
       const mcpSession = yield* mcpSessions.read(input.threadId);
-      const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
-        effect.pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapter.ProviderAdapterOpenSessionError({
-                driver: PI_PROVIDER,
-                providerSessionId: input.providerSessionId,
-                cause,
-              }),
-          ),
-        );
-      // Always inject the permission hook even without MCP credentials; otherwise Supervised becomes unrestricted.
-      const extensionPath = yield* provideCacheFs(
-        materializePiT3McpExtension(host.paths.providerStatusCacheDir),
+      // Always inject the permission hook, including sessions with no MCP credentials.
+      const extensionPath = yield* materializePiT3McpExtension(
+        host.paths.providerStatusCacheDir,
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.mapError((cause) =>
+          openSessionFailure("Pi's extension could not be prepared.", cause),
+        ),
       );
       const resolvedLaunchArgs = resolvePiLaunchArgs(options.settings.launchArgs);
       if (!resolvedLaunchArgs.ok) {
-        return yield* protocolError(resolvedLaunchArgs.message);
+        return yield* openSessionFailure(
+          "Pi launch arguments are invalid.",
+          protocolError(resolvedLaunchArgs.message),
+        );
       }
       // A workspace handoff restarts Pi in a new cwd, but the session header still names the old one.
       const sessionHeaderNamesCwd = Effect.fnUntraced(function* (sessionFile: string) {
@@ -601,14 +696,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       });
       let started = yield* startConnection(initialSessionPath).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.mapError(
-          (cause) =>
-            new ProviderAdapter.ProviderAdapterOpenSessionError({
-              driver: PI_PROVIDER,
-              providerSessionId: input.providerSessionId,
-              cause,
-            }),
-        ),
+        Effect.mapError((cause) => openSessionFailure("Pi could not launch.", cause)),
       );
       let connection: PiRpcConnection = started.connection;
       const initialActivationDone = yield* Deferred.make<void>();
@@ -730,6 +818,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let leafCursorStale = false;
       // Pi has no unset commands; capture initial defaults so Pi default can replay them.
       let baselineModel: { provider: string; modelId: string } | null = null;
+      const modelInUse = (selectedModel: string) =>
+        selectedModel === PI_INHERIT_MODEL_SLUG && baselineModel !== null
+          ? `${baselineModel.provider}/${baselineModel.modelId}`
+          : selectedModel;
+      const turnFailure = (
+        turn: ActivePiTurn,
+        error: unknown,
+        fallback: string,
+        details: {
+          readonly stage?: PiFailureStage;
+          readonly class?: OrchestrationV2ProviderFailure["class"];
+          readonly retryable?: boolean;
+        } = {},
+      ) => {
+        const reason = piFailureReason(error) ?? fallback;
+        return makeProviderFailure({
+          message: piFailureMessage(
+            turn.sawModelOutput ? "mid-run" : (details.stage ?? "first-request"),
+            turn.reportedModel ?? modelInUse(turn.turnInput.modelSelection.model),
+            reason,
+          ),
+          class: details.class ?? "provider_error",
+          retryable: reason.endsWith("(HTTP 413).") ? false : (details.retryable ?? null),
+        });
+      };
+      const rememberTurnModel = (turn: ActivePiTurn, message: unknown) => {
+        const provider = recordString(message, "provider");
+        const model = recordString(message, "model");
+        if (provider && model) turn.reportedModel = `${provider}/${model}`;
+      };
       let baselineThinking: string | null = null;
       let contextWindow: number | null = null;
       const modelContextWindows = new Map<string, number>();
@@ -2387,10 +2505,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             return;
           }
           case "message_start": {
-            const role = recordString(event["message"], "role");
+            const message = event["message"];
+            const role = recordString(message, "role");
             if (turn !== null && role === "assistant") {
               turn.sawAgentActivity = true;
               turn.messageOrdinal += 1;
+              rememberTurnModel(turn, message);
             }
             const readSteer = role === "user" ? turn?.unreadSteers.shift() : undefined;
             if (turn !== null && readSteer !== undefined) {
@@ -2418,12 +2538,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               return;
             }
             if (deltaType === "text_delta" || deltaType === "thinking_delta") {
+              const text = recordString(delta, "delta") ?? "";
+              if (text.length > 0) turn.sawModelOutput = true;
               const item = yield* streamItemFor(
                 turn,
                 deltaType === "text_delta" ? "assistant_message" : "reasoning",
                 contentIndex,
               );
-              item.text += recordString(delta, "delta") ?? "";
+              item.text += text;
               yield* scheduleStreamFlush(turn, item);
               return;
             }
@@ -2433,11 +2555,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 deltaType === "text_end" ? "assistant_message" : "reasoning",
                 contentIndex,
               );
-              yield* completeStreamItem(
-                turn,
-                item,
-                recordString(delta, "content") ?? recordString(delta, "thinking"),
-              );
+              const text = recordString(delta, "content") ?? recordString(delta, "thinking");
+              if (text) turn.sawModelOutput = true;
+              yield* completeStreamItem(turn, item, text);
               return;
             }
             return;
@@ -2447,22 +2567,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const message = event["message"];
             if (recordString(message, "role") !== "assistant") return;
             yield* completeOpenStreamItems(turn);
-            const reportedProvider = recordString(message, "provider");
-            const reportedModelId = recordString(message, "model");
-            if (reportedProvider && reportedModelId) {
-              turn.reportedModel = `${reportedProvider}/${reportedModelId}`;
-            }
-            if (recordString(message, "stopReason") === "error" && turn.failure === null) {
-              turn.failure = makeProviderFailure({
-                message: recordString(message, "errorMessage") ?? "Pi reported a model error.",
-                class: "provider_error",
-              });
+            rememberTurnModel(turn, message);
+            const stopReason = recordString(message, "stopReason");
+            if (stopReason === "error") {
+              turn.failure ??= turnFailure(
+                turn,
+                recordField(message, "errorMessage"),
+                "Pi reported an unspecified model error.",
+              );
+            } else if (stopReason !== "aborted") {
+              turn.sawModelOutput = true;
             }
             return;
           }
           case "tool_execution_start":
             if (turn !== null) {
               turn.sawAgentActivity = true;
+              turn.sawModelOutput = true;
               yield* emitToolItem(turn, event, "start");
             }
             return;
@@ -2508,11 +2629,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 }
                 return;
               }
-              const errorMessage =
-                recordString(event, "errorMessage") ?? "Pi context compaction failed.";
-              yield* emitCompaction(turn, compaction, "failed", {
-                summary: errorMessage.slice(0, 1_000),
-              });
+              const failure = turnFailure(
+                turn,
+                recordField(event, "errorMessage"),
+                "Pi context compaction failed.",
+              );
+              yield* emitCompaction(turn, compaction, "failed", { summary: failure.message });
               if (
                 (turn.settleWhenIdle || !turn.sawAgentActivity) &&
                 releasedPromptTurnId !== turn.providerTurn.id
@@ -2550,11 +2672,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               Math.trunc(recordNumber(event, "maxAttempts") ?? attempt),
             );
             const retryDelayMs = Math.max(0, Math.trunc(recordNumber(event, "delayMs") ?? 0));
-            const failure = makeProviderFailure({
-              message: recordString(event, "errorMessage") ?? "Pi provider request failed.",
-              class: "provider_error",
-              retryable: true,
-            });
+            const failure = turnFailure(
+              turn,
+              recordField(event, "errorMessage"),
+              "Pi reported an unspecified model error.",
+              { retryable: true },
+            );
             const current = turn.activeProviderRetry;
             const providerRetry = {
               retry: { attempt, maxAttempts, retryDelayMs },
@@ -2590,11 +2713,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turn.failure = null;
               return;
             }
-            const failure = makeProviderFailure({
-              message: recordString(event, "finalError") ?? "Pi auto-retry failed.",
-              class: "provider_error",
-              retryable: false,
-            });
+            const finalError = recordField(event, "finalError");
+            const failure =
+              finalError === undefined && turn.failure !== null
+                ? { ...turn.failure, retryable: false }
+                : turnFailure(turn, finalError, "Pi reported an unspecified model error.", {
+                    retryable: false,
+                  });
             const attempt = Math.max(1, Math.trunc(recordNumber(event, "attempt") ?? 1));
             const current = turn.activeProviderRetry;
             const providerRetry = {
@@ -2681,10 +2806,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 return;
               }
               if (!compactTurn.compactionCancelled) {
-                compactTurn.failure = makeProviderFailure({
-                  message: recordString(event, "error") ?? "Pi compact failed.",
-                  class: "provider_error",
-                });
+                compactTurn.failure = turnFailure(
+                  compactTurn,
+                  recordField(event, "error"),
+                  "Pi context compaction failed.",
+                );
                 if (state !== null) yield* finalizeTurn(state);
                 return;
               }
@@ -2778,10 +2904,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   ? turn
                   : null;
             if (failedTurn !== null) {
-              const failure = makeProviderFailure({
-                message: recordString(event, "error") ?? "Pi rejected the prompt.",
-                class: "provider_error",
-              });
+              const failure = turnFailure(
+                failedTurn,
+                recordField(event, "error"),
+                "Pi rejected the prompt.",
+                { stage: failedTurn.sawAgentActivity ? "first-request" : "startup" },
+              );
               if (failedTurn.adoptedWake && command === "prompt") {
                 failedTurn.rejectedPromptFailure = failure;
                 failedTurn.settleWhenIdle = true;
@@ -2950,15 +3078,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   protocolError("Pi transport closed during rollback"),
                 );
               pendingWake = null;
-              const interrupted = state?.activeTurn?.interrupted === true;
-              if (state?.activeTurn != null) {
-                state.activeTurn.failure = interrupted
+              const turn = state?.activeTurn ?? null;
+              const interrupted = turn?.interrupted === true;
+              const processFailure =
+                turn === null
                   ? null
-                  : makeProviderFailure({
-                      cause,
-                      message: "Pi process exited unexpectedly.",
+                  : (turn.rejectedPromptFailure ??
+                    turn.failure ??
+                    turnFailure(turn, Cause.squash(cause), "Pi process exited unexpectedly.", {
+                      stage: turn.sawAgentActivity ? "first-request" : "startup",
                       class: "transport_error",
-                    });
+                    }));
+              if (state !== null && turn !== null) {
+                turn.failure = interrupted ? null : processFailure;
                 yield* finalizeTurn(state, false);
               } else {
                 yield* cancelPendingPrompts(yield* DateTime.now);
@@ -2972,7 +3104,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               } else {
                 yield* updateProviderSession(
                   "error",
-                  interrupted ? "Pi process was stopped." : "Pi process exited unexpectedly.",
+                  interrupted
+                    ? "Pi process was stopped."
+                    : (processFailure?.message ??
+                        piFailureMessage(
+                          "startup",
+                          modelInUse(input.modelSelection.model),
+                          "Pi process exited unexpectedly.",
+                        )),
                 );
                 yield* Queue.fail(
                   events,
@@ -3344,9 +3483,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
 
       // Re-attaching the live session file rebuilds Pi's runtime, which re-reads models.json.
-      const reloadModelCatalog = Effect.fnUntraced(function* () {
+      const reloadModelCatalog = Effect.fnUntraced(function* (state: unknown) {
         if (pendingWake !== null) return false;
-        const sessionFile = recordString(yield* request({ type: "get_state" }), "sessionFile");
+        const sessionFile = recordString(state, "sessionFile");
         if (sessionFile === undefined) return false;
         const result = yield* lifecycleRequest({
           type: "switch_session",
@@ -3358,6 +3497,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         appliedThinking = null;
         serviceTierMayBeSet = true;
         systemContextMayBeSet = true;
+        discoveredModels = null;
         yield* discoverModels();
         return true;
       });
@@ -3369,8 +3509,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const modelCached =
           modelSelection.model !== PI_INHERIT_MODEL_SLUG && modelSelection.model === appliedModel;
         let modelDrifted = false;
+        let state: unknown;
         if (modelCached || (thinking !== undefined && thinking === appliedThinking)) {
-          const state = yield* request({ type: "get_state" });
+          state = yield* request({ type: "get_state" });
           const stateModel = recordField(state, "model");
           const piModel = `${recordString(stateModel, "provider")}/${recordString(stateModel, "id")}`;
           modelDrifted = modelCached && piModel !== appliedModel;
@@ -3403,32 +3544,35 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           if (findReportedPiModel(modelSelection.model, discoveredModels) === undefined) {
             yield* discoverModels();
           }
-          // A running Pi keeps the models.json it loaded at startup; reattach to reload it.
-          if (findReportedPiModel(modelSelection.model, discoveredModels) === undefined) {
-            yield* reloadModelCatalog();
-          }
-          const parsed = resolvePiModelSlug(modelSelection.model, discoveredModels);
-          if (parsed === null) {
-            return yield* protocolError(
-              `Pi model '${modelSelection.model}' must use provider/model format`,
-            );
-          }
-          const setModel = request({
-            type: "set_model",
-            provider: parsed.provider,
-            modelId: parsed.modelId,
+          const setModel = Effect.fnUntraced(function* () {
+            const parsed = resolvePiModelSlug(modelSelection.model, discoveredModels);
+            if (parsed === null) {
+              return yield* protocolError("Pi model IDs must use provider/model format.");
+            }
+            return yield* request({
+              type: "set_model",
+              provider: parsed.provider,
+              modelId: parsed.modelId,
+            });
           });
-          const selectedModel = yield* setModel.pipe(
-            Effect.catchIf(
-              (error) =>
-                error._tag === "PiRpcError" &&
-                error.operation === "set_model" &&
-                /Model not found/u.test(error.detail ?? ""),
-              (error) =>
-                reloadModelCatalog().pipe(
-                  Effect.flatMap((reloaded) => (reloaded ? setModel : Effect.fail(error))),
-                ),
-            ),
+          const selectedModel = yield* setModel().pipe(
+            Effect.catchTags({
+              PiRpcError: Effect.fnUntraced(function* (error) {
+                // Only the exact local catalog error can be fixed by reattaching.
+                const detail = typeof error.cause === "string" ? error.cause : error.detail;
+                if (
+                  error.operation !== "set_model" ||
+                  (detail !== `Model not found: ${modelSelection.model}` &&
+                    detail !== "Model not found") ||
+                  pendingWake !== null
+                ) {
+                  return yield* error;
+                }
+                state ??= yield* request({ type: "get_state" });
+                if (!(yield* reloadModelCatalog(state))) return yield* error;
+                return yield* setModel();
+              }),
+            }),
           );
           // Pi resets thinking to the target model's configured default on set_model.
           appliedThinking = null;
@@ -3563,7 +3707,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 new ProviderAdapter.ProviderAdapterEnsureThreadError({
                   driver: PI_PROVIDER,
                   threadId: threadInput.threadId,
-                  cause,
+                  cause: startupFailure(
+                    modelInUse(threadInput.modelSelection.model),
+                    "Pi could not attach the conversation.",
+                    cause,
+                  ),
                 }),
             ),
           ),
@@ -3581,7 +3729,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   driver: PI_PROVIDER,
                   providerSessionId: input.providerSessionId,
                   providerThreadId: threadInput.providerThread.id,
-                  cause,
+                  cause: startupFailure(
+                    modelInUse((threadInput.modelSelection ?? input.modelSelection).model),
+                    "Pi could not resume the conversation.",
+                    cause,
+                  ),
                 }),
             ),
           ),
@@ -3677,6 +3829,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               interrupted: false,
               nativeAborted: false,
               sawAgentActivity: false,
+              sawModelOutput: false,
               adoptedWake: false,
               promptMayBeCommandOnly:
                 compactCommand !== null || (payload?.message.trimStart().startsWith("/") ?? false),
@@ -3790,7 +3943,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     threadId: turnInput.threadId,
                     providerThreadId: turnInput.providerThread.id,
                     runId: turnInput.runId,
-                    cause,
+                    cause: startupFailure(
+                      modelInUse(turnInput.modelSelection.model),
+                      "Pi could not prepare the turn.",
+                      cause,
+                    ),
                   }),
               ),
             ),

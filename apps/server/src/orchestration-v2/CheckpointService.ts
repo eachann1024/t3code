@@ -1,3 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off - File recovery needs a bounded nonblocking read with inode checks.
+import * as NodeBuffer from "node:buffer";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import { createTwoFilesPatch } from "diff";
+
 import {
   CheckpointId,
   CheckpointRef,
@@ -6,6 +12,7 @@ import {
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointScope,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadProjection,
   type ProjectId,
   ProviderThreadId,
   RunId,
@@ -32,6 +39,9 @@ import { isGitImport, parseTurnDiffFilesFromNumstat } from "../checkpointing/Dif
 import type { CheckpointStoreError } from "../checkpointing/Errors.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 
 const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints";
@@ -1226,3 +1236,407 @@ export const layer: Layer.Layer<
     } satisfies CheckpointServiceV2Shape);
   }),
 );
+
+const CHECKPOINT_FILE_MAX_BYTES = 10 * 1024 * 1024;
+const CHECKPOINT_PREVIEW_MAX_BYTES = 512 * 1024;
+const CHECKPOINT_PREVIEW_MAX_CHARS = 8_000;
+
+const checkpointFileProblems = {
+  path: "Pass a file path inside this thread's checkpoint folders. Use an absolute path for a separate repository.",
+  unsaved:
+    "No available checkpoint contains that file. Content lost before a snapshot was saved cannot be recovered.",
+  notRegular:
+    "This tool can only recover regular files. The path or one of its parent folders is a link or another special file.",
+  tooLarge: "The file exceeds the 10 MiB recovery limit.",
+  lfs: "The snapshot contains a Git LFS pointer. This tool cannot recover the underlying LFS file.",
+  changed: "The file changed on disk. Preview it again before restoring.",
+  unavailable: "The checkpoint or its workspace file could not be read or restored.",
+} as const;
+
+export class CheckpointFileError extends Schema.TaggedError<
+  CheckpointFileError,
+  { readonly brand: unique symbol }
+>()("CheckpointFileError", {
+  reason: Schema.Literals([
+    "path",
+    "unsaved",
+    "notRegular",
+    "tooLarge",
+    "lfs",
+    "changed",
+    "unavailable",
+  ]),
+  cause: Schema.optional(Schema.Defect()),
+}) {
+  override get message(): string {
+    return checkpointFileProblems[this.reason];
+  }
+}
+
+const isCheckpointFileError = Schema.is(CheckpointFileError);
+
+type CheckpointHistory = Pick<
+  OrchestrationV2ThreadProjection,
+  "checkpoints" | "checkpointScopes" | "thread"
+>;
+
+function checkpointRecords(history: CheckpointHistory) {
+  const scopes = new Map(history.checkpointScopes.map((scope) => [scope.id, scope]));
+  return history.checkpoints
+    .flatMap((checkpoint) => {
+      const scope = scopes.get(checkpoint.scopeId);
+      const runOrdinal = checkpoint.appRunOrdinal ?? checkpoint.ordinalWithinScope;
+      return scope === undefined ? [] : [{ checkpoint, scope, runOrdinal }];
+    })
+    .sort(
+      (a, b) =>
+        b.runOrdinal - a.runOrdinal ||
+        DateTime.toEpochMillis(b.checkpoint.capturedAt) -
+          DateTime.toEpochMillis(a.checkpoint.capturedAt),
+    );
+}
+
+function sameDiskVersion(before: NodeFS.BigIntStats, after: NodeFS.BigIntStats) {
+  return (
+    before.dev === after.dev &&
+    before.ino === after.ino &&
+    before.size === after.size &&
+    before.mtimeNs === after.mtimeNs &&
+    before.ctimeNs === after.ctimeNs
+  );
+}
+
+const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+
+const readRecoveryFile = Effect.fn("CheckpointService.readRecoveryFile")((target: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const stat = () =>
+        NodeFSP.lstat(target, { bigint: true }).catch((cause: unknown) => {
+          if (isMissing(cause)) return null;
+          throw cause;
+        });
+      const before = await stat();
+      if (before === null) return null;
+      if (!before.isFile()) throw new CheckpointFileError({ reason: "notRegular" });
+      if (before.size > CHECKPOINT_FILE_MAX_BYTES) {
+        throw new CheckpointFileError({ reason: "tooLarge" });
+      }
+
+      const file = await NodeFSP.open(
+        target,
+        NodeFS.constants.O_RDONLY |
+          (NodeFS.constants.O_NOFOLLOW ?? 0) |
+          (NodeFS.constants.O_NONBLOCK ?? 0),
+      ).catch((cause: unknown) => {
+        if (isMissing(cause)) throw new CheckpointFileError({ reason: "changed", cause });
+        throw cause;
+      });
+      try {
+        const opened = await file.stat({ bigint: true });
+        if (!opened.isFile() || !sameDiskVersion(before, opened)) {
+          throw new CheckpointFileError({ reason: "changed" });
+        }
+        const bytes = Buffer.alloc(Number(before.size));
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+          if (bytesRead === 0) break;
+          offset += bytesRead;
+        }
+        const after = await stat();
+        if (offset !== bytes.length || after === null || !sameDiskVersion(before, after)) {
+          throw new CheckpointFileError({ reason: "changed" });
+        }
+        return { bytes, info: before };
+      } finally {
+        await file.close();
+      }
+    },
+    catch: (cause) =>
+      isCheckpointFileError(cause)
+        ? cause
+        : new CheckpointFileError({ reason: "unavailable", cause }),
+  }),
+);
+
+type DiskFile = Effect.Success<ReturnType<typeof readRecoveryFile>>;
+
+function sameDiskFile(before: DiskFile, after: DiskFile) {
+  return before === null || after === null
+    ? before === after
+    : sameDiskVersion(before.info, after.info) && before.bytes.equals(after.bytes);
+}
+
+function previewRecovery(current: Buffer | null, saved: Buffer) {
+  const changed = current === null || !current.equals(saved);
+  const binary = [current, saved].some(
+    (bytes) => bytes !== null && (bytes.includes(0) || !NodeBuffer.isUtf8(bytes)),
+  );
+  let patch: string | undefined;
+  if (!changed) {
+    patch = "";
+  } else if (!binary && (current?.length ?? 0) + saved.length <= CHECKPOINT_PREVIEW_MAX_BYTES) {
+    patch = createTwoFilesPatch(
+      current === null ? "/dev/null" : "disk",
+      "checkpoint",
+      current?.toString() ?? "",
+      saved.toString(),
+      undefined,
+      undefined,
+      { timeout: 50, maxEditLength: 2_000 },
+    );
+  }
+  return {
+    changed,
+    binary,
+    diff: patch?.slice(0, CHECKPOINT_PREVIEW_MAX_CHARS) ?? null,
+    diffTruncated: !binary && (patch === undefined || patch.length > CHECKPOINT_PREVIEW_MAX_CHARS),
+  };
+}
+
+const isGitMetadataName = (part: string) => /^(?:\.git|git~1)[. ]*$/i.test(part);
+
+export const makeCheckpointRecovery = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
+  const isServerInternalPath = yield* makeIsServerInternalPath;
+  const git = yield* GitVcsDriver.makeCheckpointReader;
+  const crypto = yield* Digest.Digest;
+  const fileLocks = yield* KeyedLock.make<string>();
+
+  const commitsByFolder = Effect.fn("CheckpointService.commitsByFolder")(function* (
+    records: ReturnType<typeof checkpointRecords>,
+  ) {
+    const namespacesByFolder = new Map<string, Set<string>>();
+    for (const { checkpoint, scope } of records) {
+      if (checkpoint.status !== "ready") continue;
+      const namespaces = namespacesByFolder.get(scope.cwd) ?? new Set<string>();
+      namespaces.add(checkpoint.ref.slice(0, checkpoint.ref.lastIndexOf("/")));
+      namespacesByFolder.set(scope.cwd, namespaces);
+    }
+    return new Map(
+      yield* Effect.forEach(
+        namespacesByFolder,
+        ([cwd, namespaces]) =>
+          git.listCommits(cwd, [...namespaces]).pipe(
+            Effect.map((commits) => [cwd, commits] as const),
+            Effect.orElseSucceed(() => [cwd, null] as const),
+          ),
+        { concurrency: REPOSITORY_SCOPE_CONCURRENCY },
+      ),
+    );
+  });
+
+  const list = Effect.fn("CheckpointService.listThreadCheckpoints")(function* (
+    history: CheckpointHistory,
+    input: { readonly cursor?: number | undefined; readonly limit?: number | undefined },
+  ) {
+    const records = checkpointRecords(history);
+    const cursor = input.cursor ?? 0;
+    const page = records.slice(cursor, cursor + (input.limit ?? 20));
+    const commits = yield* commitsByFolder(page);
+    const end = cursor + page.length;
+    return {
+      threadId: history.thread.id,
+      checkpoints: page.map(({ checkpoint, scope, runOrdinal }) => ({
+        runOrdinal,
+        runId: checkpoint.runId,
+        scopeId: scope.id,
+        cwd: scope.cwd,
+        capturedAt: DateTime.formatIso(checkpoint.capturedAt),
+        status: checkpoint.status,
+        files: checkpoint.files,
+        commitSha:
+          checkpoint.status === "ready"
+            ? (commits.get(scope.cwd)?.get(checkpoint.ref) ?? null)
+            : null,
+      })),
+      nextCursor: end < records.length ? end : null,
+    };
+  });
+
+  const prepareParent = Effect.fn("CheckpointService.prepareRecoveryParent")(function* (
+    root: string,
+    relativePath: string,
+    create: boolean,
+  ) {
+    let parent = root;
+    for (const part of relativePath.split("/").slice(0, -1)) {
+      parent = path.join(parent, part);
+      const info = fileSystem.lstat(parent).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.succeed(null),
+        ),
+      );
+      let current = yield* info;
+      if (current === null) {
+        if (!create) return false;
+        yield* fileSystem.makeDirectory(parent).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "AlreadyExists",
+            () => Effect.void,
+          ),
+        );
+        current = yield* fileSystem.lstat(parent);
+      }
+      if (current.type !== "Directory") {
+        return yield* new CheckpointFileError({ reason: "notRegular" });
+      }
+    }
+    if (path.relative(parent, yield* fileSystem.realPath(parent)) !== "") {
+      return yield* new CheckpointFileError({ reason: "path" });
+    }
+    return true;
+  });
+
+  const file = Effect.fn("CheckpointService.threadCheckpointFile")(function* <E, R>(
+    history: CheckpointHistory,
+    input: {
+      readonly path: string;
+      readonly runOrdinal?: number | undefined;
+      readonly expectedCurrentSha256?: string | null | undefined;
+    },
+    beforeApply?: Effect.Effect<unknown, E, R>,
+  ) {
+    const root = history.checkpointScopes.find((scope) => scope.kind === "root_run");
+    if (!input.path.isWellFormed() || input.path.includes("\0")) {
+      return yield* new CheckpointFileError({ reason: "path" });
+    }
+    if (history.checkpointScopes.length === 0) {
+      return yield* new CheckpointFileError({ reason: "unsaved" });
+    }
+    if (!path.isAbsolute(input.path) && root === undefined) {
+      return yield* new CheckpointFileError({ reason: "path" });
+    }
+    const absolute = path.resolve(root?.cwd ?? "", input.path);
+    const relativePaths = new Map<CheckpointScopeId, string>();
+    for (const scope of history.checkpointScopes) {
+      if (!KnownWorkspaces.isWithinRoot(path, absolute, scope.cwd)) continue;
+      const parts = path.relative(scope.cwd, absolute).split(path.sep);
+      const unsafe = parts.some(
+        (part) =>
+          part === "" || isGitMetadataName(part) || (path.sep === "\\" && /:|[. ]$/.test(part)),
+      );
+      if (!unsafe) relativePaths.set(scope.id, parts.join("/"));
+    }
+    if (relativePaths.size === 0) return yield* new CheckpointFileError({ reason: "path" });
+
+    const ready = checkpointRecords(history).filter(
+      ({ checkpoint, scope, runOrdinal }) =>
+        checkpoint.status === "ready" &&
+        relativePaths.has(scope.id) &&
+        (input.runOrdinal === undefined || input.runOrdinal === runOrdinal),
+    );
+    const commits = yield* commitsByFolder(ready);
+    for (const { checkpoint, scope, runOrdinal } of ready) {
+      const commitSha = commits.get(scope.cwd)?.get(checkpoint.ref);
+      const relativePath = relativePaths.get(scope.id);
+      if (commitSha === undefined || relativePath === undefined) continue;
+      const entry = yield* git.findFile(scope.cwd, commitSha, relativePath);
+      if (entry === null) continue;
+      if (!entry.regular) return yield* new CheckpointFileError({ reason: "notRegular" });
+      const saved = yield* git.readBlob(scope.cwd, entry.oid, CHECKPOINT_FILE_MAX_BYTES).pipe(
+        Effect.catchTags({
+          VcsProcessOutputLimitError: (cause) =>
+            new CheckpointFileError({ reason: "tooLarge", cause }),
+        }),
+      );
+      if (
+        saved.length < 1024 &&
+        /^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\n/.test(saved.toString())
+      ) {
+        return yield* new CheckpointFileError({ reason: "lfs" });
+      }
+      const realRoot = yield* fileSystem.realPath(scope.cwd);
+      if (realRoot.split(path.sep).some(isGitMetadataName)) {
+        return yield* new CheckpointFileError({ reason: "path" });
+      }
+      const target = path.join(realRoot, ...relativePath.split("/"));
+      const readCurrent = Effect.gen(function* () {
+        const parentsExist = yield* prepareParent(realRoot, relativePath, false);
+        if (yield* isServerInternalPath(target)) {
+          return yield* new CheckpointFileError({ reason: "path" });
+        }
+        return parentsExist ? yield* readRecoveryFile(target) : null;
+      });
+      const recover = Effect.gen(function* () {
+        const current = yield* readCurrent;
+        const currentSha256 =
+          current === null ? null : Hex.encode(yield* crypto.digest(Digest.sha256, current.bytes));
+        if (
+          input.expectedCurrentSha256 !== undefined &&
+          input.expectedCurrentSha256 !== currentSha256
+        ) {
+          return yield* new CheckpointFileError({ reason: "changed" });
+        }
+        const preview = previewRecovery(current?.bytes ?? null, saved);
+        const applied = beforeApply !== undefined && preview.changed;
+        if (applied) {
+          yield* beforeApply;
+          yield* knownWorkspaces.assertContains(scope.cwd);
+          if ((yield* fileSystem.realPath(scope.cwd)) !== realRoot) {
+            return yield* new CheckpointFileError({ reason: "changed" });
+          }
+          yield* prepareParent(realRoot, relativePath, true);
+          const directory = yield* fileSystem.makeTempDirectoryScoped({
+            directory: path.dirname(target),
+            prefix: ".t3-recover-",
+          });
+          const temporary = path.join(directory, "file");
+          yield* fileSystem.writeFile(temporary, saved);
+          const mode =
+            current === null
+              ? entry.executable
+                ? 0o755
+                : 0o644
+              : Number(current.info.mode & 0o777n);
+          yield* fileSystem.chmod(temporary, mode);
+
+          const latest = yield* readCurrent.pipe(
+            Effect.catchIf(
+              (error) =>
+                error._tag === "CheckpointFileError" &&
+                (error.reason === "notRegular" || error.reason === "tooLarge"),
+              (cause) => new CheckpointFileError({ reason: "changed", cause }),
+            ),
+          );
+          if (!sameDiskFile(current, latest))
+            return yield* new CheckpointFileError({ reason: "changed" });
+
+          // A hard link cannot replace a file created since we checked for absence.
+          const install =
+            current === null
+              ? fileSystem.link(temporary, target).pipe(
+                  Effect.catchIf(
+                    (cause) => cause.reason._tag === "AlreadyExists",
+                    (cause) => new CheckpointFileError({ reason: "changed", cause }),
+                  ),
+                )
+              : fileSystem.rename(temporary, target);
+          yield* Effect.uninterruptible(install);
+        }
+        return {
+          threadId: history.thread.id,
+          path: absolute,
+          runOrdinal,
+          capturedAt: DateTime.formatIso(checkpoint.capturedAt),
+          commitSha,
+          currentSha256,
+          currentBytes: current?.bytes.length ?? null,
+          savedBytes: saved.length,
+          ...preview,
+          applied,
+        };
+      }).pipe(Effect.scoped);
+      return yield* beforeApply === undefined ? recover : fileLocks.withLock(target, recover);
+    }
+    const allUnavailable =
+      commits.size > 0 && [...commits.values()].every((result) => result === null);
+    return yield* new CheckpointFileError({ reason: allUnavailable ? "unavailable" : "unsaved" });
+  });
+
+  return { list, file };
+});

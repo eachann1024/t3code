@@ -84,7 +84,7 @@ const TARGET_OUTPUT_CONFIG = {
   },
   "server-pack": {
     outputDir: "apps/server/dist",
-    requiredMarkers: ["apps/server/dist/bin.mjs", "apps/server/dist/claude-history-worker.mjs"],
+    requiredMarkers: ["apps/server/dist/bin.mjs"],
     // `client` is assembled separately from `apps/web/dist` so server and web can build in parallel.
     excludeSubdirFromSnapshot: "client",
   },
@@ -964,6 +964,22 @@ async function main() {
 
   await Promise.all([buildAllUnits, typecheckPromise]);
 
+  const syncClient = () => {
+    const syncStarted = performance.now();
+    const clientSyncKey = NodeCrypto.createHash("sha256")
+      .update(`${inputHashes.get("web")}:${inputHashes.get("server-pack")}`)
+      .digest("hex");
+    const status = syncServerClient({
+      repoRoot,
+      cacheRoot,
+      clientSyncKey,
+      state,
+      noCache,
+      deferredRemovals,
+    });
+    reports.push({ unit: "server-client", status, durationMs: performance.now() - syncStarted });
+  };
+
   let packagedBundlePath = null;
   if (target === "desktop-app") {
     const started = performance.now();
@@ -1006,7 +1022,8 @@ async function main() {
       !noCache && resolvedPlatform === "mac" && artifactTarget === "dir"
         ? resolveCachedMacBundleMarkers(repoRoot, resolvedPlatform, resolvedArch, artifactTarget)
         : null;
-    let desktopAppCacheHit = false;
+    let packaged = null;
+    let hotPatched = false;
     if (
       cachedBundle &&
       outputsMatchState(
@@ -1018,45 +1035,17 @@ async function main() {
     ) {
       try {
         verifyMacBundleSignature(cachedBundle.bundlePath);
-        desktopAppCacheHit = true;
-        packagedBundlePath = cachedBundle.bundlePath;
+        packaged = cachedBundle;
       } catch {}
     }
 
-    if (desktopAppCacheHit) {
-      if (units.includes("web") && units.includes("server-pack")) {
-        reports.push({
-          unit: "server-client",
-          status: "cache-hit (packaged)",
-          durationMs: 0,
-        });
-      }
+    if (packaged) {
       reports.push({
         unit: "desktop-app",
         status: "cache-hit (in-place)",
         durationMs: performance.now() - started,
       });
     } else {
-      if (units.includes("web") && units.includes("server-pack")) {
-        const syncStarted = performance.now();
-        const clientSyncKey = NodeCrypto.createHash("sha256")
-          .update(`${inputHashes.get("web")}:${inputHashes.get("server-pack")}`)
-          .digest("hex");
-        const status = syncServerClient({
-          repoRoot,
-          cacheRoot,
-          clientSyncKey,
-          state,
-          noCache,
-          deferredRemovals,
-        });
-        reports.push({
-          unit: "server-client",
-          status,
-          durationMs: performance.now() - syncStarted,
-        });
-      }
-
       const desktopBaseDir = NodePath.join(
         cacheRoot,
         "desktop-base",
@@ -1096,6 +1085,7 @@ async function main() {
           prevWebHash: state.targets["desktop-app"]?.webHash ?? "",
           outputAppPath,
           appVersion: desktopBaseMeta.appVersion ?? "0.1.13",
+          signBundle: installRequested ? signMacBundleStable : undefined,
         });
         const manifestPath = NodePath.join(releaseDir, "desktop-artifact.json");
         if (desktopBaseMeta.artifactManifest) {
@@ -1105,29 +1095,20 @@ async function main() {
           });
         }
         markNeverIndex(releaseDir);
-        packagedBundlePath = outputAppPath;
-        const packaged = resolveCachedMacBundleMarkers(
+        hotPatched = true;
+        packaged = resolveCachedMacBundleMarkers(
           repoRoot,
           resolvedPlatform,
           resolvedArch,
           artifactTarget,
         );
-        if (packaged) {
-          const desktopMarkers = readOutputMarkers(repoRoot, packaged.markers);
-          if (desktopMarkers) {
-            state.targets["desktop-app"] = {
-              inputHash: desktopAppHash,
-              webHash: inputHashes.get("web") ?? "",
-              outputMarkers: desktopMarkers,
-            };
-          }
-        }
         reports.push({
           unit: "desktop-app",
           status: "hot-patched",
           durationMs: performance.now() - started,
         });
       } else {
+        syncClient();
         const artifactArgs = [
           "scripts/build-desktop-artifact.ts",
           "--skip-build",
@@ -1155,22 +1136,13 @@ async function main() {
           if (rmMarkers)
             state.targets["resource-monitor"] = { inputHash: rmHash, outputMarkers: rmMarkers };
         }
-        const packaged = resolveCachedMacBundleMarkers(
+        packaged = resolveCachedMacBundleMarkers(
           repoRoot,
           resolvedPlatform,
           resolvedArch,
           artifactTarget,
         );
         if (packaged) {
-          packagedBundlePath = packaged.bundlePath;
-          const desktopMarkers = readOutputMarkers(repoRoot, packaged.markers);
-          if (desktopMarkers) {
-            state.targets["desktop-app"] = {
-              inputHash: desktopAppHash,
-              webHash: inputHashes.get("web") ?? "",
-              outputMarkers: desktopMarkers,
-            };
-          }
           if (
             hostPlatform === "darwin" &&
             resolvedPlatform === "mac" &&
@@ -1206,20 +1178,23 @@ async function main() {
         });
       }
     }
+    if (packaged) {
+      packagedBundlePath = packaged.bundlePath;
+      if (installRequested) {
+        if (!hotPatched) signMacBundleStable(packagedBundlePath, { preserveExisting: true });
+        verifyMacBundleSignature(packagedBundlePath);
+      }
+      const outputMarkers = readOutputMarkers(repoRoot, packaged.markers);
+      if (outputMarkers) {
+        state.targets["desktop-app"] = {
+          inputHash: desktopAppHash,
+          webHash: inputHashes.get("web") ?? "",
+          outputMarkers,
+        };
+      }
+    }
   } else if (units.includes("web") && units.includes("server-pack")) {
-    const syncStarted = performance.now();
-    const clientSyncKey = NodeCrypto.createHash("sha256")
-      .update(`${inputHashes.get("web")}:${inputHashes.get("server-pack")}`)
-      .digest("hex");
-    const status = syncServerClient({
-      repoRoot,
-      cacheRoot,
-      clientSyncKey,
-      state,
-      noCache,
-      deferredRemovals,
-    });
-    reports.push({ unit: "server-client", status, durationMs: performance.now() - syncStarted });
+    syncClient();
   }
 
   saveJsonAtomic(statCachePath, Object.fromEntries(statCache));
@@ -1251,8 +1226,6 @@ async function main() {
         sourceSha = candidate;
       }
     } catch {}
-    // Sign the release bundle itself so the installed copy matches it byte-for-byte.
-    signMacBundleStable(packagedBundlePath);
     const installResult = await installMacDesktopApp({
       srcBundle: packagedBundlePath,
       destAppPath,

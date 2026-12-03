@@ -2870,6 +2870,73 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   };
 });
 
+export const makeCheckpointReader = Effect.gen(function* () {
+  const vcs = yield* VcsProcess.VcsProcess;
+  const run = (
+    input: Pick<VcsProcess.VcsProcessInput, "cwd" | "args" | "maxOutputBytes" | "onStdoutChunk">,
+  ) =>
+    vcs.run({
+      ...input,
+      operation: "GitVcsDriver.readCheckpoints",
+      command: "git",
+      env: { GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
+      outputMode: "error",
+    });
+
+  const listCommits = Effect.fn("GitVcsDriver.listCheckpointCommits")(function* (
+    cwd: string,
+    namespaces: ReadonlyArray<string>,
+  ) {
+    const result = yield* run({
+      cwd,
+      args: ["for-each-ref", "--format=%(refname) %(objectname)", "--", ...namespaces],
+      maxOutputBytes: VcsDriver.CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+    });
+    const commits = new Map<string, string>();
+    for (const line of result.stdout.split("\n")) {
+      const [ref, oid] = line.split(" ");
+      if (ref && oid) commits.set(ref, oid);
+    }
+    return commits;
+  });
+
+  const findFile = Effect.fn("GitVcsDriver.findCheckpointFile")(function* (
+    cwd: string,
+    commitSha: string,
+    relativePath: string,
+  ) {
+    const result = yield* run({
+      cwd,
+      args: ["--literal-pathspecs", "ls-tree", "-z", commitSha, "--", relativePath],
+      maxOutputBytes: 16_384,
+    });
+    const entry = result.stdout.split("\0", 1)[0] ?? "";
+    const tab = entry.indexOf("\t");
+    if (tab === -1 || entry.slice(tab + 1) !== relativePath) return null;
+    const [mode, type, oid] = entry.slice(0, tab).split(" ");
+    return type === "blob" && oid
+      ? { oid, regular: mode === "100644" || mode === "100755", executable: mode === "100755" }
+      : null;
+  });
+
+  const readBlob = Effect.fn("GitVcsDriver.readCheckpointBlob")(function* (
+    cwd: string,
+    oid: string,
+    maxOutputBytes: number,
+  ) {
+    const chunks: Buffer[] = [];
+    yield* run({
+      cwd,
+      args: ["cat-file", "blob", oid],
+      maxOutputBytes,
+      onStdoutChunk: (chunk) => chunks.push(Buffer.from(chunk)),
+    });
+    return Buffer.concat(chunks);
+  });
+
+  return { listCommits, findFile, readBlob };
+});
+
 export const makeVcsDriver = Effect.gen(function* () {
   const driver = yield* makeVcsDriverShape();
   return VcsDriver.VcsDriver.of(driver);
