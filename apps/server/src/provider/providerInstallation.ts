@@ -1,6 +1,5 @@
 import {
   AntigravitySettings,
-  CodexSettings,
   ProviderDriverKind,
   type ProviderInstallCancelInput,
   type ProviderInstallState,
@@ -18,7 +17,6 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import * as CodexInstallation from "./CodexInstallation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
@@ -28,7 +26,6 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 
 const ANTIGRAVITY = ProviderDriverKind.make("antigravity");
 const hasBinaryPath = Schema.is(Schema.Struct({ binaryPath: Schema.String }));
-const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const decodeAntigravitySettings = Schema.decodeUnknownEffect(AntigravitySettings);
 
 export class ProviderInstallation extends Context.Service<
@@ -51,7 +48,6 @@ export class ProviderInstallation extends Context.Service<
 
 const make = Effect.fn("makeProviderInstallation")(function* () {
   const antigravityInstallation = yield* AntigravityInstallation.AntigravityInstallation;
-  const codexInstallation = yield* CodexInstallation.CodexInstallation;
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -84,15 +80,14 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     managedOnly = false,
   ) {
     const instance = yield* instances.getInstance(instanceId);
-    const isCodex = instance?.driverKind === ProviderDriverKind.make("codex");
-    if (instance?.driverKind !== ANTIGRAVITY && !isCodex) {
+    if (instance?.driverKind !== ANTIGRAVITY) {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
         detail: "Managed installation is not available for this provider instance.",
       });
     }
-    const installation = isCodex ? codexInstallation : antigravityInstallation;
+    const installation = antigravityInstallation;
     const entries = yield* readEntries(instanceId, operation);
     const invalidConfig = () =>
       new ProviderSetupError({
@@ -100,21 +95,10 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         operation,
         detail: "The provider instance configuration is invalid.",
       });
-    const config = isCodex
-      ? yield* decodeCodexSettings(entries[instanceId]?.config ?? {}).pipe(
-          Effect.mapError(invalidConfig),
-        )
-      : yield* decodeAntigravitySettings(entries[instanceId]?.config ?? {}).pipe(
-          Effect.mapError(invalidConfig),
-        );
-    if (isCodex && (!("setupMode" in config) || config.setupMode !== "managed")) {
-      return yield* new ProviderSetupError({
-        instanceId,
-        operation,
-        detail: "Choose managed setup to install Codex in T3 Code.",
-      });
-    }
-    if (managedOnly && config.binaryPath && (!isCodex || config.binaryPath !== "codex")) {
+    const config = yield* decodeAntigravitySettings(entries[instanceId]?.config ?? {}).pipe(
+      Effect.mapError(invalidConfig),
+    );
+    if (managedOnly && config.binaryPath) {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
@@ -127,11 +111,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
 
   const failure =
     (instanceId: ProviderInstanceId) =>
-    (
-      error:
-        | AntigravityInstallation.AntigravityInstallationError
-        | CodexInstallation.CodexInstallationError,
-    ) =>
+    (error: AntigravityInstallation.AntigravityInstallationError) =>
       new ProviderSetupError({ instanceId, operation: error.operation, detail: error.detail });
 
   // Every instance without a custom executable runs the one managed runtime, so an install

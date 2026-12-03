@@ -43,7 +43,7 @@ export const isWindowsCommandNotFound = Effect.fn("isWindowsCommandNotFound")(fu
 });
 
 export const DEFAULT_TIMEOUT_MS = 4_000;
-export const AUTH_PROBE_TIMEOUT_MS = 10_000;
+const _AUTH_PROBE_TIMEOUT_MS = 10_000;
 
 export const resolveProviderProbeTimeoutMs = (
   provider: string,
@@ -238,7 +238,7 @@ export function providerModelsFromSettings(
   return [...resolvedBuiltInModels, ...customEntries];
 }
 
-export function buildSelectOptionDescriptor(input: {
+function _buildSelectOptionDescriptor(input: {
   readonly id: string;
   readonly label: string;
   readonly options:
@@ -272,7 +272,7 @@ export function buildSelectOptionDescriptor(input: {
   };
 }
 
-export function buildBooleanOptionDescriptor(input: {
+function _buildBooleanOptionDescriptor(input: {
   readonly id: string;
   readonly label: string;
   readonly currentValue?: boolean;

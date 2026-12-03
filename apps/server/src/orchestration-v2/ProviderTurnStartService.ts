@@ -1,4 +1,3 @@
-import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -38,10 +37,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
-import {
-  CLAUDE_PROVIDER,
-  CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
-} from "./Adapters/ClaudeAdapterV2.ts";
+const CLAUDE_PROVIDER = "claudeAgent";
+const CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL = "Claude query ended before turn completed.";
 import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -2031,9 +2028,7 @@ export const layer: Layer.Layer<
             (item) =>
               item.type === "error" &&
               item.nodeId === previous.rootNodeId &&
-              (item.failure.code === "invalid_encrypted_content" ||
-                classifyCodexManagedError(item.failure.message)?.code ===
-                  "invalid_encrypted_content"),
+              item.failure.code === "invalid_encrypted_content",
           );
         });
         const failForPendingWork = loadFromProvider(

@@ -1,7 +1,7 @@
 import { claudeBackgroundWakeResultLabel } from "../../../Adapters/ClaudeAdapterV2.testkit.ts";
 import type { OrchestratorFixtureInput } from "../shared.ts";
 
-export const CLAUDE_NESTED_BACKGROUND_SUBAGENT_WAKE_PROMPT = [
+const CLAUDE_NESTED_BACKGROUND_SUBAGENT_WAKE_PROMPT = [
   "Live-test a background subagent that starts its own background subagent. Do exactly this, with no extra steps.",
   "",
   '1) Use the Agent tool with subagent_type "general-purpose" and run_in_background set to true to launch ONE subagent with this prompt:',

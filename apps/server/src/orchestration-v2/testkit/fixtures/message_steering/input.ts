@@ -17,7 +17,7 @@ export function messageSteeringInput(): OrchestratorFixtureInput {
   };
 }
 
-export function messageRestartInput(): OrchestratorFixtureInput {
+function _messageRestartInput(): OrchestratorFixtureInput {
   return {
     steps: [
       { type: "message", text: MESSAGE_STEERING_INITIAL_PROMPT },

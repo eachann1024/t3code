@@ -51,7 +51,7 @@ export function writeFakeCli(options: FakeCliOptions): string {
   return launcherPath;
 }
 
-export function execScriptSource(options: {
+function _execScriptSource(options: {
   readonly scriptPath: string;
   readonly expectedArgs?: ReadonlyArray<string>;
 }): string {

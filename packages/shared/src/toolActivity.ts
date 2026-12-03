@@ -71,7 +71,7 @@ export function describeDynamicToolTitle(
   return skill === undefined ? undefined : { kind: "skill", name: skill.name };
 }
 
-export function dynamicToolTitle(
+function _dynamicToolTitle(
   toolName: string | null | undefined,
   input: unknown,
   retainedTitle?: string | null,

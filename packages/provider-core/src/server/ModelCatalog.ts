@@ -37,7 +37,7 @@ export class ModelCatalog extends Context.Service<
   }
 >()("@t3tools/provider-core/server/ModelCatalog") {}
 
-export const catalogServerModel = (
+const _catalogServerModel = (
   catalog: ProviderCatalog,
   entry: ProviderCatalogModel,
 ): ServerProviderModel => ({

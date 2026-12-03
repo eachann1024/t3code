@@ -1,4 +1,4 @@
-import { FORK_APP_NAME, FORK_APP_SHORT_NAME, FORK_APP_SUFFIX_NAME } from "./brand.ts";
+import { FORK_APP_NAME } from "./brand.ts";
 
 export interface BrandReplacementRule {
   readonly file: string;
@@ -277,42 +277,6 @@ export const SERVER_BRAND_REPLACEMENTS: ReadonlyArray<BrandReplacementRule> = [
     file: "apps/server/src/cli/up.ts",
     find: '"Set up remote access and the T3 Code background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns."',
     replace: `"Set up remote access and the ${FORK_APP_NAME} background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns."`,
-    expectedMatches: 1,
-  },
-  {
-    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
-    find: `"Returning to T3 Code. You're ready to continue."`,
-    replace: `"Returning to ${FORK_APP_NAME}. You're ready to continue."`,
-    expectedMatches: 1,
-  },
-  {
-    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
-    find: '"Return to T3 Code to continue. You can close this tab."',
-    replace: `"Return to ${FORK_APP_NAME} to continue. You can close this tab."`,
-    expectedMatches: 1,
-  },
-  {
-    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
-    find: '"Return to T3 Code and try signing in again."',
-    replace: `"Return to ${FORK_APP_NAME} and try signing in again."`,
-    expectedMatches: 1,
-  },
-  {
-    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
-    find: "<title>${escapeHtml(title)} · T3 Code</title>",
-    replace: `<title>\${escapeHtml(title)} · ${FORK_APP_NAME}</title>`,
-    expectedMatches: 1,
-  },
-  {
-    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
-    find: '<div class="brand"><strong>T3</strong> Code</div>',
-    replace: `<div class="brand"><strong>${FORK_APP_SHORT_NAME}</strong> ${FORK_APP_SUFFIX_NAME}</div>`,
-    expectedMatches: 1,
-  },
-  {
-    file: "apps/server/src/provider/CodexAuthCallbackPage.ts",
-    find: "Return to T3 Code</a>",
-    replace: `Return to ${FORK_APP_NAME}</a>`,
     expectedMatches: 1,
   },
   {
