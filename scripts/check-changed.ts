@@ -351,6 +351,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
 
   // React Compiler coverage compiles every client source file, so run only the
   // changed files' cases. File filters mirror each coverage test.
+  const presentTests = yield* Effect.filter(
+    ["apps/web/src/reactCompilerCoverage.test.ts"],
+    (file) => fs.exists(inRoot(file)),
+  );
   const compilerApps = [
     {
       test: "apps/web/src/reactCompilerCoverage.test.ts",
@@ -363,6 +367,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       always: [],
     },
   ].flatMap(({ test, root: appRoot, name, compiled, always }) => {
+    // The fork removed test files; skip coverage whose test is gone.
+    if (!presentTests.includes(test)) return [];
     const changed = files.filter((file) => file.startsWith(appRoot) && compiled(file));
     if (changed.length === 0) return [];
     const names = changed
