@@ -13372,357 +13372,397 @@ const make = Effect.fn("BotCollabService.make")(function* (
       });
       yield* publishSnapshot;
 
-      const ensured = yield* ensureHome(bot);
-      const files = yield* Effect.tryPromise({
-        try: () => BotHome.readBotFiles(ensured.homeDir),
-        catch: fileFailure("read"),
-      });
-      const [memoryLines, items, tasks, records, unreadQuietEvents, storeSnapshot] =
-        yield* Effect.all([
-          store.listMemoryLines(bot.id),
-          store.listItemsByBot(bot.id),
-          store.listTasksByCoordinator(bot.homeThreadId),
-          threadManagement
-            .getThreadRecords(homeThreadId, ["runs", "messages"], { latestRunLimit: 24 })
-            .pipe(Effect.orElseSucceed(() => null)),
-          store.listUndeliveredQuietEvents(bot.homeThreadId),
-          store.getSnapshot({ coordinatorThreadId: bot.homeThreadId }),
-        ]);
-
-      const recentQuickAsks = storeSnapshot.timelineRecords
-        .filter(
-          (row) =>
-            row.kind === "quick_ask" &&
-            row.id !== askId &&
-            (row.status === "done" || row.status === "escalated") &&
-            row.detail !== null &&
-            row.detail.trim().length > 0,
-        )
-        .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
-        .slice(-4)
-        .map((row) => ({
-          prompt: row.title,
-          answer: row.detail ?? "",
-          escalated: row.status === "escalated",
-        }));
-
-      const activeItems = items
-        .filter((item) => item.state !== "done" && item.state !== "dropped")
-        .map((item) => ({
-          number: item.number,
-          state: item.state,
-          title: item.title,
-          workerLabel: item.assigneeLabel,
-        }));
-      const itemNumberByTaskId = new Map<string, number>();
-      for (const item of items) {
-        for (const taskId of itemWorkerTaskIds(item)) {
-          itemNumberByTaskId.set(taskId, item.number);
-        }
-      }
-      const activeTasks = tasks
-        .filter((task) => ACTIVE_TASK_STATUSES.has(task.status))
-        .map((task) => ({
-          title: task.title,
-          status: task.status,
-          itemNumber: itemNumberByTaskId.get(task.id) ?? null,
-        }));
-
-      const completedRuns = (records?.runs ?? [])
-        .filter(
-          (run) =>
-            run.status === "completed" &&
-            !isWrapUpMessageId(String(run.userMessageId)) &&
-            !String(run.userMessageId).startsWith(BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX),
-        )
-        .toSorted((a, b) => a.ordinal - b.ordinal)
-        .slice(-6);
-      const messagesByRunId = new Map<
-        string,
-        Array<{ readonly role: string; readonly text: string }>
-      >();
-      for (const msg of records?.messages ?? []) {
-        if (msg.runId === null) continue;
-        const key = String(msg.runId);
-        const list = messagesByRunId.get(key) ?? [];
-        list.push({ role: msg.role, text: msg.text });
-        messagesByRunId.set(key, list);
-      }
-      const recentTurns = completedRuns.map((run) => {
-        const msgs = messagesByRunId.get(String(run.id)) ?? [];
-        const userText = msgs
-          .filter((m) => m.role === "user")
-          .map((m) => m.text)
-          .join("\n");
-        const assistantText = msgs
-          .filter((m) => m.role === "assistant")
-          .map((m) => m.text)
-          .join("\n");
-        return { userText, assistantText };
-      });
-
-      const snapshotAt = yield* nowIso;
-      const snapshot = BotHome.buildQuickAskContextSnapshot({
-        botName: bot.name,
-        snapshotAt,
-        mainSessionRunning: shell.activeRunId !== null,
-        soul: files.soul,
-        memoryLines,
-        activeItems,
-        activeTasks,
-        recentTurns,
-        unreadQuietEvents,
-        recentQuickAsks,
-      });
-
-      const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
-      const routed = bot.workerModelSelection ? routedModelsFor(table, "chore") : [];
-      const providers = yield* providersRegistry.getProviders;
-      const supportsNativeTextGen = (selection: ModelSelection): boolean => {
-        const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
-        return (
-          provider?.enabled === true &&
-          provider.installed &&
-          provider.auth.status !== "unauthenticated" &&
-          isProviderAvailable(provider) &&
-          isProviderTextGenerationCapable(provider) &&
-          provider.models.find((m) => m.slug === selection.model)?.supportsTextGeneration !== false
-        );
-      };
-      const queuedSelections = fallbackModelQueue(
-        bot.workerModelSelection,
-        routed,
-        shell.modelSelection,
+      let timelineSettled = false;
+      const markQuickAskErrorIfUnsettled = Effect.fnUntraced(
+        function* (detail: string) {
+          if (timelineSettled) return;
+          timelineSettled = true;
+          yield* store.updateTimelineRecord({
+            id: askId,
+            status: "error",
+            detail,
+            now: yield* nowIso,
+          });
+          yield* publishSnapshot;
+        },
+        (effect) => Effect.ignore(effect),
       );
-      const orderedSelections = [
-        ...queuedSelections.filter(supportsNativeTextGen),
-        ...queuedSelections.filter((selection) => !supportsNativeTextGen(selection)),
-      ];
-      const candidates: Array<WorkerCandidate> = orderedSelections.map((selection) => ({
-        kind: "queue",
-        key: workerModelKey(selection),
-        selection,
-      }));
-      const cwd = pathService.join(serverConfig.stateDir, "bot-collab", "quick-ask-cwd");
-      yield* fs
-        .makeDirectory(cwd, { recursive: true })
-        .pipe(Effect.mapError(fileFailure("create")));
-      const fullPrompt = [
-        snapshot,
-        "",
-        "Owner's quick question:",
-        input.prompt,
-        "",
-        "Reply concisely in first person in the Bot's voice (matching SOUL and the owner's language), like a responsive teammate chatting directly in the same dialog.",
-        '- If the owner is asking a read-only question, status check, or clarification answerable from the snapshot: answer directly and set "needsMainBot": false.',
-        '- If the owner is asking you to DO something that requires tools/execution (edit files, run commands, log in, inspect live files/terminal, change or cancel ongoing work, dispatch workers, save memory): STILL reply naturally in one short friendly sentence first acknowledging what you\'ll do right after the current step finishes, and set "needsMainBot": true.',
-        'Return ONLY JSON: {"answer": "...", "needsMainBot": false} (or true). Do not include Markdown fences or commentary.',
-      ].join("\n");
 
-      let activeCandidate: ModelSelection | null = null;
-      let lastErrorSummary: string | null = null;
-      const triedKeys: Array<string> = [];
+      return yield* Effect.gen(function* () {
+        const ensured = yield* ensureHome(bot);
+        const files = yield* Effect.tryPromise({
+          try: () => BotHome.readBotFiles(ensured.homeDir),
+          catch: fileFailure("read"),
+        });
+        const [memoryLines, items, tasks, records, unreadQuietEvents, storeSnapshot] =
+          yield* Effect.all([
+            store.listMemoryLines(bot.id),
+            store.listItemsByBot(bot.id),
+            store.listTasksByCoordinator(bot.homeThreadId),
+            threadManagement
+              .getThreadRecords(homeThreadId, ["runs", "messages"], { latestRunLimit: 24 })
+              .pipe(Effect.orElseSucceed(() => null)),
+            store.listUndeliveredQuietEvents(bot.homeThreadId),
+            store.getSnapshot({ coordinatorThreadId: bot.homeThreadId }),
+          ]);
 
-      const runCandidates = Effect.gen(function* () {
-        while (true) {
-          const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
-          const cooldowns = yield* activeCooldownMap;
-          const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
-          if (picked.kind === "exhausted") {
-            return null;
+        const recentQuickAsks = storeSnapshot.timelineRecords
+          .filter(
+            (row) =>
+              row.kind === "quick_ask" &&
+              row.id !== askId &&
+              (row.status === "done" || row.status === "escalated") &&
+              row.detail !== null &&
+              row.detail.trim().length > 0,
+          )
+          .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
+          .slice(-4)
+          .map((row) => ({
+            prompt: row.title,
+            answer: row.detail ?? "",
+            escalated: row.status === "escalated",
+          }));
+
+        const activeItems = items
+          .filter((item) => item.state !== "done" && item.state !== "dropped")
+          .map((item) => ({
+            number: item.number,
+            state: item.state,
+            title: item.title,
+            workerLabel: item.assigneeLabel,
+          }));
+        const itemNumberByTaskId = new Map<string, number>();
+        for (const item of items) {
+          for (const taskId of itemWorkerTaskIds(item)) {
+            itemNumberByTaskId.set(taskId, item.number);
           }
-          if (picked.kind === "wait_cooldown") {
-            const nowMs = yield* Clock.currentTimeMillis;
-            const delayMs = Math.max(1, picked.wakeAtMs - nowMs);
-            yield* Effect.sleep(Duration.millis(delayMs));
-            continue;
-          }
-          const candidateSelection = picked.candidate.selection!;
-          if (picked.candidate.key !== workerModelKey(shell.modelSelection)) {
-            const availability = yield* pickWorkerDefault({
-              projectId: ProjectId.make(bot.projectId),
-              saved: candidateSelection,
-              session: shell.modelSelection,
-            });
-            if (
-              availability.fallback !== null &&
-              candidates.some((c) => c.key === workerModelKey(shell.modelSelection))
-            ) {
+        }
+        const activeTasks = tasks
+          .filter((task) => ACTIVE_TASK_STATUSES.has(task.status))
+          .map((task) => ({
+            title: task.title,
+            status: task.status,
+            itemNumber: itemNumberByTaskId.get(task.id) ?? null,
+          }));
+
+        const completedRuns = (records?.runs ?? [])
+          .filter(
+            (run) =>
+              run.status === "completed" &&
+              !isWrapUpMessageId(String(run.userMessageId)) &&
+              !String(run.userMessageId).startsWith(BotWrapUp.WRAP_UP_REBUILD_MESSAGE_PREFIX),
+          )
+          .toSorted((a, b) => a.ordinal - b.ordinal)
+          .slice(-6);
+        const messagesByRunId = new Map<
+          string,
+          Array<{ readonly role: string; readonly text: string }>
+        >();
+        for (const msg of records?.messages ?? []) {
+          if (msg.runId === null) continue;
+          const key = String(msg.runId);
+          const list = messagesByRunId.get(key) ?? [];
+          list.push({ role: msg.role, text: msg.text });
+          messagesByRunId.set(key, list);
+        }
+        const recentTurns = completedRuns.map((run) => {
+          const msgs = messagesByRunId.get(String(run.id)) ?? [];
+          const userText = msgs
+            .filter((m) => m.role === "user")
+            .map((m) => m.text)
+            .join("\n");
+          const assistantText = msgs
+            .filter((m) => m.role === "assistant")
+            .map((m) => m.text)
+            .join("\n");
+          return { userText, assistantText };
+        });
+
+        const snapshotAt = yield* nowIso;
+        const snapshot = BotHome.buildQuickAskContextSnapshot({
+          botName: bot.name,
+          snapshotAt,
+          mainSessionRunning: shell.activeRunId !== null,
+          soul: files.soul,
+          memoryLines,
+          activeItems,
+          activeTasks,
+          recentTurns,
+          unreadQuietEvents,
+          recentQuickAsks,
+        });
+
+        const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
+        const routed = bot.workerModelSelection ? routedModelsFor(table, "chore") : [];
+        const providers = yield* providersRegistry.getProviders;
+        const supportsNativeTextGen = (selection: ModelSelection): boolean => {
+          const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
+          return (
+            provider?.enabled === true &&
+            provider.installed &&
+            provider.auth.status !== "unauthenticated" &&
+            isProviderAvailable(provider) &&
+            isProviderTextGenerationCapable(provider) &&
+            provider.models.find((m) => m.slug === selection.model)?.supportsTextGeneration !==
+              false
+          );
+        };
+        const queuedSelections = fallbackModelQueue(
+          bot.workerModelSelection,
+          routed,
+          shell.modelSelection,
+        );
+        const orderedSelections = [
+          ...queuedSelections.filter(supportsNativeTextGen),
+          ...queuedSelections.filter((selection) => !supportsNativeTextGen(selection)),
+        ];
+        const candidates: Array<WorkerCandidate> = orderedSelections.map((selection) => ({
+          kind: "queue",
+          key: workerModelKey(selection),
+          selection,
+        }));
+        const cwd = pathService.join(serverConfig.stateDir, "bot-collab", "quick-ask-cwd");
+        yield* fs
+          .makeDirectory(cwd, { recursive: true })
+          .pipe(Effect.mapError(fileFailure("create")));
+        const fullPrompt = [
+          snapshot,
+          "",
+          "Owner's quick question:",
+          input.prompt,
+          "",
+          "Reply concisely in first person in the Bot's voice (matching SOUL and the owner's language), like a responsive teammate chatting directly in the same dialog.",
+          '- If the owner is asking a read-only question, status check, or clarification answerable from the snapshot: answer directly and set "needsMainBot": false.',
+          '- If the owner is asking you to DO something that requires tools/execution (edit files, run commands, log in, inspect live files/terminal, change or cancel ongoing work, dispatch workers, save memory): STILL reply naturally in one short friendly sentence first acknowledging what you\'ll do right after the current step finishes, and set "needsMainBot": true.',
+          'Return ONLY JSON: {"answer": "...", "needsMainBot": false} (or true). Do not include Markdown fences or commentary.',
+        ].join("\n");
+
+        let activeCandidate: ModelSelection | null = null;
+        let lastErrorSummary: string | null = null;
+        const triedKeys: Array<string> = [];
+
+        const runCandidates = Effect.gen(function* () {
+          while (true) {
+            const orderedUntried = orderUntriedCandidates(candidates, triedKeys);
+            const cooldowns = yield* activeCooldownMap;
+            const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
+            if (picked.kind === "exhausted") {
+              return null;
+            }
+            if (picked.kind === "wait_cooldown") {
+              const nowMs = yield* Clock.currentTimeMillis;
+              const delayMs = Math.max(1, picked.wakeAtMs - nowMs);
+              yield* Effect.sleep(Duration.millis(delayMs));
+              continue;
+            }
+            const candidateSelection = picked.candidate.selection!;
+            if (picked.candidate.key !== workerModelKey(shell.modelSelection)) {
+              const availability = yield* pickWorkerDefault({
+                projectId: ProjectId.make(bot.projectId),
+                saved: candidateSelection,
+                session: shell.modelSelection,
+              });
+              if (
+                availability.fallback !== null &&
+                candidates.some((c) => c.key === workerModelKey(shell.modelSelection))
+              ) {
+                yield* recordWorkerModelCooldown({
+                  instanceId: candidateSelection.instanceId,
+                  model: candidateSelection.model,
+                  reason: `model_not_found: ${availability.fallback.reason}`,
+                });
+                triedKeys.push(picked.candidate.key);
+                continue;
+              }
+            }
+            activeCandidate = candidateSelection;
+            const attempt = yield* textGenerationOption.value
+              .generateStructured({
+                cwd,
+                prompt: fullPrompt,
+                outputSchema: QuickAskStructuredOutput,
+                modelSelection: candidateSelection,
+              })
+              .pipe(Effect.result);
+            activeCandidate = null;
+            if (Result.isSuccess(attempt)) {
+              const text = attempt.success.answer.trim();
+              if (text.length > 0) {
+                return {
+                  answer: text,
+                  needsMainBot: attempt.success.needsMainBot === true,
+                  modelLabel: candidateSelection.model,
+                };
+              }
+              triedKeys.push(picked.candidate.key);
+              lastErrorSummary = "model returned an empty answer";
+              continue;
+            }
+            const errText = extractErrorMessageChain(attempt.failure);
+            const classified = classifyRetryableModelError(errText);
+            triedKeys.push(picked.candidate.key);
+            if (errText.length > 0) {
+              lastErrorSummary = errText.slice(0, 200);
+            }
+            if (classified !== null) {
               yield* recordWorkerModelCooldown({
                 instanceId: candidateSelection.instanceId,
                 model: candidateSelection.model,
-                reason: `model_not_found: ${availability.fallback.reason}`,
-              });
-              triedKeys.push(picked.candidate.key);
-              continue;
-            }
-          }
-          activeCandidate = candidateSelection;
-          const attempt = yield* textGenerationOption.value
-            .generateStructured({
-              cwd,
-              prompt: fullPrompt,
-              outputSchema: QuickAskStructuredOutput,
-              modelSelection: candidateSelection,
-            })
-            .pipe(Effect.result);
-          activeCandidate = null;
-          if (Result.isSuccess(attempt)) {
-            const text = attempt.success.answer.trim();
-            if (text.length > 0) {
-              return {
-                answer: text,
-                needsMainBot: attempt.success.needsMainBot === true,
-                modelLabel: candidateSelection.model,
-              };
-            }
-            triedKeys.push(picked.candidate.key);
-            lastErrorSummary = "model returned an empty answer";
-            continue;
-          }
-          const errText = extractErrorMessageChain(attempt.failure);
-          const classified = classifyRetryableModelError(errText);
-          triedKeys.push(picked.candidate.key);
-          if (errText.length > 0) {
-            lastErrorSummary = errText.slice(0, 200);
-          }
-          if (classified !== null) {
-            yield* recordWorkerModelCooldown({
-              instanceId: candidateSelection.instanceId,
-              model: candidateSelection.model,
-              reason: `${classified.category}: ${classified.detail}`,
-            });
-          }
-        }
-      });
-
-      const generated = yield* runCandidates.pipe(
-        Effect.timeout(Duration.seconds(60)),
-        Effect.catchCause((cause) =>
-          Effect.gen(function* () {
-            if (
-              activeCandidate !== null &&
-              (Cause.isTimeoutError(cause) || /timeout/i.test(String(cause)))
-            ) {
-              yield* recordWorkerModelCooldown({
-                instanceId: activeCandidate.instanceId,
-                model: activeCandidate.model,
-                reason: "timeout: quick ask timed out",
+                reason: `${classified.category}: ${classified.detail}`,
               });
             }
-            yield* Effect.logWarning("bot quick ask failed", { botId: bot.id, cause });
-            return null;
-          }),
-        ),
-      );
-
-      if (generated === null) {
-        const errorMessage = lastErrorSummary
-          ? `Quick ask could not generate an answer right now: ${lastErrorSummary}`
-          : "Quick ask could not generate an answer right now.";
-        yield* store.updateTimelineRecord({
-          id: askId,
-          status: "error",
-          detail: errorMessage,
-          now: yield* nowIso,
+          }
         });
-        yield* publishSnapshot;
-        return yield* makeBotCollabError("invalid_state", errorMessage);
-      }
 
-      const shouldEscalate = generated.needsMainBot && input.autoEscalate !== false;
-      let escalated = false;
-      if (shouldEscalate) {
-        escalated = yield* queueOwnerFollowUpToMainBot({
-          bot,
-          prompt: input.prompt,
-          quickAnswer: generated.answer,
-          askId,
-        }).pipe(
-          Effect.as(true),
+        const generated = yield* runCandidates.pipe(
+          Effect.timeout(Duration.seconds(60)),
           Effect.catchCause((cause) =>
-            Effect.logWarning("failed to auto-escalate quick ask to main bot", {
-              botId: bot.id,
-              askId,
-              cause,
-            }).pipe(Effect.as(false)),
+            Effect.gen(function* () {
+              if (
+                activeCandidate !== null &&
+                (Cause.isTimeoutError(cause) || /timeout/i.test(String(cause)))
+              ) {
+                yield* recordWorkerModelCooldown({
+                  instanceId: activeCandidate.instanceId,
+                  model: activeCandidate.model,
+                  reason: "timeout: quick ask timed out",
+                });
+              }
+              yield* Effect.logWarning("bot quick ask failed", { botId: bot.id, cause });
+              return null;
+            }),
           ),
         );
-      }
 
-      const summarySynced = escalated
-        ? true
-        : yield* recordQuiet({
-            threadId: bot.homeThreadId,
-            dedupeKey: `quick-ask:${askId}`,
-            line: BotHome.formatQuickAskDigestLine({
-              question: input.prompt,
-              answer: generated.answer,
-            }),
+        if (generated === null) {
+          const errorMessage = lastErrorSummary
+            ? `Quick ask could not generate an answer right now: ${lastErrorSummary}`
+            : "Quick ask could not generate an answer right now.";
+          timelineSettled = true;
+          yield* store.updateTimelineRecord({
+            id: askId,
+            status: "error",
+            detail: errorMessage,
+            now: yield* nowIso,
+          });
+          yield* publishSnapshot;
+          return yield* makeBotCollabError("invalid_state", errorMessage);
+        }
+
+        const shouldEscalate = generated.needsMainBot && input.autoEscalate !== false;
+        let escalated = false;
+        if (shouldEscalate) {
+          escalated = yield* queueOwnerFollowUpToMainBot({
+            bot,
+            prompt: input.prompt,
+            quickAnswer: generated.answer,
+            askId,
           }).pipe(
             Effect.as(true),
             Effect.catchCause((cause) =>
-              Effect.logWarning("failed to record quick ask quiet digest", {
+              Effect.logWarning("failed to auto-escalate quick ask to main bot", {
                 botId: bot.id,
                 askId,
                 cause,
               }).pipe(Effect.as(false)),
             ),
           );
+        }
 
-      yield* store.updateTimelineRecord({
-        id: askId,
-        status: escalated ? "escalated" : "done",
-        detail: generated.answer,
-        secondaryDetail: generated.modelLabel,
-        noActionNeeded: !escalated,
-        now: yield* nowIso,
-      });
-      yield* publishSnapshot;
+        const summarySynced = escalated
+          ? true
+          : yield* recordQuiet({
+              threadId: bot.homeThreadId,
+              dedupeKey: `quick-ask:${askId}`,
+              line: BotHome.formatQuickAskDigestLine({
+                question: input.prompt,
+                answer: generated.answer,
+              }),
+            }).pipe(
+              Effect.as(true),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("failed to record quick ask quiet digest", {
+                  botId: bot.id,
+                  askId,
+                  cause,
+                }).pipe(Effect.as(false)),
+              ),
+            );
 
-      return {
-        askId,
-        snapshotAt,
-        answer: generated.answer,
-        summarySynced,
-        modelLabel: generated.modelLabel,
-        escalated,
-        timelineRecordId: askId,
-      };
+        timelineSettled = true;
+        yield* store.updateTimelineRecord({
+          id: askId,
+          status: escalated ? "escalated" : "done",
+          detail: generated.answer,
+          secondaryDetail: generated.modelLabel,
+          noActionNeeded: !escalated,
+          now: yield* nowIso,
+        });
+        yield* publishSnapshot;
+
+        return {
+          askId,
+          snapshotAt,
+          answer: generated.answer,
+          summarySynced,
+          modelLabel: generated.modelLabel,
+          escalated,
+          timelineRecordId: askId,
+        };
+      }).pipe(
+        Effect.tapCause((cause) => {
+          const message = extractErrorMessageChain(cause);
+          return markQuickAskErrorIfUnsettled(
+            message.length > 0 ? `Quick ask failed: ${message.slice(0, 200)}` : "Quick ask failed.",
+          );
+        }),
+        Effect.onInterrupt(() => markQuickAskErrorIfUnsettled("Quick ask was interrupted.")),
+      );
     },
   );
+
+  const quickAskEscalateLocks = new Map<string, Semaphore.Semaphore>();
 
   const escalateQuickAsk: BotCollabService["Service"]["escalateQuickAsk"] = Effect.fn(
     "BotCollabService.escalateQuickAsk",
   )(function* (input) {
-    const bot = yield* store.getBot(input.botId);
-    if (!bot || bot.deletedAt !== null) {
-      return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
-    }
-    const record = yield* store.getTimelineRecord(input.timelineRecordId);
-    if (!record || record.botId !== bot.id || record.kind !== "quick_ask") {
-      return yield* makeBotCollabError(
-        "invalid_state",
-        `Quick ask record ${input.timelineRecordId} was not found for bot ${bot.id}.`,
-      );
-    }
-    if (record.status === "escalated") {
-      return { ok: true, alreadyEscalated: true };
-    }
-    yield* queueOwnerFollowUpToMainBot({
-      bot,
-      prompt: record.title,
-      quickAnswer: record.detail ?? "",
-      askId: record.id,
-    });
-    yield* store.updateTimelineRecord({
-      id: record.id,
-      status: "escalated",
-      noActionNeeded: false,
-      now: yield* nowIso,
-    });
-    yield* publishSnapshot;
-    return { ok: true, alreadyEscalated: false };
+    return yield* withKeyedLock(
+      quickAskEscalateLocks,
+      input.timelineRecordId,
+      Effect.gen(function* () {
+        const bot = yield* store.getBot(input.botId);
+        if (!bot || bot.deletedAt !== null) {
+          return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
+        }
+        const record = yield* store.getTimelineRecord(input.timelineRecordId);
+        if (!record || record.botId !== bot.id || record.kind !== "quick_ask") {
+          return yield* makeBotCollabError(
+            "invalid_state",
+            `Quick ask record ${input.timelineRecordId} was not found for bot ${bot.id}.`,
+          );
+        }
+        if (record.status === "escalated") {
+          return { ok: true, alreadyEscalated: true };
+        }
+        if (record.status === "loading") {
+          return yield* makeBotCollabError("invalid_state", "Quick reply is still in progress.");
+        }
+        yield* queueOwnerFollowUpToMainBot({
+          bot,
+          prompt: record.title,
+          quickAnswer: record.status === "done" ? (record.detail ?? "") : "",
+          askId: record.id,
+        });
+        yield* store.updateTimelineRecord({
+          id: record.id,
+          status: "escalated",
+          noActionNeeded: false,
+          now: yield* nowIso,
+        });
+        yield* publishSnapshot;
+        return { ok: true, alreadyEscalated: false };
+      }),
+    );
   });
 
   const triggerDeterministicWrapUp: BotCollabService["Service"]["triggerDeterministicWrapUp"] =
