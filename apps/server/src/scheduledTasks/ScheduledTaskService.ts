@@ -44,6 +44,7 @@ import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Duration from "effect/Duration";
@@ -513,6 +514,7 @@ export class BotEventRoutePaused extends Schema.TaggedError<BotEventRoutePaused>
   "BotEventRoutePaused",
   { message: Schema.String },
 ) {}
+const isBotEventRoutePaused = Schema.is(BotEventRoutePaused);
 export type BotEventRouteError = ScheduledTaskError | BotEventRouteRejected | BotEventRoutePaused;
 
 export interface BotEventRouteResult {
@@ -1454,6 +1456,8 @@ export const layer = Layer.effect(
       return deliveryId;
     });
 
+    const incrementPollAttempts = sql`json_set(request_json, '$.attempts', COALESCE(json_extract(request_json, '$.attempts'), 0) + 1)`;
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
       trigger: "scheduled" | "manual" | "webhook",
@@ -1467,6 +1471,7 @@ export const layer = Layer.effect(
       const startedAt = yield* localNow;
       const startedAtIso = iso(startedAt);
       let pollSourceRevision: number | undefined;
+      let immediatePollDeliveryId: string | undefined;
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
         const activeRow = yield* findTaskRow(task.id);
@@ -1910,6 +1915,7 @@ export const layer = Layer.effect(
             );
           if (deliveryId === null)
             return yield* finishWithoutThread("failed", "The poll source was changed or paused.");
+          immediatePollDeliveryId = deliveryId;
           pending = {
             kind: "poll",
             deliveryId,
@@ -2018,7 +2024,7 @@ export const layer = Layer.effect(
           }).pipe(
             Effect.catchTags({
               BotEventRoutePaused: (error) =>
-                initialDelivery?.kind === "poll"
+                pending?.kind === "poll"
                   ? Effect.fail(error)
                   : Effect.fail(taskError(error.message, { taskId: active.id })),
               BotEventRouteRejected: ({ message }) =>
@@ -2270,6 +2276,36 @@ export const layer = Layer.effect(
             pollSourceRevision,
           ),
         ),
+        Effect.onExit((exit) => {
+          if (immediatePollDeliveryId === undefined) return Effect.void;
+          if (Exit.isSuccess(exit)) {
+            if (!exit.value.dispatchFailed) return Effect.void;
+          } else {
+            const error = Cause.squash(exit.cause);
+            if (
+              Cause.hasInterruptsOnly(exit.cause) ||
+              isBotEventRoutePaused(error) ||
+              isPendingDeliverySkipped(error)
+            )
+              return Effect.void;
+          }
+          return sql`UPDATE scheduled_task_webhook_pending SET request_json = ${incrementPollAttempts}
+            WHERE delivery_id = ${immediatePollDeliveryId} AND state = 'running'`.pipe(
+            Effect.asVoid,
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not count the initial poll delivery failure", {
+                taskId: task.id,
+                cause,
+              }),
+            ),
+          );
+        }),
+        Effect.catchTags({
+          BotEventRoutePaused: (error) =>
+            immediatePollDeliveryId === undefined
+              ? Effect.fail(error)
+              : Effect.fail(taskError(error.message, { taskId: task.id })),
+        }),
       );
 
       // Reserve and release as one bracket so an interrupt cannot leave the task marked busy.
@@ -3718,9 +3754,7 @@ export const layer = Layer.effect(
               }
               const [retry] = yield* sql<{ attempts: number }>`UPDATE scheduled_task_webhook_pending
                 SET due_at = ${retryAt}, request_json = ${
-                  isPoll && run.outcome === "retry"
-                    ? sql`json_set(request_json, '$.attempts', COALESCE(json_extract(request_json, '$.attempts'), 0) + 1)`
-                    : sql`request_json`
+                  isPoll && run.outcome === "retry" ? incrementPollAttempts : sql`request_json`
                 }
                 WHERE delivery_id = ${entry.delivery_id} AND state IN ('running', 'dispatching')
                 RETURNING COALESCE(json_extract(request_json, '$.attempts'), 0) AS attempts`;
