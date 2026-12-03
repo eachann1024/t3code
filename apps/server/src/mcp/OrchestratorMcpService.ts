@@ -63,7 +63,9 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   ThreadId,
+  delegatedTaskGroupId,
   isOrchestrationV2WorkActive,
+  type OrchestrationV2DelegatedGroupMergeResult,
   latestProviderTurnForAttempt,
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
@@ -197,6 +199,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpDelegateTaskInput,
   ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
+  readonly mergeTaskGroup: (
+    scope: McpInvocationScope,
+    groupId: string,
+  ) => Effect.Effect<OrchestrationV2DelegatedGroupMergeResult, OrchestratorMcpFailure>;
   readonly taskStatus: (
     scope: McpInvocationScope,
     taskId: NodeId,
@@ -2098,8 +2104,10 @@ const make = Effect.gen(function* () {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
+    const groupId = delegatedTaskGroupId(task);
     const result = {
       taskId: task.id,
+      ...(groupId === undefined ? {} : { groupId }),
       childThreadId: task.childThreadId,
       link: formatThreadLink(
         { environmentId: scope.environmentId, threadId: task.childThreadId },
@@ -2295,8 +2303,10 @@ const make = Effect.gen(function* () {
           ),
         );
     }
+    const groupId = delegatedTaskGroupId(task);
     return {
       taskId: task.id,
+      ...(groupId === undefined ? {} : { groupId }),
       childThreadId: null,
       ...(task.remoteChild === undefined
         ? {}
@@ -3135,7 +3145,7 @@ const make = Effect.gen(function* () {
         (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
       ) {
         // A plain project folder has no commit of its own; `HEAD` leaves each repository on its default branch.
-        workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
+        workspaceStrategy = { type: "worktree", baseRef: "HEAD", mirrorNodeModules: true };
       } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
         const project = yield* requireProject(parent.thread.projectId);
         const base = yield* gitDriver
@@ -3178,6 +3188,7 @@ const make = Effect.gen(function* () {
           type: "worktree",
           baseRef: branchAtBase ? branch : base.commitSha,
           startFromOrigin: false,
+          mirrorNodeModules: true,
         };
       }
       const parentNodeId = parentRun.rootNodeId;
@@ -3203,6 +3214,7 @@ const make = Effect.gen(function* () {
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+              group: { name: input.group ?? null, worktree: input.isolation === "worktree" },
               // Async delegations wake the parent on every child terminal; wait
               // delegations deliver through the blocking tool call until `awaitTask`
               // gives up the wait (timeout, cancelled call) and upgrades the wake.
@@ -3252,6 +3264,21 @@ const make = Effect.gen(function* () {
         }),
       );
     }),
+    mergeTaskGroup: Effect.fn("OrchestratorMcpService.mergeTaskGroup")(
+      function* (callerScope, groupId) {
+        const { scope, parent } = yield* loadThreadCaller(callerScope, "task_group_merge");
+        if (parent.thread.runtimeMode !== "full-access") {
+          return yield* failure(
+            "capability_denied",
+            "Merging delegated worktrees requires full access. The user can merge from the group card.",
+          );
+        }
+        return yield* threadManagement.mergeDelegatedGroup({
+          threadId: scope.thread.threadId,
+          groupId,
+        });
+      },
+    ),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       return yield* readTask(scope, taskId, false, true);

@@ -23,6 +23,8 @@ import {
   OrchestratorMcpScheduleTaskResult,
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
+  OrchestratorMcpTaskGroupMergeInput,
+  OrchestrationV2DelegatedGroupMergeResult,
   OrchestratorMcpTaskStatusInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
@@ -88,7 +90,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Start a child with only `task`. Tasks in one turn group automatically, or share `group`. Use `isolation:'worktree'` per parallel checkout. Keep `taskId`. No secrets.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -98,6 +100,19 @@ const DelegateTaskTool = Tool.make("delegate_task", {
   .annotate(Tool.Title, "Delegate a child task")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const TaskGroupMergeTool = Tool.make("task_group_merge", {
+  description:
+    "Fast-forward a finished group's worktrees into the parent checkout in order. Use its groupId. Stops at conflicts.",
+  parameters: OrchestratorMcpTaskGroupMergeInput,
+  success: OrchestrationV2DelegatedGroupMergeResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Merge delegated worktrees")
+  .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const TaskStatusTool = Tool.make("task_status", {
@@ -365,6 +380,7 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
   DelegateTaskTool,
+  TaskGroupMergeTool,
   TaskStatusTool,
   TaskCancelTool,
   WorkflowStopTool,

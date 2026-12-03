@@ -7,6 +7,7 @@ import {
   NodeId,
   NonNegativeInt,
   OrchestrationV2ProviderThread,
+  OrchestrationV2Notification,
   ProviderSessionId,
   RunAttemptId,
   ProviderApprovalDecision,
@@ -34,6 +35,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { forkParked } from "../serverActivation.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("delegated-group.notify"),
+    dedupeKey: Schema.String,
+    text: Schema.String,
+    notification: OrchestrationV2Notification,
+  }),
   Schema.Struct({
     type: Schema.Literal("provider-runtime.continue"),
     sourceRunId: RunId,
@@ -159,6 +166,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "thread-content.purge",
   "thread-title.generate",
   "delegated-tasks.stop",
+  "delegated-group.notify",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
 export const PROCESS_BOUND_EFFECT_TYPES = [

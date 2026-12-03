@@ -1,4 +1,4 @@
-import { CommandId, type RunId } from "@t3tools/contracts";
+import { CommandId, MessageId, type RunId } from "@t3tools/contracts";
 import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -276,6 +276,33 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "delegated-group.notify": {
+            const { dedupeKey, text, notification } = effect.request;
+            return threads
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(dedupeKey),
+                threadId: effect.threadId,
+                messageId: MessageId.make(dedupeKey),
+                text,
+                notification,
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                createdBy: "agent",
+                creationSource: "server",
+              })
+              .pipe(
+                Effect.asVoid,
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: effect.request.type,
+                      cause,
+                    }),
+                ),
+              );
+          }
           case "provider-turn.start":
             return startRun(effect, effect.request.runId, willRetry).pipe(
               Effect.mapError(

@@ -78,6 +78,7 @@ export function V2LifecycleRow(props: {
   readonly item: OrchestrationV2TurnItem;
   readonly environmentId: EnvironmentId;
   readonly resourceSummary?: boolean | undefined;
+  readonly worktreeBranch?: string | null | undefined;
   readonly runs: ReadonlyArray<HandoffTimelineRun>;
   readonly onOpenThread: (
     threadId: ThreadId,
@@ -181,6 +182,7 @@ export function V2LifecycleRow(props: {
       <SubagentTimelineLink
         parentRef={scopeThreadRef(props.environmentId, item.threadId)}
         subagentId={item.subagentId}
+        worktreeBranch={props.worktreeBranch}
         providerInstanceId={item.providerInstanceId}
         origin={item.origin}
         status={item.status}
@@ -438,6 +440,7 @@ export function SubagentNotificationLink(props: {
 function SubagentTimelineLink(props: {
   readonly parentRef: ScopedThreadRef;
   readonly subagentId: NodeId;
+  readonly worktreeBranch?: string | null | undefined;
   readonly providerInstanceId: ProviderInstanceId;
   readonly origin: OrchestrationV2Subagent["origin"];
   readonly driver: ProviderDriverKind;
@@ -514,6 +517,11 @@ function SubagentTimelineLink(props: {
             </span>
           ) : null}
         </span>
+        {props.worktreeBranch ? (
+          <span className="block truncate text-2xs text-muted-foreground">
+            {props.worktreeBranch}
+          </span>
+        ) : null}
         <span
           className={cn(
             "block text-2xs leading-relaxed",

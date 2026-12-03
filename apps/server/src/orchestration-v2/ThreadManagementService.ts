@@ -12,6 +12,11 @@ import type {
 import {
   type ChatAttachment,
   CommandId,
+  delegatedTaskGroupId,
+  type OrchestrationV2DelegatedGroupMergeInput,
+  type OrchestrationV2DelegatedGroupMergeResult,
+  type OrchestrationV2DelegatedGroupMergeState,
+  type OrchestrationV2Subagent,
   isDelegatedAppThread,
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
@@ -50,6 +55,7 @@ import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -62,6 +68,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import * as DelegatedGroupGit from "./DelegatedGroupGit.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -132,6 +139,7 @@ function existingThreadIdsForCommand(
         ? [command.sourceThreadId]
         : [command.sourceThreadId, command.targetThreadId];
     case "delegated_task.request":
+    case "delegated_task.group-merge-record":
     case "delegated_task.wake-policy":
     case "delegated_task.completion-delivery.acknowledge":
     case "delegated_task.completion-delivery.dispose":
@@ -530,6 +538,9 @@ export interface ThreadManagementServiceShape {
   readonly interruptThread: (
     input: ThreadManagementInterruptInput,
   ) => Effect.Effect<ThreadManagementInterruptResult, ThreadManagementFailure>;
+  readonly mergeDelegatedGroup: (
+    input: OrchestrationV2DelegatedGroupMergeInput,
+  ) => Effect.Effect<OrchestrationV2DelegatedGroupMergeResult>;
   readonly stopWorkflow: (
     input: OrchestrationV2StopWorkflowInput,
   ) => Effect.Effect<void, OrchestrationV2StopWorkflowError>;
@@ -651,6 +662,9 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const groupGit = yield* Effect.serviceOption(DelegatedGroupGit.DelegatedGroupGit);
+  const groupRandom = yield* Effect.serviceOption(SecureRandom.SecureRandom);
+  const groupMergeLock = yield* Semaphore.make(1);
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -1619,6 +1633,132 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const recordGroupMerge = Effect.fn("ThreadManagementService.recordGroupMerge")(function* (
+    task: OrchestrationV2Subagent,
+    merge: OrchestrationV2DelegatedGroupMergeState,
+  ) {
+    const random = Option.getOrThrow(groupRandom);
+    const requestId = yield* random.uuidV4();
+    yield* orchestrator.dispatch({
+      type: "delegated_task.group-merge-record",
+      commandId: CommandId.make(`delegated-group-merge:${requestId}`),
+      parentThreadId: task.threadId,
+      taskId: task.id,
+      merge,
+    });
+    return { taskId: task.id, ...merge };
+  });
+
+  const mergeDelegatedGroup: ThreadManagementServiceShape["mergeDelegatedGroup"] = Effect.fn(
+    "ThreadManagementService.mergeDelegatedGroup",
+  )(function* (input) {
+    const git = Option.getOrUndefined(groupGit);
+    if (git === undefined || Option.isNone(groupRandom)) {
+      return { tasks: [], detail: "Group merging is unavailable." };
+    }
+    return yield* groupMergeLock.withPermit(
+      Effect.gen(function* () {
+        const parent = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
+        const members = parent.subagents
+          .filter(
+            (task) => task.origin === "app_owned" && delegatedTaskGroupId(task) === input.groupId,
+          )
+          .toSorted(
+            (a, b) =>
+              DateTime.toEpochMillis(a.completedAt ?? a.updatedAt) -
+                DateTime.toEpochMillis(b.completedAt ?? b.updatedAt) || a.id.localeCompare(b.id),
+          );
+        if (
+          members.length < 2 ||
+          parent.thread.deletedAt !== null ||
+          parent.thread.archivedAt !== null
+        ) {
+          return { tasks: [], detail: "Parallel group not found." };
+        }
+        if (
+          members.some(
+            (task) => !["completed", "failed", "cancelled", "interrupted"].includes(task.status),
+          )
+        ) {
+          return { tasks: [], detail: "Wait for every task in the group to finish." };
+        }
+        const tasks: OrchestrationV2DelegatedGroupMergeResult["tasks"][number][] = [];
+        for (const member of members) {
+          if (member.groupMerge?.status === "merged" || member.groupMerge?.status === "skipped") {
+            tasks.push({ taskId: member.id, ...member.groupMerge });
+            continue;
+          }
+          const childId = member.childThreadId;
+          if (member.group?.worktree !== true || childId === null) {
+            tasks.push(yield* recordGroupMerge(member, { status: "skipped", files: [] }));
+            continue;
+          }
+          const child = yield* orchestrator.getThreadRecords(childId, ["runs", "providerThreads"]);
+          const source = child.runs.find((run) => run.ordinal === 1)?.preparedWorktreePath;
+          if (source === undefined) {
+            tasks.push(
+              yield* recordGroupMerge(member, {
+                status: "skipped",
+                files: [],
+                detail: "No worktree finished preparation.",
+              }),
+            );
+            continue;
+          }
+          if (
+            source !== child.thread.worktreePath ||
+            child.thread.projectId !== parent.thread.projectId ||
+            child.thread.lineage.parentThreadId !== input.threadId ||
+            child.runs.some((run) => run.status === "queued" || isActiveRun(run)) ||
+            child.providerThreads.some((thread) => thread.pendingBackgroundTasks?.length)
+          ) {
+            tasks.push(
+              yield* recordGroupMerge(member, {
+                status: "blocked",
+                files: [],
+                detail: "The child checkout changed or is still in use.",
+              }),
+            );
+            break;
+          }
+          const shared = yield* orchestrator.getShellSnapshot({ worktreePath: source });
+          if (shared.threads.some((thread) => thread.id !== childId)) {
+            tasks.push(
+              yield* recordGroupMerge(member, {
+                status: "blocked",
+                files: [],
+                detail: "Another thread uses this worktree.",
+              }),
+            );
+            break;
+          }
+          if (member.groupMerge?.status !== "cleanup_pending") {
+            yield* recordGroupMerge(member, { status: "merging", files: [] });
+            const landed = yield* git.land({
+              projectId: parent.thread.projectId,
+              parentWorktreePath: parent.thread.worktreePath,
+              source,
+              skipDirty: member.status !== "completed",
+            });
+            if (landed.status !== "merged") {
+              tasks.push(yield* recordGroupMerge(member, landed));
+              if (landed.status === "skipped") continue;
+              break;
+            }
+            yield* recordGroupMerge(member, { status: "cleanup_pending", files: [] });
+          }
+          tasks.push(
+            yield* recordGroupMerge(member, yield* git.clean(parent.thread.projectId, source)),
+          );
+        }
+        return { tasks };
+      }).pipe(
+        Effect.uninterruptible,
+        Effect.catch((cause) => Effect.succeed({ tasks: [], detail: cause.message })),
+      ),
+    );
+  });
+
   const stopWorkflow: ThreadManagementServiceShape["stopWorkflow"] = Effect.fn(
     "ThreadManagementService.stopWorkflow",
   )(
@@ -2013,6 +2153,7 @@ const make = Effect.gen(function* () {
     interruptThread,
     stopDelegatedTasks,
     stopWorkflow,
+    mergeDelegatedGroup,
     forceStopThread,
     awaitBackgroundTasks,
     getThreadEventSequence: orchestrator.getThreadEventSequence,

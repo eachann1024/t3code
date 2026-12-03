@@ -204,6 +204,10 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       label: "environment-data:orchestration:stop-workflow",
       tag: ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
     }),
+    mergeDelegatedGroup: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:merge-delegated-group",
+      tag: ORCHESTRATION_V2_WS_METHODS.mergeDelegatedGroup,
+    }),
     forceStopThread: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:orchestration:force-stop-thread",
       tag: ORCHESTRATION_V2_WS_METHODS.forceStopThread,

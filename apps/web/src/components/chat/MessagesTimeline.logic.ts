@@ -1,3 +1,4 @@
+import { delegatedTaskGroupId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
@@ -1799,6 +1800,7 @@ export function deriveMessagesTimelineRows(
       })
     : new Map<MessageId, number>();
   const nextRows: MessagesTimelineRow[] = [];
+  const delegatedGroupRows = new Map<string, number>();
   const terminalAssistantMessageIds = deriveTerminalAssistantMessageIds(timelineEntries);
   const failedRunIds = failedTimelineRunIds(timelineEntries, input.latestRun ?? null);
   const itemizedRunIds = itemizedFailedRunIds(
@@ -2391,16 +2393,30 @@ export function deriveMessagesTimelineRows(
     }
 
     if (timelineEntry.kind === "event") {
-      const previous = nextRows.at(-1);
+      const item = timelineEntry.projectedItem.item;
+      const groupId =
+        item.type === "subagent" && item.origin === "app_owned"
+          ? delegatedTaskGroupId(item)
+          : undefined;
+      const groupKey =
+        groupId === undefined
+          ? undefined
+          : `${timelineEntry.projectedItem.sourceThreadId}:${groupId}`;
+      const previousIndex =
+        groupKey === undefined ? nextRows.length - 1 : delegatedGroupRows.get(groupKey);
+      const previous = previousIndex === undefined ? undefined : nextRows[previousIndex];
       if (
-        timelineEntry.projectedItem.item.type === "subagent" &&
+        previousIndex !== undefined &&
         previous?.kind === "event" &&
+        item.type === "subagent" &&
         previous.projectedItem.item.type === "subagent" &&
-        previous.projectedItem.item.runId === timelineEntry.projectedItem.item.runId &&
-        previous.projectedItem.item.providerTurnId ===
-          timelineEntry.projectedItem.item.providerTurnId
+        (groupId !== undefined ||
+          (previous.projectedItem.item.group === undefined &&
+            previous.projectedItem.item.origin === item.origin &&
+            previous.projectedItem.item.runId === item.runId &&
+            previous.projectedItem.item.providerTurnId === item.providerTurnId))
       ) {
-        nextRows[nextRows.length - 1] = {
+        nextRows[previousIndex] = {
           ...previous,
           subagents: [
             ...(previous.subagents ?? [previous.projectedItem]),
@@ -2409,6 +2425,7 @@ export function deriveMessagesTimelineRows(
         };
         continue;
       }
+      if (groupKey !== undefined) delegatedGroupRows.set(groupKey, nextRows.length);
       nextRows.push({
         kind: "event",
         id: timelineEntry.id,

@@ -194,6 +194,7 @@ export type ProjectionRecoveryKind =
   | "restart-continuations"
   | "subagent-results"
   | "delegated-completions"
+  | "delegated-group-notifications"
   | "unread-steers";
 
 export type ProjectionLimitRecoveryCandidate = Pick<
@@ -5262,6 +5263,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND CASE WHEN json_valid(item.payload_json)
                     THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
                     ELSE 0 END
+              `;
+            case "delegated-group-notifications":
+              return sql`
+                SELECT task.thread_id FROM orchestration_v2_projection_subagents AS task
+                WHERE task.origin = 'app_owned'
+                  AND task.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+                  AND json_type(task.payload_json, '$.group') = 'object'
+                  AND json_extract(task.payload_json, '$.groupTerminalNotified') IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_subagents AS sibling
+                    WHERE sibling.thread_id = task.thread_id AND sibling.run_id = task.run_id
+                      AND sibling.subagent_id <> task.subagent_id
+                      AND json_type(sibling.payload_json, '$.group') = 'object'
+                      AND json_extract(sibling.payload_json, '$.group.name')
+                          IS json_extract(task.payload_json, '$.group.name')
+                  )
               `;
             case "delegated-completions":
               return sql`

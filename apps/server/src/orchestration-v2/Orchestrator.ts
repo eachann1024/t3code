@@ -30,6 +30,7 @@ import {
   isDeliveredProviderTurn,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
+  delegatedTaskGroupId,
   MessageId,
   type NodeId,
   type ModelSelection,
@@ -723,6 +724,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "provider.switch":
       return command.threadId;
     case "delegated_task.request":
+    case "delegated_task.group-merge-record":
     case "delegated_task.remote.request":
     case "delegated_task.remote.complete":
     case "delegated_task.remote.stop":
@@ -1130,14 +1132,24 @@ function selectDelegatedCompletionTasks(
       task.cancelledRunId === undefined &&
       !delegatedCompletionIsResolved(task),
   );
+  const groupSizes = new Map<string, number>();
+  for (const sibling of siblings) {
+    const id = delegatedTaskGroupId(sibling);
+    if (id !== undefined) groupSizes.set(id, (groupSizes.get(id) ?? 0) + 1);
+  }
   const failureDeadlines = new Map<string, number>();
   const candidates = siblings.flatMap((task) => {
+    const groupId = delegatedTaskGroupId(task);
+    if (groupId !== undefined && (groupSizes.get(groupId) ?? 0) > 1) return [];
+
     if (task.completionDelivery?.state !== "pending" || !isTerminalDelegatedTaskStatus(task.status))
       return [];
     const completedAt = DateTime.toEpochMillis(task.completedAt ?? task.updatedAt);
     const deadline = completedAt + DELEGATED_BATCH_MAX_WAIT_MS;
     const waitsForBlockingRead =
-      parentIsLive && task.completionWake !== "always" && nowMs < deadline;
+      parentIsLive &&
+      (task.group !== undefined || task.completionWake !== "always") &&
+      nowMs < deadline;
     const failureKey = waitsForBlockingRead ? undefined : delegatedStartupFailure(task)?.key;
     if (failureKey !== undefined) {
       const failureDeadline = completedAt + DELEGATED_STARTUP_FAILURE_WAIT_MS;
@@ -2382,6 +2394,108 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
       yield* eventSink.writeWithEffects({ events: withIds, effects, ...options });
     });
+
+  const notifyDelegatedGroups = Effect.fn("Orchestrator.notifyDelegatedGroups")(function* (
+    threadId: ThreadId,
+    runId?: RunId,
+  ) {
+    const records = yield* projectionStore.getThreadRecords(
+      threadId,
+      ["runs", "subagents"],
+      runId === undefined ? undefined : { runIds: [runId], subagentRunIds: [runId] },
+    );
+    if (records.thread.deletedAt !== null || records.thread.archivedAt !== null) return;
+    const finishedRuns = new Set(
+      records.runs.filter((run) => !isLiveRun(run)).map((run) => run.id),
+    );
+    const groups = new Map<string, OrchestrationV2Subagent[]>();
+    for (const task of records.subagents) {
+      const id = delegatedTaskGroupId(task);
+      if (id === undefined || task.runId === null || !finishedRuns.has(task.runId)) continue;
+      const members = groups.get(id) ?? [];
+      members.push(task);
+      groups.set(id, members);
+    }
+    const events: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
+    const effects: PendingOrchestrationEffectV2[] = [];
+    const now = yield* DateTime.now;
+    const enqueue = (
+      dedupeKey: string,
+      text: string,
+      notification: OrchestrationV2Notification,
+    ) => {
+      effects.push({
+        id: dedupeKey,
+        commandId: CommandId.make(dedupeKey),
+        threadId,
+        request: { type: "delegated-group.notify", dedupeKey, text, notification },
+      });
+    };
+    for (const [groupId, members] of groups) {
+      if (members.length < 2) continue;
+      members.sort(
+        (a, b) =>
+          DateTime.toEpochMillis(a.startedAt ?? a.updatedAt) -
+            DateTime.toEpochMillis(b.startedAt ?? b.updatedAt) || a.id.localeCompare(b.id),
+      );
+      const groupName = members[0]?.group?.name ?? "Parallel tasks";
+      const terminal = members.filter((task) => isTerminalDelegatedTaskStatus(task.status));
+      const unnotified = terminal.filter((task) => task.groupTerminalNotified !== true);
+      for (const task of unnotified) {
+        const title = task.title ?? task.prompt.split("\n")[0]?.slice(0, 120) ?? task.id;
+        const outcome =
+          task.status === "completed" || task.status === "failed" ? task.status : "cancelled";
+        const summary = `${groupName} (${members.indexOf(task) + 1}/${members.length}) · ${title} [${task.status}]`;
+        const result = task.result?.trim();
+        enqueue(
+          `group-child-terminal:${groupId}:${task.id}`,
+          `${summary}\n${result ? result.slice(0, 2000) : `Task ${task.status}.`}` +
+            (result !== undefined && result.length > 2000
+              ? "… Read the full result with task_status."
+              : ""),
+          {
+            source: {
+              kind: "delegated_task",
+              taskIds: [task.id],
+              ...(task.childThreadId === null ? {} : { childThreadId: task.childThreadId }),
+            },
+            summary,
+            outcome,
+          },
+        );
+        events.push({
+          type: "subagent.updated",
+          threadId,
+          nodeId: task.id,
+          occurredAt: now,
+          payload: {
+            ...task,
+            groupTerminalNotified: true,
+            completionDelivery: { state: "disposed", observedByRunId: null },
+          },
+        });
+      }
+      if (unnotified.length > 0 && terminal.length === members.length) {
+        const summary = `${groupName} · all ${members.length} tasks finished`;
+        enqueue(
+          `group-done:${groupId}`,
+          members.some((task) => task.group?.worktree)
+            ? `${summary}. The worktrees are ready for task_group_merge (groupId ${groupId}).`
+            : `${summary}.`,
+          { source: { kind: "system" }, summary, outcome: "completed" },
+        );
+      }
+    }
+    if (effects.length > 0) yield* writeSystemEvents(events, effects);
+  });
+
+  const recheckDelegatedGroupNotifications = (threadId: ThreadId, runId?: RunId) =>
+    threadDispatch.withLock(threadId, notifyDelegatedGroups(threadId, runId)).pipe(
+      Effect.retry(Schedule.recurs(2)),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Unable to queue delegated group notifications", { threadId, cause }),
+      ),
+    );
 
   const completionDeliveryRun = (
     projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
@@ -10780,6 +10894,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         title: command.title ?? null,
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
+        ...(command.group === undefined ? {} : { group: command.group }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         status: "running",
         result: null,
@@ -10826,6 +10941,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         driver: targetAdapter.driver,
         providerInstanceId: command.modelSelection.instanceId,
         childThreadId,
+        ...(command.group === undefined ? {} : { group: command.group }),
         prompt: command.task,
         result: null,
       };
@@ -11275,6 +11391,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         title: command.title ?? null,
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
+        ...(command.group === undefined ? {} : { group: command.group }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         status: "running",
         result: null,
@@ -11308,6 +11425,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: command.modelSelection.instanceId,
         childThreadId: null,
         remoteChild: command.remoteChild,
+        ...(command.group === undefined ? {} : { group: command.group }),
         prompt: command.task,
         result: null,
       },
@@ -13316,7 +13434,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
 
   const loadProjectionForCommand = <K extends ProjectionRecordField>(
-    command: OrchestrationV2Command,
+    command: OrchestrationV2ServerCommand,
     fields: ReadonlyArray<K>,
     filter?: ProjectionRecordFilter,
   ) =>
@@ -13484,7 +13602,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: state.rootNode.id,
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
-        payload: { ...state.run, status: "starting" },
+        payload: {
+          ...state.run,
+          status: "starting",
+          ...(state.run.workspacePreparation?.type === "worktree" &&
+          projection.thread.worktreePath !== null
+            ? { preparedWorktreePath: projection.thread.worktreePath }
+            : {}),
+        },
       });
       yield* Ref.update(effects, (existing) => [
         ...existing,
@@ -13591,7 +13716,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       nodeId: state.rootNode.id,
       providerInstanceId: state.run.providerInstanceId,
       occurredAt: now,
-      payload: { ...state.run, status: "failed", completedAt: now },
+      payload: {
+        ...state.run,
+        status: "failed",
+        completedAt: now,
+        ...(state.run.workspacePreparation?.type === "worktree" &&
+        projection.thread.worktreePath !== null
+          ? { preparedWorktreePath: projection.thread.worktreePath }
+          : {}),
+      },
     });
   });
 
@@ -16203,7 +16336,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         result: result.text,
         completedAt: now,
         updatedAt: now,
-        // The cancelling parent gets no wake, and the task records the run it settled from.
+        // The cancelling parent gets no legacy wake, and the task records the run it settled from.
         ...(cancelled
           ? {
               cancelledRunId: childRun.id,
@@ -17089,6 +17222,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "delegated_task.request":
         yield* dispatchDelegatedTaskRequest(command, events, effects);
         break;
+      case "delegated_task.group-merge-record": {
+        const records = yield* loadProjectionForCommand(command, ["subagents"], {
+          subagentIds: [command.taskId],
+        });
+        const task = records.subagents.find((task) => task.id === command.taskId);
+        if (task?.group === undefined) break;
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "subagent.updated",
+          threadId: command.parentThreadId,
+          nodeId: task.id,
+          occurredAt: now,
+          payload: { ...task, groupMerge: command.merge, updatedAt: now },
+        });
+        break;
+      }
       case "delegated_task.remote.request":
         yield* dispatchRemoteDelegatedTaskRequest(command, events);
         break;
@@ -17724,7 +17876,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             stored.event.payload.status === "rolled_back"),
       ),
       Stream.runForEach((stored) =>
-        threadReactions.run(stored.event.threadId, handleRunUpdate(stored)),
+        threadReactions.run(
+          stored.event.threadId,
+          handleRunUpdate(stored).pipe(
+            Effect.andThen(
+              stored.event.type === "run.updated" && !isLiveRun(stored.event.payload)
+                ? recheckDelegatedGroupNotifications(stored.event.threadId, stored.event.payload.id)
+                : Effect.void,
+            ),
+          ),
+        ),
       ),
       Effect.forkScoped,
     );
@@ -17819,6 +17980,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { event } = stored;
       const task = event.type === "subagent.updated" ? event.payload : undefined;
       const state = task?.completionDelivery?.state;
+      const notifyGroup =
+        task?.group !== undefined &&
+        task.groupTerminalNotified !== true &&
+        isTerminalDelegatedTaskStatus(task.status) &&
+        task.runId !== null
+          ? threadReactions.run(
+              event.threadId,
+              recheckDelegatedGroupNotifications(event.threadId, task.runId),
+            )
+          : Effect.void;
       const recheck =
         task?.origin === "app_owned" &&
         task.runId !== null &&
@@ -17830,16 +18001,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : Effect.void;
       return settlesChildWork(stored)
         ? recheck.pipe(
+            Effect.andThen(notifyGroup),
             Effect.andThen(
               threadReactions.run(event.threadId, updateDelegatedParentTask(event.threadId)),
             ),
           )
-        : recheck;
+        : recheck.pipe(Effect.andThen(notifyGroup));
     }),
     Effect.forkScoped,
   );
 
   const recoverDelegatedTasks = Effect.gen(function* () {
+    yield* projectionStore.getRecoveryThreadIds("delegated-group-notifications").pipe(
+      Effect.flatMap((threadIds) =>
+        Effect.forEach(threadIds, (threadId) => recheckDelegatedGroupNotifications(threadId), {
+          concurrency: 8,
+          discard: true,
+        }),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Unable to recover delegated group notifications", { cause }),
+      ),
+    );
     yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(
       Effect.tap((threadIds) =>
         Effect.annotateCurrentSpan("recovery.subagentResultThreads", threadIds.length),

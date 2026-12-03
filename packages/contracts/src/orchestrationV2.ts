@@ -821,6 +821,7 @@ export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
     baseRef: GitRefName,
     branch: Schema.optional(GitRefName),
     startFromOrigin: Schema.optional(Schema.Boolean),
+    mirrorNodeModules: Schema.optional(Schema.Boolean),
     repositories: Schema.optional(
       Schema.Array(Schema.Struct({ path: TrimmedNonEmptyString }))
         .check(Schema.isMaxLength(PROJECT_TRACKED_FOLDERS_MAX))
@@ -880,6 +881,7 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  preparedWorktreePath: Schema.optional(TrimmedNonEmptyString),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
   /** The JSON Schema of the result this run was asked to return as data. */
@@ -1059,6 +1061,57 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+export const OrchestrationV2DelegatedGroupName = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(100),
+);
+
+export const OrchestrationV2DelegatedGroup = Schema.Struct({
+  name: Schema.NullOr(OrchestrationV2DelegatedGroupName),
+  worktree: Schema.Boolean,
+});
+
+export function delegatedTaskGroupId(task: {
+  readonly runId: RunId | null;
+  readonly group?: typeof OrchestrationV2DelegatedGroup.Type | undefined;
+}): string | undefined {
+  if (task.runId === null || task.group === undefined) return undefined;
+  return `${task.runId}:${JSON.stringify(task.group.name)}`;
+}
+
+export const OrchestrationV2DelegatedGroupMergeState = Schema.Struct({
+  status: Schema.Literals([
+    "merging",
+    "merged",
+    "skipped",
+    "conflict",
+    "blocked",
+    "cleanup_pending",
+  ]),
+  files: Schema.Array(Schema.String),
+  detail: Schema.optional(Schema.String),
+});
+export type OrchestrationV2DelegatedGroupMergeState =
+  typeof OrchestrationV2DelegatedGroupMergeState.Type;
+
+export const OrchestrationV2DelegatedGroupMergeInput = Schema.Struct({
+  threadId: ThreadId,
+  groupId: TrimmedNonEmptyString,
+});
+export type OrchestrationV2DelegatedGroupMergeInput =
+  typeof OrchestrationV2DelegatedGroupMergeInput.Type;
+
+export const OrchestrationV2DelegatedGroupMergeResult = Schema.Struct({
+  tasks: Schema.Array(
+    Schema.Struct({
+      taskId: NodeId,
+      ...OrchestrationV2DelegatedGroupMergeState.fields,
+    }),
+  ),
+  detail: Schema.optional(Schema.String),
+});
+export type OrchestrationV2DelegatedGroupMergeResult =
+  typeof OrchestrationV2DelegatedGroupMergeResult.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -1077,6 +1130,9 @@ export const OrchestrationV2Subagent = Schema.Struct({
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
   executedModel: Schema.optional(Schema.String),
+  group: Schema.optional(OrchestrationV2DelegatedGroup),
+  groupMerge: Schema.optional(OrchestrationV2DelegatedGroupMergeState),
+  groupTerminalNotified: Schema.optional(Schema.Literal(true)),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
@@ -2161,6 +2217,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     progress: Schema.optional(Schema.String),
     result: Schema.NullOr(Schema.String),
     /** Same as the prompt and result of subagent `subagentId`. */
+    group: Schema.optional(OrchestrationV2DelegatedGroup),
     promptOmitted: DedupedBodyMarker,
     resultOmitted: DedupedBodyMarker,
   }),
@@ -3852,6 +3909,7 @@ export const OrchestrationV2Command = Schema.Union([
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+    group: Schema.optional(OrchestrationV2DelegatedGroup),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     createdAt: Schema.optional(Schema.DateTimeUtc),
@@ -3897,6 +3955,13 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.group-merge-record"),
+    commandId: CommandId,
+    parentThreadId: ThreadId,
+    taskId: NodeId,
+    merge: OrchestrationV2DelegatedGroupMergeState,
+  }),
   // The server issues this after checking the value against the run's declared schema.
   Schema.Struct({
     type: Schema.Literal("run.output.submit"),
@@ -4004,6 +4069,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     driver: ProviderDriverKind,
     modelSelection: ModelSelection,
     remoteChild: OrchestrationV2RemoteTaskChild,
+    group: Schema.optional(OrchestrationV2DelegatedGroup),
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   }),
   /**
@@ -4172,6 +4238,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   stopWorkflow: "orchestration.stopWorkflow",
+  mergeDelegatedGroup: "orchestration.mergeDelegatedGroup",
   forceStopThread: "orchestration.forceStopThread",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
@@ -4872,6 +4939,10 @@ export const OrchestrationV2RpcSchemas = {
   stopWorkflow: {
     input: OrchestrationV2StopWorkflowInput,
     output: Schema.Void,
+  },
+  mergeDelegatedGroup: {
+    input: OrchestrationV2DelegatedGroupMergeInput,
+    output: OrchestrationV2DelegatedGroupMergeResult,
   },
   forceStopThread: {
     input: OrchestrationV2ForceStopThreadInput,

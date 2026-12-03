@@ -413,6 +413,7 @@ const make = Effect.gen(function* () {
           driver: ProviderDriverKind.make("remote"),
           modelSelection: launched.modelSelection,
           remoteChild,
+          group: { name: input.group ?? null, worktree: false },
           completionWake: input.mode === "wait" ? "settled_only" : "always",
         })
         .pipe(

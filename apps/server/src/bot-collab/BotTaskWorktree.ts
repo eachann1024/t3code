@@ -76,7 +76,7 @@ export const taskWorktreePath = (pathService: Path.Path, worktreesDir: string, t
  * workspace packages, which keep their relative target so they resolve inside the worktree.
  * Skipped where the repository does not ignore `node_modules`.
  */
-const linkNodeModules = Effect.fn("BotTaskWorktree.linkNodeModules")(function* (
+export const linkNodeModules = Effect.fn("BotTaskWorktree.linkNodeModules")(function* (
   git: Git,
   fs: FileSystem.FileSystem,
   pathService: Path.Path,

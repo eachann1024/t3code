@@ -53,7 +53,8 @@ import {
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { linkNodeModules } from "../bot-collab/BotTaskWorktree.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -88,6 +89,7 @@ export type ThreadLaunchWorkspaceStrategy =
       readonly baseRef: string;
       readonly branch?: string | undefined;
       readonly startFromOrigin?: boolean | undefined;
+      readonly mirrorNodeModules?: boolean | undefined;
       readonly repositories?: ReadonlyArray<{ readonly path: string }> | undefined;
     };
 
@@ -301,6 +303,7 @@ const make = Effect.gen(function* () {
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
+  const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
@@ -961,6 +964,32 @@ const make = Effect.gen(function* () {
               : stage,
           ),
         }));
+        if (input.workspaceStrategy.mirrorNodeModules === true) {
+          const folder =
+            taskPlan === null
+              ? null
+              : yield* taskFolders
+                  .find(worktree.path)
+                  .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          if (folder === null || folder.projectIsWorktree) {
+            yield* linkNodeModules(
+              gitDriver,
+              fileSystem,
+              path,
+              project.workspaceRoot,
+              worktree.path,
+            );
+          }
+          for (const repo of folder?.repositories ?? []) {
+            yield* linkNodeModules(
+              gitDriver,
+              fileSystem,
+              path,
+              path.resolve(project.workspaceRoot, repo.repositoryPath),
+              repo.worktreePath,
+            );
+          }
+        }
         yield* setupTracker.stageStatus(threadId, "checkout", "done");
       }
 
