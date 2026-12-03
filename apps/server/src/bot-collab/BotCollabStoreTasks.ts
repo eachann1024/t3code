@@ -140,12 +140,17 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
-  const listUncleanedFinishedTasks: BotCollabStore["Service"]["listUncleanedFinishedTasks"] = () =>
+  const listUncleanedFinishedTasks: BotCollabStore["Service"]["listUncleanedFinishedTasks"] = (now) =>
     sql<RawTaskRow>`
         SELECT * FROM bot_collab_tasks
         WHERE status IN ('completed', 'failed', 'cancelled')
           AND worktree_path IS NOT NULL
           AND worktree_cleaned_at IS NULL
+          AND (repo_path IS NULL OR worktree_path != repo_path)
+          AND CASE WHEN json_valid(reclaim_state_json) THEN
+            json_extract(reclaim_state_json, '$.gaveUpAt') IS NULL
+            AND COALESCE(json_extract(reclaim_state_json, '$.nextAttemptAt') <= ${now}, 1)
+          ELSE 1 END
         ORDER BY updated_at ASC
       `.pipe(
       Effect.map((rows) => rows.map(decodeTask)),
