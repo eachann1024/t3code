@@ -16,7 +16,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
-import * as Semaphore from "effect/Semaphore";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { contextBoundaryOrdinal } from "../orchestration-v2/contextBoundary.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
@@ -42,13 +41,14 @@ import {
   makeBotCollabError,
   ACTIVE_TASK_STATUSES,
   withKeyedLock,
+  type KeyedLock,
   itemWorkerTaskIds,
+  readThreadRecords,
   type makeBotCollabContext,
   type PendingNativeQuestion,
 } from "./BotCollabServiceShared.ts";
 import { type makeBotSnapshots } from "./BotCollabServiceSnapshots.ts";
 import { type makeBotWorkerFolders } from "./BotCollabServiceWorkerFolders.ts";
-import { type makeBotPostMerge } from "./BotCollabServicePostMerge.ts";
 import { type makeBotOutbox } from "./BotCollabServiceOutbox.ts";
 
 const WRAP_UP_SUMMARY_TIMEOUT_SECONDS = 60;
@@ -78,7 +78,7 @@ export const makeBotWrapUp = (
     readonly random: SecureRandom.SecureRandom["Service"];
   } & Pick<
     ReturnType<typeof makeBotCollabContext>,
-    "store" | "gitText" | "nowIso" | "gitIsAncestor" | "newId"
+    "store" | "gitText" | "nowIso" | "gitIsAncestor" | "newId" | "readThreadShell"
   > &
     Pick<ReturnType<typeof makeBotSnapshots>, "publishSnapshot"> &
     Pick<
@@ -91,11 +91,11 @@ export const makeBotWrapUp = (
       | "recordWorkerModelCooldown"
     > &
     Pick<ReturnType<typeof makeBotWorkerFolders>, "reclaimTaskFolder" | "workerStillUsingFolder"> &
-    Pick<ReturnType<typeof makeBotPostMerge>, "postMergeRunningThreadByRepo"> &
     Pick<ReturnType<typeof makeBotOutbox>, "makeOutboxInput" | "flushOutbox">,
 ) => {
   const {
     threadManagement,
+    readThreadShell,
     store,
     gitText,
     pathService,
@@ -118,7 +118,6 @@ export const makeBotWrapUp = (
     newId,
     workerStillUsingFolder,
     pendingNativeQuestionsByRequestId,
-    postMergeRunningThreadByRepo,
     makeOutboxInput,
     threadCommands,
     deletedBotIds,
@@ -135,7 +134,7 @@ export const makeBotWrapUp = (
     string,
     { readonly at: string; readonly reason: string; readonly detail: string }
   >();
-  const wrapUpLocks = new Map<string, Semaphore.Semaphore>();
+  const wrapUpLocks = new Map<string, KeyedLock>();
 
   const readWrapUpPayload = (record: BotTimelineRecord) =>
     BotWrapUp.readWrapUpPayload(record.detail);
@@ -510,7 +509,7 @@ export const makeBotWrapUp = (
     yield* publishSnapshot;
   });
 
-  const LIVE_RUN_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+  const LIVE_RUN_STATUSES = ["preparing", "queued", "starting", "running", "waiting"] as const;
 
   /**
    * Builds and sends the rebuild as a fresh-context run once the wrap-up's own turn has ended and
@@ -530,11 +529,13 @@ export const makeBotWrapUp = (
       return;
     }
     const records = yield* threadManagement
-      .getThreadRecords(ThreadId.make(bot.homeThreadId), ["runs"])
+      .getThreadRecords(ThreadId.make(bot.homeThreadId), ["runs"], {
+        runStatuses: LIVE_RUN_STATUSES,
+      })
       .pipe(Effect.orElseSucceed(() => null));
     if (!records) return;
     const isLive = (run: (typeof records.runs)[number]) =>
-      String(run.id) !== finishedRunId && LIVE_RUN_STATUSES.has(run.status);
+      String(run.id) !== finishedRunId && LIVE_RUN_STATUSES.some((status) => status === run.status);
     const anchor =
       record.anchorRunId === null
         ? undefined
@@ -692,10 +693,7 @@ export const makeBotWrapUp = (
             continue;
           }
           const candidateSelection = picked.candidate.selection!;
-          if (
-            picked.candidate.key !== workerModelKey(shell.modelSelection) &&
-            (yield* modelUnavailableReason(projectId, candidateSelection)) !== null
-          ) {
+          if ((yield* modelUnavailableReason(projectId, candidateSelection, true)) !== null) {
             triedKeys.push(picked.candidate.key);
             continue;
           }
@@ -884,22 +882,30 @@ export const makeBotWrapUp = (
     if ((pendingDispatchStartByBotId.get(bot.id) ?? 0) > 0) {
       return true;
     }
+    if (yield* store.hasPendingCoordinatorWake(bot.homeThreadId)) return true;
+    for (const postMerge of yield* store.listRunningPostMerge()) {
+      if (postMerge.coordinatorThreadId === bot.homeThreadId) return true;
+    }
+    for (const pending of yield* store.listPostMergePending()) {
+      if (pending.coordinatorThreadId === bot.homeThreadId) return true;
+    }
     const threadId = ThreadId.make(bot.homeThreadId);
     const [records, shell] = yield* Effect.all([
-      threadManagement
-        .getThreadRecords(threadId, ["runs", "runtimeRequests"])
-        .pipe(Effect.orElseSucceed(() => null)),
-      threadManagement.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null)),
+      readThreadRecords(
+        threadManagement.getThreadRecords(threadId, ["runs", "runtimeRequests"], {
+          runStatuses: LIVE_RUN_STATUSES,
+          runtimeRequestStatuses: ["pending"],
+        }),
+      ),
+      readThreadShell(bot.homeThreadId),
     ]);
+    if (records._tag === "unread" || shell._tag !== "present") return true;
     if (
-      records?.runs.some((run) => LIVE_RUN_STATUSES.has(run.status)) ||
-      records?.runtimeRequests.some((request) => request.status === "pending") ||
-      (shell !== null && (shell.pendingBackgroundTasks?.length ?? 0) > 0)
+      records.value.runs.some((run) => LIVE_RUN_STATUSES.some((status) => status === run.status)) ||
+      records.value.runtimeRequests.length > 0 ||
+      shell.shell.activeRunId !== null ||
+      (shell.shell.pendingBackgroundTasks?.length ?? 0) > 0
     ) {
-      return true;
-    }
-
-    if (yield* store.hasPendingCoordinatorWake(bot.homeThreadId)) {
       return true;
     }
 
@@ -910,8 +916,9 @@ export const makeBotWrapUp = (
     for (const task of tasks) {
       if (
         task.worktreePath !== null &&
+        task.worktreePath !== task.repoPath &&
         task.worktreeCleanedAt === null &&
-        (yield* workerStillUsingFolder(task)) === true
+        (yield* workerStillUsingFolder(task)) !== false
       ) {
         return true;
       }
@@ -929,13 +936,6 @@ export const makeBotWrapUp = (
     const pendingPeers = yield* store.listPendingPeerRequests();
     if (pendingPeers.some((req) => req.fromBotId === bot.id || req.toBotId === bot.id)) {
       return true;
-    }
-
-    for (const threadId of postMergeRunningThreadByRepo.values()) {
-      if (threadId === bot.homeThreadId) return true;
-    }
-    for (const pending of yield* store.listPostMergePending()) {
-      if (pending.coordinatorThreadId === bot.homeThreadId) return true;
     }
 
     return false;

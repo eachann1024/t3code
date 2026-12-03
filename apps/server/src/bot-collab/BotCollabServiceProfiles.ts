@@ -19,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
+import { excludedBotModel, excludedBotProvider } from "./BotCollabServiceWorkerModels.ts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -322,12 +323,13 @@ export const makeBotProfiles = (
     const available: Array<ServerProvider> = [];
     for (const entry of providers) {
       if (
+        !excludedBotProvider(entry) &&
         entry.enabled &&
         entry.installed &&
         entry.auth.status !== "unauthenticated" &&
         isProviderAvailable(entry) &&
         capableIds.has(entry.instanceId) &&
-        entry.models.length > 0 &&
+        entry.models.some((model) => !excludedBotModel(model.slug, model.subProvider)) &&
         (yield* adapterSupportsBotCoordinator(entry.instanceId))
       ) {
         available.push(entry);
@@ -347,12 +349,13 @@ export const makeBotProfiles = (
         break;
       }
     }
-    const first = preferred ?? available[0];
+    const first = preferred?.models.find(
+      (model) => !excludedBotModel(model.slug, model.subProvider),
+    );
     return {
       instanceIds: available.map((entry) => entry.instanceId),
-      defaultSelection: first
-        ? { instanceId: first.instanceId, model: first.models[0]!.slug }
-        : null,
+      defaultSelection:
+        preferred && first ? { instanceId: preferred.instanceId, model: first.slug } : null,
     };
   });
 
@@ -370,6 +373,11 @@ export const makeBotProfiles = (
           : false;
         if (
           !provider ||
+          excludedBotProvider(provider) ||
+          excludedBotModel(
+            requested.model,
+            provider.models.find((model) => model.slug === requested.model)?.subProvider,
+          ) ||
           !provider.enabled ||
           !provider.installed ||
           provider.auth.status === "unauthenticated" ||

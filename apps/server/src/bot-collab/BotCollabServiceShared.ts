@@ -58,6 +58,8 @@ export interface PendingUpkeepRun {
   readonly ownerTexts: ReadonlyArray<string>;
 }
 
+export const nativeQuestionTimelineId = (requestId: string) => `bottl:native:${requestId}`;
+
 export interface PendingNativeQuestion {
   readonly botId: string;
   readonly homeThreadId: string;
@@ -84,18 +86,26 @@ export const OPEN_ITEM_STATES = new Set<BotItemRecord["state"]>([
   "stale",
 ]);
 
+export type KeyedLock = { readonly semaphore: Semaphore.Semaphore; users: number };
+
 export const withKeyedLock = <A, E, R>(
-  locks: Map<string, Semaphore.Semaphore>,
+  locks: Map<string, KeyedLock>,
   key: string,
   effect: Effect.Effect<A, E, R>,
-) => {
-  let sem = locks.get(key);
-  if (!sem) {
-    sem = Semaphore.makeUnsafe(1);
-    locks.set(key, sem);
-  }
-  return sem.withPermits(1)(effect);
-};
+) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const lock = locks.get(key) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
+      lock.users++;
+      locks.set(key, lock);
+      return lock;
+    }),
+    (lock) => lock.semaphore.withPermits(1)(effect),
+    (lock) =>
+      Effect.sync(() => {
+        if (--lock.users === 0) locks.delete(key);
+      }),
+  );
 
 export const repoLockKey = (task: BotTaskRecord) => BotRepoWorkspace.repoIdentity(task) ?? task.id;
 

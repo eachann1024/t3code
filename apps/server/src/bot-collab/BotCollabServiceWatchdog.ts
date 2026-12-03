@@ -4,6 +4,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Scope from "effect/Scope";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as BotVault from "./BotVault.ts";
@@ -27,6 +28,7 @@ import {
   clipText,
   readThreadRecords,
   isRunningTaskStatus,
+  itemWorkerTaskIds,
   type makeBotCollabContext,
 } from "./BotCollabServiceShared.ts";
 import { type makeBotWorkerLifecycle } from "./BotCollabServiceWorkerLifecycle.ts";
@@ -44,6 +46,8 @@ export const makeBotWatchdog = (
     readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
     readonly gitDriver: GitVcsDriver.GitVcsDriver["Service"];
     readonly random: SecureRandom.SecureRandom["Service"];
+    readonly serviceScope: Scope.Scope;
+    readonly workerLaunches: ReadonlySet<string>;
   } & Pick<
     ReturnType<typeof makeBotCollabContext>,
     "readThreadShell" | "store" | "nowIso" | "workerThreadLink"
@@ -60,10 +64,11 @@ export const makeBotWatchdog = (
       | "workerTurnSnapshot"
       | "launchWorkerTask"
       | "scheduleCooldownRetry"
+      | "withRunLock"
     > &
     Pick<
       ReturnType<typeof makeBotPostMerge>,
-      "postMergeProgressByRepo" | "triggerPendingPostMerges"
+      "postMergeProgressByRepo" | "postMergeStartedHere" | "triggerPendingPostMerges"
     > &
     Pick<
       ReturnType<typeof makeBotOutbox>,
@@ -74,7 +79,7 @@ export const makeBotWatchdog = (
       ReturnType<typeof makeBotWrapUp>,
       "cleanupOrphanHandoffMismatchItems" | "maybeRunPendingWrapUp"
     > &
-    Pick<ReturnType<typeof makeBotItems>, "sweepStaleItemsForBot"> &
+    Pick<ReturnType<typeof makeBotItems>, "sweepStaleItemsForBot" | "maybeAutoCloseItemsForTask"> &
     Pick<ReturnType<typeof makeBotSnapshots>, "publishSnapshot"> &
     Pick<ReturnType<typeof makeBotTaskActions>, "liveTakeoverIds"> &
     Pick<ReturnType<typeof makeBotWorkerFolders>, "reclaimSettledWorkerFolder">,
@@ -110,10 +115,12 @@ export const makeBotWatchdog = (
     maybeRunPendingWrapUp,
     launchWorkerTask,
     scheduleCooldownRetry,
+    serviceScope,
+    workerLaunches,
+    withRunLock,
+    postMergeStartedHere,
+    maybeAutoCloseItemsForTask,
   } = deps;
-
-  /** Takeovers whose worker thread could not be read at startup. The watchdog judges them again. */
-  const takeoverUnreadIds = new Set<string>();
 
   const isWorkCountable = Effect.fn("BotCollabService.isWorkCountable")(function* (
     task: BotTaskRecord,
@@ -283,6 +290,16 @@ export const makeBotWatchdog = (
         if (!alive) {
           const startedMs = Date.parse(row.startedAt);
           const elapsed = Number.isFinite(startedMs) ? Math.max(0, nowMs - startedMs) : 0;
+          let retrySha: string | undefined;
+          if (row.step !== "install" && postMergeStartedHere.get(row.repoPath) !== row.attemptId) {
+            for (const taskId of [...row.taskIds].reverse()) {
+              const task = yield* store.getTask(taskId);
+              if (task?.mergedCommitSha != null) {
+                retrySha = task.mergedCommitSha;
+                break;
+              }
+            }
+          }
           const outbox = yield* makeOutboxInput({
             dedupeKey: `post-merge-interrupted:${row.attemptId}`,
             kind: "coordinator_wake",
@@ -296,6 +313,7 @@ export const makeBotWatchdog = (
               step: row.step,
               elapsedMs: elapsed,
               taskIds: row.taskIds,
+              retry: retrySha !== undefined,
             }),
             mode: "queue",
             createdAt: now,
@@ -303,6 +321,7 @@ export const makeBotWatchdog = (
           const marked = yield* store.interruptPostMerge({
             attemptId: row.attemptId,
             now,
+            ...(retrySha !== undefined ? { retrySha } : {}),
             outbox,
           });
           if (marked) flushed = true;
@@ -411,31 +430,47 @@ export const makeBotWatchdog = (
     const prepTimeoutMs = readPrepWatchdogTimeoutMs(execTimeoutMs);
     const toolTimeoutMs = readRunningToolWatchdogTimeoutMs(execTimeoutMs);
 
-    for (const taskId of takeoverUnreadIds) {
-      const task = yield* store.getTask(taskId);
-      if (!task || task.takeoverState !== "stopping") {
-        takeoverUnreadIds.delete(taskId);
-        continue;
-      }
-      if (liveTakeoverIds.has(taskId)) continue;
+    for (const task of activeTasks) {
+      if (task.takeoverState !== "stopping" || liveTakeoverIds.has(task.id)) continue;
       const outcome = yield* settleStoppingTakeover(task, now);
-      if (outcome === "unread") continue;
-      takeoverUnreadIds.delete(taskId);
       if (outcome === "relaunched") yield* scheduleReadyTasks(task.runId);
     }
 
     for (const task of activeTasks) {
-      yield* reconcileIdleWorker(task, now);
+      if (
+        task.workerThreadId === null &&
+        task.dispatchId !== null &&
+        (task.status === "running" || task.status === "stuck") &&
+        task.takeoverState === null &&
+        !workerLaunches.has(task.id)
+      ) {
+        const run = yield* store.getRun(task.runId);
+        if (run) {
+          const dispatchId = task.dispatchId;
+          yield* withRunLock(
+            run.id,
+            Effect.gen(function* () {
+              const current = yield* store.getTask(task.id);
+              if (
+                current?.dispatchId !== dispatchId ||
+                current.workerThreadId !== null ||
+                (current.status !== "running" && current.status !== "stuck")
+              )
+                return;
+              const outcome = yield* launchWorkerTask(run, current, dispatchId);
+              if (outcome.kind === "cooldown_wait")
+                yield* scheduleCooldownRetry(run.id, outcome.wakeAtMs);
+            }),
+          ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(serviceScope));
+        }
+      } else {
+        yield* reconcileIdleWorker(task, now);
+      }
     }
 
     // A worker that finished keeps its folder until its turn ends, so this catches the ones
     // whose turn ended while no event was being watched.
-    for (const task of yield* store.listUncleanedFinishedTasks()) {
-      if (task.workerThreadId === null) continue;
-      const shell = yield* threadManagement
-        .getThreadShell(ThreadId.make(task.workerThreadId))
-        .pipe(Effect.orElseSucceed(() => null));
-      if (shell !== null && shell.deletedAt === null && shell.activeRunId !== null) continue;
+    for (const task of yield* store.listUncleanedFinishedTasks(now)) {
       yield* reclaimSettledWorkerFolder(task);
     }
 
@@ -766,7 +801,7 @@ export const makeBotWatchdog = (
       if (!run) {
         yield* store.failTaskFromNonTerminal({
           taskId: task.id,
-          expectedStatuses: ["running"],
+          expectedStatuses: ["running", "stuck"],
           ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
           summary: `Run ${task.runId} was missing during startup recovery.`,
           errorMessage: `Run ${task.runId} missing.`,
@@ -787,10 +822,6 @@ export const makeBotWatchdog = (
       runIds.add(task.runId);
       if (task.takeoverState === "stopping") {
         const outcome = yield* settleStoppingTakeover(task, now);
-        if (outcome === "unread") {
-          takeoverUnreadIds.add(task.id);
-          continue;
-        }
         if (outcome !== "active") continue;
       }
       yield* reconcileIdleWorker(task, now);
@@ -798,6 +829,17 @@ export const makeBotWatchdog = (
 
     for (const runId of runIds) {
       yield* scheduleReadyTasks(runId);
+    }
+    for (const bot of yield* store.listBots()) {
+      const autoCloseTaskIds = new Set<string>();
+      for (const item of yield* store.listItemsByBot(bot.id)) {
+        if (item.autoClose === true && item.state !== "done" && item.state !== "dropped") {
+          for (const taskId of itemWorkerTaskIds(item)) autoCloseTaskIds.add(taskId);
+        }
+      }
+      for (const taskId of autoCloseTaskIds) {
+        yield* maybeAutoCloseItemsForTask(taskId);
+      }
     }
     yield* sweepPostMergeClocks();
     yield* flushOutbox;

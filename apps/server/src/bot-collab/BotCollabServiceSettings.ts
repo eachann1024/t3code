@@ -115,7 +115,9 @@ export const makeBotSettings = (
           repoSettingsFor(repoPath),
         ]);
         const postMergeEnabled =
-          repoSettings.checkCommand !== "" || repoSettings.installCommand !== "";
+          repoSettings.checkCommand !== "" ||
+          repoSettings.prebuildCommand !== "" ||
+          repoSettings.installCommand !== "";
         repos.push({
           repoPath,
           branch,

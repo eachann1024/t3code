@@ -5,7 +5,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Semaphore from "effect/Semaphore";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerConfig from "../config.ts";
@@ -13,12 +12,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as BotRepoWorkspace from "./BotRepoWorkspace.ts";
 import * as BotTaskWorktree from "./BotTaskWorktree.ts";
 import type { BotRunRecord, BotTaskRecord } from "./types.ts";
-import {
-  isRepoWriteTask,
-  withKeyedLock,
-  repoLockKey,
-  type makeBotCollabContext,
-} from "./BotCollabServiceShared.ts";
+import { type KeyedLock, type makeBotCollabContext } from "./BotCollabServiceShared.ts";
 import { type makeBotSnapshots } from "./BotCollabServiceSnapshots.ts";
 
 // A finished worker's folder that could not be reclaimed is retried after 1, 2, 4, 8 minutes,
@@ -30,6 +24,7 @@ const RECLAIM_BACKOFF_MAX_MS = 30 * 60_000;
 export const makeBotWorkerFolders = (
   deps: {
     readonly pathService: Path.Path;
+    readonly workerLaunches: ReadonlySet<string>;
     readonly serverConfig: ServerConfig.ServerConfig["Service"];
     readonly gitDriver: GitVcsDriver.GitVcsDriver["Service"];
     readonly fs: FileSystem.FileSystem;
@@ -49,10 +44,11 @@ export const makeBotWorkerFolders = (
     projects,
     readThreadShell,
     publishSnapshot,
+    workerLaunches,
   } = deps;
 
-  // Held while a write task finalizes or is cancelled in a repo so commits and cancels stay serialized.
-  const repoLandLocks = new Map<string, Semaphore.Semaphore>();
+  // Serializes tasks that can change the same repository's target branch.
+  const repoLandLocks = new Map<string, KeyedLock>();
   const taskWorktreePathFor = (taskId: string) =>
     BotTaskWorktree.taskWorktreePath(pathService, serverConfig.worktreesDir, taskId);
 
@@ -79,40 +75,6 @@ export const makeBotWorkerFolders = (
       now: yield* nowIso,
     });
   });
-  const rollbackAndMaybeClearBaseline = Effect.fn("BotCollabService.rollbackAndMaybeClearBaseline")(
-    function* (task: BotTaskRecord) {
-      if (!isRepoWriteTask(task) || task.repoPath === null) return;
-      const baseline = yield* loadTaskBaseline(task.id);
-      if (baseline === null) return;
-      const result = yield* withKeyedLock(
-        repoLandLocks,
-        repoLockKey(task),
-        BotRepoWorkspace.rollbackWorkerChanges(gitDriver, fs, pathService, {
-          repoPath: task.repoPath,
-          baseline,
-        }),
-      ).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("BotCollabService.rollbackWorkerChanges failed; keeping baseline", {
-            taskId: task.id,
-            cause: String(cause),
-          }).pipe(Effect.as({ ok: false, reverted: [], skippedOwnerFiles: [], failed: [] })),
-        ),
-      );
-      if (result.ok) {
-        yield* clearTaskBaseline(task.id);
-      } else {
-        yield* Effect.logWarning(
-          "BotCollabService.rollbackWorkerChanges did not complete cleanly; preserving baseline",
-          {
-            taskId: task.id,
-            failed: result.failed,
-          },
-        );
-      }
-    },
-  );
-
   const workerStillUsingFolder = Effect.fn("BotCollabService.workerStillUsingFolder")(function* (
     task: BotTaskRecord,
   ) {
@@ -166,6 +128,8 @@ export const makeBotWorkerFolders = (
     });
     if (task.worktreePath === null) return removed([]);
     const worktreePath = task.worktreePath;
+    if (workerLaunches.has(task.id))
+      return { ...keep(worktreePath, "the worker is starting"), transient: true };
     const present = yield* fs.exists(worktreePath).pipe(Effect.option);
     if (Option.isNone(present)) return keep(worktreePath, "could not check whether it exists");
     if (!present.value) return removed([]);
@@ -266,7 +230,7 @@ export const makeBotWorkerFolders = (
     const parent = pathService.dirname(folder);
     if (
       (scratchRoot !== null && parent === scratchRoot) ||
-      (botWorktreesRoot !== null && parent === botWorktreesRoot)
+      (botWorktreesRoot !== null && folder === pathService.join(botWorktreesRoot, task.id))
     ) {
       const reclaim = yield* BotRepoWorkspace.reclaimScratchFolder(gitDriver, {
         fs,
@@ -292,13 +256,18 @@ export const makeBotWorkerFolders = (
    */
   const reclaimSettledWorkerFolder = Effect.fn("BotCollabService.reclaimSettledWorkerFolder")(
     function* (task: BotTaskRecord) {
-      if (task.worktreePath === null || task.worktreeCleanedAt !== null) return;
-      const run = yield* store.getRun(task.runId);
-      if (!run) return;
+      if (
+        task.worktreePath === null ||
+        task.worktreePath === task.repoPath ||
+        task.worktreeCleanedAt !== null
+      )
+        return;
       const nowMs = yield* Clock.currentTimeMillis;
       const before = yield* store.getReclaimState(task.id);
       if (before.gaveUpAt !== null) return;
       if (before.nextAttemptAt !== null && Date.parse(before.nextAttemptAt) > nowMs) return;
+      const run = yield* store.getRun(task.runId);
+      if (!run) return;
       const reclaim = yield* reclaimTaskFolder(task, run);
       if (!reclaim.cleaned) {
         if (reclaim.transient === true) return;
@@ -348,7 +317,6 @@ export const makeBotWorkerFolders = (
     taskBaselines,
     loadTaskBaseline,
     clearTaskBaseline,
-    rollbackAndMaybeClearBaseline,
     workerStillUsingFolder,
     reclaimTaskFolder,
     reclaimSettledWorkerFolder,

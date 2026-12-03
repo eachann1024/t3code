@@ -54,6 +54,15 @@ import {
 
 const WORKER_MODEL_COOLDOWN_MS = 60_000;
 
+export const excludedBotModel = (...identifiers: ReadonlyArray<string | undefined>) =>
+  identifiers.some(
+    (value) =>
+      value !== undefined && /(?:^|[^a-z0-9])(?:antigravity|agy-cli)(?:$|[^a-z0-9])/i.test(value),
+  );
+
+export const excludedBotProvider = (provider: ServerProvider) =>
+  excludedBotModel(provider.driver, provider.instanceId, provider.displayName);
+
 export function workerModelKey(selection: {
   readonly instanceId: string;
   readonly model: string;
@@ -352,6 +361,7 @@ export const makeBotWorkerModels = (
         const candidates = providers.filter(
           (entry) =>
             entry.driver === driver &&
+            !excludedBotProvider(entry) &&
             entry.enabled &&
             entry.installed &&
             entry.auth.status !== "unauthenticated" &&
@@ -384,6 +394,7 @@ export const makeBotWorkerModels = (
 
       if (
         !provider ||
+        excludedBotProvider(provider) ||
         !provider.enabled ||
         !provider.installed ||
         provider.auth.status === "unauthenticated" ||
@@ -413,7 +424,9 @@ export const makeBotWorkerModels = (
         input.target?.model ??
         (provider.instanceId === input.coordinatorSelection.instanceId
           ? input.coordinatorSelection.model
-          : provider.models[0]?.slug);
+          : provider.models.find(
+              (candidate) => !excludedBotModel(candidate.slug, candidate.subProvider),
+            )?.slug);
       if (!model) {
         return yield* makeBotCollabError(
           "model_unavailable",
@@ -432,6 +445,12 @@ export const makeBotWorkerModels = (
       }
 
       const advertised = provider.models.find((m) => m.slug === model);
+      if (excludedBotModel(model, advertised?.subProvider)) {
+        return yield* makeBotCollabError(
+          "model_unavailable",
+          `Model ${model} is unavailable for Bots.`,
+        );
+      }
       const descriptors = advertised?.capabilities?.optionDescriptors;
       const requestedOptions = withLegacyUltracodeEffort(descriptors, input.target?.options);
       if (requestedOptions !== undefined) {
@@ -526,6 +545,10 @@ export const makeBotWorkerModels = (
       (entry) => entry.instanceId === selection.instanceId,
     );
     if (provider === undefined) return "its provider was removed";
+    const model = provider.models.find((entry) => entry.slug === selection.model);
+    if (excludedBotProvider(provider) || excludedBotModel(selection.model, model?.subProvider)) {
+      return "this provider or model is unavailable for Bots";
+    }
     if (
       !provider.enabled ||
       !provider.installed ||
@@ -539,7 +562,6 @@ export const makeBotWorkerModels = (
       .isProviderInstanceEnabledForProject({ projectId, instanceId: provider.instanceId })
       .pipe(Effect.orElseSucceed(() => false));
     if (!enabledForProject) return "its provider is not enabled for this project";
-    const model = provider.models.find((entry) => entry.slug === selection.model);
     if (provider.models.length > 0 && model === undefined) {
       return "the provider no longer offers this model";
     }
@@ -560,8 +582,10 @@ export const makeBotWorkerModels = (
     readonly preferred?: ModelSelection;
     readonly excluded?: ReadonlyArray<string>;
     readonly requireTextGeneration?: boolean;
+    readonly requireCoordinator?: boolean;
   }) {
-    const { bot, projectId, selection, startupFailed, requireTextGeneration } = input;
+    const { bot, projectId, selection, startupFailed, requireTextGeneration, requireCoordinator } =
+      input;
     if (
       !startupFailed &&
       (yield* modelUnavailableReason(projectId, selection, requireTextGeneration)) === null
@@ -587,9 +611,11 @@ export const makeBotWorkerModels = (
       const key = workerModelKey(candidate);
       if (seen.has(key) || (candidate !== input.preferred && cooldowns.has(key))) continue;
       seen.add(key);
-      if ((yield* modelUnavailableReason(projectId, candidate, requireTextGeneration)) === null) {
-        return candidate;
-      }
+      if ((yield* modelUnavailableReason(projectId, candidate, requireTextGeneration)) !== null)
+        continue;
+      if (requireCoordinator && !(yield* adapterSupportsBotCoordinator(candidate.instanceId)))
+        continue;
+      return candidate;
     }
     return null;
   });
@@ -604,7 +630,14 @@ export const makeBotWorkerModels = (
       (yield* modelUnavailableReason(input.projectId, input.selection)) === null
     )
       return null;
-    return (yield* selectBotFallback({ ...input, bot, startupFailed: true })) ?? "unavailable";
+    return (
+      (yield* selectBotFallback({
+        ...input,
+        bot,
+        startupFailed: true,
+        requireCoordinator: true,
+      })) ?? "unavailable"
+    );
   });
 
   const pickWorkerDefault = Effect.fn("BotCollabService.pickWorkerDefault")(function* (input: {
@@ -819,7 +852,8 @@ export const makeBotWorkerModels = (
         .getThreadShell(ThreadId.make(bot.homeThreadId))
         .pipe(Effect.orElseSucceed(() => null));
       const session = shell?.deletedAt === null ? shell.modelSelection : null;
-      if (explicitSelection && session !== null) return session;
+      const selectedSession = session !== null && (yield* isAvailable(session)) ? session : null;
+      if (explicitSelection && selectedSession !== null) return selectedSession;
 
       const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir).pipe(
         Effect.orElseSucceed(() => null),
@@ -836,7 +870,7 @@ export const makeBotWorkerModels = (
           return selection;
         }
       }
-      return session;
+      return selectedSession;
     },
     Effect.orElseSucceed(() => null),
   );

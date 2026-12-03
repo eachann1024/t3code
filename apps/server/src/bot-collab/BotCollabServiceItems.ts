@@ -368,7 +368,7 @@ export const makeBotItems = (
     function* (taskId: string) {
       const task = yield* store.getTask(taskId);
       if (!task) return;
-      if (task.resultStatus === null && !SETTLED_TASK_STATUSES.has(task.status)) return;
+      if (!SETTLED_TASK_STATUSES.has(task.status)) return;
       const run = yield* store.getRun(task.runId);
       if (!run) return;
       const bot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
@@ -393,9 +393,7 @@ export const makeBotItems = (
           ) {
             continue;
           }
-          const settling =
-            linked.resultStatus === null && !SETTLED_TASK_STATUSES.has(linked.status);
-          if (settling || linked.status === "failed" || linked.resultStatus === "failed") {
+          if (linked.status !== "completed" || linked.resultStatus === "failed") {
             blocked = true;
             break;
           }
@@ -428,6 +426,7 @@ export const makeBotItems = (
           );
         const updated = yield* store.updateItem({
           itemId: item.id,
+          expectedOpenUpdate: { at: item.updatedAt, taskIds: ids },
           state: "done",
           assigneeType: "bot",
           assigneeLabel: null,

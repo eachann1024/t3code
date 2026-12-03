@@ -16,6 +16,8 @@ import {
   makeBotCollabError,
   BOT_RUNTIME_MODE,
   makeShortId,
+  nativeQuestionTimelineId,
+  readThreadRecords,
   type makeBotCollabContext,
   type PendingNativeQuestion,
 } from "./BotCollabServiceShared.ts";
@@ -233,7 +235,50 @@ export const makeBotConversations = (
   const reply: BotCollabService["Service"]["reply"] = Effect.fn("BotCollabService.reply")(
     function* (input) {
       // Allow coordinator Bot to answer native `user_input` questions via `bot_reply` cleanly too.
-      const nativePending = pendingNativeQuestionsByRequestId.get(input.questionId);
+      let nativePending = pendingNativeQuestionsByRequestId.get(input.questionId);
+      if (!nativePending) {
+        const line = yield* store.getTimelineRecord(nativeQuestionTimelineId(input.questionId));
+        const bot = line?.status === "pending" ? yield* store.getBot(line.botId) : null;
+        const worker = line?.relatedTaskId ? yield* store.getTask(line.relatedTaskId) : null;
+        const workerThreadId = line?.relatedThreadId ?? worker?.workerThreadId;
+        if (line && bot?.deletedAt === null && workerThreadId) {
+          if (input.callerThreadId !== undefined && input.callerThreadId !== bot.homeThreadId) {
+            return yield* makeBotCollabError(
+              "unauthorized",
+              "Only the coordinator may answer this question.",
+            );
+          }
+          const records = yield* readThreadRecords(
+            threadManagement.getThreadRecords(
+              ThreadId.make(workerThreadId),
+              ["turnItems", "runtimeRequests"],
+              { runtimeRequestStatuses: ["pending"], turnItemTypes: ["user_input_request"] },
+            ),
+          );
+          if (records._tag === "unread")
+            return yield* makeBotCollabError(
+              "orchestration_error",
+              "Could not read the worker question. Try again.",
+            );
+          const pending = records.value.runtimeRequests.some(
+            (request) => request.id === input.questionId,
+          );
+          const question = records.value.turnItems.find(
+            (item) => item.type === "user_input_request" && item.requestId === input.questionId,
+          );
+          if (pending && question?.type === "user_input_request") {
+            nativePending = {
+              botId: bot.id,
+              homeThreadId: bot.homeThreadId,
+              workerThreadId,
+              workerLabel: line.title ?? "Worker",
+              relatedTaskId: line.relatedTaskId,
+              timelineId: line.id,
+              questionIds: question.questions.map((entry) => entry.id),
+            };
+          }
+        }
+      }
       if (nativePending) {
         if (
           input.callerThreadId !== undefined &&
@@ -250,16 +295,17 @@ export const makeBotConversations = (
         yield* threadManagement
           .dispatch({
             type: "runtime-request.respond",
-            commandId: CommandId.make(`bot:native-reply:${yield* random.uuidV4()}`),
+            commandId: CommandId.make(`bot:native-reply:${input.questionId}`),
             threadId: ThreadId.make(nativePending.workerThreadId),
             requestId: RuntimeRequestId.make(input.questionId),
             answers,
           })
           .pipe(Effect.mapError((err) => makeBotCollabError("orchestration_error", String(err))));
         const now = yield* nowIso;
+        const redact = yield* Effect.promise(() => BotVault.secretRedactor());
         yield* store.updateTimelineRecord({
           id: nativePending.timelineId,
-          secondaryDetail: input.answer.trim(),
+          secondaryDetail: redact(input.answer.trim()),
           status: "answered",
           noActionNeeded: true,
           now,

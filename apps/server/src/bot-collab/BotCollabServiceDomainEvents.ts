@@ -18,6 +18,7 @@ import * as BotWrapUp from "./BotWrapUp.ts";
 import {
   BOT_RUNTIME_MODE,
   type PendingUpkeepRun,
+  nativeQuestionTimelineId,
   type makeBotCollabContext,
   type PendingNativeQuestion,
 } from "./BotCollabServiceShared.ts";
@@ -30,8 +31,6 @@ import { type makeBotActivity } from "./BotCollabServiceActivity.ts";
 import { type makeBotProfiles } from "./BotCollabServiceProfiles.ts";
 import { type makeBotWorkerLifecycle } from "./BotCollabServiceWorkerLifecycle.ts";
 import { type makeBotOutbox } from "./BotCollabServiceOutbox.ts";
-
-const nativeQuestionTimelineId = (requestId: string) => `bottl:native:${requestId}`;
 
 export const makeBotDomainEvents = (
   deps: {
@@ -540,6 +539,7 @@ export const makeBotDomainEvents = (
             botId: owner.bot.id,
             threadId: owner.bot.homeThreadId,
             kind: "worker_qa",
+            relatedThreadId: event.threadId,
             anchorRunId: homeShell?.activeRunId ?? null,
             anchorMessageId: null,
             title: workerLabel,
@@ -612,15 +612,20 @@ export const makeBotDomainEvents = (
                 .join(" · ")
             : req.status;
         // No line exists for an approval or a non-Bot thread, and the update then changes nothing.
-        const answeredLine = yield* store.updateTimelineRecord({
-          id: nativeQuestionTimelineId(req.id),
-          secondaryDetail: answerSummary,
-          status: "answered",
-          noActionNeeded: true,
-          now,
-        });
-        if (answeredLine) yield* publishSnapshot;
-        if (resolvedNative) yield* maybeRunPendingWrapUp(resolvedNative.botId);
+        const answeredLine = yield* store.getTimelineRecord(nativeQuestionTimelineId(req.id));
+        if (answeredLine?.status === "pending") {
+          const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+          yield* store.updateTimelineRecord({
+            id: answeredLine.id,
+            secondaryDetail: redact(answerSummary),
+            status: "answered",
+            noActionNeeded: true,
+            now,
+          });
+          yield* publishSnapshot;
+        }
+        const botId = resolvedNative?.botId ?? answeredLine?.botId;
+        if (botId) yield* maybeRunPendingWrapUp(botId);
       }
     }
 
@@ -778,7 +783,10 @@ export const makeBotDomainEvents = (
     }
 
     if (event.type === "thread.created" || event.type === "thread.metadata-updated") {
-      const worktreePath = event.payload.worktreePath ?? task.worktreePath;
+      const worktreePath =
+        task.repoPath !== null
+          ? task.worktreePath
+          : (event.payload.worktreePath ?? task.worktreePath);
       const branch = event.payload.branch ?? task.branch;
       if (worktreePath !== task.worktreePath || branch !== task.branch) {
         const updated = yield* store.updateTaskWorkspace({

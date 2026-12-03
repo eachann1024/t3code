@@ -7,7 +7,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 import { isModelUnavailableFailure } from "../orchestration-v2/BotTurnPolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -21,6 +20,7 @@ import {
   itemWorkerTaskIds,
   ACTIVE_TASK_STATUSES,
   withKeyedLock,
+  type KeyedLock,
   type makeBotCollabContext,
 } from "./BotCollabServiceShared.ts";
 import { type BotCollabService } from "./BotCollabServiceTag.ts";
@@ -458,7 +458,7 @@ export const makeBotQuickAsk = (
     },
   );
 
-  const quickAskEscalateLocks = new Map<string, Semaphore.Semaphore>();
+  const quickAskEscalateLocks = new Map<string, KeyedLock>();
 
   const escalateQuickAsk: BotCollabService["Service"]["escalateQuickAsk"] = Effect.fn(
     "BotCollabService.escalateQuickAsk",

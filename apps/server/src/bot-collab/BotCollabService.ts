@@ -16,6 +16,7 @@ import * as PubSub from "effect/PubSub";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -90,6 +91,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const ownsRepoCommandGroup = (yield* HostProcess.Platform) !== "win32";
+  const workerAdmission = Semaphore.makeUnsafe(1);
+  const workerLaunches = new Set<string>();
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const eventSink = yield* EventSink.EventSinkV2;
@@ -277,11 +281,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     taskBaselines,
     loadTaskBaseline,
     clearTaskBaseline,
-    rollbackAndMaybeClearBaseline,
     workerStillUsingFolder,
     reclaimTaskFolder,
     reclaimSettledWorkerFolder,
   } = makeBotWorkerFolders({
+    workerLaunches,
     pathService,
     serverConfig,
     store,
@@ -295,7 +299,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   });
 
   const {
-    postMergeRunningThreadByRepo,
+    postMergeStartedHere,
     postMergeProgressByRepo,
     repoSettingsFor,
     maybeTriggerPostMergeForRepo,
@@ -312,11 +316,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
     serviceScope,
     gitText,
     gitDriver,
-    enqueueAndFlushWake,
+    makeOutboxInput,
+    flushOutbox,
     maybeRunPendingWrapUpByThread: (coordinatorThreadId) =>
       maybeRunPendingWrapUpByThread(coordinatorThreadId),
     isBotPausedForThread,
-    fs,
+    workerAdmission,
+    ownsRepoCommandGroup,
     scheduleReadyTasks: (runId) => scheduleReadyTasks(runId),
   });
 
@@ -337,6 +343,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     triggerDeterministicWrapUp,
   } = makeBotWrapUp({
     threadManagement,
+    readThreadShell,
     store,
     gitText,
     pathService,
@@ -359,7 +366,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     newId,
     workerStillUsingFolder,
     pendingNativeQuestionsByRequestId,
-    postMergeRunningThreadByRepo,
     makeOutboxInput,
     threadCommands,
     deletedBotIds,
@@ -383,6 +389,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     patrolNow,
     patrolReport,
   } = makeBotRoutines({
+    modelUnavailableReason,
+    selectBotFallback,
     store,
     deletedBotIds,
     threadManagement,
@@ -413,6 +421,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
     workerTurnSnapshot,
     failDeletedWorkerTask,
   } = makeBotWorkerLifecycle({
+    workerAdmission,
+    workerLaunches,
+    ownsRepoCommandGroup,
     nowIso,
     newId,
     store,
@@ -432,7 +443,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
     recordWorkerModelCooldown,
     recordQuiet,
     makeWorkerFailureOutbox,
-    rollbackAndMaybeClearBaseline,
     maybeTriggerPostMergeForRepo,
     releaseItemsFromEndedTask,
     maybeAutoCloseItemsForTask,
@@ -486,9 +496,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
   } = makeBotTaskActions({
     store,
     nowIso,
-    repoLandLocks,
     threadManagement,
-    rollbackAndMaybeClearBaseline,
     syncItemsAfterTaskMutation,
     scheduleRepoWaiters,
     maybeAutoCloseItemsForTask,
@@ -623,6 +631,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
   });
 
   const { runWatchdogPass, reconcileOnStartup } = makeBotWatchdog({
+    workerLaunches,
+    serviceScope,
+    withRunLock,
+    postMergeStartedHere,
+    maybeAutoCloseItemsForTask,
     readThreadShell,
     threadManagement,
     WORKER_TOOL_ITEM_TYPES,

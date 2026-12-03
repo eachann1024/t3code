@@ -11,8 +11,6 @@ import { type BotCollabService } from "./BotCollabServiceTag.ts";
 import {
   makeBotCollabError,
   BOT_RUNTIME_MODE,
-  withKeyedLock,
-  repoLockKey,
   ACTIVE_TASK_STATUSES,
   type makeBotCollabContext,
 } from "./BotCollabServiceShared.ts";
@@ -38,10 +36,7 @@ export const makeBotTaskActions = (
     readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
     readonly random: SecureRandom.SecureRandom["Service"];
   } & Pick<ReturnType<typeof makeBotCollabContext>, "store" | "nowIso"> &
-    Pick<
-      ReturnType<typeof makeBotWorkerFolders>,
-      "repoLandLocks" | "rollbackAndMaybeClearBaseline" | "taskBaselines"
-    > &
+    Pick<ReturnType<typeof makeBotWorkerFolders>, "taskBaselines"> &
     Pick<
       ReturnType<typeof makeBotItems>,
       "syncItemsAfterTaskMutation" | "maybeAutoCloseItemsForTask" | "linkTaskToItem"
@@ -67,9 +62,7 @@ export const makeBotTaskActions = (
   const {
     store,
     nowIso,
-    repoLandLocks,
     threadManagement,
-    rollbackAndMaybeClearBaseline,
     syncItemsAfterTaskMutation,
     scheduleRepoWaiters,
     maybeAutoCloseItemsForTask,
@@ -111,11 +104,7 @@ export const makeBotTaskActions = (
       );
     }
     const now = yield* nowIso;
-    const cancelled = yield* withKeyedLock(
-      repoLandLocks,
-      repoLockKey(task),
-      store.cancelTaskAtomically({ taskId: input.taskId, now }),
-    );
+    const cancelled = yield* store.cancelTaskAtomically({ taskId: input.taskId, now });
     if (!cancelled.updated || !cancelled.task) {
       return yield* makeBotCollabError(
         "already_settled",
@@ -132,7 +121,6 @@ export const makeBotTaskActions = (
         })
         .pipe(Effect.ignoreCause({ log: true }));
     }
-    yield* rollbackAndMaybeClearBaseline(cancelled.task);
     if (run) {
       yield* syncItemsAfterTaskMutation({
         coordinatorThreadId: run.coordinatorThreadId,
@@ -169,7 +157,6 @@ export const makeBotTaskActions = (
   )(function* (input) {
     const { task } = yield* requireLiveBotTask(input.taskId);
     const now = yield* nowIso;
-    yield* rollbackAndMaybeClearBaseline(task);
     const reset = yield* store.retryFailedTask({ taskId: input.taskId, now });
     if (!reset) {
       return yield* makeBotCollabError(
@@ -729,23 +716,19 @@ export const makeBotTaskActions = (
             }
           }
 
-          const cancelled = yield* withKeyedLock(
-            repoLandLocks,
-            repoLockKey(current),
-            store.cancelQueuedTaskAtomically({
-              taskId: current.id,
-              runId: run.id,
+          const cancelled = yield* store.cancelQueuedTaskAtomically({
+            taskId: current.id,
+            runId: run.id,
+            note,
+            dependentUpdates,
+            now,
+            eventPayload: {
               note,
-              dependentUpdates,
-              now,
-              eventPayload: {
-                note,
-                dependentAction: input.dependentAction ?? null,
-                replaceWithTaskId: input.replaceWithTaskId ?? null,
-                updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
-              },
-            }),
-          );
+              dependentAction: input.dependentAction ?? null,
+              replaceWithTaskId: input.replaceWithTaskId ?? null,
+              updatedDependentTaskIds: dependentUpdates.map((d) => d.taskId),
+            },
+          });
           if (!cancelled.updated || !cancelled.task) {
             return yield* makeBotCollabError(
               "invalid_state",
@@ -928,6 +911,14 @@ export const makeBotTaskActions = (
           ...(launched.task ? { task: launched.task } : {}),
         };
       }
+      if (launched.kind === "skipped" && launched.task?.status === "queued") {
+        yield* publishSnapshot;
+        return {
+          outcome: "taken_over" as const,
+          message: `Stopped the previous worker on task ${initialTask.id}. Its replacement is queued for the same folder.`,
+          task: launched.task,
+        };
+      }
       if (launched.kind === "unchanged") {
         return yield* makeBotCollabError(
           "invalid_state",
@@ -1076,11 +1067,26 @@ export const makeBotTaskActions = (
     "BotCollabService.guardTaskAction",
   )(function* (input) {
     const taskId = input.action === "takeover" ? input.taskId : undefined;
-    if (!taskId || liveTakeoverIds.has(taskId)) return yield* runTaskAction(input);
+    if (!taskId) return yield* runTaskAction(input);
     return yield* Effect.acquireUseRelease(
-      Effect.sync(() => liveTakeoverIds.add(taskId)),
-      () => runTaskAction(input),
-      () => Effect.sync(() => liveTakeoverIds.delete(taskId)),
+      Effect.sync(() => {
+        if (liveTakeoverIds.has(taskId)) return false;
+        liveTakeoverIds.add(taskId);
+        return true;
+      }),
+      (claimed) =>
+        claimed
+          ? runTaskAction(input)
+          : Effect.fail(
+              makeBotCollabError(
+                "invalid_state",
+                `Task ${taskId} already has a takeover in progress.`,
+              ),
+            ),
+      (claimed) =>
+        Effect.sync(() => {
+          if (claimed) liveTakeoverIds.delete(taskId);
+        }),
     );
   });
 

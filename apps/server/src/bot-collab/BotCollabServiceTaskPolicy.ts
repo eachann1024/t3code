@@ -106,12 +106,15 @@ export function postMergeInterruptedText(input: {
   readonly step: string;
   readonly elapsedMs: number;
   readonly taskIds: ReadonlyArray<string>;
+  readonly retry: boolean;
 }): string {
   return [
     `[Bot Post-Merge Interrupted]`,
     `Repo: ${input.repoPath} (${input.targetBranch})`,
     `Step: ${input.step}`,
-    `This step is not running. A restart found the command gone, so the phase was interrupted. It did not finish, and T3 did not start it again.`,
+    input.retry
+      ? `The command stopped during a restart. T3 queued the checks again.`
+      : `The command stopped before T3 could record the result. Check its outcome before running the step again.`,
     `Elapsed before it disappeared: ${formatWorkSpan(input.elapsedMs)}`,
     `Merged tasks: ${input.taskIds.join(", ") || "(none)"}`,
   ].join("\n");

@@ -1,6 +1,7 @@
 import {
   CommandId,
   DEFAULT_BOT_TIDY,
+  ProjectId,
   ScheduledTaskId,
   ScheduledTaskUpsertInput,
   ThreadId,
@@ -16,7 +17,6 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { isSameSchedule } from "../scheduledTasks/Schedule.ts";
@@ -29,12 +29,14 @@ import {
   clipText,
   isPatrolWorkerTask,
   withKeyedLock,
+  type KeyedLock,
   ACTIVE_TASK_STATUSES,
   OPEN_ITEM_STATES,
   itemWorkerTaskIds,
   type PendingUpkeepRun,
   type makeBotCollabContext,
 } from "./BotCollabServiceShared.ts";
+import { type makeBotWorkerModels } from "./BotCollabServiceWorkerModels.ts";
 import { type BotCollabService } from "./BotCollabServiceTag.ts";
 import { type makeBotSnapshots } from "./BotCollabServiceSnapshots.ts";
 import { type makeBotActivity } from "./BotCollabServiceActivity.ts";
@@ -90,7 +92,8 @@ export const makeBotRoutines = (
     "store" | "nowIso" | "gitText" | "requireBot" | "ensureHome"
   > &
     Pick<ReturnType<typeof makeBotSnapshots>, "publishSnapshot"> &
-    Pick<ReturnType<typeof makeBotActivity>, "recordQuiet">,
+    Pick<ReturnType<typeof makeBotActivity>, "recordQuiet"> &
+    Pick<ReturnType<typeof makeBotWorkerModels>, "modelUnavailableReason" | "selectBotFallback">,
 ) => {
   const {
     store,
@@ -104,6 +107,8 @@ export const makeBotRoutines = (
     random,
     requireBot,
     ensureHome,
+    modelUnavailableReason,
+    selectBotFallback,
   } = deps;
 
   const activePatrolTimelineByBotId = new Map<string, string>();
@@ -113,7 +118,7 @@ export const makeBotRoutines = (
 
   // One sync per Bot at a time. Each reads the settings inside the lock, so the last one to run
   // schedules the latest values.
-  const routineSyncLocks = new Map<string, Semaphore.Semaphore>();
+  const routineSyncLocks = new Map<string, KeyedLock>();
   const scheduleTidyTask = Effect.fn("BotCollabService.syncTidyTask")(function* (bot: BotRecord) {
     const live = yield* store.getBot(bot.id);
     if (!live || live.deletedAt !== null || deletedBotIds.has(bot.id)) return bot;
@@ -134,8 +139,22 @@ export const makeBotRoutines = (
     const tidyTimeOfDay = normalizeBotTimeOfDay(live.tidy.timeOfDay) ?? DEFAULT_BOT_TIDY.timeOfDay;
     const tidyDays = normalizeBotWeekdays(live.tidy.days);
     const enabled = live.tidy.on && !live.paused && tidyDays.length > 0;
-    const modelSelection =
+    const projectId = ProjectId.make(live.projectId);
+    const preferredModel =
       live.tidy.modelSelection ?? shell?.modelSelection ?? existingTask?.modelSelection;
+    const availableModel =
+      preferredModel === undefined
+        ? undefined
+        : (yield* modelUnavailableReason(projectId, preferredModel)) === null
+          ? preferredModel
+          : ((yield* selectBotFallback({
+              bot: live,
+              projectId,
+              selection: preferredModel,
+              ...(shell ? { preferred: shell.modelSelection } : {}),
+              startupFailed: true,
+            })) ?? undefined);
+    const modelSelection = availableModel;
     if (modelSelection === undefined) {
       if (enabled) {
         return yield* makeBotCollabError(

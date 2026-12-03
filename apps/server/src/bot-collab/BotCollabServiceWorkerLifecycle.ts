@@ -15,6 +15,7 @@ import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentP
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -22,7 +23,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import * as Semaphore from "effect/Semaphore";
+import type * as Semaphore from "effect/Semaphore";
 import { resolveInteractionMode, resolveRuntimeMode } from "../mcp/delegatedTaskModes.ts";
 import { isBotStartupFailure } from "../orchestration-v2/BotTurnPolicy.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
@@ -52,6 +53,7 @@ import {
   clipText,
   itemWorkerTaskIds,
   withKeyedLock,
+  type KeyedLock,
   repoLockKey,
   readThreadRecords,
   isRunningTaskStatus,
@@ -186,7 +188,7 @@ function isOccupyingTask(task: BotTaskRecord): boolean {
 }
 
 /**
- * Why a ready task must still wait: its run's parallel cap, or an active write task in the same repo
+ * Why a ready task must still wait: the parallel cap, or an active write task in the same repo
  * whose declared `scope` overlaps its own. Write tasks work in their own worktrees otherwise.
  */
 function queueBlockers(
@@ -197,8 +199,7 @@ function queueBlockers(
   const others = occupying.filter((t) => t.id !== task.id);
   const describe = (list: ReadonlyArray<BotTaskRecord>) =>
     list.map((t) => ({ taskId: t.id, title: t.title }));
-  const sameRun = others.filter((t) => t.runId === task.runId);
-  if (sameRun.length >= maxParallel) return { reason: "limit", waitingOn: describe(sameRun) };
+  if (others.length >= maxParallel) return { reason: "limit", waitingOn: describe(others) };
   if (isRepoWriteTask(task)) {
     const taskRepoId = BotRepoWorkspace.repoIdentity(task);
     if (taskRepoId !== null) {
@@ -222,6 +223,9 @@ export const makeBotWorkerLifecycle = (
     readonly serverConfig: ServerConfig.ServerConfig["Service"];
     readonly gitDriver: GitVcsDriver.GitVcsDriver["Service"];
     readonly fs: FileSystem.FileSystem;
+    readonly workerAdmission: Semaphore.Semaphore;
+    readonly workerLaunches: Set<string>;
+    readonly ownsRepoCommandGroup: boolean;
     readonly threadLaunch: ThreadLaunchService.ThreadLaunchService["Service"];
     readonly serviceScope: Scope.Scope;
     readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
@@ -247,11 +251,7 @@ export const makeBotWorkerLifecycle = (
     > &
     Pick<
       ReturnType<typeof makeBotWorkerFolders>,
-      | "loadTaskBaseline"
-      | "rollbackAndMaybeClearBaseline"
-      | "repoLandLocks"
-      | "clearTaskBaseline"
-      | "reclaimSettledWorkerFolder"
+      "loadTaskBaseline" | "repoLandLocks" | "clearTaskBaseline" | "reclaimSettledWorkerFolder"
     > &
     Pick<
       ReturnType<typeof makeBotPostMerge>,
@@ -297,7 +297,9 @@ export const makeBotWorkerLifecycle = (
     recordWorkerModelCooldown,
     recordQuiet,
     makeWorkerFailureOutbox,
-    rollbackAndMaybeClearBaseline,
+    workerAdmission,
+    workerLaunches,
+    ownsRepoCommandGroup,
     maybeTriggerPostMergeForRepo,
     releaseItemsFromEndedTask,
     maybeAutoCloseItemsForTask,
@@ -331,15 +333,9 @@ export const makeBotWorkerLifecycle = (
 
   const workerLandings = new Set<string>();
 
-  const runSemaphores = new Map<string, Semaphore.Semaphore>();
-  const withRunLock = <A, E, R>(runId: string, effect: Effect.Effect<A, E, R>) => {
-    let sem = runSemaphores.get(runId);
-    if (!sem) {
-      sem = Semaphore.makeUnsafe(1);
-      runSemaphores.set(runId, sem);
-    }
-    return sem.withPermits(1)(effect);
-  };
+  const runSemaphores = new Map<string, KeyedLock>();
+  const withRunLock = <A, E, R>(runId: string, effect: Effect.Effect<A, E, R>) =>
+    withKeyedLock(runSemaphores, runId, effect);
 
   const launchWorkerTask = Effect.fn("BotCollabService.launchWorkerTask")(function* (
     run: BotRunRecord,
@@ -360,14 +356,31 @@ export const makeBotWorkerLifecycle = (
 
     if (dispatchId === undefined) {
       dispatchId = yield* newId("botdisp");
-      claimed = yield* store.claimTaskForLaunch({
-        taskId: task.id,
-        runId: run.id,
-        dispatchId,
-        now,
-      });
+      const newDispatchId = dispatchId;
+      claimed = yield* workerAdmission.withPermits(1)(
+        Effect.gen(function* () {
+          const maxParallel = readMaxParallelTasks((yield* readGlobalDefaults).maxParallelWorkers);
+          const occupying = (yield* store.listActiveTasks()).filter(isOccupyingTask);
+          const blocked = queueBlockers(task, occupying, maxParallel);
+          if (blocked !== null) {
+            yield* store.setTaskQueue({ taskId: task.id, queue: blocked, now });
+            return null;
+          }
+          if (
+            isRepoWriteTask(task) &&
+            (yield* store.listRunningPostMerge()).some((row) => row.repoPath === task.repoPath)
+          )
+            return null;
+          return yield* store.claimTaskForLaunch({
+            taskId: task.id,
+            runId: run.id,
+            dispatchId: newDispatchId,
+            now,
+          });
+        }),
+      );
       if (claimed === null) {
-        return { kind: "skipped" as const, task: null };
+        return { kind: "skipped" as const, task: yield* store.getTask(task.id) };
       }
     }
 
@@ -375,6 +388,41 @@ export const makeBotWorkerLifecycle = (
     const activeDispatchId = dispatchId;
 
     const executeLaunch = Effect.gen(function* () {
+      if (resumeDispatchId !== undefined) {
+        const priorLaunch = yield* store.getLaunchedWorker(activeTask.id, activeDispatchId);
+        if (priorLaunch !== null) {
+          const prior = yield* readThreadShell(priorLaunch.threadId);
+          if (prior._tag === "unread") return { kind: "skipped" as const, task: activeTask };
+          if (prior._tag === "absent" || prior.shell.deletedAt !== null) {
+            return yield* makeBotCollabError(
+              "launch_failed",
+              "The previously started worker thread was deleted.",
+            );
+          }
+          const attached = yield* store.attachWorkerThread({
+            taskId: activeTask.id,
+            dispatchId: activeDispatchId,
+            workerThreadId: priorLaunch.threadId,
+            providerInstanceId: prior.shell.modelSelection.instanceId,
+            model: prior.shell.modelSelection.model,
+            worktreePath: activeTask.worktreePath ?? prior.shell.worktreePath,
+            branch: prior.shell.branch,
+            now: yield* nowIso,
+          });
+          if (
+            attached !== null &&
+            prior.shell.activityRunStatus === "preparing" &&
+            prior.shell.activeRunId !== null
+          ) {
+            yield* threadLaunch.prepareRun({
+              commandId: CommandId.make(priorLaunch.commandId),
+              threadId: ThreadId.make(priorLaunch.threadId),
+              runId: prior.shell.activeRunId,
+            });
+          }
+          return { kind: "launched" as const, task: attached };
+        }
+      }
       const coordinatorThreadId = ThreadId.make(run.coordinatorThreadId);
       const coordinatorRead = yield* readThreadShell(String(coordinatorThreadId));
       if (coordinatorRead._tag === "unread") {
@@ -477,6 +525,19 @@ export const makeBotWorkerLifecycle = (
                   serverConfig.worktreesDir,
                   activeTask.id,
                 );
+            const reserved = yield* store.updateTaskWorkspace({
+              taskId: activeTask.id,
+              dispatchId: activeDispatchId,
+              workerThreadId: null,
+              worktreePath: folder,
+              branch: null,
+              now: yield* nowIso,
+            });
+            if (reserved === null)
+              return yield* makeBotCollabError(
+                "invalid_state",
+                "The worker task is no longer starting.",
+              );
             const made = yield* BotTaskWorktree.ensureTaskWorktree(gitDriver, fs, pathService, {
               repoPath: activeTask.repoPath,
               targetBranch: activeTask.targetBranch,
@@ -562,7 +623,6 @@ export const makeBotWorkerLifecycle = (
       let currentFallbackReason = activeTask.modelFallbackReason ?? null;
       const triedKeys = [...(activeTask.modelTried ?? [])];
       let lastFailure: BotCollabError | null = null;
-      let attemptIndex = 0;
       let launchResult: ThreadLaunchService.ThreadLaunchResult | null = null;
       let activeSelection: ModelSelection | null = null;
       let activeTaskWorkspace: PreparedTaskWorkspace | undefined;
@@ -658,12 +718,11 @@ export const makeBotWorkerLifecycle = (
         const workspace = yield* ensureWorkspacePrepared;
         const launchRes = yield* runLaunch(
           resolved.modelSelection,
-          attemptIndex === 0 ? "" : `:attempt:${attemptIndex}`,
+          fallbackCount === 0 ? "" : `:attempt:${fallbackCount}`,
           taskRuntimeMode,
           taskInteractionMode,
           workspace,
         ).pipe(Effect.result);
-        attemptIndex += 1;
 
         if (Result.isSuccess(launchRes)) {
           launchResult = launchRes.success;
@@ -751,10 +810,24 @@ export const makeBotWorkerLifecycle = (
         providerInstanceId: activeSelection.instanceId,
         model: activeSelection.model,
         worktreePath:
-          launchResult.projection.thread.worktreePath ?? activeTaskWorkspace?.worktreePath ?? null,
+          activeTaskWorkspace?.worktreePath ?? launchResult.projection.thread.worktreePath ?? null,
         branch: launchResult.projection.thread.branch ?? null,
         now: attachNow,
       });
+      if (attached === null) {
+        const current = yield* store.getTask(activeTask.id);
+        if (current?.workerThreadId !== launchResult.threadId) {
+          yield* threadManagement
+            .dispatch({
+              type: "thread.stop",
+              commandId: CommandId.make(`bot:stop-unattached:${activeDispatchId}`),
+              threadId: launchResult.threadId,
+              reason: "The worker task ended before its thread was attached.",
+            })
+            .pipe(Effect.ignoreCause({ log: true }));
+        }
+        return { kind: "skipped" as const, task: current };
+      }
       if (
         isPatrolWorkerTask(activeTask) &&
         (!modelSelectionsEqual(
@@ -780,12 +853,20 @@ export const makeBotWorkerLifecycle = (
       return { kind: "launched" as const, task: attached };
     });
 
-    const exit = yield* executeLaunch.pipe(Effect.exit);
+    const exit = yield* Effect.acquireUseRelease(
+      Effect.sync(() => workerLaunches.add(activeTask.id)),
+      () => executeLaunch,
+      () => Effect.sync(() => workerLaunches.delete(activeTask.id)),
+    ).pipe(Effect.exit);
     if (exit._tag === "Success") {
       return exit.value;
     }
+    if (Cause.hasInterruptsOnly(exit.cause)) {
+      return { kind: "skipped" as const, task: null };
+    }
     const failNow = yield* nowIso;
-    const reason = String(exit.cause);
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+    const reason = redact(String(Cause.squash(exit.cause)));
     const failed = yield* store.failTaskFromNonTerminal({
       taskId: activeTask.id,
       expectedStatuses: ["queued", "running", "stuck"],
@@ -798,17 +879,16 @@ export const makeBotWorkerLifecycle = (
       outbox: yield* makeWorkerFailureOutbox({
         task: activeTask,
         run,
-        reason: `The worker could not start. ${clipText(String(Cause.squash(exit.cause)), 300)}`,
+        reason: `The worker could not start. ${clipText(reason, 300)}`,
         nextStep: "Check the worker model and workspace, then retry the task when ready.",
         now: failNow,
       }),
     });
     if (failed) {
-      yield* rollbackAndMaybeClearBaseline(activeTask);
+      yield* maybeTriggerPostMergeForRepo(activeTask.repoPath);
+      yield* releaseItemsFromEndedTask(activeTask, failNow);
+      yield* maybeAutoCloseItemsForTask(activeTask.id);
     }
-    yield* maybeTriggerPostMergeForRepo(activeTask.repoPath);
-    yield* releaseItemsFromEndedTask(activeTask, failNow);
-    yield* maybeAutoCloseItemsForTask(activeTask.id);
     return { kind: "failed" as const, task: failed };
   });
 
@@ -850,18 +930,20 @@ export const makeBotWorkerLifecycle = (
     finishedTask: BotTaskRecord,
   ) {
     yield* scheduleReadyTasks(finishedTask.runId);
-    if (!isRepoWriteTask(finishedTask)) return;
-    const finishedRepoId = BotRepoWorkspace.repoIdentity(finishedTask);
-    if (finishedRepoId === null) return;
+    const finishedRepoId = isRepoWriteTask(finishedTask)
+      ? BotRepoWorkspace.repoIdentity(finishedTask)
+      : null;
     const active = yield* store.listActiveTasks();
     const otherRunIds = new Set<string>();
     for (const candidate of active) {
-      if (candidate.runId === finishedTask.runId) continue;
-      if (candidate.status !== "queued") continue;
-      if (!isRepoWriteTask(candidate)) continue;
-      if (BotRepoWorkspace.repoIdentity(candidate) === finishedRepoId) {
+      if (candidate.runId === finishedTask.runId || candidate.status !== "queued") continue;
+      if (
+        candidate.queue?.reason === "limit" ||
+        (finishedRepoId !== null &&
+          isRepoWriteTask(candidate) &&
+          BotRepoWorkspace.repoIdentity(candidate) === finishedRepoId)
+      )
         otherRunIds.add(candidate.runId);
-      }
     }
     for (const otherRunId of otherRunIds) {
       yield* scheduleReadyTasks(otherRunId);
@@ -1740,14 +1822,18 @@ export const makeBotWorkerLifecycle = (
     const repoPath = task.repoPath;
     const targetBranch = task.targetBranch;
     const runCheck = (cwd: string, base: string | null, command: string) =>
-      Effect.promise(
-        () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
           BotVault.startRepoCommand(
             cwd,
             "/bin/sh",
             ["-c", command.replaceAll("{since}", base ?? "")],
             15 * 60_000,
-          ).result,
+            ownsRepoCommandGroup,
+          ),
+        ),
+        (handle) => Effect.promise(() => handle.result),
+        (handle) => Effect.sync(handle.cancel),
       );
     if (writeTask && repoPath !== null && targetBranch !== null) {
       const settings = yield* repoSettingsFor(repoPath);
@@ -1769,11 +1855,25 @@ export const makeBotWorkerLifecycle = (
               ? undefined
               : (cwd: string, base: string | null) => runCheck(cwd, base, settings.checkCommand);
           if (BotTaskWorktree.hasOwnWorktree(task)) {
-            return yield* BotTaskWorktree.landTaskWorktree(gitDriver, {
+            return yield* BotTaskWorktree.landTaskWorktree(gitDriver, fs, pathService, {
               repoPath,
               targetBranch,
               worktreePath: task.worktreePath!,
               commitTitle: task.title,
+              verifiedSha: task.mergeVerifiedSha,
+              verifyLanding: Effect.fn("BotCollabService.verifyWorkerLanding")(
+                function* (commitSha, baseSha) {
+                  return yield* store.verifyWorkerLanding({
+                    taskId: task.id,
+                    workerThreadId,
+                    dispatchId,
+                    latestRunId,
+                    commitSha,
+                    baseSha,
+                    now: yield* nowIso,
+                  });
+                },
+              ),
               check,
             });
           }
@@ -1782,7 +1882,6 @@ export const makeBotWorkerLifecycle = (
             repoPath,
             targetBranch,
             baseline,
-            commitTitle: task.title,
             verifiedCommitSha: task.mergedCommitSha ?? task.mergeVerifiedSha,
           });
           if (landed.kind === "committed") {
@@ -1808,7 +1907,55 @@ export const makeBotWorkerLifecycle = (
           return landed;
         }),
       );
-      if (attempt === null) return;
+      if (attempt === null || attempt.kind === "superseded") return;
+      if (attempt.kind === "blocked" && (task.mergeBlockedCount ?? 0) < 3) {
+        const now = yield* DateTime.now;
+        const delaySeconds = 30 * 2 ** (task.mergeBlockedCount ?? 0);
+        yield* store.parkWorkerLanding({
+          taskId: task.id,
+          dispatchId,
+          note: redact(attempt.reason),
+          now: DateTime.formatIso(now),
+          retryAt: DateTime.formatIso(DateTime.add(now, { seconds: delaySeconds })),
+        });
+        yield* publishSnapshot;
+        return;
+      }
+      if (
+        attempt.kind === "conflict" &&
+        attempt.files.length > 0 &&
+        latestRunId !== null &&
+        input.providerCompleted &&
+        (task.mergeAttempts ?? 0) === 0
+      ) {
+        const now = yield* nowIso;
+        const note = redact(attempt.reason);
+        const returned = yield* store.returnWorkerLanding({
+          taskId: task.id,
+          dispatchId,
+          workerThreadId,
+          latestRunId,
+          note,
+          now,
+          outbox: yield* makeOutboxInput({
+            dedupeKey: `merge-return:${task.id}:${dispatchId}`,
+            kind: "worker_reply",
+            runId: run.id,
+            taskId: task.id,
+            projectId: run.projectId,
+            targetThreadId: workerThreadId,
+            senderThreadId: run.coordinatorThreadId,
+            text: `[Bot Merge Returned]\n${note}\nResolve the conflict in your existing worktree and leave the target checkout and the owner's changes alone. T3 will try landing again when the turn ends.`,
+            mode: "queue",
+            createdAt: now,
+          }),
+        });
+        if (returned) {
+          yield* flushOutbox;
+          yield* publishSnapshot;
+          return;
+        }
+      }
       if (attempt.kind === "committed") {
         committed = attempt;
         preCommitExitCode =
@@ -1899,7 +2046,6 @@ export const makeBotWorkerLifecycle = (
     if (committed && status === "completed") yield* clearTaskBaseline(task.id);
     yield* releaseItemsFromEndedTask(task, now);
     yield* scheduleRepoWaiters(task);
-    yield* recomputeRunStatus(task.runId);
     if (isPatrolWorkerTask(task)) {
       const updatedTask = (yield* store.getTask(task.id)) ?? task;
       yield* finishPatrolWorker({ task: updatedTask, run, status, summary });
@@ -1938,6 +2084,11 @@ export const makeBotWorkerLifecycle = (
       }
       if (liveTask.status !== "running" && liveTask.status !== "stuck") return;
       if (liveTask.dispatchId === null || liveTask.workerThreadId === null) return;
+      if (
+        liveTask.mergeRetryAt &&
+        Date.parse(liveTask.mergeRetryAt) > (yield* Clock.currentTimeMillis)
+      )
+        return;
       const { dispatchId, workerThreadId } = liveTask;
       const workerRead = yield* readThreadShell(workerThreadId);
       if (workerRead._tag !== "present") return;
@@ -2214,6 +2365,7 @@ export const makeBotWorkerLifecycle = (
     now: string,
   ) {
     if (task.workerThreadId === null || !isRunningTaskStatus(task.status)) return;
+    if (workerLandings.has(`${task.id}:${task.dispatchId}`)) return;
     const run = yield* store.getRun(task.runId);
     const reason = "Worker thread was deleted.";
     const failed = yield* store.failTaskFromNonTerminal({
@@ -2237,9 +2389,8 @@ export const makeBotWorkerLifecycle = (
         : undefined,
     });
     if (!failed) return;
-    yield* rollbackAndMaybeClearBaseline(task);
     yield* releaseItemsFromEndedTask(task, now);
-    yield* scheduleReadyTasks(task.runId);
+    yield* scheduleRepoWaiters(task);
     yield* maybeAutoCloseItemsForTask(task.id);
     yield* flushOutbox;
     yield* publishSnapshot;

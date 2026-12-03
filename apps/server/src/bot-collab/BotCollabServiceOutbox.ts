@@ -138,22 +138,25 @@ export const makeBotOutbox = (
       const read = yield* readThreadShell(task.workerThreadId);
       if (read._tag === "unread") return "unread" as const;
       const shell = read._tag === "present" ? read.shell : null;
-      if (shell !== null && shell.deletedAt === null && shell.activeRunId !== null) {
+      if (
+        shell !== null &&
+        shell.deletedAt === null &&
+        (shell.activeRunId !== null ||
+          shell.pendingRuntimeRequest !== null ||
+          (shell.pendingBackgroundTasks?.length ?? 0) > 0)
+      ) {
         yield* store.clearTakeover(task.id);
         return "active" as const;
       }
     }
     if (task.dispatchId !== null) {
-      yield* store.releaseTakeoverForRelaunch({
+      const released = yield* store.releaseTakeoverForRelaunch({
         taskId: task.id,
         expectedDispatchId: task.dispatchId,
-        spec: withTakeoverSpec(
-          task.spec,
-          "The previous takeover was interrupted by a restart. Continue in this same folder.",
-        ),
+        spec: withTakeoverSpec(task.spec, "Continue the interrupted takeover in this same folder."),
         now,
       });
-      return "relaunched" as const;
+      return released ? ("relaunched" as const) : ("cleared" as const);
     }
     yield* store.clearTakeover(task.id);
     return "cleared" as const;
@@ -180,7 +183,7 @@ export const makeBotOutbox = (
           let allNormalCompletions = true;
           let earliestCreatedAtMs = Number.POSITIVE_INFINITY;
           for (const wake of group) {
-            if (wake.taskId === null || !wake.dedupeKey.startsWith("done:")) {
+            if (wake.taskId === null || !/^(done|task-terminal):/.test(wake.dedupeKey)) {
               allNormalCompletions = false;
               break;
             }
@@ -255,7 +258,11 @@ export const makeBotOutbox = (
 
           const read = yield* readThreadShell(item.targetThreadId);
           if (read._tag === "unread") {
-            yield* giveUpOrRetry(item, "Could not read the target thread.", false);
+            yield* store.markOutboxRetry(
+              item.id,
+              "Could not read the target thread.",
+              nowMs + 60_000,
+            );
             continue;
           }
           const shell = read._tag === "present" ? read.shell : null;
@@ -324,7 +331,6 @@ export const makeBotOutbox = (
             .pipe(Effect.exit);
 
           if (sendExit._tag === "Success") {
-            yield* store.markOutboxDelivered(item.id, now);
             if (item.kind === "coordinator_wake" && item.taskId !== null) {
               const linkedItem = yield* store.getItemByWorkerTask(item.taskId);
               if (linkedItem && linkedItem.state !== "dropped") {
@@ -336,6 +342,7 @@ export const makeBotOutbox = (
                 });
               }
             }
+            yield* store.markOutboxDelivered(item.id, now);
           } else {
             yield* giveUpOrRetry(
               item,

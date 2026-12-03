@@ -2,7 +2,6 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as FileSystem from "effect/FileSystem";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -15,6 +14,7 @@ import {
   itemWorkerTaskIds,
   OPEN_ITEM_STATES,
   withKeyedLock,
+  type KeyedLock,
   type makeBotCollabContext,
 } from "./BotCollabServiceShared.ts";
 import { type makeBotActivity } from "./BotCollabServiceActivity.ts";
@@ -26,7 +26,8 @@ export const makeBotPostMerge = (
   deps: {
     readonly serviceScope: Scope.Scope;
     readonly gitDriver: GitVcsDriver.GitVcsDriver["Service"];
-    readonly fs: FileSystem.FileSystem;
+    readonly workerAdmission: Semaphore.Semaphore;
+    readonly ownsRepoCommandGroup: boolean;
     readonly dispatch: BotCollabService["Service"]["dispatch"];
     readonly maybeRunPendingWrapUpByThread: (coordinatorThreadId: string) => Effect.Effect<void>;
     readonly scheduleReadyTasks: (runId: string) => Effect.Effect<void>;
@@ -36,7 +37,7 @@ export const makeBotPostMerge = (
   > &
     Pick<ReturnType<typeof makeBotActivity>, "recordQuiet"> &
     Pick<ReturnType<typeof makeBotSnapshots>, "publishSnapshot"> &
-    Pick<ReturnType<typeof makeBotOutbox>, "enqueueAndFlushWake">,
+    Pick<ReturnType<typeof makeBotOutbox>, "makeOutboxInput" | "flushOutbox">,
 ) => {
   const {
     store,
@@ -49,15 +50,17 @@ export const makeBotPostMerge = (
     serviceScope,
     gitText,
     gitDriver,
-    enqueueAndFlushWake,
+    makeOutboxInput,
+    flushOutbox,
     maybeRunPendingWrapUpByThread,
     isBotPausedForThread,
-    fs,
+    workerAdmission,
+    ownsRepoCommandGroup,
     scheduleReadyTasks,
   } = deps;
 
   const postMergeRunningThreadByRepo = new Map<string, string>();
-  const postMergeTriggerLocks = new Map<string, Semaphore.Semaphore>();
+  const postMergeTriggerLocks = new Map<string, KeyedLock>();
   interface PostMergeProgress {
     readonly attemptId: string;
     readonly run: BotRunRecord;
@@ -67,6 +70,7 @@ export const makeBotPostMerge = (
     step: string;
   }
   const postMergeProgressByRepo = new Map<string, PostMergeProgress>();
+  const postMergeStartedHere = new Map<string, string>();
   // The commit each repository's post-merge checks last passed on: the next run checks only what
   // merged since, instead of every unpushed commit again.
   const lastCheckedShaByRepo = new Map<string, string>();
@@ -240,46 +244,82 @@ export const makeBotPostMerge = (
         timeoutMs: number,
       ) {
         const startedAtMs = yield* Clock.currentTimeMillis;
-        const handle = BotVault.startRepoCommand(cwd, command, args, timeoutMs);
-        if (handle.pid !== null) {
-          const pid = handle.pid;
-          yield* commandLock.withPermits(1)(
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            BotVault.startRepoCommand(cwd, command, args, timeoutMs, ownsRepoCommandGroup),
+          ),
+          (handle) =>
             Effect.gen(function* () {
-              commands.push({ pid, command: [command, ...args].join(" "), startedAtMs });
-              yield* writeLive();
+              const { pid } = handle;
+              if (pid === null) return yield* Effect.promise(() => handle.result);
+              yield* commandLock.withPermits(1)(
+                Effect.gen(function* () {
+                  commands.push({ pid, command: [command, ...args].join(" "), startedAtMs });
+                  yield* writeLive();
+                }),
+              );
+              const result = yield* Effect.promise(() => handle.result);
+              yield* commandLock.withPermits(1)(
+                Effect.gen(function* () {
+                  const index = commands.findIndex((entry) => entry.pid === pid);
+                  if (index >= 0) commands.splice(index, 1);
+                  yield* writeLive();
+                }),
+              );
+              return result;
             }),
-          );
-        }
-        const result = yield* Effect.promise(() => handle.result);
-        if (handle.pid !== null) {
-          const pid = handle.pid;
-          yield* commandLock.withPermits(1)(
-            Effect.gen(function* () {
-              const index = commands.findIndex((entry) => entry.pid === pid);
-              if (index >= 0) commands.splice(index, 1);
-              yield* writeLive();
-            }),
-          );
-        }
-        return result;
+          (handle) => Effect.sync(handle.cancel),
+        );
       });
       const settings = yield* repoSettingsFor(repoPath);
+      const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+      const checkedOut = yield* gitText(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+      const expectedHead = yield* gitText(repoPath, ["rev-parse", "--verify", "HEAD"]);
+      const readableTarget =
+        checkedOut === progress.targetBranch &&
+        expectedHead !== null &&
+        (yield* BotRepoWorkspace.isAncestor(
+          gitDriver,
+          repoPath,
+          progress.latestSha,
+          expectedHead,
+        )) === true;
+      if (!readableTarget) {
+        const wake = yield* makeOutboxInput({
+          dedupeKey: `post-merge-checkout:${attemptId}`,
+          kind: "coordinator_wake",
+          runId: progress.run.id,
+          projectId: progress.run.projectId,
+          targetThreadId: progress.run.coordinatorThreadId,
+          taskId: taskIds[0] ?? null,
+          mode: "queue",
+          createdAt: yield* nowIso,
+          text: redact(
+            `Post-merge checks could not start in ${repoPath}. The checkout must be readable and on ${progress.targetBranch} with merge ${progress.latestSha} present.`,
+          ),
+        });
+        yield* store.finishPostMerge(attemptId, wake);
+        yield* flushOutbox;
+        return;
+      }
       const runCommand = (command: string, timeoutMs: number) =>
-        runTracked(repoPath, "/bin/sh", ["-c", command], timeoutMs);
+        runTracked(repoPath, "/bin/sh", ["-c", command], timeoutMs).pipe(
+          Effect.map((result) => ({ ...result, output: redact(result.output) })),
+        );
 
       yield* setStep(
         settings.checkCommand !== ""
           ? settings.prebuildCommand !== ""
             ? "check and build"
             : "check"
-          : "install",
+          : settings.prebuildCommand !== ""
+            ? "build"
+            : "install",
       );
       // The build does not depend on the check, so it runs beside it; a failed build is not judged here.
       const prebuild =
         settings.prebuildCommand !== ""
-          ? yield* runCommand(settings.prebuildCommand, 20 * 60_000).pipe(
-              Effect.forkIn(serviceScope),
-            )
+          ? yield* runCommand(settings.prebuildCommand, 20 * 60_000).pipe(Effect.forkChild)
           : null;
       let checkSummary = "skipped (no check command)";
       let checkOk = true;
@@ -306,14 +346,26 @@ export const makeBotPostMerge = (
 
       if (prebuild !== null) {
         yield* setStep("build");
-        yield* Fiber.await(prebuild);
+        const build = yield* Fiber.join(prebuild);
+        if (!build.ok && settings.installCommand === "" && failedStep === null) {
+          failedStep = { step: "build", log: build.output.slice(-3000) };
+          checkSummary = `build failed (exit ${build.exitCode}): ${build.output.slice(-600)}`;
+        }
       }
       let installSummary = "skipped";
       let installTail = "";
+      let skippedMovedCheckout = false;
       if (settings.installCommand === "") {
         installSummary = "skipped (no install command)";
       } else if (!checkOk) {
         installSummary = "skipped (check failed)";
+      } else if (
+        (yield* gitText(repoPath, ["rev-parse", "--verify", "HEAD"])) !== expectedHead ||
+        (yield* gitText(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"])) !==
+          progress.targetBranch
+      ) {
+        skippedMovedCheckout = true;
+        installSummary = "skipped (the checkout moved during the checks)";
       } else {
         yield* setStep("install");
         const res = yield* runCommand(settings.installCommand, 20 * 60_000);
@@ -330,7 +382,7 @@ export const makeBotPostMerge = (
 
       const coordinatorIsBot =
         (yield* store.getBotByHomeThread(progress.run.coordinatorThreadId))?.deletedAt === null;
-      if (coordinatorIsBot) {
+      if (coordinatorIsBot && !skippedMovedCheckout) {
         const sha = (headSha ?? progress.latestSha).slice(0, 10);
         if (failedStep === null) {
           const zh = hasCjk(progress.run.objective);
@@ -377,9 +429,13 @@ export const makeBotPostMerge = (
         });
       }
 
-      yield* store.finishPostMerge(attemptId);
-      yield* enqueueAndFlushWake({
-        run: progress.run,
+      const wake = yield* makeOutboxInput({
+        kind: "coordinator_wake",
+        runId: progress.run.id,
+        projectId: progress.run.projectId,
+        targetThreadId: progress.run.coordinatorThreadId,
+        mode: "queue",
+        createdAt: yield* nowIso,
         taskId: taskIds[0] ?? null,
         text: [
           `[Bot Post-Merge Check & Install]`,
@@ -396,6 +452,8 @@ export const makeBotPostMerge = (
         ].join("\n"),
         dedupeKey: `post-merge:${repoPath}:${headSha ?? progress.latestSha}:${taskIds.join(",")}`,
       });
+      yield* store.finishPostMerge(attemptId, wake);
+      yield* flushOutbox;
     },
     (effect, repoPath) =>
       effect.pipe(
@@ -420,7 +478,7 @@ export const makeBotPostMerge = (
       const dropped = yield* withKeyedLock(
         postMergeTriggerLocks,
         repoPath,
-        triggerPostMergeLocked(repoPath),
+        workerAdmission.withPermits(1)(triggerPostMergeLocked(repoPath)),
       ).pipe(Effect.uninterruptible);
       if (dropped !== null) yield* maybeRunPendingWrapUpByThread(dropped);
     },
@@ -433,7 +491,11 @@ export const makeBotPostMerge = (
     const pending = yield* store.getPostMergePending(repoPath);
     if (!pending) return null;
     const settings = yield* repoSettingsFor(repoPath);
-    if (settings.checkCommand === "" && settings.installCommand === "") {
+    if (
+      settings.checkCommand === "" &&
+      settings.prebuildCommand === "" &&
+      settings.installCommand === ""
+    ) {
       yield* store.deletePostMergePending(repoPath);
       return pending.coordinatorThreadId;
     }
@@ -503,11 +565,6 @@ export const makeBotPostMerge = (
       yield* store.deletePostMergePending(repoPath);
       return pending.coordinatorThreadId;
     }
-    const repoExists = yield* fs.exists(repoPath).pipe(Effect.orElseSucceed(() => true));
-    if (!repoExists) {
-      yield* store.deletePostMergePending(repoPath);
-      return pending.coordinatorThreadId;
-    }
     const attemptId = yield* newId("botpm");
     const startedAt = yield* nowIso;
     // Reserve this attempt before the write, so a sweep between the commit and the
@@ -548,6 +605,7 @@ export const makeBotPostMerge = (
       latestSha: claimed.latestSha,
       step: "starting",
     });
+    postMergeStartedHere.set(repoPath, attemptId);
     yield* runPostMergeForRepo(repoPath).pipe(Effect.interruptible, Effect.forkIn(serviceScope));
     return null;
   });
@@ -594,7 +652,7 @@ export const makeBotPostMerge = (
   );
 
   return {
-    postMergeRunningThreadByRepo,
+    postMergeStartedHere,
     postMergeProgressByRepo,
     repoSettingsFor,
     maybeTriggerPostMergeForRepo,

@@ -1,6 +1,5 @@
 import { RunId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import * as Semaphore from "effect/Semaphore";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
 import * as BotHome from "./BotHome.ts";
@@ -12,6 +11,7 @@ import {
   makeBotCollabError,
   fileFailure,
   withKeyedLock,
+  type KeyedLock,
   type makeBotCollabContext,
 } from "./BotCollabServiceShared.ts";
 import { type makeBotSnapshots } from "./BotCollabServiceSnapshots.ts";
@@ -316,8 +316,8 @@ export const makeBotMemory = (
     return cover >= 0.8 && shared >= 4;
   };
 
-  const memoryMirrorLocks = new Map<string, Semaphore.Semaphore>();
-  const memoryEditLocks = new Map<string, Semaphore.Semaphore>();
+  const memoryMirrorLocks = new Map<string, KeyedLock>();
+  const memoryEditLocks = new Map<string, KeyedLock>();
   // Bots whose files are behind the saved record because the last write failed.
   const memoryMirrorStale = new Set<string>();
 
