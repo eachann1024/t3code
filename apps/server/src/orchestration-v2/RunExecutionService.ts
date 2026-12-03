@@ -2407,10 +2407,13 @@ export const layer: Layer.Layer<
                           },
                           openRunOwnedSubagents: openSubagents,
                           terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
-                            }),
+                            {
+                              ...makeProviderFailure({
+                                cause: Cause.squash(cause),
+                                class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                              }),
+                              ...(Exit.isFailure(shouldStart) ? {} : { startupFailure: true }),
+                            },
                             latestItemOrdinal + 1,
                           ),
                           failureItemPersisted: false,

@@ -493,6 +493,7 @@ export interface BotOutboxRecord {
   readonly messageId: string;
   readonly mode: "auto" | "queue";
   readonly status: BotOutboxStatus;
+  readonly sendAttempted: boolean;
   readonly attempts: number;
   readonly lastError: string | null;
   readonly nextAttemptAtMs: number;

@@ -808,7 +808,9 @@ export class BotCollabStore extends Context.Service<
      * is still pending and has not been sent yet. A key already recorded, including one folded
      * into another letter, is ignored.
      */
-    readonly enqueueWakeMerging: (input: NewOutboxInput) => Effect.Effect<void>;
+    readonly getQueuedWakeSources: (
+      messageIds: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<BotOutboxRecord & { readonly combined: boolean }>>;
     /** Records an event that needs no wake; false when this key was already recorded. */
     readonly addQuietEvent: (input: {
       readonly id: string;
@@ -832,14 +834,6 @@ export class BotCollabStore extends Context.Service<
       readonly uptoIso: string;
       readonly now: string;
     }) => Effect.Effect<void>;
-    /**
-     * Absorbs unsent pending coordinator wakes for a thread into quiet events so an owner turn
-     * sees them under "Since your last turn" instead of spending another wake turn.
-     */
-    readonly absorbPendingCoordinatorWakes: (input: {
-      readonly threadId: string;
-      readonly now: string;
-    }) => Effect.Effect<number>;
     /**
      * Adds a line to the first pending wake that carries one of these keys and has not been sent
      * yet. False when none can still be changed.

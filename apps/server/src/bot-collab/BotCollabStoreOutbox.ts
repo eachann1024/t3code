@@ -20,48 +20,22 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
   const enqueueOutbox: BotCollabStore["Service"]["enqueueOutbox"] = (input) =>
     insertOutboxRow(input).pipe(Effect.orDie);
 
-  const enqueueWakeMerging: BotCollabStore["Service"]["enqueueWakeMerging"] = (input) =>
-    sql
-      .withTransaction(
-        Effect.gen(function* () {
-          const same = yield* sql<{ readonly outbox_id: string }>`
-            SELECT outbox_id FROM bot_collab_outbox_keys
-            WHERE dedupe_key = ${input.dedupeKey}
-            LIMIT 1
-          `;
-          if (same.length > 0) return;
-          if (input.taskId !== null) {
-            const merged = yield* sql<{ readonly id: string }>`
-              UPDATE bot_collab_outbox
-              SET text = text || char(10) || char(10) || ${input.text}
-              WHERE id = (
-                SELECT id FROM bot_collab_outbox
-                WHERE kind = 'coordinator_wake'
-                  AND status = 'pending'
-                  AND send_attempted = 0
-                  AND target_thread_id = ${input.targetThreadId}
-                  AND task_id = ${input.taskId}
-                  -- A done: letter may be held for batching; anything else must not ride along and wait.
-                  AND (${input.dedupeKey.startsWith("done:") ? 1 : 0} = 1
-                    OR substr(dedupe_key, 1, 5) <> 'done:')
-                ORDER BY created_at ASC
-                LIMIT 1
-              )
-              RETURNING id
-            `;
-            const mergedId = merged[0]?.id;
-            if (mergedId !== undefined) {
-              yield* sql`
-                INSERT INTO bot_collab_outbox_keys (dedupe_key, outbox_id)
-                VALUES (${input.dedupeKey}, ${mergedId})
-              `;
-              return;
-            }
-          }
-          yield* insertOutboxRow(input);
-        }),
-      )
-      .pipe(Effect.orDie);
+  const getQueuedWakeSources: BotCollabStore["Service"]["getQueuedWakeSources"] = (messageIds) =>
+    messageIds.length === 0
+      ? Effect.succeed([])
+      : sql<RawOutboxRow & { readonly combined: number }>`
+          SELECT o.*, EXISTS (
+            SELECT 1 FROM bot_collab_outbox_keys k
+            WHERE k.outbox_id = o.id AND k.dedupe_key <> o.dedupe_key
+          ) AS combined
+          FROM bot_collab_outbox o
+          WHERE o.kind = 'coordinator_wake' AND o.message_id IN ${sql.in(messageIds)}
+        `.pipe(
+          Effect.map((rows) =>
+            rows.map((row) => ({ ...decodeOutbox(row), combined: row.combined === 1 })),
+          ),
+          Effect.orDie,
+        );
 
   const addQuietEvent: BotCollabStore["Service"]["addQuietEvent"] = (input) =>
     sql<{ readonly id: string }>`
@@ -112,59 +86,6 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
         AND delivered_at IS NULL
         AND created_at <= ${input.uptoIso}
     `.pipe(Effect.asVoid, Effect.orDie);
-
-  const compressWakeForQuietEvent = (raw: string): string => {
-    const singleLine = raw.replace(/\s+/g, " ").trim();
-    const prefix = "[Important] ";
-    const maxLen = 280;
-    const full = `${prefix}${singleLine}`;
-    if (full.length <= maxLen) return full;
-    const anchors = Array.from(
-      new Set(
-        singleLine.match(/(?:itemId|taskId|questionId|gateId)\s*[:=]\s*[^\s,;)\]"']+/gi) ?? [],
-      ),
-    );
-    const missingAnchors = anchors.filter((anchor) => !full.slice(0, maxLen - 1).includes(anchor));
-    if (missingAnchors.length === 0) {
-      return `${full.slice(0, maxLen - 1).trimEnd()}…`;
-    }
-    const suffix = ` [${missingAnchors.join(", ")}]`;
-    const bodyBudget = Math.max(prefix.length + 12, maxLen - suffix.length - 1);
-    return `${full.slice(0, bodyBudget).trimEnd()}…${suffix}`.slice(0, maxLen);
-  };
-
-  const absorbPendingCoordinatorWakes: BotCollabStore["Service"]["absorbPendingCoordinatorWakes"] =
-    (input) =>
-      sql
-        .withTransaction(
-          Effect.gen(function* () {
-            const pendingRows = yield* sql<{
-              readonly id: string;
-              readonly text: string;
-            }>`
-            SELECT id, text FROM bot_collab_outbox
-            WHERE target_thread_id = ${input.threadId}
-              AND kind = 'coordinator_wake'
-              AND status = 'pending'
-              AND send_attempted = 0
-            ORDER BY created_at ASC
-          `;
-            for (const row of pendingRows) {
-              const line = compressWakeForQuietEvent(row.text);
-              yield* sql`
-              INSERT OR IGNORE INTO bot_collab_quiet_events (id, thread_id, dedupe_key, text, created_at)
-              VALUES (${`absorbed_${row.id}`}, ${input.threadId}, ${`absorbed:${row.id}`}, ${line}, ${input.now})
-            `;
-              yield* sql`
-              UPDATE bot_collab_outbox
-              SET status = 'delivered', delivered_at = ${input.now}, last_error = NULL
-              WHERE id = ${row.id} AND status = 'pending' AND send_attempted = 0
-            `;
-            }
-            return pendingRows.length;
-          }),
-        )
-        .pipe(Effect.orDie);
 
   const appendLineToPendingWake: BotCollabStore["Service"]["appendLineToPendingWake"] = Effect.fn(
     "BotCollabStore.appendLineToPendingWake",
@@ -326,13 +247,12 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
   return {
     appendEvent,
     enqueueOutbox,
-    enqueueWakeMerging,
+    getQueuedWakeSources,
     addQuietEvent,
     hasQuietEvent,
     hasQuietEventLike,
     listUndeliveredQuietEvents,
     markQuietEventsDelivered,
-    absorbPendingCoordinatorWakes,
     appendLineToPendingWake,
     listPendingOutbox,
     claimOutboxSend,

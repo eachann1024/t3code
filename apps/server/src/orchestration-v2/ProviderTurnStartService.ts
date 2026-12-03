@@ -829,11 +829,17 @@ export const layer: Layer.Layer<
             item: {
               type: "error",
               title: failed.title,
-              failure: makeProviderFailure({
-                cause: failed.error,
-                message: failed.message ?? startFailureMessage(failed.error),
-                class: "provider_error",
-              }),
+              failure: {
+                ...makeProviderFailure({
+                  cause: failed.error,
+                  message: failed.message ?? startFailureMessage(failed.error),
+                  class: "provider_error",
+                }),
+                ...(failed.signal === "provider-session-open-failure" ||
+                failed.signal === "provider-thread-load-failure"
+                  ? { startupFailure: true }
+                  : {}),
+              },
             },
           });
         },

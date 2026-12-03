@@ -488,6 +488,8 @@ export interface ThreadManagementServiceShape {
     Effect.Effect<OrchestrationV2ThreadShellSnapshot, Orchestrator.OrchestratorV2Error>,
     Orchestrator.OrchestratorV2Error
   >;
+  readonly registerBotTurnPolicy: Orchestrator.OrchestratorV2["Service"]["registerBotTurnPolicy"];
+  readonly recoverBotStartup: Orchestrator.OrchestratorV2["Service"]["recoverBotStartup"];
   readonly getThreadShell: Orchestrator.OrchestratorV2["Service"]["getThreadShell"];
   readonly listAppOwnedChildThreadIds: Orchestrator.OrchestratorV2["Service"]["listAppOwnedChildThreadIds"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
@@ -821,13 +823,30 @@ const make = Effect.gen(function* () {
             );
       case "message.dispatch":
         return orchestrator.getThreadRecords(command.threadId, []).pipe(
-          Effect.flatMap((projection) =>
-            assertProviderInstanceEnabled({
-              projectId: projection.thread.projectId,
+          Effect.flatMap(({ thread }) => {
+            const selection = command.modelSelection ?? thread.modelSelection;
+            return assertProviderInstanceEnabled({
+              projectId: thread.projectId,
               commandId: command.commandId,
-              instanceId: (command.modelSelection ?? projection.thread.modelSelection).instanceId,
-            }),
-          ),
+              instanceId: selection.instanceId,
+            }).pipe(
+              Effect.catch((error) =>
+                orchestrator
+                  .selectBotFallback({
+                    threadId: command.threadId,
+                    projectId: thread.projectId,
+                    selection,
+                  })
+                  .pipe(
+                    Effect.flatMap((fallback) =>
+                      fallback === null || fallback === "unavailable"
+                        ? Effect.fail(error)
+                        : Effect.void,
+                    ),
+                  ),
+              ),
+            );
+          }),
         );
       case "delegated_task.request":
         return orchestrator.getThreadRecords(command.parentThreadId, []).pipe(
@@ -2131,6 +2150,8 @@ const make = Effect.gen(function* () {
     listActiveShellIndex: orchestrator.listActiveShellIndex,
     listOlderSettledThreads: orchestrator.listOlderSettledThreads,
     readShellSnapshot: orchestrator.readShellSnapshot,
+    registerBotTurnPolicy: orchestrator.registerBotTurnPolicy,
+    recoverBotStartup: orchestrator.recoverBotStartup,
     getThreadShell: orchestrator.getThreadShell,
     listAppOwnedChildThreadIds: Effect.fn("ThreadManagementService.listAppOwnedChildThreadIds")(
       function (threadId) {

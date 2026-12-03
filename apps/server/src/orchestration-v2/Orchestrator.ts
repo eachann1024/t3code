@@ -222,6 +222,13 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
+import {
+  BOT_START_RETRY_MESSAGE_PREFIX,
+  isBotStartupFailure,
+  isBotWake,
+  mergeBotWakeText,
+  type BotTurnPolicy,
+} from "./BotTurnPolicy.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
@@ -560,6 +567,9 @@ export interface OrchestratorV2Shape {
     Effect.Effect<OrchestrationV2ThreadShellSnapshot, OrchestratorV2Error>,
     OrchestratorV2Error
   >;
+  readonly registerBotTurnPolicy: (policy: BotTurnPolicy) => Effect.Effect<void>;
+  readonly recoverBotStartup: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
+  readonly selectBotFallback: BotTurnPolicy["selectFallback"];
   readonly getThreadShell: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, OrchestratorV2Error>;
@@ -1902,6 +1912,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  let botTurnPolicy: BotTurnPolicy | undefined;
+  const selectBotFallback: BotTurnPolicy["selectFallback"] = (input) =>
+    botTurnPolicy?.selectFallback(input) ?? Effect.succeed(null);
+
+  const botFallbackNotice = (
+    runId: RunId,
+    item: OrchestrationV2TurnItem,
+    selection: ModelSelection,
+  ): OrchestrationV2TurnItem => ({
+    id: idAllocator.derive.runSignalTurnItem({ runId, signal: "bot-model-fallback" }),
+    threadId: item.threadId,
+    runId,
+    nodeId: item.nodeId,
+    providerThreadId: item.providerThreadId ?? null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: item.ordinal + 1,
+    type: "system_notice",
+    level: "info",
+    title: "Bot model fallback",
+    message: `Bot switched to ${selection.model} (${selection.instanceId}) because its selected model was unavailable.`,
+    status: "completed",
+    startedAt: item.updatedAt,
+    completedAt: item.updatedAt,
+    updatedAt: item.updatedAt,
+  });
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -3078,13 +3115,82 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection = yield* readCommandProjection(threadId);
         storedQueuedRun = projection.runs.find((run) => run.id === runId);
       }
-      if (storedQueuedRun === undefined) {
-        return;
+      const wakeEvents: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
+      if (botTurnPolicy && storedQueuedRun !== undefined) {
+        const messages = new Map(projection.messages.map((message) => [message.id, message]));
+        const ordered =
+          options?.queuedRunId === undefined
+            ? queuedRunsInDeliveryOrder(projection).filter((run) => run.queueHeld !== true)
+            : [storedQueuedRun];
+        const wakes: Array<{
+          run: OrchestrationV2Run;
+          message: OrchestrationV2ConversationMessage;
+        }> = [];
+        for (const run of ordered) {
+          const message = messages.get(run.userMessageId);
+          if (!isBotWake(message) || run.outputSchema !== undefined || run.freshContext === true)
+            break;
+          wakes.push({ run, message });
+        }
+        if (wakes[0]?.run.id === storedQueuedRun.id) {
+          const live = yield* botTurnPolicy.prepareWakes(wakes.map(({ message }) => message));
+          const now = yield* DateTime.now;
+          const sections: Array<string> = [];
+          let first: (typeof wakes)[number] | undefined;
+          for (const wake of wakes) {
+            const text = live.get(wake.message.id);
+            if (text !== undefined) {
+              const chars = expandAssistantCitationsForProvider(
+                mergeBotWakeText([...sections, text]),
+              ).length;
+              if (first !== undefined && chars > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) break;
+              sections.push(text);
+              if (first === undefined) {
+                first = wake;
+                continue;
+              }
+            }
+            wakeEvents.push(...queuedRunCancellationEvents(projection, wake.run, now));
+          }
+          if (first === undefined) {
+            yield* writeSystemEvents(wakeEvents);
+            return options?.queuedRunId === undefined;
+          }
+          storedQueuedRun = first.run;
+          const text = mergeBotWakeText(sections);
+          if (text !== first.message.text) {
+            wakeEvents.push({
+              type: "message.updated",
+              threadId,
+              runId: first.run.id,
+              providerInstanceId: first.run.providerInstanceId,
+              occurredAt: now,
+              payload: { ...first.message, text, updatedAt: now },
+            });
+            projection = {
+              ...projection,
+              messages: projection.messages.map((message) =>
+                message.id === first.message.id ? { ...message, text, updatedAt: now } : message,
+              ),
+            };
+          }
+        }
       }
+      if (storedQueuedRun === undefined) return;
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const requestedSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const fallback =
+        queuedMessage !== undefined && isBufferedProviderNotification(queuedMessage)
+          ? null
+          : yield* selectBotFallback({
+              threadId,
+              projectId: projection.thread.projectId,
+              selection: requestedSelection,
+            });
+      if (fallback === "unavailable") return;
+      const modelSelection = fallback ?? requestedSelection;
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -3111,9 +3217,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         options?.latestRunEnded === true && failedRun?.status === "failed"
           ? failedRun.id
           : options?.failedRunId;
-      const failureClass =
+      const previousFailure =
         failedRun && failedRunId !== undefined && failedRun.id === failedRunId
-          ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
+          ? latestRootProviderFailure(failedRun, projection.turnItems)
           : undefined;
       const worktreeMissing =
         endedRunId !== undefined &&
@@ -3137,9 +3243,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? !projectOverride
           : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
       const providerFailed =
-        failureClass !== undefined &&
-        failureClass !== "validation_error" &&
-        failedRun?.providerInstanceId === queuedRun.providerInstanceId;
+        previousFailure != null &&
+        previousFailure.class !== "validation_error" &&
+        failedRun?.providerInstanceId === queuedRun.providerInstanceId &&
+        !(
+          fallback !== null &&
+          isBotStartupFailure(previousFailure) &&
+          failedRun.modelSelection.model !== queuedRun.modelSelection.model
+        );
       if (worktreeMissing || instanceDisabledForProject || providerFailed) {
         // A buffered wake prompts nothing: it replays output the CLI already produced.
         const wakes =
@@ -3789,6 +3900,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : "Provider or model selection changed.";
       yield* writeSystemEvents(
         [
+          ...wakeEvents,
+          ...(fallback === null
+            ? []
+            : [
+                {
+                  type: "turn-item.updated" as const,
+                  threadId,
+                  runId: queuedRun.id,
+                  nodeId: rootNodeId,
+                  providerInstanceId: queuedRun.providerInstanceId,
+                  occurredAt: now,
+                  payload: botFallbackNotice(queuedRun.id, userTurnItem, fallback),
+                },
+              ]),
           ...(selectionChanged
             ? [
                 {
@@ -3963,13 +4088,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
   );
 
-  // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
-  const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
-    startNextQueuedRunOnce(...args).pipe(
-      Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
-      ),
-    );
+  // Stale wakes or a provider hold can leave more eligible runs behind.
+  const startNextQueuedRun = Effect.fn("Orchestrator.startNextQueuedRun")(function* (
+    threadId: ThreadId,
+    options?: Parameters<typeof startNextQueuedRunOnce>[1],
+  ) {
+    let more = yield* startNextQueuedRunOnce(threadId, options);
+    while (more === true) more = yield* startNextQueuedRunOnce(threadId);
+  });
 
   // Under load a resumed provider can time out before taking the prompt; the restart still owes the turn.
   const retryContinuationStart = Effect.fn("Orchestrator.retryContinuationStart")(function* (
@@ -8759,11 +8885,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       modelSelection = queueTailModelSelection(projection);
     }
+    const requestedModelSelection = modelSelection;
+    const botFallback = isBufferedProviderNotification(incomingMessage)
+      ? null
+      : yield* selectBotFallback({
+          threadId: command.threadId,
+          projectId: projection.thread.projectId,
+          selection: modelSelection,
+        });
+    if (botFallback === "unavailable" && !shouldQueue) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The Bot's selected model is unavailable and it has no available fallback model.",
+      });
+    }
+    if (botFallback !== null && botFallback !== "unavailable") {
+      modelSelection = botFallback;
+      if (!shouldQueue && activeProviderInstanceId !== modelSelection.instanceId) {
+        projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+      }
+    }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
+    // Keep the held queue behind this retry, including any owner messages.
     const sentByUserFromClient =
+      !command.messageId.startsWith(BOT_START_RETRY_MESSAGE_PREFIX) &&
       command.steerFollowUpOfRunId === undefined &&
       command.createdBy === "user" &&
       (command.creationSource === "web" || command.creationSource === "mobile") &&
@@ -8926,8 +9075,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         id: runId,
         threadId: command.threadId,
         ordinal,
-        providerInstanceId: modelSelection.instanceId,
-        modelSelection,
+        providerInstanceId: requestedModelSelection.instanceId,
+        modelSelection: requestedModelSelection,
         providerThreadId: queuedProviderThread.id,
         userMessageId: command.messageId,
         rootNodeId,
@@ -9628,6 +9777,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* notificationTasks(command.threadId, message, projection.subagents),
         ),
       });
+      if (botFallback !== null || command.messageId.startsWith(BOT_START_RETRY_MESSAGE_PREFIX)) {
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: botFallbackNotice(runId, turnItem, modelSelection),
+        });
+      }
       if (wrapUpHandoff !== null) {
         yield* emitEvent({
           type: "turn-item.updated",
@@ -17342,6 +17502,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
+    skipQueueStart = false,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.command_id": command.commandId,
@@ -17380,6 +17541,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
+      !skipQueueStart &&
       command.type === "message.dispatch" &&
       command.restartContinuationOfRunId === undefined &&
       command.steerFollowUpOfRunId === undefined &&
@@ -17768,6 +17930,98 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
   });
+  const retryBotStartup = Effect.fn("Orchestrator.retryBotStartup")(function* (
+    run: OrchestrationV2Run,
+  ) {
+    if (botTurnPolicy === undefined || run.userMessageId.startsWith(BOT_START_RETRY_MESSAGE_PREFIX))
+      return;
+    const threadId = run.threadId;
+    const projection = yield* projectionStore.getThreadRecords(
+      threadId,
+      ["runs", "messages", "turnItems"],
+      {
+        messageIds: [run.userMessageId],
+        turnItemRunIds: [run.id],
+      },
+    );
+    if (
+      latestExecutedRun(projection.runs)?.id !== run.id ||
+      projection.runs.some(isActiveRun) ||
+      projection.thread.archivedAt !== null ||
+      projection.thread.deletedAt !== null ||
+      !isBotStartupFailure(latestRootProviderFailure(run, projection.turnItems) ?? undefined) ||
+      projection.turnItems.some(
+        (item) =>
+          item.type !== "user_message" &&
+          item.type !== "error" &&
+          item.type !== "notification" &&
+          item.type !== "handoff" &&
+          item.type !== "system_notice",
+      ) ||
+      (yield* projectionStore.hasRunInterruptRequest(threadId, run.id))
+    )
+      return;
+    const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    if (message === undefined || isBufferedProviderNotification(message)) return;
+
+    const fallback = yield* selectBotFallback({
+      threadId,
+      projectId: projection.thread.projectId,
+      selection: run.modelSelection,
+      preferred: projection.thread.modelSelection,
+      startupFailed: true,
+    });
+    if (
+      fallback === null ||
+      fallback === "unavailable" ||
+      modelSelectionsEqual(fallback, run.modelSelection)
+    )
+      return;
+
+    yield* dispatchWithReceiptEffect(
+      {
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:bot-start-retry:${run.id}`),
+        threadId,
+        messageId: MessageId.make(`${BOT_START_RETRY_MESSAGE_PREFIX}${run.id}`),
+        text: message.text,
+        attachments: message.attachments,
+        ...(message.context === undefined ? {} : { context: message.context }),
+        ...(message.notification === undefined ? {} : { notification: message.notification }),
+        ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
+        ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
+        ...(message.scheduledTaskId === undefined
+          ? {}
+          : { scheduledTaskId: message.scheduledTaskId }),
+        ...(run.freshContext === true ? { freshContext: true } : {}),
+        ...(run.outputSchema === undefined ? {} : { outputSchema: run.outputSchema }),
+        modelSelection: fallback,
+        createdBy: message.createdBy,
+        creationSource: message.creationSource,
+        dispatchMode: { type: "start_immediately" },
+      },
+      [],
+      undefined,
+      true,
+    );
+  });
+
+  const recoverBotStartup: OrchestratorV2Shape["recoverBotStartup"] = Effect.fn(
+    "Orchestrator.recoverBotStartup",
+  )(
+    function* (threadId) {
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+      const latest = latestExecutedRun(runs);
+      if (latest?.status === "failed" && runs.some((run) => run.status === "queued")) {
+        yield* retryBotStartup(latest);
+      }
+    },
+    (effect, threadId) =>
+      threadDispatch
+        .withLock(threadId, effect)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+  );
+
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent) {
       if (stored.event.type !== "run.updated") return;
@@ -17810,6 +18064,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? releaseUnattendedHolds(threadId, run.id)
               : Effect.void
             ).pipe(
+              Effect.andThen(
+                run.status === "failed"
+                  ? retryBotStartup(run).pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning("Bot startup retry could not be dispatched", {
+                          threadId,
+                          runId: run.id,
+                          cause,
+                        }),
+                      ),
+                    )
+                  : Effect.void,
+              ),
               Effect.andThen(
                 requeueUnreadSteers(threadId, [run.id]).pipe(
                   Effect.catchCause((cause) =>
@@ -18288,6 +18555,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     new OrchestratorProjectionError({ threadId: ThreadId.make("thread:shell"), cause });
 
   return OrchestratorV2.of({
+    registerBotTurnPolicy: Effect.fn("OrchestratorV2.registerBotTurnPolicy")(function* (policy) {
+      yield* Effect.sync(() => {
+        botTurnPolicy = policy;
+      });
+    }),
+    selectBotFallback,
+    recoverBotStartup,
     resumeQueuedRuns,
     recoverDelegatedTasks,
     recoverDelegatedTask,

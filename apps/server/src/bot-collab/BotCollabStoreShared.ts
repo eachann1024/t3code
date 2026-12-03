@@ -314,6 +314,7 @@ export interface RawOutboxRow {
   readonly message_id: string;
   readonly mode: "auto" | "queue";
   readonly status: BotOutboxStatus;
+  readonly send_attempted: number;
   readonly attempts: number;
   readonly last_error: string | null;
   readonly next_attempt_at_ms: number;
@@ -720,6 +721,7 @@ export function decodeOutbox(row: RawOutboxRow): BotOutboxRecord {
     messageId: row.message_id,
     mode: row.mode,
     status: row.status,
+    sendAttempted: row.send_attempted === 1,
     attempts: row.attempts,
     lastError: row.last_error,
     nextAttemptAtMs: row.next_attempt_at_ms,

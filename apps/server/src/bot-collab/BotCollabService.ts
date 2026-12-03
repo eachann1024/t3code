@@ -61,6 +61,7 @@ import {
   botItemPublicStatus,
 } from "@t3tools/shared/botItemStatus";
 import { modelSelectionsEqual, withLegacyUltracodeEffort } from "@t3tools/shared/model";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { LEADING_ORDER_TIER, pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -93,6 +94,11 @@ import {
   runtimeModeRank,
   interactionModeRank,
 } from "../mcp/delegatedTaskModes.ts";
+import {
+  isBotStartupFailure,
+  isModelUnavailableFailure,
+  type BotTurnPolicy,
+} from "../orchestration-v2/BotTurnPolicy.ts";
 import { contextBoundaryOrdinal } from "../orchestration-v2/contextBoundary.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -122,6 +128,7 @@ import {
 import * as BotHome from "./BotHome.ts";
 import * as BotLegacyMigration from "./BotLegacyMigration.ts";
 import { ownerStartedTurn } from "./BotTurnOrigin.ts";
+import { prepareBotWakes } from "./BotWakeQueue.ts";
 import * as BotVault from "./BotVault.ts";
 import * as BotRepoWorkspace from "./BotRepoWorkspace.ts";
 import * as BotTaskWorktree from "./BotTaskWorktree.ts";
@@ -1190,6 +1197,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
   });
 
+  const prepareWakes = prepareBotWakes(store, threadManagement);
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
   const workerThreadLink = (threadId: string | null, label: string) =>
@@ -2400,6 +2408,33 @@ const make = Effect.fn("BotCollabService.make")(function* (
             continue;
           }
 
+          if (item.kind === "coordinator_wake" && !item.sendAttempted) {
+            const live = yield* prepareWakes([
+              { id: MessageId.make(item.messageId), text: item.text },
+            ]);
+            if (live.size === 0) {
+              yield* store.markOutboxDead(item.id, "Bot wake was superseded.");
+              deadThreads.add(item.targetThreadId);
+              continue;
+            }
+          }
+          if (
+            item.kind === "coordinator_wake" &&
+            !item.sendAttempted &&
+            shell.activeRunId === null &&
+            (yield* selectHomeTurnFallback({
+              threadId: shell.id,
+              projectId: shell.projectId,
+              selection: shell.modelSelection,
+            })) === "unavailable"
+          ) {
+            yield* store.markOutboxRetry(
+              item.id,
+              "No Bot model is currently available.",
+              nowMs + 60_000,
+            );
+            continue;
+          }
           const text = yield* store.claimOutboxSend(item.id);
           if (text === null) continue;
 
@@ -2535,7 +2570,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       mode: "queue",
       createdAt: yield* nowIso,
     });
-    yield* store.enqueueWakeMerging(outbox);
+    yield* store.enqueueOutbox(outbox);
   });
 
   const enqueueAndFlushWake = Effect.fn("BotCollabService.enqueueAndFlushWake")(function* (
@@ -2877,6 +2912,66 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return null;
   });
 
+  const selectBotFallback = Effect.fn("BotCollabService.selectBotFallback")(function* (input: {
+    readonly bot: BotRecord;
+    readonly projectId: ProjectId;
+    readonly selection: ModelSelection;
+    readonly startupFailed?: boolean;
+    readonly preferred?: ModelSelection;
+    readonly excluded?: ReadonlyArray<string>;
+    readonly requireTextGeneration?: boolean;
+  }) {
+    const { bot, projectId, selection, startupFailed, requireTextGeneration } = input;
+    if (
+      !startupFailed &&
+      (yield* modelUnavailableReason(projectId, selection, requireTextGeneration)) === null
+    ) {
+      return null;
+    }
+    const defaults = yield* readGlobalDefaults;
+    const providers = yield* providersRegistry.getProviders;
+    const sameProvider = providers.find((provider) => provider.instanceId === selection.instanceId);
+    const candidates = [
+      input.preferred ?? null,
+      bot.workerModelSelection,
+      defaults.workerModelSelection,
+      ...(sameProvider?.models.map((model) => ({
+        instanceId: selection.instanceId,
+        model: model.slug,
+      })) ?? []),
+    ];
+    const seen = new Set([workerModelKey(selection), ...(input.excluded ?? [])]);
+    const cooldowns = yield* activeCooldownMap;
+    for (const candidate of candidates) {
+      if (candidate === null) continue;
+      const key = workerModelKey(candidate);
+      if (seen.has(key) || (candidate !== input.preferred && cooldowns.has(key))) continue;
+      seen.add(key);
+      if ((yield* modelUnavailableReason(projectId, candidate, requireTextGeneration)) === null) {
+        return candidate;
+      }
+    }
+    return null;
+  });
+
+  const selectHomeTurnFallback: BotTurnPolicy["selectFallback"] = Effect.fn(
+    "BotCollabService.selectHomeTurnFallback",
+  )(function* (input) {
+    const bot = yield* rawStore.getBotByHomeThread(input.threadId);
+    if (bot === null || bot.deletedAt !== null) return null;
+    if (
+      input.startupFailed !== true &&
+      (yield* modelUnavailableReason(input.projectId, input.selection)) === null
+    )
+      return null;
+    return (yield* selectBotFallback({ ...input, bot, startupFailed: true })) ?? "unavailable";
+  });
+
+  yield* threadManagement.registerBotTurnPolicy({
+    selectFallback: selectHomeTurnFallback,
+    prepareWakes,
+  });
+
   const pickWorkerDefault = Effect.fn("BotCollabService.pickWorkerDefault")(function* (input: {
     readonly projectId: ProjectId;
     readonly saved: ModelSelection | null;
@@ -2986,10 +3081,39 @@ const make = Effect.fn("BotCollabService.make")(function* (
       readonly saved: ModelSelection | null;
       readonly session: ModelSelection;
       readonly isBotOwner: boolean;
+      readonly patrolBot?: BotRecord;
       readonly parentRuntimeMode: RuntimeMode;
       readonly parentInteractionMode: ProviderInteractionMode;
     }) {
       const { task } = input;
+      if (input.patrolBot && isPatrolWorkerTask(task)) {
+        const requested = input.saved ?? input.session;
+        const tried = task.modelTried ?? [];
+        const failed =
+          task.providerInstanceId && task.model
+            ? { instanceId: ProviderInstanceId.make(task.providerInstanceId), model: task.model }
+            : requested;
+        const requestedAvailable =
+          !tried.includes(workerModelKey(requested)) &&
+          (yield* modelUnavailableReason(input.projectId, requested)) === null;
+        const selection = tried.length > 0 ? failed : requested;
+        const fallback = yield* selectBotFallback({
+          bot: input.patrolBot,
+          projectId: input.projectId,
+          selection,
+          startupFailed: true,
+          excluded: tried,
+        });
+        const choices = [requestedAvailable ? requested : null, fallback].filter(
+          (model): model is ModelSelection => model !== null,
+        );
+        const candidates: Array<WorkerCandidate> = choices.map((selection) => ({
+          kind: "queue",
+          key: workerModelKey(selection),
+          selection,
+        }));
+        return { candidates, preferQueueOrder: true };
+      }
       const table = input.isBotOwner
         ? yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir)
         : null;
@@ -3135,6 +3259,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         saved: isBotOwner ? coordinatorBot.workerModelSelection : null,
         session: coordinatorShell.modelSelection,
         isBotOwner,
+        ...(isBotOwner ? { patrolBot: coordinatorBot } : {}),
         parentRuntimeMode: effectiveParentRuntime,
         parentInteractionMode: effectiveParentInteraction,
       });
@@ -3315,7 +3440,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         if (Result.isFailure(resolvedResult)) {
           const err = resolvedResult.failure;
           const classified = classifyRetryableModelError(`${err.code}: ${err.detail}`);
-          if (classified === null) {
+          if (classified === null || (isPatrolWorkerTask(activeTask) && fallbackCount >= 1)) {
             return yield* err;
           }
           const reason = `${classified.category}: ${classified.detail}`;
@@ -3383,7 +3508,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
         const err = launchRes.failure;
         const classified = classifyRetryableModelError(`${err.code}: ${err.detail}`);
-        if (classified === null) {
+        if (classified === null || (isPatrolWorkerTask(activeTask) && fallbackCount >= 1)) {
           return yield* err;
         }
         const reason = `${classified.category}: ${classified.detail}`;
@@ -3464,7 +3589,22 @@ const make = Effect.fn("BotCollabService.make")(function* (
         branch: launchResult.projection.thread.branch ?? null,
         now: attachNow,
       });
-      if (fallbackCount > 0 && currentFallbackFrom !== null) {
+      if (
+        isPatrolWorkerTask(activeTask) &&
+        (!modelSelectionsEqual(
+          activeSelection,
+          coordinatorBot?.workerModelSelection ?? coordinatorShell.modelSelection,
+        ) ||
+          fallbackCount > 0)
+      ) {
+        const line = `Patrol switched to ${toLabel}.`;
+        yield* recordQuiet({
+          threadId: run.coordinatorThreadId,
+          dedupeKey: `patrol-model:${activeTask.id}:${activeDispatchId}`,
+          line,
+          notice: { title: line, status: "info" },
+        });
+      } else if (fallbackCount > 0 && currentFallbackFrom !== null) {
         yield* recordQuiet({
           threadId: run.coordinatorThreadId,
           dedupeKey: `worker-model-fallback:${activeTask.id}:${activeDispatchId}:${toLabel}`,
@@ -3741,6 +3881,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 saved: isBotOwner && coordinatorBot ? coordinatorBot.workerModelSelection : null,
                 session: coordinatorShell.modelSelection,
                 isBotOwner,
+                ...(isBotOwner && coordinatorBot ? { patrolBot: coordinatorBot } : {}),
                 parentRuntimeMode: effectiveParentRuntime,
                 parentInteractionMode: effectiveParentInteraction,
               });
@@ -7156,7 +7297,33 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
         const run = yield* store.getRun(task.runId);
         if (input.runStatus === "failed" && run) {
-          const classified = classifyRetryableModelError(runtimeFailureText);
+          const patrol = isPatrolWorkerTask(task);
+          let startupFailure = false;
+          if (patrol && task.workerThreadId !== null && (task.modelFallbackCount ?? 0) === 0) {
+            const records = yield* threadManagement
+              .getThreadRecords(ThreadId.make(task.workerThreadId), ["runs", "turnItems"], {
+                runIds: [RunId.make(input.runId)],
+                turnItemRunIds: [RunId.make(input.runId)],
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            startupFailure =
+              records !== null &&
+              isBotStartupFailure(
+                latestRootProviderFailure(records.runs[0] ?? null, records.turnItems) ?? undefined,
+              ) &&
+              !records.turnItems.some(
+                (item) =>
+                  item.type !== "user_message" &&
+                  item.type !== "error" &&
+                  item.type !== "system_notice" &&
+                  item.type !== "handoff",
+              );
+          }
+          const classified = patrol
+            ? startupFailure
+              ? { category: "provider startup", detail: "provider could not start this turn" }
+              : null
+            : classifyRetryableModelError(runtimeFailureText);
           if (classified !== null) {
             const coordinatorRead = yield* readThreadShell(run.coordinatorThreadId);
             if (coordinatorRead._tag === "unread") {
@@ -7181,23 +7348,24 @@ const make = Effect.fn("BotCollabService.make")(function* (
             const isBotOwner = coordinatorBot !== null && coordinatorBot.deletedAt === null;
             if (coordinatorShell && coordinatorShell.deletedAt === null && isBotOwner) {
               const activeLimit = yield* DispatchModeLimit;
+              const failedKey = failedSelection ? workerModelKey(failedSelection) : "__unknown__";
+              const nextTried = [
+                ...(task.modelTried ?? []),
+                ...(failedSelection ? [failedKey] : []),
+              ];
               const { candidates, preferQueueOrder } = yield* buildWorkerCandidates({
                 projectId: ProjectId.make(run.projectId),
-                task,
+                task: { ...task, modelTried: nextTried },
                 saved: coordinatorBot.workerModelSelection,
                 session: coordinatorShell.modelSelection,
                 isBotOwner: true,
+                patrolBot: coordinatorBot,
                 parentRuntimeMode: BOT_RUNTIME_MODE,
                 parentInteractionMode: minInteractionMode(
                   coordinatorShell.interactionMode,
                   activeLimit?.interactionMode,
                 ),
               });
-              const failedKey = failedSelection ? workerModelKey(failedSelection) : "__unknown__";
-              const nextTried = [
-                ...(task.modelTried ?? []),
-                ...(failedSelection ? [failedKey] : []),
-              ];
               const orderedUntried = orderUntriedCandidates(
                 candidates,
                 nextTried,
@@ -9206,23 +9374,6 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
       const homeBot = yield* store.getBotByHomeThread(event.threadId);
       if (homeBot && homeBot.deletedAt === null) {
-        if (
-          (event.payload.status === "queued" || event.payload.status === "starting") &&
-          !isWrapUpMessageId(String(event.payload.userMessageId))
-        ) {
-          const runMessages = yield* threadManagement
-            .getThreadRecords(ThreadId.make(event.threadId), ["messages"], {
-              messageRunIds: [event.payload.id],
-              messageRoles: ["user"],
-            })
-            .pipe(Effect.orElseSucceed(() => null));
-          if (ownerStartedTurn(runMessages?.messages ?? [])) {
-            yield* store.absorbPendingCoordinatorWakes({
-              threadId: homeBot.homeThreadId,
-              now,
-            });
-          }
-        }
         if (event.payload.status === "starting" || event.payload.status === "running") {
           const runningPatrol = yield* store.getLatestRunningPatrolTimeline(homeBot.id);
           if (
@@ -10760,7 +10911,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         mode: "queue",
         createdAt: now,
       });
-      yield* store.enqueueWakeMerging(outbox);
+      yield* store.enqueueOutbox(outbox);
       yield* flushOutbox;
       return { tier: "wake_coordinator" as const, wouldWakeCoordinator: true };
     },
@@ -11266,6 +11417,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
       yield* syncTidyTask(bot).pipe(Effect.ignoreCause({ log: true }));
       yield* syncPatrolTask(bot).pipe(Effect.ignoreCause({ log: true }));
+      if (!bot.paused && shell?.activeRunId === null && shell.lastErrorClass === "provider_error") {
+        yield* threadManagement.recoverBotStartup(threadId).pipe(Effect.ignoreCause({ log: true }));
+      }
     }
     yield* ensureAllBotsPinnedAtTop;
   }).pipe(Effect.ignoreCause({ log: true }));
@@ -14189,18 +14343,17 @@ const make = Effect.fn("BotCollabService.make")(function* (
         });
 
         const projectId = ProjectId.make(bot.projectId);
-        const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
-        const { workerDefault, selections } = yield* buildWorkerModelQueue({
-          projectId,
-          saved: bot.workerModelSelection,
-          session: shell.modelSelection,
-          routed: bot.workerModelSelection !== null ? routedModelsFor(table, "chore") : [],
-        });
-        const candidates: Array<WorkerCandidate> = selections.map((selection) => ({
-          kind: "queue",
-          key: workerModelKey(selection),
-          selection,
-        }));
+        const requested = bot.workerModelSelection ?? shell.modelSelection;
+        const chooseFallback = (selection: ModelSelection, startupFailed: boolean) =>
+          selectBotFallback({
+            bot,
+            projectId,
+            selection,
+            startupFailed,
+            requireTextGeneration: true,
+            ...(startupFailed ? { excluded: [workerModelKey(requested)] } : {}),
+          });
+        const primary = (yield* chooseFallback(requested, false)) ?? requested;
         const cwd = pathService.join(serverConfig.stateDir, "bot-collab", "quick-ask-cwd");
         yield* fs
           .makeDirectory(cwd, { recursive: true })
@@ -14217,100 +14370,73 @@ const make = Effect.fn("BotCollabService.make")(function* (
           'Return ONLY JSON: {"answer": "...", "needsMainBot": false} (or true). Do not include Markdown fences or commentary.',
         ].join("\n");
 
-        let activeCandidate: ModelSelection | null = null;
         let lastErrorSummary: string | null = null;
-        const triedKeys: Array<string> = [];
-
-        const runCandidates = Effect.gen(function* () {
-          while (true) {
-            const orderedUntried = orderUntriedCandidates(
-              candidates,
-              triedKeys,
-              workerDefault.fallback !== null,
-            );
-            const cooldowns = yield* activeCooldownMap;
-            const picked = selectCandidateFromCooldowns(orderedUntried, cooldowns);
-            if (picked.kind === "exhausted") {
-              return null;
-            }
-            if (picked.kind === "wait_cooldown") {
-              const nowMs = yield* Clock.currentTimeMillis;
-              const delayMs = Math.max(1, picked.wakeAtMs - nowMs);
-              yield* Effect.sleep(Duration.millis(delayMs));
-              continue;
-            }
-            const candidateSelection = picked.candidate.selection!;
-            const isSessionModel = picked.candidate.key === workerModelKey(shell.modelSelection);
+        const announceFallback = (selection: ModelSelection) => {
+          const line = `Quick ask switched to ${formatWorkerModelLabel(selection)}.`;
+          return recordQuiet({
+            threadId: bot.homeThreadId,
+            dedupeKey: `quick-ask-model:${askId}:${workerModelKey(selection)}`,
+            line,
+            notice: { title: line, status: "info" },
+          });
+        };
+        const generate = (modelSelection: ModelSelection) =>
+          textGenerationOption.value
+            .generateStructured(
+              {
+                cwd,
+                prompt: fullPrompt,
+                outputSchema: QuickAskStructuredOutput,
+                modelSelection,
+                projectId,
+              },
+              { allowModelFallback: false },
+            )
+            .pipe(Effect.result);
+        const generated = yield* Effect.gen(function* () {
+          const unavailable = yield* modelUnavailableReason(projectId, primary, true);
+          if (unavailable !== null) {
+            lastErrorSummary = unavailable;
+            return null;
+          }
+          let selection = primary;
+          if (!modelSelectionsEqual(selection, requested)) yield* announceFallback(selection);
+          let result = yield* generate(selection);
+          if (Result.isFailure(result)) {
+            const error = extractErrorMessageChain(result.failure);
             if (
-              !isSessionModel &&
-              (yield* modelUnavailableReason(projectId, candidateSelection)) !== null
+              classifyRetryableModelError(error) !== null ||
+              /provider could not start this turn/i.test(error) ||
+              isModelUnavailableFailure(error)
             ) {
-              triedKeys.push(picked.candidate.key);
-              continue;
-            }
-            const usingSessionFallback = isSessionModel && workerDefault.fallback !== null;
-            activeCandidate = candidateSelection;
-            const attempt = yield* textGenerationOption.value
-              .generateStructured(
-                {
-                  cwd,
-                  prompt: fullPrompt,
-                  outputSchema: QuickAskStructuredOutput,
-                  modelSelection: candidateSelection,
-                  projectId,
-                },
-                { allowModelFallback: false },
-              )
-              .pipe(Effect.result);
-            activeCandidate = null;
-            if (Result.isSuccess(attempt)) {
-              const text = attempt.success.answer.trim();
-              if (text.length > 0) {
-                return {
-                  answer: text,
-                  needsMainBot: attempt.success.needsMainBot === true,
-                  modelLabel: candidateSelection.model,
-                };
+              const fallback = yield* chooseFallback(selection, true);
+              if (fallback !== null) {
+                selection = fallback;
+                yield* announceFallback(selection);
+                result = yield* generate(selection);
               }
-              triedKeys.push(picked.candidate.key);
-              lastErrorSummary = "model returned an empty answer";
-              if (usingSessionFallback) return null;
-              continue;
-            }
-            const errText = extractErrorMessageChain(attempt.failure);
-            const classified = classifyRetryableModelError(errText);
-            triedKeys.push(picked.candidate.key);
-            if (errText.length > 0) {
-              lastErrorSummary = errText.slice(0, 200);
-            }
-            if (classified === null && usingSessionFallback) return null;
-            if (classified !== null) {
-              yield* recordWorkerModelCooldown({
-                instanceId: candidateSelection.instanceId,
-                model: candidateSelection.model,
-                reason: `${classified.category}: ${classified.detail}`,
-              });
             }
           }
-        });
-
-        const generated = yield* runCandidates.pipe(
+          if (Result.isFailure(result)) {
+            lastErrorSummary = extractErrorMessageChain(result.failure).slice(0, 200);
+            return null;
+          }
+          const answer = result.success.answer.trim();
+          if (answer.length === 0) {
+            lastErrorSummary = "model returned an empty answer";
+            return null;
+          }
+          return {
+            answer,
+            needsMainBot: result.success.needsMainBot === true,
+            modelLabel: selection.model,
+          };
+        }).pipe(
           Effect.timeout(Duration.seconds(60)),
           Effect.catchCause((cause) =>
-            Effect.gen(function* () {
-              if (
-                activeCandidate !== null &&
-                (Cause.isTimeoutError(cause) || /timeout/i.test(String(cause)))
-              ) {
-                yield* recordWorkerModelCooldown({
-                  instanceId: activeCandidate.instanceId,
-                  model: activeCandidate.model,
-                  reason: "timeout: quick ask timed out",
-                });
-              }
-              yield* Effect.logWarning("bot quick ask failed", { botId: bot.id, cause });
-              return null;
-            }),
+            Effect.logWarning("bot quick ask failed", { botId: bot.id, cause }).pipe(
+              Effect.as(null),
+            ),
           ),
         );
 

@@ -407,7 +407,7 @@ function piFailureReason(error: unknown): string | undefined {
         /"(?:status(?:Code)?|code)"\s*:\s*"?([45]\d{2})\b/iu.exec(text)?.[1],
     );
   const modelMissing =
-    /\b(?:model_not_found|unknown model|no such model|no endpoints found)\b|\bmodel\b[^\r\n]{0,160}\b(?:not found|does not exist|not available|not supported)\b/iu.test(
+    /\b(?:model_not_found|unknown model|no such model|knows no model|no endpoints found)\b|\bmodel\b[^\r\n]{0,160}\b(?:not found|does not exist|not available|not supported)\b/iu.test(
       text,
     ) || recordString(body, "code") === "model_not_found";
   switch (status) {
@@ -833,15 +833,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         } = {},
       ) => {
         const reason = piFailureReason(error) ?? fallback;
-        return makeProviderFailure({
-          message: piFailureMessage(
-            turn.sawModelOutput ? "mid-run" : (details.stage ?? "first-request"),
-            turn.reportedModel ?? modelInUse(turn.turnInput.modelSelection.model),
-            reason,
-          ),
-          class: details.class ?? "provider_error",
-          retryable: reason.endsWith("(HTTP 413).") ? false : (details.retryable ?? null),
-        });
+        const stage = turn.sawModelOutput ? "mid-run" : (details.stage ?? "first-request");
+        return {
+          ...makeProviderFailure({
+            message: piFailureMessage(
+              stage,
+              turn.reportedModel ?? modelInUse(turn.turnInput.modelSelection.model),
+              reason,
+            ),
+            class: details.class ?? "provider_error",
+            retryable: reason.endsWith("(HTTP 413).") ? false : (details.retryable ?? null),
+          }),
+          ...(stage === "mid-run" ? {} : { startupFailure: true as const }),
+        };
       };
       const rememberTurnModel = (turn: ActivePiTurn, message: unknown) => {
         const provider = recordString(message, "provider");
