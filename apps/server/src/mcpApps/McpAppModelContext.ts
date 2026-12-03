@@ -155,6 +155,7 @@ export const layer = Layer.effect(
           SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
           FROM orchestration_v2_projection_runs AS b
           WHERE b.thread_id = ${threadId}
+            AND EXISTS (SELECT 1 FROM mcp_app_model_context WHERE thread_id = ${threadId})
             AND json_extract(b.payload_json, '$.freshContext') = 1
             AND b.status <> 'queued'
             -- Mirrors isFailedFreshRun: a failed fresh run never became the conversation.
@@ -287,26 +288,27 @@ export const layer = Layer.effect(
         Effect.orElseSucceed(() => []),
       );
 
-      const peers = yield* Effect.promise(() =>
-        Promise.all(
-          peerRows.map(async (peer) => ({
-            id: peer.id,
-            name: peer.name,
-            threadId: peer.home_thread_id,
-            paused: peer.paused === 1,
-            lead: peer.role === "lead",
-            purpose:
-              (peer.home_dir === ""
-                ? ""
-                : BotHome.soulPurpose((await BotHome.readBotFiles(peer.home_dir)).soul)) ||
-              peer.description.trim(),
-          })),
-        ),
+      const [soul, peers] = yield* Effect.promise(() =>
+        Promise.all([
+          selfBot.home_dir === ""
+            ? { text: selfBot.description, changedAt: 0 }
+            : BotHome.readBotSoul(selfBot.home_dir),
+          Promise.all(
+            peerRows.map(async (peer) => ({
+              id: peer.id,
+              name: peer.name,
+              threadId: peer.home_thread_id,
+              paused: peer.paused === 1,
+              lead: peer.role === "lead",
+              purpose:
+                (peer.home_dir === ""
+                  ? ""
+                  : BotHome.soulPurpose((await BotHome.readBotSoul(peer.home_dir)).text)) ||
+                peer.description.trim(),
+            })),
+          ),
+        ]),
       );
-      const files =
-        selfBot.home_dir === ""
-          ? { soul: selfBot.description, memory: "" }
-          : yield* Effect.promise(() => BotHome.readBotFiles(selfBot.home_dir));
       const memoryLineRows = yield* sql<{
         readonly id: string;
         readonly bot_id: string;
@@ -355,32 +357,35 @@ export const layer = Layer.effect(
         archivedFromText: row.archived_from_text,
       }));
       const memoryStats = yield* sql<{
-        readonly total: number;
+        readonly has_saved_lines: number;
         readonly latest_batch: string | null;
       }>`
         SELECT
-          (SELECT COUNT(*) FROM bot_collab_memory_lines WHERE bot_id = ${selfBot.id}) AS total,
+          CASE WHEN ${memoryLines.length} > 0 THEN 1 ELSE EXISTS (
+            SELECT 1 FROM bot_collab_memory_lines WHERE bot_id = ${selfBot.id}
+          ) END AS has_saved_lines,
           (SELECT MAX(created_at) FROM bot_collab_memory_batches WHERE bot_id = ${selfBot.id}) AS latest_batch
       `.pipe(
         NodeSqliteClient.readOnly,
         Effect.orElseSucceed(() => []),
       );
-      // The saved record is what the model is told. MEMORY.md is read only for a Bot that has no
-      // saved lines at all, never because every line was archived or forgotten.
-      const memory =
-        (memoryStats[0]?.total ?? 0) > 0
-          ? BotHome.renderMemoryForModel(memoryLines)
-          : files.memory.trim();
-      // Archiving or forgetting a line leaves no live row behind, so the newest batch counts too.
-      const memoryUpdatedAt = memoryLines.reduce(
+      // Archived lines still make the saved record authoritative over the disk mirror.
+      const usesSavedMemory =
+        (memoryStats[0]?.has_saved_lines ?? Number(memoryLines.length > 0)) === 1;
+      const diskMemory =
+        usesSavedMemory || selfBot.home_dir === ""
+          ? { text: "", changedAt: 0 }
+          : yield* Effect.promise(() => BotHome.readBotMemory(selfBot.home_dir));
+      const memory = usesSavedMemory ? BotHome.renderMemoryForModel(memoryLines) : diskMemory.text;
+      const personaChangedAt = memoryLines.reduce(
         (latest, line) => Math.max(latest, Date.parse(line.updatedAt) || 0),
-        Date.parse(memoryStats[0]?.latest_batch ?? "") || 0,
+        Math.max(
+          Date.parse(selfBot.updated_at) || 0,
+          Date.parse(memoryStats[0]?.latest_batch ?? "") || 0,
+          soul.changedAt,
+          diskMemory.changedAt,
+        ),
       );
-      const filesChangedAt =
-        selfBot.home_dir === ""
-          ? 0
-          : yield* Effect.promise(() => BotHome.botFilesChangedAt(selfBot.home_dir));
-      const recordChangedAt = Math.max(Date.parse(selfBot.updated_at) || 0, memoryUpdatedAt);
 
       const openItems = yield* sql<{
         readonly id: string;
@@ -474,15 +479,11 @@ export const layer = Layer.effect(
             homeDir: selfBot.home_dir,
             paused: selfBot.paused === 1,
             lead: selfBot.role === "lead",
-            soul: files.soul,
+            soul: soul.text,
             memory,
             peers,
           }),
-          // A saved memory line changes what the model is told, the same as an edit to SOUL.md.
-          updatedAt:
-            filesChangedAt > recordChangedAt
-              ? DateTime.formatIso(DateTime.makeUnsafe(filesChangedAt))
-              : selfBot.updated_at,
+          updatedAt: DateTime.formatIso(DateTime.makeUnsafe(personaChangedAt)),
         },
         {
           itemId: `bot_items_${selfBot.id}`,

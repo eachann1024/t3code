@@ -788,8 +788,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Pi reloads extensions (resetting the tier) on paths the adapter cannot see, so a chosen tier
       // is resent every turn; Standard sends a clear only when an earlier tier may still be set.
       let serviceTierMayBeSet = false;
-      // Same for T3's standing instructions, which the extension keeps in the system prompt.
-      let systemContextMayBeSet = false;
+      // The T3 extension keeps this text across reloads in the same Pi process.
+      let appliedSystemContext: string | undefined = "";
       let appliedSessionName: string | null = null;
       // App context (such as a Bot's soul and memory) already sent, per native thread, by entry key.
       const sentAppContext = new Map<string, Map<string, string>>();
@@ -3496,7 +3496,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         appliedModel = null;
         appliedThinking = null;
         serviceTierMayBeSet = true;
-        systemContextMayBeSet = true;
         discoveredModels = null;
         yield* discoverModels();
         return true;
@@ -3628,8 +3627,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 residentTools === undefined ? "" : `[t3-resident ${residentTools.join(",")}]\n`
               }${joined}`
             : joined;
-        if (text === "" && !systemContextMayBeSet) return;
-        systemContextMayBeSet = true;
+        if (text === appliedSystemContext) return;
+        // A lost response leaves the extension's state unknown until the next acknowledged write.
+        appliedSystemContext = undefined;
         const result = yield* request({
           type: "prompt",
           message:
@@ -3641,7 +3641,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             "T3 Code's Pi extension did not apply its standing instructions",
           );
         }
-        systemContextMayBeSet = text !== "";
+        appliedSystemContext = text;
       });
 
       const resolvePromptPayload = Effect.fnUntraced(function* (

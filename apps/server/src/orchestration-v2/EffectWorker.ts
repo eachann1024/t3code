@@ -1,4 +1,5 @@
 import { CommandId, type RunId } from "@t3tools/contracts";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -148,11 +149,13 @@ export const layerExecutor: Layer.Layer<
                   ) {
                     return Effect.failCause(cause);
                   }
+                  const message = knownProviderFailureMessage(failure);
                   return providerTurnStart.failStartingRun({
                     threadId: effect.threadId,
                     runId,
                     attemptId: failure.attemptId,
                     rootNodeId: failure.rootNodeId,
+                    ...(message === undefined ? {} : { message }),
                   });
                 }),
               ),

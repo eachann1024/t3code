@@ -112,7 +112,7 @@ const BotTaskSummarySchema = Schema.Struct({
 
 const BotDispatchTool = Tool.make("bot_dispatch", {
   description:
-    "Start worker tasks: `tasks`, or one task from the top-level `title` and `spec`. Tasks start at once, up to the global parallel limit (Bots settings, default 16). Read-only tasks (`investigate`/`review`) read the repository in place; write tasks each work in their own git worktree of `repo` (absolute path of a git repository) and T3 merges them one at a time onto the latest branch when they finish: a merge conflict goes back to that worker once, then to you. `dependsOn` also makes a task wait. `scope` (paths a task will change) is optional; a write task waits only while a running write task in the same repo declared an overlapping `scope`, so declare it only when tasks really touch the same files; a top-level `scope` or `repo` applies to the tasks that set none. `itemId` links an Item you own (open or finished; a finished one reopens) instead of a new one: pass it whenever the owner's message revises, adds to or redoes an existing demand, since each dispatch to an Item is one more iteration of that demand; leave it out only for a wholly new demand. Without it, a task that depends on a task of an Item, or follows an owner quote of one of your earlier messages, joins that Item anyway. And `autoClose: true` closes it once its tasks have finished. `requiresGate` or `gateId` holds a task for a `bot_gate` decision. Without `target`, the Bot's worker model is used, or the Bot's own model when none is set; a model table the owner configured by `kind` (implement, fix, investigate, chore, review, web, design, hard) only adds fallbacks. `target` wins and `targetReason` says why. Change a task that exists with `bot_task`.",
+    "Dispatch `tasks` or one `title`/`spec`. Read-only workers use `repo` in place. Write workers use separate worktrees and merge serially; conflicts go back to the worker once. The global parallel limit, `dependsOn`, overlapping declared `scope` in one repo, and `requiresGate`/`gateId` can delay launch. Top-level `repo` and `scope` are defaults. Pass `itemId` for revisions, including closed Items; task dependencies and owner quotes can infer it. `autoClose` closes the Item after its tasks finish. `target` overrides the Bot's worker model (or its own model); kind-based models are fallbacks. Give `targetReason` for an override. Change existing tasks with `bot_task`.",
   parameters: BotDispatchInputSchema,
   success: Schema.Struct({
     runId: Schema.String,
@@ -174,7 +174,7 @@ const BotReplyTool = Tool.make("bot_reply", {
 
 const BotWorkerDoneTool = Tool.make("bot_worker_done", {
   description:
-    "Worker only: submit your final report (`status`, `summary`, `result`, `changedFiles`, optional `board`), once per dispatch and again after T3 hands a merge back. `summary` goes to the owner as written: plain words, at most 3 lines, no commit ids, file paths or jargon. Attach `board` only when ≥3 metrics, comparison table, bars, trend, or structured cards help (blocks: `kpi`, `bars`, `line`, `table`, `cards`; omit for simple results). Commit everything in your folder first; when T3 merges for you, do not create a branch. Set `needsCoordinator: true` with a one-line `needsCoordinatorReason` when the coordinator must act or relay an important owner notice (e.g. app rebuilt, please restart).",
+    'Worker only. Commit in your assigned folder and report once per dispatch or merge handback. Write `summary` for the owner in up to 3 plain lines. Set `needsCoordinator` and a one-line reason if action or an owner notice is needed. Optional `board` for 3+ metrics or structured comparisons: `{"blocks":[{"t":"kpi","items":[{"l":"Fixed","v":3}]}]}`. Other blocks: bars, line, table (`cols`, `rows`), cards.',
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
@@ -235,7 +235,7 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Inspect collaboration state: active and the latest finished runs (`runId` or `taskId` narrows to one; `taskId` also returns that task's full stored `result`), task statuses with merge commit SHA and pre-commit exit receipts, pending questions, gates, `demandCount` and `demands` (one per Item, with iteration count and status; finished ones only the newest 20: use these, never count tasks), repo HEADs and wrap-up diagnostics. A task's `state` line says whether it runs, waits (and why: parallel limit, overlapping `scope`, `dependsOn`), is retrying after a merge conflict, or was cancelled.",
+    "Read active and recent Bot runs, task states, merge receipts, questions, gates, repo HEADs and wrap-up blockers. Narrow by `runId` or `taskId`; `taskId` returns the full result. Use `demands` to count Items and their iterations, including the 20 most recent finished Items.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
     /** Reads one task, including its full stored `result` that the wake message leaves out. */
@@ -462,7 +462,7 @@ const BotTeamMemberSchema = Schema.Struct({
 
 const BotTeamTool = Tool.make("bot_team", {
   description:
-    "Lead Bot only. Manage the other Bots: `list` them with their open Items, `read` one (its SOUL.md and Items), `update` one (`name`, `description`, `avatarColor`, `soul` as the whole new SOUL.md, `patrol` schedule, or `paused: true` to switch it off), or `create` one (`name`, optional `description` and `soul`). An update takes effect at once, is recorded with the old values, and your owner can take it back; give `reason` in one line. A created Bot stays switched off until your owner switches it on. You cannot switch a Bot on, delete one, or change yourself. To give a Bot work use `bot_peer` `handover`; you are woken when it closes that job.",
+    "Lead only. `list` Bots with open Items, `read` a Bot's SOUL and Items, `update` another Bot's profile, SOUL (full text), patrol or pause state, or `create` a paused Bot. Give `reason` for updates; the owner can undo them. Only the owner can enable or delete a Bot. Assign work via `bot_peer` handover.",
   parameters: Schema.Struct({
     action: Schema.Literals(["list", "read", "update", "create"]),
     targetBotId: Schema.optional(TrimmedNonEmptyString),
@@ -494,7 +494,7 @@ const BotTeamTool = Tool.make("bot_team", {
 
 const BotWrapUpTool = Tool.make("bot_wrap_up", {
   description:
-    "Wrap up: verify finished workers from their recorded merge SHAs and pre-commit exit status, check that every repo you or your workers touched is clean (`repos` adds others) and that Items are in order, and report every blocker at once; a check that cannot run is a blocker. Worker folders are cleaned only when nothing blocks. Then the conversation folds by Item once this turn and any queued messages end: closed Items become result cards, other turns and the latest ones stay word for word. Nothing is deleted from the thread.",
+    "Verify merge and pre-commit receipts, repo cleanliness (`repos` adds repos) and Items. Report all blockers, including checks that cannot run. When clear, clean worker folders and fold earlier work into Item cards after queued turns finish. History stays readable.",
   parameters: Schema.Struct({
     mode: Schema.Literals(["full", "soft"]),
     accepted: Schema.optional(Schema.Boolean),

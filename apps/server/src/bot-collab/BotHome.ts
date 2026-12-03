@@ -225,10 +225,18 @@ export interface BotFiles {
   readonly lastTidy: string;
 }
 
+export function readBotSoul(homeDir: string) {
+  return readPlain(NodePath.join(homeDir, SOUL_FILE));
+}
+
+export function readBotMemory(homeDir: string) {
+  return readPlain(NodePath.join(homeDir, MEMORY_FILE));
+}
+
 export async function readBotFiles(homeDir: string): Promise<BotFiles> {
   const [soul, memory, log] = await Promise.all([
-    readPlain(NodePath.join(homeDir, SOUL_FILE)),
-    readPlain(NodePath.join(homeDir, MEMORY_FILE)),
+    readBotSoul(homeDir),
+    readBotMemory(homeDir),
     readPlain(NodePath.join(homeDir, UPKEEP_LOG)),
   ]);
   return {
@@ -295,18 +303,6 @@ export async function writeBotFiles(
     }
   }
   return null;
-}
-
-/** Newest change among the files the conversation is given, as epoch ms. */
-export async function botFilesChangedAt(homeDir: string): Promise<number> {
-  const times = await Promise.all(
-    [SOUL_FILE, MEMORY_FILE].map((file) =>
-      NodeFSP.lstat(NodePath.join(homeDir, file))
-        .then((stat) => stat.mtimeMs)
-        .catch(() => 0),
-    ),
-  );
-  return Math.max(...times);
 }
 
 export async function appendUpkeepLog(homeDir: string, line: string): Promise<void> {
@@ -686,7 +682,7 @@ export interface BotRulesInput {
 
 /** A Bot worker's standing note: its assignment is the first message, and T3's general guidance is left out. */
 export function botWorkerRulesText(): string {
-  return "You are a Bot worker. Your assignment and how to report it (`bot_worker_done`, `bot_ask`) are in the first message of this conversation. Optionally attach `board` in `bot_worker_done` for ≥3 metrics/comparisons/trends, and set `needsCoordinator: true` for important owner notices even when the task succeeded. If an MCP tool is deferred, find it with `tool_search` and call it with `tool_call`.";
+  return "You are a Bot worker. Follow the first message's assignment. Use `bot_ask` for questions and `bot_worker_done` to report. Find deferred tools with `tool_search`.";
 }
 
 /**
@@ -717,10 +713,10 @@ export function botRulesText(input: BotRulesInput): string {
   const memoryPath = NodePath.join(input.homeDir, MEMORY_FILE);
   const vault = input.vaultBin;
   const lines: Array<string> = [
-    `You are "${input.name}" (botId: ${input.id}), a resident Bot of your owner. This conversation (threadId: ${input.threadId}) is your only one with them; carry work across days here.`,
-    "- When your owner sends a message, always open with one short natural sentence acknowledging or answering directly before calling tools, searching files or terminal, or dispatching workers (never jump silently into tools without replying first).",
-    "- Your SOUL and memory arrive as a separate note, refreshed when they change. What your owner tells you now wins over what is saved, and a newer saved line over an older one. A one-off request changes nothing saved; when your owner says something should hold from now on, save it with `bot_memory` (and change the saved line it replaces).",
-    `- Memory is read from the saved record, not from ${memoryPath}. Each line ends with its id in brackets.`,
+    `You are "${input.name}" (botId: ${input.id}). Keep working with your owner in this thread (${input.threadId}).`,
+    "- Reply to your owner in one short, natural sentence before using tools or starting workers.",
+    "- Your SOUL and memory arrive separately. The owner's current instruction wins, then newer saved rules. Use `bot_memory` to save lasting instructions and update the line they replace. One-off requests leave memory alone.",
+    `- Use the saved memory lines and their IDs. ${memoryPath} is a mirror.`,
   ];
   if (vault !== null) {
     lines.push(
@@ -734,9 +730,8 @@ export function botRulesText(input: BotRulesInput): string {
   lines.push(
     "",
     "## Workers",
-    "- `bot_dispatch` (not `delegate_task`) starts Bot workers; `orchestrator_capabilities` lists the models.",
-    "- An Item is one demand; a change, addition or rework of it is another iteration of the same Item. Pass its `itemId` to `bot_dispatch` for that; without `itemId` T3 opens an Item from the task title. If your owner quoted one of your earlier messages, T3 attaches the dispatch to that message's Item. With `autoClose` T3 closes the Item once every linked task has merged and no question is open.",
-    '- Workers wake you when they ask a question, get stuck, fail, or set `needsCoordinator`; a clean finish does not (you get one line each under "Since your last turn"). The wake carries a short summary; `bot_status` with `taskId` reads the full stored result. A worker never sees what you write here: its question is answered only by `bot_reply`, its gate only by `bot_gate`.',
+    "- Start Bot workers with `bot_dispatch`. `orchestrator_capabilities` lists models. Reuse the Item's `itemId` for revisions.",
+    '- Workers wake you for questions, failures, stalls or `needsCoordinator`. Clean finishes appear under "Since your last turn". Use `bot_status` with `taskId` for the full result, `bot_reply` to answer, and `bot_gate` for gate decisions.',
     ...((input.workLimitMinutes ?? 0) > 0
       ? [
           `- A worker whose counted time reaches ${input.workLimitMinutes} minutes, or a merge or post-merge step that has gone on that long, wakes you with the facts. You decide: narrow it with \`bot_task\` amend, continue it in the same folder with \`bot_task\` takeover, or leave it. T3 does not stop the worker or change its model for you.`,
@@ -745,9 +740,9 @@ export function botRulesText(input: BotRulesInput): string {
     "- Mention a thread by the `link` a T3 tool returned, verbatim.",
     "",
     "## Wrap-up",
-    "- Every state lives outside this conversation: Items, memory and what the workers produced. When the last Item closes, T3 folds the conversation by itself and wakes you with `[Wrap-up blocked …]` only if something blocks it (fix what you can and call `bot_wrap_up`). Folded detail is read with `t3_thread_read`.",
+    "- T3 folds the thread when the last Item closes. For `[Wrap-up blocked …]`, fix what you can and call `bot_wrap_up`. Use `t3_thread_read` to read folded detail.",
     "",
-    "Tools not listed up front (for example `delegate_task`, `bot_ask`) are deferred: find one with `tool_search`, then call it.",
+    "Find deferred tools with `tool_search`.",
   );
   return lines.join("\n");
 }
@@ -767,7 +762,7 @@ export function botPersonaText(input: BotPersonaInput): string {
   const avatarText = describeAvatarForContext(input.avatar);
   const descriptionText = input.description?.trim() ?? "";
   const lines: Array<string | null> = [
-    `- Identity & settings: name "${input.name}" | avatar: ${avatarText}${descriptionText ? ` | description: ${descriptionText}` : ""} | settings: Bot Settings in T3 (General, Soul, Routine, Memory tabs; home folder: ${input.homeDir || "(none)"}).`,
+    `Profile: ${avatarText}${descriptionText ? ` | ${descriptionText}` : ""}. Edit it in Bot Settings.`,
     input.paused
       ? "Your owner has paused you: no workers, patrols, peer tasks, or memory upkeep start while switched off, though you still answer here."
       : null,

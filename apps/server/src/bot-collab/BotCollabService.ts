@@ -445,8 +445,7 @@ function buildWorkerPreamble(input: {
     ...folderLines,
     `- Do not start subagents unless explicitly asked.`,
     `- To ask the coordinator, call \`bot_ask\` (if MCP tools are deferred, \`tool_search("bot")\` first), then end your turn.`,
-    `- When finished, success or failure, call \`bot_worker_done\` once.`,
-    `- Optionally attach \`board\` in \`bot_worker_done\` for ≥3 metrics/comparisons/trends, and set \`needsCoordinator: true\` for important owner notices even when the task succeeded.`,
+    `- When finished, call \`bot_worker_done\` once, whether you succeeded or failed.`,
     ``,
     input.spec,
   ].join("\n");

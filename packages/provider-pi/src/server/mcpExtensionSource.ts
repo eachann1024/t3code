@@ -321,16 +321,20 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Pi has no service tier setting, so T3 sets one through this command before each turn.
   // Only a tier the active model advertises is sent; Standard sends none.
   let serviceTier: string | undefined;
-  // T3's standing instructions for this thread, base64 so Pi's input expansion leaves them alone.
-  let systemContext = "";
-  const leanBody = () =>
-    systemContext.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX)
-      ? systemContext.slice(LEAN_SYSTEM_CONTEXT_PREFIX.length)
+  // Pi reloads the extension inside the same process when replacing its native session.
+  const contextKey = Symbol.for("t3code.pi.system-context");
+  const processState = process as typeof process & { [contextKey]?: string };
+  const systemContext = () => processState[contextKey] ?? "";
+  const leanBody = () => {
+    const text = systemContext();
+    return text.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX)
+      ? text.slice(LEAN_SYSTEM_CONTEXT_PREFIX.length)
       : "";
+  };
   pi.registerCommand(SYSTEM_CONTEXT_COMMAND, {
     description: "Set the standing instructions T3 Code adds to the system prompt",
     handler: async (args) => {
-      systemContext = Buffer.from(args.trim(), "base64").toString("utf8").trim();
+      processState[contextKey] = Buffer.from(args.trim(), "base64").toString("utf8").trim();
     },
   });
 
@@ -818,13 +822,14 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
-    const lean = systemContext.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX);
+    const text = systemContext();
+    const lean = text.startsWith(LEAN_SYSTEM_CONTEXT_PREFIX);
     const baseInstructions = lean
       ? leanBody().replace(RESIDENT_TOOLS_LINE, "")
       : ORCHESTRATION_INSTRUCTIONS +
         "\\n\\n" +
         PULL_REQUEST_LINKING_INSTRUCTIONS +
-        (systemContext ? "\\n\\n" + systemContext : "");
+        (text ? "\\n\\n" + text : "");
     const instructions =
       !supportsExposure || inGatewayProxyMode
         ? baseInstructions + "\\n\\n" + DEFERRED_PROXY_INSTRUCTIONS

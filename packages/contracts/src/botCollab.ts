@@ -782,6 +782,49 @@ const BOT_BOARD_MAX_BYTES = 16_384;
 const BOT_BOARD_VALID_TONES = new Set<string>(["ok", "warn", "bad", "info"]);
 const decodeBotBoardOption = Schema.decodeUnknownOption(BotBoard);
 
+function normalizeBotBoardBlock(block: Record<string, unknown>) {
+  const t = block.t === undefined ? (block.type ?? block.kind) : block.t;
+  if (t === "table") {
+    const cols = block.cols === undefined ? (block.columns ?? block.headers) : block.cols;
+    if (
+      Array.isArray(cols) &&
+      cols.every(
+        (col): col is { key: string; label: string } =>
+          isRecord(col) && typeof col.key === "string" && typeof col.label === "string",
+      ) &&
+      Array.isArray(block.rows)
+    ) {
+      return {
+        ...block,
+        t,
+        cols: cols.map((col) => col.label),
+        rows: block.rows.map((row) =>
+          isRecord(row)
+            ? cols.map((col) => (Object.hasOwn(row, col.key) ? row[col.key] : undefined))
+            : row,
+        ),
+      };
+    }
+    return { ...block, t, cols };
+  }
+  if ((t === "kpi" || t === "bars") && Array.isArray(block.items)) {
+    return {
+      ...block,
+      t,
+      items: block.items.map((item) =>
+        isRecord(item)
+          ? {
+              ...item,
+              l: item.l === undefined ? item.label : item.l,
+              v: item.v === undefined ? item.value : item.v,
+            }
+          : item,
+      ),
+    };
+  }
+  return { ...block, t };
+}
+
 export function validateBotBoard(
   raw: unknown,
 ):
@@ -802,8 +845,11 @@ export function validateBotBoard(
   if (!Array.isArray(raw.blocks) || raw.blocks.length === 0 || raw.blocks.length > 8) {
     return { ok: false, error: "board.blocks must contain 1..8 blocks" };
   }
-  for (let i = 0; i < raw.blocks.length; i += 1) {
-    const block = raw.blocks[i];
+  const blocks = raw.blocks.map((block) =>
+    isRecord(block) ? normalizeBotBoardBlock(block) : block,
+  );
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
     if (!isRecord(block) || typeof block.t !== "string") {
       return { ok: false, error: `blocks[${i}]: must be an object with string field t` };
     }
@@ -882,7 +928,7 @@ export function validateBotBoard(
       };
     }
   }
-  const decoded = decodeBotBoardOption(raw);
+  const decoded = decodeBotBoardOption({ ...raw, blocks });
   if (Option.isNone(decoded)) {
     return {
       ok: false,
