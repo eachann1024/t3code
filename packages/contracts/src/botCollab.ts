@@ -668,6 +668,44 @@ export function decodeBotOverrideKeys(raw: unknown): BotOverrideKey[] {
 }
 
 /** Lightweight mapping between a Bot Item and a home-thread run so the UI can fold process turns. */
+export const BOT_SNAPSHOT_DELTA_ACCEPT = "text/event-stream; bot-snapshot=delta-v1";
+
+export type BotSnapshotFieldDelta =
+  | { readonly kind: "value"; readonly value: unknown }
+  | {
+      readonly kind: "map";
+      readonly upsert: Readonly<Record<string, unknown>>;
+      readonly remove: ReadonlyArray<string>;
+    }
+  | {
+      readonly kind: "list";
+      readonly upsert: Readonly<Record<string, unknown>>;
+      readonly order?: ReadonlyArray<string>;
+    };
+
+export interface BotSnapshotDelta {
+  readonly type: "bot_snapshot_delta";
+  readonly baseVersion: number;
+  readonly version: number;
+  readonly fields: Readonly<Record<string, BotSnapshotFieldDelta>>;
+}
+
+export function botSnapshotRecordKey(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  if ("id" in value && typeof value.id === "string") return value.id;
+  if ("seq" in value && typeof value.seq === "number") return String(value.seq);
+  if ("itemId" in value && "runId" in value) return JSON.stringify([value.itemId, value.runId]);
+  if ("threadId" in value && "botId" in value && "kind" in value) {
+    return JSON.stringify([
+      value.threadId,
+      value.botId,
+      value.kind,
+      "taskId" in value ? value.taskId : null,
+    ]);
+  }
+  return null;
+}
+
 export interface BotItemRunLink {
   readonly botId: string;
   readonly itemId: string;

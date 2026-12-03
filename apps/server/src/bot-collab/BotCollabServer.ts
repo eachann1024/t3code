@@ -20,6 +20,8 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
   BOT_OVERRIDE_KEYS,
+  BOT_SNAPSHOT_DELTA_ACCEPT,
+  type BotSnapshotDelta,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -41,6 +43,7 @@ import {
   failEnvironmentScopeRequired,
 } from "../auth/http.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
+import { diffBotSnapshots } from "./BotCollabSnapshotDelta.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import { BotCollabService } from "./BotCollabService.ts";
@@ -319,7 +322,25 @@ const layerEventsRoute = HttpRouter.add(
             ),
           )
         : service.subscribeWithSnapshot;
-      return eventStreamResponse(eventsStream, encodeSnapshotJson);
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      if (request.headers.accept !== BOT_SNAPSHOT_DELTA_ACCEPT) {
+        return eventStreamResponse(eventsStream, encodeSnapshotJson);
+      }
+      return eventStreamResponse(
+        eventsStream.pipe(
+          Stream.mapAccum(
+            (): BotCollabSnapshot | null => null,
+            (
+              previous,
+              snapshot,
+            ): readonly [
+              BotCollabSnapshot,
+              ReadonlyArray<BotCollabSnapshot | BotSnapshotDelta>,
+            ] => [snapshot, [previous === null ? snapshot : diffBotSnapshots(previous, snapshot)]],
+          ),
+        ),
+        encodeSnapshotJson,
+      );
     }),
   ),
 );

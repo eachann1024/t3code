@@ -1,6 +1,8 @@
 import { environmentEndpointUrl } from "@t3tools/client-runtime/environment";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import {
+  botSnapshotRecordKey,
+  BOT_SNAPSHOT_DELTA_ACCEPT,
   decodeBotPatrolSettings,
   decodeBotStaleItemsSettings,
   decodeBotWrapUpSettings,
@@ -11,6 +13,7 @@ import {
   type BotQuickAskEscalateInput,
   type BotQuickAskEscalateResult,
   type BotQuickAskResult,
+  type BotSnapshotDelta,
   type BotWrapUpTriggerResult,
   type EnvironmentId,
   type ModelSelection,
@@ -1026,7 +1029,49 @@ function waitForStreamRetry(signal: AbortSignal, delayMs: number): Promise<void>
   });
 }
 
-function parseStreamSnapshot(frame: string): BotCollabSnapshot | null {
+function applyBotSnapshotDelta(
+  snapshot: BotCollabSnapshot | null,
+  delta: BotSnapshotDelta,
+): BotCollabSnapshot {
+  if (
+    snapshot === null ||
+    snapshot.version !== delta.baseVersion ||
+    delta.version <= delta.baseVersion
+  ) {
+    throw new Error("Bot event stream lost its snapshot baseline.");
+  }
+  const next = new Map<string, unknown>(Object.entries(snapshot));
+  next.set("version", delta.version);
+  for (const [field, change] of Object.entries(delta.fields)) {
+    const previous = next.get(field);
+    if (change.kind === "value") {
+      next.set(field, change.value);
+    } else if (change.kind === "map") {
+      const map = { ...(isJsonObject(previous) ? previous : {}), ...change.upsert };
+      for (const key of change.remove) delete map[key];
+      next.set(field, map);
+    } else if (change.kind === "list") {
+      if (!Array.isArray(previous))
+        throw new Error("Bot event stream sent a patch for an unknown list.");
+      const current = new Map(
+        previous.map((record: unknown) => [botSnapshotRecordKey(record), record]),
+      );
+      for (const [key, value] of Object.entries(change.upsert)) current.set(key, value);
+      const order = change.order ?? previous.map(botSnapshotRecordKey);
+      next.set(
+        field,
+        order.map((key) => {
+          if (!current.has(key))
+            throw new Error("Bot event stream sent a patch for an unknown record.");
+          return current.get(key);
+        }),
+      );
+    }
+  }
+  return Object.fromEntries(next) as unknown as BotCollabSnapshot;
+}
+
+function parseStreamSnapshot(frame: string): BotCollabSnapshot | BotSnapshotDelta | null {
   const data = frame
     .split(/\r?\n/)
     .filter((line) => line.startsWith("data:"))
@@ -1034,8 +1079,18 @@ function parseStreamSnapshot(frame: string): BotCollabSnapshot | null {
     .join("\n");
   if (!data) return null;
   try {
-    const snapshot = JSON.parse(data) as BotCollabSnapshot | null;
-    return Array.isArray(snapshot?.runs) &&
+    const parsed: unknown = JSON.parse(data);
+    if (!isJsonObject(parsed)) return null;
+    if (
+      parsed.type === "bot_snapshot_delta" &&
+      typeof parsed.baseVersion === "number" &&
+      typeof parsed.version === "number" &&
+      isJsonObject(parsed.fields)
+    ) {
+      return parsed as unknown as BotSnapshotDelta;
+    }
+    const snapshot = parsed as unknown as BotCollabSnapshot;
+    return Array.isArray(snapshot.runs) &&
       Array.isArray(snapshot.tasks) &&
       Array.isArray(snapshot.questions) &&
       Array.isArray(snapshot.gates) &&
@@ -1060,6 +1115,7 @@ async function connectSseLoop(entry: EnvEntry, signal: AbortSignal) {
     let error = "Bot event stream closed.";
     try {
       const { url, fetchInit } = await resolveTargetAndAuthInit(environmentId, "/api/bot/events", {
+        headers: { Accept: BOT_SNAPSHOT_DELTA_ACCEPT },
         signal: connectionSignal,
       });
       const response = await fetch(url, fetchInit);
@@ -1070,7 +1126,7 @@ async function connectSseLoop(entry: EnvEntry, signal: AbortSignal) {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      let streamLastVersion: number | undefined;
+      let wireSnapshot: BotCollabSnapshot | null = null;
       let initial = true;
       try {
         while (!connectionSignal.aborted) {
@@ -1089,14 +1145,20 @@ async function connectSseLoop(entry: EnvEntry, signal: AbortSignal) {
           ) {
             const frame = buffer.slice(0, boundary.index);
             buffer = buffer.slice(boundary.index + boundary[0].length);
-            const snapshot = parseStreamSnapshot(frame);
-            if (snapshot === null) continue;
-            const { version } = snapshot;
-            if (version !== undefined) {
-              if (streamLastVersion !== undefined && version <= streamLastVersion) continue;
-              streamLastVersion = version;
+            const event = parseStreamSnapshot(frame);
+            if (event === null) continue;
+            if ("type" in event) {
+              wireSnapshot = applyBotSnapshotDelta(wireSnapshot, event);
+            } else {
+              if (
+                event.version !== undefined &&
+                wireSnapshot?.version !== undefined &&
+                event.version <= wireSnapshot.version
+              )
+                continue;
+              wireSnapshot = event;
             }
-            latest = snapshot;
+            latest = wireSnapshot;
           }
           if (latest === null) continue;
           if (initial) {
