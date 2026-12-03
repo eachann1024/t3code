@@ -273,6 +273,7 @@ export function BotModelRoutingSettings({
   const [actionError, setActionError] = useState<string | null>(null);
   const [savedBanner, setSavedBanner] = useState<"saved" | "reset" | null>(null);
   const [addingFallbackForKind, setAddingFallbackForKind] = useState<BotTaskKind | null>(null);
+  const [settingUp, setSettingUp] = useState(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches Bot model routing table from the server for this environment
   useEffect(() => {
@@ -380,20 +381,19 @@ export function BotModelRoutingSettings({
 
   const sectionMeta = searchableSetting("bot-model-routing");
 
-  // Nothing to show until a model table exists: no models listed, nothing being edited, no error.
+  // An empty table starts as one row with a way in, so the page does not open on blank pickers.
   const unconfigured =
-    canReadRouting &&
-    loadError === null &&
-    !loaded?.fellBackToDefault &&
+    loaded !== null &&
+    !loaded.fellBackToDefault &&
     !isDirty &&
     !savedRules.some((rule) => rule.models.length > 0);
-  if (unconfigured) return null;
+  const showSetup = unconfigured && !settingUp && savedBanner === null;
 
   return (
     <SettingsSection
       {...sectionMeta}
       headerAction={
-        canReadRouting ? (
+        canReadRouting && !showSetup ? (
           <div className="flex items-center gap-2">
             <Button
               type="button"
@@ -430,6 +430,21 @@ export function BotModelRoutingSettings({
           control={
             <Button type="button" size="xs" variant="outline" onClick={handleRetry}>
               {gt("Retry")}
+            </Button>
+          }
+        />
+      ) : showSetup ? (
+        <SettingsRow
+          title={gt("No fallback models set up")}
+          control={
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => setSettingUp(true)}
+            >
+              {gt("Set up")}
             </Button>
           }
         />

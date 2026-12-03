@@ -93,8 +93,8 @@ function normalizeBotRecord(raw: BotRecord): BotRecord {
     staleItems,
     staleAfterDays: staleItems.on ? staleItems.days : null,
     wrapUp: decodeBotWrapUpSettings(raw.wrapUp),
-    // Older servers do not report which settings a Bot overrides.
-    overrides: raw.overrides ?? [],
+    // Servers without setting inheritance do not report overrides; null keeps that visible.
+    overrides: Array.isArray(raw.overrides) ? raw.overrides : null,
   };
 }
 
@@ -263,12 +263,13 @@ async function requestJson<T>(
     } catch {
       if (text) message = text;
     }
-    throw new Error(message);
+    throw Object.assign(new Error(message), { status: response.status });
   }
   return (text ? JSON.parse(text) : {}) as T;
 }
 
-async function refreshBotSnapshot(environmentId: EnvironmentId | null): Promise<void> {
+/** Resolves to why the reload failed, or null. The reason also lands in the store. */
+async function refreshBotSnapshot(environmentId: EnvironmentId | null): Promise<string | null> {
   setEntryState(environmentId, { loading: true, error: null });
   try {
     const rawSnapshot = await requestJson<BotCollabSnapshot>(environmentId, "/api/bot/state");
@@ -281,14 +282,14 @@ async function refreshBotSnapshot(environmentId: EnvironmentId | null): Promise<
       snapshot.version < currentVersion
     ) {
       setEntryState(environmentId, { loading: false, error: null });
-      return;
+      return null;
     }
     setEntryState(environmentId, { snapshot, loading: false, error: null });
+    return null;
   } catch (error) {
-    setEntryState(environmentId, {
-      loading: false,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    const message = error instanceof Error ? error.message : String(error);
+    setEntryState(environmentId, { loading: false, error: message });
+    return message;
   }
 }
 
@@ -446,6 +447,8 @@ export async function updateBot(
     readonly staleItems?: BotStaleItemsUpdatePatch;
     readonly wrapUp?: BotWrapUpUpdatePatch;
     readonly workLimitMinutes?: number;
+    /** The settings this update makes the Bot's own. */
+    readonly overrideFields?: ReadonlyArray<BotOverrideKey>;
   },
 ): Promise<BotRecord> {
   const result = await requestJson<{ readonly bot: BotRecord }>(
@@ -614,15 +617,36 @@ export interface BotGlobalDefaultsResponse {
   readonly builtInDefaults: BotGlobalDefaults;
 }
 
+/** Only the fields that change; the server keeps the rest of each group. */
+export type BotGlobalDefaultsPatch = {
+  readonly [Key in keyof BotGlobalDefaults]?: Key extends
+    | "workerModelSelection"
+    | "workLimitMinutes"
+    ? BotGlobalDefaults[Key]
+    : Partial<BotGlobalDefaults[Key]>;
+};
+
+/** "unsupported" means the server predates global defaults and needs an update. */
 export async function readBotGlobalDefaults(
   environmentId: EnvironmentId | null,
-): Promise<BotGlobalDefaultsResponse> {
-  return await requestJson<BotGlobalDefaultsResponse>(environmentId, "/api/bot/global-defaults");
+): Promise<BotGlobalDefaultsResponse | "unsupported"> {
+  try {
+    const result = await requestJson<Partial<BotGlobalDefaultsResponse>>(
+      environmentId,
+      "/api/bot/global-defaults",
+    );
+    return result.globalDefaults ? (result as BotGlobalDefaultsResponse) : "unsupported";
+  } catch (error) {
+    // An older server answers an unknown route with 404, or with the web app's HTML page.
+    if (error instanceof SyntaxError) return "unsupported";
+    if (error instanceof Error && "status" in error && error.status === 404) return "unsupported";
+    throw error;
+  }
 }
 
 export async function writeBotGlobalDefaults(
   environmentId: EnvironmentId | null,
-  patch: Partial<BotGlobalDefaults>,
+  patch: BotGlobalDefaultsPatch,
 ): Promise<BotGlobalDefaults> {
   const result = await requestJson<{ readonly globalDefaults: BotGlobalDefaults }>(
     environmentId,
@@ -645,18 +669,50 @@ export async function resetBotGlobalDefaults(
   return result.globalDefaults;
 }
 
-/** Makes one Bot, or every Bot, follow the global defaults again. */
+/** Puts Bots the server just returned on screen without waiting for the next snapshot. */
+function mergeBotRecords(
+  environmentId: EnvironmentId | null,
+  records: ReadonlyArray<BotRecord>,
+): void {
+  const byId = new Map(records.map((bot) => [bot.id, normalizeBotRecord(bot)] as const));
+  const { snapshot } = getEntry(environmentId).state;
+  setEntryState(environmentId, {
+    snapshot: {
+      ...snapshot,
+      bots: (snapshot.bots ?? []).map((bot) => byId.get(bot.id) ?? bot),
+    },
+  });
+}
+
+/**
+ * Makes one Bot, or with `all` every Bot, follow the global defaults again. Rejects when the reset
+ * fails; `refreshError` is set when it succeeded but the Bot list could not be reloaded.
+ */
 export async function resetBotOverrides(
   environmentId: EnvironmentId | null,
-  input: { readonly botId?: string; readonly fields?: ReadonlyArray<BotOverrideKey> },
-): Promise<{ readonly ok: boolean; readonly count: number }> {
-  const result = await requestJson<{ readonly ok: boolean; readonly count: number }>(
-    environmentId,
-    "/api/bot/bots/reset-overrides",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-  await refreshBotSnapshot(environmentId);
-  return result;
+  input: {
+    readonly botId?: string;
+    readonly all?: true;
+    readonly fields?: ReadonlyArray<BotOverrideKey>;
+  },
+): Promise<{
+  readonly ok: boolean;
+  readonly count: number;
+  readonly bots: ReadonlyArray<BotRecord>;
+  readonly refreshError: string | null;
+}> {
+  const result = await requestJson<{
+    readonly ok: boolean;
+    readonly count: number;
+    readonly bots?: ReadonlyArray<BotRecord>;
+  }>(environmentId, "/api/bot/bots/reset-overrides", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  const bots = result.bots ?? [];
+  mergeBotRecords(environmentId, bots);
+  const refreshError = await refreshBotSnapshot(environmentId);
+  return { ok: result.ok, count: result.count, bots, refreshError };
 }
 
 export async function tidyBotNow(

@@ -1,16 +1,28 @@
 import {
   applyBotGlobalDefaultsPatch,
+  applyBotPatrolPatch,
+  applyBotStaleItemsPatch,
+  applyBotTidyPatch,
+  applyBotWrapUpPatch,
   decodeBotGlobalDefaults,
+  decodeBotStaleItemsSettings,
   DEFAULT_BOT_GLOBAL_DEFAULTS,
+  DEFAULT_BOT_WRAP_UP,
+  pickGlobalPatrol,
+  pickGlobalTidy,
   type BotGlobalDefaults,
   type BotOverrideKey,
+  type ModelSelection,
 } from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import type { BotUpdateInput } from "./BotCollabServiceTypes.ts";
 import type { BotRecord } from "./types.ts";
 
 const GLOBAL_DEFAULTS_FILENAME = "bot-global-defaults.json";
@@ -98,5 +110,89 @@ export function resolveEffectiveBot(bot: BotRecord, defaults: BotGlobalDefaults)
         : null,
     wrapUp: own("wrapUp") ? bot.wrapUp : defaults.wrapUp,
     workLimitMinutes: own("workLimitMinutes") ? bot.workLimitMinutes : defaults.workLimitMinutes,
+  };
+}
+
+const sameModel = (left: ModelSelection | null, right: ModelSelection | null) =>
+  left === null || right === null ? left === right : modelSelectionsEqual(left, right);
+
+/**
+ * What a Bot edit writes. `bot` holds the effective settings. A setting becomes the Bot's own only
+ * when `overrideFields` names it or the edit really changes it, so a client that posts its whole
+ * form does not freeze the inherited values.
+ */
+export function planBotSettingsWrite(bot: BotRecord, input: BotUpdateInput) {
+  const addOverrides: Array<BotOverrideKey> = [];
+  /** `next` is undefined when the edit does not carry the setting; so is a result not to write. */
+  const settle = <A>(
+    key: BotOverrideKey,
+    current: A,
+    next: A | undefined,
+    same: (left: A, right: A) => boolean = Equal.equals,
+  ): A | undefined => {
+    const declared = input.overrideFields?.includes(key) === true;
+    const changed = next !== undefined && !same(current, next);
+    if (!changed && !declared) return undefined;
+    if (next === undefined && bot.overrides.includes(key)) return undefined;
+    addOverrides.push(key);
+    return next === undefined ? current : next;
+  };
+
+  // `focus` is always the Bot's own, so it never decides whether the schedule is.
+  const { focus, ...schedulePatch } = input.patrol ?? {};
+  const patrol = settle(
+    "patrol",
+    pickGlobalPatrol(bot.patrol),
+    Object.values(schedulePatch).some((value) => value !== undefined)
+      ? pickGlobalPatrol(applyBotPatrolPatch(bot.patrol, schedulePatch))
+      : undefined,
+  );
+  const tidy = settle(
+    "tidy",
+    pickGlobalTidy(bot.tidy),
+    input.tidy === undefined ? undefined : pickGlobalTidy(applyBotTidyPatch(bot.tidy, input.tidy)),
+    (left, right) =>
+      left.on === right.on &&
+      left.timeOfDay === right.timeOfDay &&
+      Equal.equals(left.days, right.days) &&
+      sameModel(left.modelSelection, right.modelSelection),
+  );
+  const staleNow = bot.staleItems ?? decodeBotStaleItemsSettings(undefined, bot.staleAfterDays);
+  const staleItems = settle(
+    "staleItems",
+    staleNow,
+    input.staleItems !== undefined
+      ? applyBotStaleItemsPatch(staleNow, input.staleItems)
+      : input.staleAfterDays === undefined
+        ? undefined
+        : input.staleAfterDays === null
+          ? { on: false, days: staleNow.days }
+          : { on: true, days: input.staleAfterDays },
+  );
+  const wrapUpNow = bot.wrapUp ?? DEFAULT_BOT_WRAP_UP;
+
+  return {
+    patrolPatch: { ...patrol, ...(focus === undefined ? {} : { focus }) },
+    tidyPatch: tidy,
+    staleItems,
+    wrapUp: settle(
+      "wrapUp",
+      wrapUpNow,
+      input.wrapUp === undefined ? undefined : applyBotWrapUpPatch(wrapUpNow, input.wrapUp),
+    ),
+    workLimitMinutes: settle(
+      "workLimitMinutes",
+      bot.workLimitMinutes ?? 0,
+      input.workLimitMinutes === undefined
+        ? undefined
+        : Math.min(1440, Math.max(0, input.workLimitMinutes)),
+    ),
+    workerModelSelection: settle(
+      "workerModelSelection",
+      bot.workerModelSelection,
+      input.workerModelSelection,
+      sameModel,
+    ),
+    addOverrides,
   };
 }

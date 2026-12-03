@@ -60,6 +60,9 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
   "/settings/about",
 ]);
 
+/** Pages whose settings belong to one environment as a whole, with no project to choose. */
+export const SETTINGS_ENVIRONMENT_ONLY_PATHS: ReadonlySet<string> = new Set(["/settings/bots"]);
+
 interface SettingsScopeMenuProps {
   readonly value: SettingsScopeSearch;
   readonly groups: readonly SidebarProjectSnapshot[];
@@ -84,6 +87,18 @@ export function SettingsScopeSentence() {
   const hasCheckouts = group ? settingsScopeCheckoutChoices(group, scope.search).length > 0 : false;
   const project = <ProjectScopeMenu {...props} />;
   const environment = <EnvironmentScopeMenu {...props} />;
+  if (SETTINGS_ENVIRONMENT_ONLY_PATHS.has(pathname)) {
+    return (
+      <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4">
+        <T context="settings scope sentence; each variable is a menu">
+          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="shrink-0">Applying settings on</span>
+            <Var>{environment}</Var>
+          </span>
+        </T>
+      </p>
+    );
+  }
   const checkout = <CheckoutScopeMenu {...props} />;
   const onEnvironment = scope.search.machine || scope.scope.kind === "checkout";
   return (

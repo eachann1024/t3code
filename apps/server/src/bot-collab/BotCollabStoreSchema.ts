@@ -17,6 +17,12 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
         updated_at TEXT NOT NULL
       )
     `;
+    yield* ensureColumn("bot_collab_runs", "event_dedupe_key", "TEXT");
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_collab_runs_event_dedupe
+      ON bot_collab_runs (event_dedupe_key)
+      WHERE event_dedupe_key IS NOT NULL
+    `;
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_runs_coord
       ON bot_collab_runs (coordinator_thread_id, updated_at DESC)
@@ -259,9 +265,15 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
       )
     `;
     yield* ensureColumn("bot_collab_outbox", "send_attempted", "INTEGER NOT NULL DEFAULT 0");
+    yield* ensureColumn("bot_collab_outbox", "queue_noticed_at", "TEXT");
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_pending
       ON bot_collab_outbox (status, next_attempt_at_ms ASC)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_queue_check
+      ON bot_collab_outbox (message_id)
+      WHERE status = 'delivered' AND queue_noticed_at IS NULL
     `;
     // One row per wake key, including a key folded into another letter. Kept for the life of the
     // outbox row it points at; the outbox itself is never deleted.

@@ -1,4 +1,5 @@
 import {
+  type BotOverrideKey,
   ThreadId,
   type BotEventActionTier,
   type BotWrapUpUpdatePatch,
@@ -63,6 +64,7 @@ export interface BotDispatchInput {
   readonly runId?: string | undefined;
   readonly objective?: string | undefined;
   readonly newRun?: boolean | undefined;
+  readonly eventDedupeKey?: string | undefined;
   readonly tasks: ReadonlyArray<BotDispatchTaskInput>;
 }
 
@@ -196,6 +198,8 @@ export interface BotUpdateInput {
   readonly staleItems?: BotStaleItemsUpdatePatch | undefined;
   readonly wrapUp?: BotWrapUpUpdatePatch | undefined;
   readonly workLimitMinutes?: number | undefined;
+  /** Settings to make this Bot's own, even where the value matches what it already runs with. */
+  readonly overrideFields?: ReadonlyArray<BotOverrideKey> | undefined;
 }
 
 export interface BotSelfProfileUpdateInput {

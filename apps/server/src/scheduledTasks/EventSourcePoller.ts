@@ -4,10 +4,12 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 
 import {
   createExternalMcpHttpTransport,
@@ -70,8 +72,10 @@ export interface EventSourcePollSuccess {
   readonly updated: ReadonlyArray<PolledEventItem>;
   readonly unchangedCount: number;
   readonly truncated: boolean;
+  readonly hasMore: boolean;
   readonly cursor: string | null;
   readonly watermark: string | null;
+  readonly acknowledge: Effect.Effect<void, SqlError>;
 }
 
 export interface EventSourcePollFailure {
@@ -100,13 +104,11 @@ const parseSeenHashes = (raw: string): Record<string, string> => {
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       return {};
     }
-    const result: Record<string, string> = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === "string") {
-        result[key] = value;
-      }
-    }
-    return result;
+    return Object.fromEntries(
+      Object.entries(parsed).filter(
+        (entry): entry is [string, string] => typeof entry[1] === "string",
+      ),
+    );
   } catch {
     return {};
   }
@@ -174,9 +176,7 @@ export class EventSourcePoller extends Context.Service<
       const httpClientCtx = yield* Layer.build(httpTransport.layerClient);
       const httpClient = Context.get(httpClientCtx, HttpClient.HttpClient);
 
-      const getState: EventSourcePoller["Service"]["getState"] = Effect.fn(
-        "EventSourcePoller.getState",
-      )(function* (sourceId: string) {
+      const readState = Effect.fn("EventSourcePoller.readState")(function* (sourceId: string) {
         const rows = yield* sql<SqlEventSourceStateRow>`
           SELECT
             source_id,
@@ -191,11 +191,13 @@ export class EventSourcePoller extends Context.Service<
           FROM event_source_state
           WHERE source_id = ${sourceId}
           LIMIT 1
-        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<SqlEventSourceStateRow>));
+        `;
 
         const row = rows[0];
         return row === undefined ? null : decodeStateRow(row);
       });
+      const getState: EventSourcePoller["Service"]["getState"] = (sourceId) =>
+        readState(sourceId).pipe(Effect.orElseSucceed(() => null));
 
       const resetState: EventSourcePoller["Service"]["resetState"] = Effect.fn(
         "EventSourcePoller.resetState",
@@ -241,7 +243,7 @@ export class EventSourcePoller extends Context.Service<
         return updated?.consecutiveErrors ?? 1;
       });
 
-      const saveState = (state: EventSourceStateRow): Effect.Effect<void> =>
+      const saveState = (state: EventSourceStateRow) =>
         sql`
           INSERT INTO event_source_state (
             source_id,
@@ -273,7 +275,7 @@ export class EventSourcePoller extends Context.Service<
             last_healthy_at = excluded.last_healthy_at,
             truncated = excluded.truncated,
             updated_at = excluded.updated_at
-        `.pipe(Effect.ignore);
+        `.pipe(Effect.asVoid);
 
       const fetchHttpPoll = Effect.fn("EventSourcePoller.fetchHttpPoll")(function* (
         source: HttpPollConfig,
@@ -332,7 +334,15 @@ export class EventSourcePoller extends Context.Service<
         function* (input: EventSourcePollInput) {
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           const dryRun = input.dryRun === true;
-          const prevState = yield* getState(input.sourceId);
+          const previous = yield* readState(input.sourceId).pipe(Effect.result);
+          if (Result.isFailure(previous)) {
+            return {
+              ok: false,
+              error: "Could not read event source progress.",
+              consecutiveErrors: 1,
+            } satisfies EventSourcePollFailure;
+          }
+          const prevState = previous.success;
 
           const fetchResult = yield* Effect.gen(function* () {
             if (input.source.kind === "mcp_poll") {
@@ -403,10 +413,6 @@ export class EventSourcePoller extends Context.Service<
             nowIso,
           });
 
-          if (!dryRun) {
-            yield* saveState(diff.nextState);
-          }
-
           return {
             ok: true,
             isBaseline: diff.isBaseline,
@@ -414,8 +420,10 @@ export class EventSourcePoller extends Context.Service<
             updated: diff.updated,
             unchangedCount: diff.unchangedCount,
             truncated: diff.truncated,
-            cursor: diff.nextState.cursor,
-            watermark: diff.nextState.watermark,
+            hasMore: diff.hasMore,
+            cursor: diff.cursor,
+            watermark: diff.watermark,
+            acknowledge: dryRun ? Effect.void : saveState(diff.nextState),
           } satisfies EventSourcePollSuccess;
         },
       );

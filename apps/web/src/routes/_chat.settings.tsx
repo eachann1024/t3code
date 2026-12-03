@@ -15,7 +15,10 @@ import {
 } from "../components/settings/SettingsScopeContext";
 import { useEnvironments } from "../state/environments";
 import { SettingsScopeNotice } from "../components/settings/SettingsScopeNotice";
-import { SETTINGS_DEVICE_ONLY_PATHS } from "../components/settings/SettingsScopeSentence";
+import {
+  SETTINGS_DEVICE_ONLY_PATHS,
+  SETTINGS_ENVIRONMENT_ONLY_PATHS,
+} from "../components/settings/SettingsScopeSentence";
 import { SettingsPageContainer } from "../components/settings/settingsLayout";
 import { useRenderedSettingsPathname } from "../components/settings/useRenderedSettingsPathname";
 import {
@@ -121,7 +124,12 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
       </SettingsScopeNotice>
     );
   }
-  if (SETTINGS_DEVICE_ONLY_PATHS.has(pathname) || pathname === "/settings/projects") {
+  // Environment-only pages keep their picker on screen and explain an offline target themselves.
+  if (
+    SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
+    SETTINGS_ENVIRONMENT_ONLY_PATHS.has(pathname) ||
+    pathname === "/settings/projects"
+  ) {
     return children;
   }
   if (scope.kind === "unavailable")
@@ -192,7 +200,10 @@ function SettingsRouteLayout() {
   const pathname = useRenderedSettingsPathname();
   return (
     <SettingsScopeProvider
-      search={rawSearch}
+      // A project filter carried over from another page must not narrow or break these.
+      search={
+        SETTINGS_ENVIRONMENT_ONLY_PATHS.has(pathname) ? { machine: rawSearch.machine } : rawSearch
+      }
       singleEnvironment={
         pathname === "/settings/providers" ||
         pathname === "/settings/bots" ||

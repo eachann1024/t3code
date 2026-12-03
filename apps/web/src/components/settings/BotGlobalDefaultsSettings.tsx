@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  applyBotGlobalDefaultsPatch,
   AuthOrchestrationReadScope,
   BOT_PATROL_INTERVAL_MAX_HOURS,
   BOT_PATROL_INTERVAL_MIN_HOURS,
@@ -18,14 +19,15 @@ import {
   normalizeBotWeekdays,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
-import { useGT, useMessages } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import {
   readBotGlobalDefaults,
   resetBotGlobalDefaults,
   writeBotGlobalDefaults,
+  type BotGlobalDefaultsPatch,
 } from "../../bot-collab/botCollabClient";
 import { fullWeekdayLabel, shortWeekdayToggleLabel } from "../../bot-collab/botRoutine.logic";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
@@ -35,6 +37,15 @@ import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { TimeField } from "../ui/date-time-picker";
 import { Input } from "../ui/input";
@@ -51,81 +62,154 @@ import { useSearchableSetting } from "./settingsSearch";
 
 const WORK_LIMIT_MAX_MINUTES = 1440;
 
+interface DefaultsState {
+  /** The server's last answer, without optimistic edits. */
+  readonly confirmed: BotGlobalDefaults | null;
+  /** Saves not yet answered, oldest first. */
+  readonly pending: ReadonlyArray<BotGlobalDefaultsPatch>;
+  readonly resetting: boolean;
+  readonly unsupported: boolean;
+  readonly loadError: string | null;
+}
+
+// Lives outside React so leaving and reopening the page keeps one save queue per environment.
+function createDefaultsStore(environmentId: EnvironmentId) {
+  let state: DefaultsState = {
+    confirmed: null,
+    pending: [],
+    resetting: false,
+    unsupported: false,
+    loadError: null,
+  };
+  const listeners = new Set<() => void>();
+  let queue: Promise<unknown> = Promise.resolve();
+  /** Bumped by every read and every answered write, so an older read is dropped. */
+  let sequence = 0;
+
+  const set = (patch: Partial<DefaultsState>) => {
+    state = { ...state, ...patch };
+    for (const listener of listeners) listener();
+  };
+
+  const load = () => {
+    const request = ++sequence;
+    void readBotGlobalDefaults(environmentId).then(
+      (response) => {
+        if (request !== sequence) return;
+        if (response === "unsupported") {
+          set({ confirmed: null, unsupported: true, loadError: null });
+          return;
+        }
+        set({ confirmed: response.globalDefaults, unsupported: false, loadError: null });
+      },
+      (error: unknown) => {
+        if (request !== sequence) return;
+        set({ loadError: error instanceof Error ? error.message : String(error) });
+      },
+    );
+  };
+
+  /** Runs writes one at a time. Resolves to whether this one was saved. */
+  const enqueue = (
+    write: () => Promise<BotGlobalDefaults>,
+    settle: () => Partial<DefaultsState>,
+    onError: (error: unknown) => void,
+  ): Promise<boolean> => {
+    const result = queue.then(write).then(
+      (confirmed) => {
+        sequence += 1;
+        set({ ...settle(), confirmed, loadError: null });
+        return true;
+      },
+      (error: unknown) => {
+        sequence += 1;
+        // Dropping only this change keeps the edits made after it on screen.
+        set(settle());
+        onError(error);
+        load();
+        return false;
+      },
+    );
+    queue = result;
+    return result;
+  };
+
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => state,
+    load,
+    save: (patch: BotGlobalDefaultsPatch, onError: (error: unknown) => void) => {
+      set({ pending: [...state.pending, patch] });
+      return enqueue(
+        () => writeBotGlobalDefaults(environmentId, patch),
+        () => ({ pending: state.pending.filter((entry) => entry !== patch) }),
+        onError,
+      );
+    },
+    reset: (onError: (error: unknown) => void) => {
+      set({ resetting: true });
+      return enqueue(
+        () => resetBotGlobalDefaults(environmentId),
+        () => ({ resetting: false }),
+        onError,
+      );
+    },
+  };
+}
+
+const defaultsStores = new Map<EnvironmentId, ReturnType<typeof createDefaultsStore>>();
+
+function defaultsStoreFor(environmentId: EnvironmentId) {
+  let store = defaultsStores.get(environmentId);
+  if (!store) {
+    store = createDefaultsStore(environmentId);
+    defaultsStores.set(environmentId, store);
+  }
+  return store;
+}
+
 /** The server's global Bot defaults, saved one patch at a time in the order they were made. */
 export function useBotGlobalDefaults(environmentId: EnvironmentId) {
   const gt = useGT();
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
-  const [defaults, setDefaults] = useState<BotGlobalDefaults | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  /** The server's last answer, without optimistic edits. */
-  const [confirmed, setConfirmed] = useState<BotGlobalDefaults | null>(null);
-  const queueRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingRef = useRef(0);
+  const store = defaultsStoreFor(environmentId);
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
-  const accept = (next: BotGlobalDefaults) => {
-    setDefaults(next);
-    setConfirmed(next);
-    setLoadError(null);
-  };
-  const reload = () => {
-    void readBotGlobalDefaults(environmentId).then(
-      (response) => accept(response.globalDefaults),
-      (error: unknown) => setLoadError(error instanceof Error ? error.message : String(error)),
-    );
-  };
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the global Bot defaults from the server for this environment
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- rereads this environment's defaults from the server each time the page opens
   useEffect(() => {
-    if (!canRead) return;
-    let cancelled = false;
-    readBotGlobalDefaults(environmentId).then(
-      (response) => {
-        if (cancelled) return;
-        setDefaults(response.globalDefaults);
-        setConfirmed(response.globalDefaults);
-        setLoadError(null);
-      },
-      (error: unknown) => {
-        if (!cancelled) setLoadError(error instanceof Error ? error.message : String(error));
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [canRead, environmentId]);
+    if (canRead) store.load();
+  }, [canRead, store]);
 
-  const enqueue = (request: () => Promise<BotGlobalDefaults>) => {
-    pendingRef.current += 1;
-    queueRef.current = queueRef.current.then(request).then(
-      (next) => {
-        pendingRef.current -= 1;
-        // A later save is still queued; its optimistic value must stay on screen.
-        if (pendingRef.current === 0) setDefaults(next);
-        setConfirmed(next);
-      },
-      (error: unknown) => {
-        pendingRef.current -= 1;
-        reload();
-        toastManager.add({
-          type: "error",
-          title: gt("Could not save"),
-          description: error instanceof Error ? error.message : String(error),
-        });
-      },
-    );
+  const onError = (error: unknown) => {
+    toastManager.add({
+      type: "error",
+      title: gt("Could not save"),
+      description: error instanceof Error ? error.message : String(error),
+    });
   };
 
   return {
     canRead,
-    defaults,
-    loadError,
-    confirmed,
-    retry: reload,
-    save: (patch: Partial<BotGlobalDefaults>) => {
-      setDefaults((current) => (current ? { ...current, ...patch } : current));
-      enqueue(() => writeBotGlobalDefaults(environmentId, patch));
-    },
-    reset: () => enqueue(() => resetBotGlobalDefaults(environmentId)),
+    // The patch merges each group one level deep, so partial groups are safe here.
+    defaults: state.confirmed
+      ? state.pending.reduce<BotGlobalDefaults>(
+          (current, patch) =>
+            applyBotGlobalDefaultsPatch(current, patch as Partial<BotGlobalDefaults>),
+          state.confirmed,
+        )
+      : null,
+    confirmed: state.confirmed,
+    loadError: state.loadError,
+    unsupported: state.unsupported,
+    resetting: state.resetting,
+    retry: store.load,
+    save: (patch: BotGlobalDefaultsPatch) => store.save(patch, onError),
+    reset: () => store.reset(onError),
   };
 }
 
@@ -341,7 +425,7 @@ function PatrolTimes({
 export function BotGlobalDefaultsSettings({
   environmentId,
   store,
-  readOnly,
+  readOnly: viewOnly,
 }: {
   readonly environmentId: EnvironmentId;
   readonly store: ReturnType<typeof useBotGlobalDefaults>;
@@ -351,6 +435,8 @@ export function BotGlobalDefaultsSettings({
   const searchableSetting = useSearchableSetting();
   const { defaults, save } = store;
   const section = searchableSetting("bot-global-defaults");
+  const [confirmingReset, setConfirmingReset] = useState(false);
+  const readOnly = viewOnly || store.resetting;
 
   if (!defaults) {
     return (
@@ -360,6 +446,8 @@ export function BotGlobalDefaultsSettings({
             title={gt("Limited permissions")}
             description={gt("This session lacks permission to view Bot settings.")}
           />
+        ) : store.unsupported ? (
+          <SettingsRow title={gt("Update the server to use global defaults")} />
         ) : store.loadError ? (
           <SettingsRow
             title={gt("Could not load Bot defaults")}
@@ -378,10 +466,8 @@ export function BotGlobalDefaultsSettings({
   }
 
   const { patrol, tidy, staleItems, wrapUp } = defaults;
-  const savePatrol = (patch: Partial<BotGlobalDefaults["patrol"]>) =>
-    save({ patrol: { ...patrol, ...patch } });
-  const saveTidy = (patch: Partial<BotGlobalDefaults["tidy"]>) =>
-    save({ tidy: { ...tidy, ...patch } });
+  const savePatrol = (patch: Partial<BotGlobalDefaults["patrol"]>) => void save({ patrol: patch });
+  const saveTidy = (patch: Partial<BotGlobalDefaults["tidy"]>) => void save({ tidy: patch });
   const patrolDisabled = readOnly || !patrol.on;
   const tidyDisabled = readOnly || !tidy.on;
 
@@ -389,8 +475,14 @@ export function BotGlobalDefaultsSettings({
     <SettingsSection
       {...section}
       headerAction={
-        <Button type="button" size="xs" variant="outline" disabled={readOnly} onClick={store.reset}>
-          {gt("Restore built-in defaults")}
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={readOnly}
+          onClick={() => setConfirmingReset(true)}
+        >
+          {store.resetting ? gt("Restoring…") : gt("Restore built-in defaults")}
         </Button>
       }
     >
@@ -403,7 +495,7 @@ export function BotGlobalDefaultsSettings({
             placeholderLabel={gt("Follow each Bot's own model")}
             ariaLabel={searchableSetting("bot-worker-model").title}
             disabled={readOnly}
-            onChange={(workerModelSelection) => save({ workerModelSelection })}
+            onChange={(workerModelSelection) => void save({ workerModelSelection })}
           />
         }
       />
@@ -558,7 +650,7 @@ export function BotGlobalDefaultsSettings({
             aria-label={searchableSetting("bot-stale-items").title}
             checked={staleItems.on}
             disabled={readOnly}
-            onCheckedChange={(on) => save({ staleItems: { ...staleItems, on } })}
+            onCheckedChange={(on) => void save({ staleItems: { on } })}
           />
         }
       />
@@ -572,7 +664,7 @@ export function BotGlobalDefaultsSettings({
             max={BOT_STALE_AFTER_DAYS_MAX}
             disabled={readOnly || !staleItems.on}
             ariaLabel={gt("Days without movement before marking stale")}
-            onCommit={(days) => save({ staleItems: { ...staleItems, days } })}
+            onCommit={(days) => void save({ staleItems: { days } })}
           />
         }
       />
@@ -584,7 +676,7 @@ export function BotGlobalDefaultsSettings({
             aria-label={searchableSetting("bot-auto-wrap-up").title}
             checked={wrapUp.on}
             disabled={readOnly}
-            onCheckedChange={(on) => save({ wrapUp: { ...wrapUp, on } })}
+            onCheckedChange={(on) => void save({ wrapUp: { on } })}
           />
         }
       />
@@ -600,7 +692,7 @@ export function BotGlobalDefaultsSettings({
             max={WORK_LIMIT_MAX_MINUTES}
             disabled={readOnly}
             ariaLabel={searchableSetting("bot-work-limit").title}
-            onCommit={(workLimitMinutes) => save({ workLimitMinutes })}
+            onCommit={(workLimitMinutes) => void save({ workLimitMinutes })}
           />
         }
       />
@@ -620,6 +712,32 @@ export function BotGlobalDefaultsSettings({
           />
         }
       />
+      <AlertDialog open={confirmingReset} onOpenChange={setConfirmingReset}>
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{gt("Restore built-in defaults?")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {gt(
+                "This restores the 6 general settings: worker model, patrol, memory upkeep, expired item cleanup, auto wrap-up and work time limit. Project commands are not affected.",
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline" />}>
+              <T>Cancel</T>
+            </AlertDialogClose>
+            <Button
+              disabled={readOnly}
+              onClick={() => {
+                setConfirmingReset(false);
+                void store.reset();
+              }}
+            >
+              {gt("Restore built-in defaults")}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </SettingsSection>
   );
 }

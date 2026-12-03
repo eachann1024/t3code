@@ -217,6 +217,8 @@ export interface BotTeamChangeFields {
   readonly soul?: string | undefined;
   readonly paused?: boolean | undefined;
   readonly patrol?: BotPatrolUpdatePatch | undefined;
+  /** In `before` only: whether the patrol schedule was already the Bot's own. */
+  readonly patrolOverridden?: boolean | undefined;
 }
 
 /** One change a lead made to the team, kept so the owner can read it and take it back. */

@@ -7,6 +7,7 @@ import {
   type ModelSelection,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  ORCHESTRATOR_MCP_SCHEDULED_TASK_EVENT_KEYS,
   TurnItemId,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
@@ -89,6 +90,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
@@ -140,9 +142,15 @@ import {
   runtimeModeRank,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
-import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
+import {
+  assertTargetWithinLimits,
+  type CallerLimits,
+  isLiveCallerShell,
+  threadNotFound,
+} from "./threadAccess.ts";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as BotCollabStore from "../bot-collab/BotCollabStore.ts";
 import * as BotVault from "../bot-collab/BotVault.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -292,8 +300,26 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function scheduledTaskEventSourceSummary(source: ScheduledTask["eventSource"]) {
+  if (source?.type === "http_poll") {
+    return {
+      ...Struct.omit(source, ["headers", "body"]),
+      url: URL.parse(source.url)?.origin ?? "(invalid URL)",
+    };
+  }
+  return source?.type === "mcp_poll" ? Struct.omit(source, ["arguments"]) : source;
+}
+
 function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): OrchestratorMcpScheduledTask {
+  const { eventSource, ...eventFields } = Struct.pick(
+    task,
+    ORCHESTRATOR_MCP_SCHEDULED_TASK_EVENT_KEYS,
+  );
   return {
+    ...eventFields,
+    ...(eventSource === undefined
+      ? {}
+      : { eventSource: scheduledTaskEventSourceSummary(eventSource) }),
     scheduledTaskId: task.id,
     title: task.title,
     prompt: task.prompt,
@@ -1399,6 +1425,7 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
+  const botStore = yield* Effect.serviceOption(BotCollabStore.BotCollabStore);
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
@@ -2466,18 +2493,56 @@ const make = Effect.gen(function* () {
     }
   });
 
-  /**
-   * A scheduled task the caller may change: one whose runs execute at modes no
-   * broader than the caller's own, so editing its prompt cannot run work above
-   * the caller's limits.
-   */
-  const loadScheduledTask = Effect.fn("OrchestratorMcpService.loadScheduledTask")(function* (
+  const requireScheduledTaskEventAccess = Effect.fn(
+    "OrchestratorMcpService.requireScheduledTaskEventAccess",
+  )(function* (
+    scope: McpInvocationScope,
+    limits: CallerLimits,
+    input: Pick<ScheduledTaskUpsertInput, "eventSource" | "targetBotId">,
+    existing?: ScheduledTask,
+  ) {
+    const eventSource = input.eventSource === undefined ? existing?.eventSource : input.eventSource;
+    if (
+      eventSource != null &&
+      (limits.runtimeMode !== "full-access" ||
+        limits.interactionMode !== "default" ||
+        (scope.runtimeModeCeiling ?? "full-access") !== "full-access")
+    ) {
+      return yield* failure(
+        "capability_denied",
+        "Event polling requires full-access/default because the server calls tools or URLs directly.",
+      );
+    }
+
+    const targetBotId = input.targetBotId === undefined ? existing?.targetBotId : input.targetBotId;
+    if (targetBotId == null) return;
+    const { thread } = yield* requireThreadScope(scope, "Binding a scheduled task to a Bot");
+    if (Option.isNone(botStore)) {
+      return yield* failure("orchestration_error", "Bot settings are unavailable on this server.");
+    }
+    const caller = yield* botStore.value.getBotByHomeThread(thread.threadId);
+    if (caller === null || caller.paused || (caller.id !== targetBotId && caller.role !== "lead")) {
+      return yield* failure(
+        "capability_denied",
+        "An active Bot can bind tasks to itself. Only the lead Bot can bind tasks to another Bot.",
+      );
+    }
+    const target = caller.id === targetBotId ? caller : yield* botStore.value.getBot(targetBotId);
+    if (target === null) {
+      return yield* failure("invalid_request", `Bot ${targetBotId} was not found.`);
+    }
+    const targetThread = yield* threadManagement
+      .getThreadShell(ThreadId.make(target.homeThreadId))
+      .pipe(Effect.mapError(threadManagementFailure));
+    if (targetThread === null || targetThread.deletedAt !== null) {
+      return yield* failure("invalid_request", `Bot ${targetBotId} has no available home thread.`);
+    }
+    yield* assertTargetWithinLimits(limits, targetThread);
+  });
+
+  const findScheduledTask = Effect.fn("OrchestratorMcpService.findScheduledTask")(function* (
     scheduledTaskId: ScheduledTask["id"],
-    limits: {
-      readonly runtimeMode: RuntimeMode;
-      readonly interactionMode: ProviderInteractionMode;
-    },
-  ): Effect.fn.Return<ScheduledTask, OrchestratorMcpFailure> {
+  ) {
     const { tasks } = yield* scheduledTasks
       .list()
       .pipe(
@@ -2485,7 +2550,19 @@ const make = Effect.gen(function* () {
           failure("orchestration_error", `Could not load scheduled task: ${error.message}`),
         ),
       );
-    const task = tasks.find((candidate) => candidate.id === scheduledTaskId);
+    return tasks.find((candidate) => candidate.id === scheduledTaskId);
+  });
+
+  /**
+   * A scheduled task the caller may change: one whose runs execute at modes no
+   * broader than the caller's own, so editing its prompt cannot run work above
+   * the caller's limits.
+   */
+  const loadScheduledTask = Effect.fn("OrchestratorMcpService.loadScheduledTask")(function* (
+    scheduledTaskId: ScheduledTask["id"],
+    limits: CallerLimits,
+  ): Effect.fn.Return<ScheduledTask, OrchestratorMcpFailure> {
+    const task = yield* findScheduledTask(scheduledTaskId);
     if (task === undefined) {
       return yield* failure("task_not_found", `Scheduled task ${scheduledTaskId} was not found.`);
     }
@@ -2528,7 +2605,16 @@ const make = Effect.gen(function* () {
               requestKey: input.clientRequestId,
               operation: "schedule-task",
             });
+      // A replayed key rewrites the task it created, which its user may since have raised or
+      // rebound: that is an edit of the task as it now stands.
+      const replayed =
+        commandId === undefined
+          ? undefined
+          : yield* findScheduledTask(ScheduledTaskService.scheduledTaskIdForCommand(commandId));
+      if (replayed !== undefined) yield* requireScheduledTaskWithinLimits(replayed, limits);
+      yield* requireScheduledTaskEventAccess(scope, limits, input, replayed);
       const upsertInput: ScheduledTaskUpsertInput = {
+        ...Struct.pick(input, ORCHESTRATOR_MCP_SCHEDULED_TASK_EVENT_KEYS),
         title,
         prompt: input.prompt,
         enabled: input.enabled ?? true,
@@ -2548,20 +2634,6 @@ const make = Effect.gen(function* () {
         creationSource: "mcp",
         ...(commandId === undefined ? {} : { commandId }),
       };
-      // A replayed key rewrites the task it created, which its user may since have raised or
-      // rebound: that is an edit of the task as it now stands.
-      if (commandId !== undefined) {
-        const replayedId = ScheduledTaskService.scheduledTaskIdForCommand(commandId);
-        const { tasks } = yield* scheduledTasks
-          .list()
-          .pipe(
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not load scheduled task: ${error.message}`),
-            ),
-          );
-        const replayed = tasks.find((candidate) => candidate.id === replayedId);
-        if (replayed !== undefined) yield* requireScheduledTaskWithinLimits(replayed, limits);
-      }
       const { task } = yield* scheduledTasks
         .upsert(upsertInput)
         .pipe(
@@ -2598,6 +2670,7 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        yield* requireScheduledTaskEventAccess(scope, limits, input, existing);
         if (
           input.bindToCurrentThread === true &&
           (parent === undefined || parent.thread.projectId !== existing.projectId)
@@ -2633,6 +2706,7 @@ const make = Effect.gen(function* () {
             ? existing.workspaceStrategy
             : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
         const upsertInput: ScheduledTaskUpsertInput = {
+          ...Struct.pick(input, ORCHESTRATOR_MCP_SCHEDULED_TASK_EVENT_KEYS),
           id: existing.id,
           requireExisting: true,
           title: firstLineTitle(input.title) ?? existing.title,

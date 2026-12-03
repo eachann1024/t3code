@@ -547,6 +547,8 @@ export function NewBotDialog({
                     value={workerModel}
                     onChange={setWorkerModel}
                     disabled={submitting}
+                    followLabel={gt("Follows global")}
+                    resetLabel={gt("Follow global again")}
                   />
                 </div>
                 {noModelAvailable ? (
@@ -639,6 +641,16 @@ const revealSection = (node: HTMLElement | null) => node?.scrollIntoView({ block
 
 const FORM_ID = "bot-settings-form";
 
+/** The values a lead's change replaced; the snapshot sends them with each team change. */
+interface ReplacedBotValues {
+  readonly name?: string;
+  readonly description?: string;
+  readonly avatarColor?: BotAvatarColor;
+  readonly paused?: boolean;
+  readonly patrol?: object;
+  readonly soul?: string;
+}
+
 function BotSettingsForm({
   bot,
   botModelSelection,
@@ -667,22 +679,32 @@ function BotSettingsForm({
   const [activeTab, setActiveTab] = useState<BotSettingsPane>(
     initialTab === "overrides" ? "overrides" : "identity",
   );
-  // Settings edited here since opening. Only these are saved: sending one marks it overridden.
+  // Settings edited here since opening. Only these are saved; the rest show the live value.
   const [dirty, setDirty] = useState<ReadonlySet<BotOverrideKey>>(new Set());
-  // Overrides reset here that the Bot snapshot may not reflect yet.
-  const [released, setReleased] = useState<ReadonlySet<BotOverrideKey>>(new Set());
   const [resettingKey, setResettingKey] = useState<BotOverrideKey | null>(null);
-  const [focusDirty, setFocusDirty] = useState(false);
-  const [name, setName] = useState(bot.name);
-  const [description, setDescription] = useState(bot.description);
-  const [color, setColor] = useState<BotAvatarColor>(bot.avatar.color);
-  const [image, setImage] = useState<string | undefined>(bot.avatar.image);
+  // Identity edits. Null follows the live Bot, so only what the owner changed is saved.
+  const [nameDraft, setName] = useState<string | null>(null);
+  const [descriptionDraft, setDescription] = useState<string | null>(null);
+  const [colorDraft, setColor] = useState<BotAvatarColor | null>(null);
+  const [imageDraft, setImageDraft] = useState<{ readonly value: string | undefined } | null>(null);
+  const [enabledDraft, setEnabled] = useState<boolean | null>(null);
+  const [leadDraft, setLead] = useState<boolean | null>(null);
+  const [projectDraft, setProjectId] = useState<string | null>(null);
+  const [focusDraft, setPatrolFocus] = useState<string | null>(null);
+  const name = nameDraft ?? bot.name;
+  const description = descriptionDraft ?? bot.description;
+  const color = colorDraft ?? bot.avatar.color;
+  const image = imageDraft ? imageDraft.value : bot.avatar.image;
+  const enabled = enabledDraft ?? !bot.paused;
+  const lead = leadDraft ?? bot.role === "lead";
+  const projectId = projectDraft ?? bot.projectId;
   const initialPatrol = decodeBotPatrolSettings(bot.patrol);
   const initialTidy = decodeBotTidySettings(bot.tidy);
   const initialStaleItems = decodeBotStaleItemsSettings(bot.staleItems, bot.staleAfterDays);
-
-  const [enabled, setEnabled] = useState(!bot.paused);
-  const [lead, setLead] = useState(bot.role === "lead");
+  const patrolFocus = focusDraft ?? initialPatrol.focus;
+  const focusDirty = patrolFocus !== initialPatrol.focus;
+  // A deep link to memory scrolls once; switching sections afterwards must not scroll again.
+  const [revealMemory, setRevealMemory] = useState(initialTab === "memory");
   const [undoingChangeId, setUndoingChangeId] = useState<string | null>(null);
   const [patrolOn, setPatrolOn] = useState(initialPatrol.on);
   const [patrolMode, setPatrolMode] = useState<BotPatrolMode>(initialPatrol.mode);
@@ -693,7 +715,6 @@ function BotSettingsForm({
   const [patrolTo, setPatrolTo] = useState(initialPatrol.to);
   const [patrolTimes, setPatrolTimes] = useState<ReadonlyArray<string>>(initialPatrol.times);
   const [patrolDays, setPatrolDays] = useState<ReadonlyArray<BotWeekday>>(initialPatrol.days);
-  const [patrolFocus, setPatrolFocus] = useState(initialPatrol.focus);
   const [tidyOn, setTidyOn] = useState(initialTidy.on);
   const [tidyTimeOfDay, setTidyTimeOfDay] = useState(initialTidy.timeOfDay);
   const [tidyDays, setTidyDays] = useState<ReadonlyArray<BotWeekday>>(initialTidy.days);
@@ -701,7 +722,6 @@ function BotSettingsForm({
   const [workerModel, setWorkerModel] = useState<ModelSelection | null>(
     bot.workerModelSelection ?? null,
   );
-  const [projectId, setProjectId] = useState(bot.projectId);
   const allProjects = useProjects();
   const envProjects = allProjects
     .filter(
@@ -718,7 +738,8 @@ function BotSettingsForm({
   const [files, setFiles] = useState<BotFiles | null>(null);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [soul, setSoul] = useState("");
+  const [soulDraft, setSoul] = useState<string | null>(null);
+  const soul = soulDraft ?? files?.soul ?? "";
   const [submitting, setSubmitting] = useState(false);
   const [patrolling, setPatrolling] = useState(false);
   const [tidying, setTidying] = useState(false);
@@ -731,9 +752,7 @@ function BotSettingsForm({
     let cancelled = false;
     readBotFiles(environmentId, bot.id).then(
       (loaded) => {
-        if (cancelled) return;
-        setFiles(loaded);
-        setSoul(loaded.soul);
+        if (!cancelled) setFiles(loaded);
       },
       (error: unknown) => {
         if (!cancelled) setFilesError(errorText(error));
@@ -748,17 +767,48 @@ function BotSettingsForm({
     (change) =>
       change.targetBotId === bot.id && change.kind === "update" && change.undoneAt === null,
   );
-  const takeBackChange = async (changeId: string) => {
-    setUndoingChangeId(changeId);
+  const dropDirty = (key: BotOverrideKey) =>
+    setDirty((current) => new Set([...current].filter((entry) => entry !== key)));
+
+  // Edits to what a taken-back change touched give way to the Bot's current values.
+  const discardReplacedEdits = async (replaced: ReplacedBotValues) => {
+    if (replaced.name !== undefined) setName(null);
+    if (replaced.description !== undefined) setDescription(null);
+    if (replaced.avatarColor !== undefined) setColor(null);
+    if (replaced.paused !== undefined) setEnabled(null);
+    const patrolKeys = Object.keys(replaced.patrol ?? {});
+    if (patrolKeys.includes("focus")) setPatrolFocus(null);
+    if (patrolKeys.some((key) => key !== "focus")) dropDirty("patrol");
+    if (replaced.soul === undefined) return;
+    await readBotFiles(environmentId, bot.id).then(
+      (loaded) => {
+        setFiles(loaded);
+        setSoul(null);
+        setFilesError(null);
+      },
+      (error: unknown) => {
+        // The old text and version are stale now, so the editor stays closed.
+        setFiles(null);
+        setSoul(null);
+        setFilesError(errorText(error));
+      },
+    );
+  };
+
+  const takeBackChange = async (change: (typeof leadChanges)[number]) => {
+    setUndoingChangeId(change.id);
     try {
-      await undoBotTeamChange(environmentId, changeId);
+      await undoBotTeamChange(environmentId, change.id);
     } catch (error) {
+      setUndoingChangeId(null);
       toastManager.add({
         type: "error",
         title: gt("Could not take the change back"),
-        description: error instanceof Error ? error.message : String(error),
+        description: errorText(error),
       });
+      return;
     }
+    await discardReplacedEdits((change as { readonly before?: ReplacedBotValues }).before ?? {});
     setUndoingChangeId(null);
   };
   const memoryLines = (botState.snapshot.memoryLines ?? []).filter((line) => line.botId === bot.id);
@@ -786,10 +836,35 @@ function BotSettingsForm({
           )
         : files.lastTidy || gt("Not tidied yet");
 
+  // Older servers have no global defaults, so every setting is the Bot's own.
+  const supportsInheritance = supportsCustomRoutine && bot.overrides !== null;
+  // Only edited settings show the form's copy; everything else shows the live value.
+  const shownPatrol = dirty.has("patrol")
+    ? {
+        on: patrolOn,
+        mode: patrolMode,
+        intervalHoursInput: patrolIntervalHoursInput,
+        from: patrolFrom,
+        to: patrolTo,
+        times: patrolTimes,
+        days: patrolDays,
+      }
+    : {
+        on: initialPatrol.on,
+        mode: initialPatrol.mode,
+        intervalHoursInput: String(initialPatrol.intervalHours),
+        from: initialPatrol.from,
+        to: initialPatrol.to,
+        times: initialPatrol.times,
+        days: initialPatrol.days,
+      };
+  // Saving while a reset or take-back is in flight would write the old values back.
+  const busy = submitting || resettingKey !== null || undoingChangeId !== null;
+
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     const trimmed = name.trim();
-    if (!trimmed || submitting) return;
+    if (!trimmed || busy) return;
     setSubmitting(true);
     setSaveError(null);
     try {
@@ -801,10 +876,10 @@ function BotSettingsForm({
           soulChangedAt: files.soulChangedAt,
         });
         setFiles(saved);
-        setSoul(saved.soul);
+        setSoul(null);
       }
       const parsedIntervalHours = clampBotPatrolIntervalHours(
-        Number(patrolIntervalHoursInput),
+        Number(shownPatrol.intervalHoursInput),
         initialPatrol.intervalHours,
       );
       const parsedStaleRaw = Number(staleDaysInput);
@@ -815,15 +890,15 @@ function BotSettingsForm({
               Math.max(BOT_STALE_AFTER_DAYS_MIN, Math.round(parsedStaleRaw)),
             )
           : initialStaleItems.days;
-      const normalizedPatrolTimes = normalizeBotTimesList(patrolTimes);
+      const normalizedPatrolTimes = normalizeBotTimesList(shownPatrol.times);
       const patrolPatch = !supportsCustomRoutine
         ? dirty.has("patrol") || focusDirty
           ? toLegacyBotPatrolUpdate({
-              on: patrolOn,
-              mode: patrolMode,
+              on: shownPatrol.on,
+              mode: shownPatrol.mode,
               intervalHours: parsedIntervalHours,
               times: normalizedPatrolTimes,
-              days: patrolDays,
+              days: shownPatrol.days,
               focus: patrolFocus,
             })
           : undefined
@@ -836,19 +911,25 @@ function BotSettingsForm({
               to: normalizeBotTimeOfDay(patrolTo) ?? initialPatrol.to,
               times: normalizedPatrolTimes,
               days: [...patrolDays],
-              focus: patrolFocus,
+              ...(focusDirty ? { focus: patrolFocus } : {}),
             }
           : // The focus belongs to this Bot alone, so on its own it must not override the schedule.
             focusDirty
             ? { focus: patrolFocus }
             : undefined;
-      await updateBot(environmentId, {
-        botId: bot.id,
-        name: trimmed,
-        description: description.trim(),
-        avatar: { color, ...(image ? { image } : {}) },
-        paused: !enabled,
-        ...(lead !== (bot.role === "lead") ? { role: lead ? "lead" : "member" } : {}),
+      const changes = {
+        ...(nameDraft !== null && trimmed !== bot.name ? { name: trimmed } : {}),
+        ...(descriptionDraft !== null && description.trim() !== bot.description
+          ? { description: description.trim() }
+          : {}),
+        ...(color !== bot.avatar.color || image !== bot.avatar.image
+          ? { avatar: { color, ...(image ? { image } : {}) } }
+          : {}),
+        // Sending an unchanged "enabled" would wake a parked patrol on every save.
+        ...(enabled === bot.paused ? { paused: !enabled } : {}),
+        ...(lead !== (bot.role === "lead")
+          ? { role: lead ? ("lead" as const) : ("member" as const) }
+          : {}),
         ...(projectId !== bot.projectId ? { projectId } : {}),
         ...(patrolPatch ? { patrol: patrolPatch } : {}),
         ...(dirty.has("tidy")
@@ -882,7 +963,14 @@ function BotSettingsForm({
               })(),
             }
           : {}),
-      });
+      };
+      if (Object.keys(changes).length > 0) {
+        await updateBot(environmentId, {
+          botId: bot.id,
+          ...changes,
+          ...(supportsInheritance ? { overrideFields: [...dirty] } : {}),
+        });
+      }
       setSubmitting(false);
       onClose();
     } catch (error) {
@@ -960,20 +1048,11 @@ function BotSettingsForm({
     </p>
   ) : null;
 
-  const isStoredOverride = (key: BotOverrideKey) =>
-    bot.overrides.includes(key) && !released.has(key);
-  // Servers without custom routines have no global defaults, so every setting is the Bot's own.
+  const isStoredOverride = (key: BotOverrideKey) => bot.overrides?.includes(key) ?? false;
   const isOwn = (key: BotOverrideKey) =>
-    !supportsCustomRoutine || dirty.has(key) || isStoredOverride(key);
+    !supportsInheritance || dirty.has(key) || isStoredOverride(key);
 
   const markDirty = (key: BotOverrideKey) => setDirty((current) => new Set(current).add(key));
-  const edits =
-    <Value,>(key: BotOverrideKey, set: (value: Value) => void) =>
-    (value: Value) => {
-      set(value);
-      markDirty(key);
-    };
-
   // Copies the values in effect into the form, so editing starts from what the Bot does now.
   const loadEffective = (key: BotOverrideKey) => {
     switch (key) {
@@ -1008,16 +1087,26 @@ function BotSettingsForm({
     }
   };
 
+  // The first edit starts from the live values, which may have moved since the dialog opened.
+  const edits =
+    <Value,>(key: BotOverrideKey, set: (value: Value) => void) =>
+    (value: Value) => {
+      if (!dirty.has(key)) loadEffective(key);
+      set(value);
+      markDirty(key);
+    };
+
   const startOverride = (key: BotOverrideKey) => {
     loadEffective(key);
     markDirty(key);
   };
 
   const followGlobal = async (key: BotOverrideKey) => {
-    if (resettingKey !== null) return;
+    if (busy) return;
     if (isStoredOverride(key)) {
       setResettingKey(key);
       try {
+        // The client merges the returned values into the Bot before this resolves.
         await resetBotOverrides(environmentId, { botId: bot.id, fields: [key] });
       } catch (error) {
         setResettingKey(null);
@@ -1029,63 +1118,59 @@ function BotSettingsForm({
         return;
       }
       setResettingKey(null);
-      setReleased((current) => new Set(current).add(key));
     }
-    setDirty((current) => new Set([...current].filter((entry) => entry !== key)));
+    dropDirty(key);
   };
 
-  // A setting that follows the global defaults shows the live value, not the form's copy.
-  const ownPatrol = isOwn("patrol");
-  const ownTidy = isOwn("tidy");
-  const ownStaleItems = isOwn("staleItems");
+  const editedTidy = dirty.has("tidy");
+  const editedStaleItems = dirty.has("staleItems");
   const routineProps = {
     environmentId,
     bot,
     botModelSelection,
     botDisabled: bot.paused || !enabled,
-    workerModel: isOwn("workerModelSelection") ? workerModel : (bot.workerModelSelection ?? null),
+    workerModel: dirty.has("workerModelSelection")
+      ? workerModel
+      : (bot.workerModelSelection ?? null),
     onWorkerModelChange: edits("workerModelSelection", setWorkerModel),
-    patrolOn: ownPatrol ? patrolOn : initialPatrol.on,
+    patrolOn: shownPatrol.on,
     onPatrolOnChange: edits("patrol", setPatrolOn),
-    patrolMode: ownPatrol ? patrolMode : initialPatrol.mode,
+    patrolMode: shownPatrol.mode,
     onPatrolModeChange: edits("patrol", setPatrolMode),
-    patrolIntervalHoursInput: ownPatrol
-      ? patrolIntervalHoursInput
-      : String(initialPatrol.intervalHours),
+    patrolIntervalHoursInput: shownPatrol.intervalHoursInput,
     onPatrolIntervalHoursInputChange: edits("patrol", setPatrolIntervalHoursInput),
-    patrolFrom: ownPatrol ? patrolFrom : initialPatrol.from,
+    patrolFrom: shownPatrol.from,
     onPatrolFromChange: edits("patrol", setPatrolFrom),
-    patrolTo: ownPatrol ? patrolTo : initialPatrol.to,
+    patrolTo: shownPatrol.to,
     onPatrolToChange: edits("patrol", setPatrolTo),
-    patrolTimes: ownPatrol ? patrolTimes : initialPatrol.times,
+    patrolTimes: shownPatrol.times,
     onPatrolTimesChange: edits("patrol", setPatrolTimes),
-    patrolDays: ownPatrol ? patrolDays : initialPatrol.days,
+    patrolDays: shownPatrol.days,
     onPatrolDaysChange: edits("patrol", setPatrolDays),
     patrolFocus,
-    onPatrolFocusChange: (focus: string) => {
-      setPatrolFocus(focus);
-      setFocusDirty(true);
-    },
+    onPatrolFocusChange: setPatrolFocus,
     patrolling,
     onPatrolNow: () => void handlePatrolNow(),
-    tidyOn: ownTidy ? tidyOn : initialTidy.on,
+    tidyOn: editedTidy ? tidyOn : initialTidy.on,
     onTidyOnChange: edits("tidy", setTidyOn),
-    tidyTimeOfDay: ownTidy ? tidyTimeOfDay : initialTidy.timeOfDay,
+    tidyTimeOfDay: editedTidy ? tidyTimeOfDay : initialTidy.timeOfDay,
     onTidyTimeOfDayChange: edits("tidy", setTidyTimeOfDay),
-    tidyDays: ownTidy ? tidyDays : initialTidy.days,
+    tidyDays: editedTidy ? tidyDays : initialTidy.days,
     onTidyDaysChange: edits("tidy", setTidyDays),
-    tidyModel: ownTidy ? tidyModel : initialTidy.modelSelection,
+    tidyModel: editedTidy ? tidyModel : initialTidy.modelSelection,
     onTidyModelChange: edits("tidy", setTidyModel),
     lastTidyTextFallback: lastTidyText,
     tidying,
     onTidyNow: () => void handleTidyNow(),
-    staleOn: ownStaleItems ? staleOn : initialStaleItems.on,
+    staleOn: editedStaleItems ? staleOn : initialStaleItems.on,
     onStaleOnChange: edits("staleItems", setStaleOn),
-    staleDaysInput: ownStaleItems ? staleDaysInput : String(initialStaleItems.days),
+    staleDaysInput: editedStaleItems ? staleDaysInput : String(initialStaleItems.days),
     onStaleDaysInputChange: edits("staleItems", setStaleDaysInput),
-    wrapUpOn: isOwn("wrapUp") ? wrapUpOn : initialWrapUp.on,
+    wrapUpOn: dirty.has("wrapUp") ? wrapUpOn : initialWrapUp.on,
     onWrapUpOnChange: edits("wrapUp", setWrapUpOn),
-    workLimitInput: isOwn("workLimitMinutes") ? workLimitInput : String(bot.workLimitMinutes ?? 0),
+    workLimitInput: dirty.has("workLimitMinutes")
+      ? workLimitInput
+      : String(bot.workLimitMinutes ?? 0),
     onWorkLimitInputChange: edits("workLimitMinutes", setWorkLimitInput),
   } as const;
 
@@ -1162,7 +1247,10 @@ function BotSettingsForm({
                   key={item.id}
                   type="button"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    setRevealMemory(false);
+                    setActiveTab(item.id);
+                  }}
                   className={cn(
                     "flex h-9 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:w-full",
                     active
@@ -1231,7 +1319,7 @@ function BotSettingsForm({
                         onColorPreviewChange?.(nextColor);
                       }}
                       image={image}
-                      onImageChange={setImage}
+                      onImageChange={(value) => setImageDraft({ value })}
                     />
 
                     <div className="flex flex-col gap-1.5">
@@ -1333,8 +1421,8 @@ function BotSettingsForm({
                               <Button
                                 size="compact"
                                 variant="outline"
-                                disabled={undoingChangeId !== null}
-                                onClick={() => void takeBackChange(change.id)}
+                                disabled={undoingChangeId !== null || submitting}
+                                onClick={() => void takeBackChange(change)}
                               >
                                 {gt("Take back")}
                               </Button>
@@ -1372,7 +1460,7 @@ function BotSettingsForm({
                     </div>
 
                     <div
-                      ref={initialTab === "memory" ? revealSection : undefined}
+                      ref={revealMemory ? revealSection : undefined}
                       className="flex flex-col gap-5"
                     >
                       <BotMemoryTab
@@ -1398,7 +1486,7 @@ function BotSettingsForm({
                             <h3 className="text-sm font-medium text-foreground">
                               {overrideLabels[key]}
                             </h3>
-                            {supportsCustomRoutine ? (
+                            {supportsInheritance ? (
                               <>
                                 <Badge variant={own ? "info" : "outline"} size="sm">
                                   {own ? gt("Overridden") : gt("Follows global")}
@@ -1408,7 +1496,7 @@ function BotSettingsForm({
                                   variant="outline"
                                   size="compact"
                                   className="ml-auto"
-                                  disabled={resettingKey !== null || submitting}
+                                  disabled={busy}
                                   onClick={() =>
                                     own ? void followGlobal(key) : startOverride(key)
                                   }
@@ -1444,7 +1532,7 @@ function BotSettingsForm({
                   form={FORM_ID}
                   size="compact"
                   variant="outline"
-                  disabled={!name.trim() || submitting}
+                  disabled={!name.trim() || busy}
                 >
                   {gt("Retry")}
                 </Button>
@@ -1455,7 +1543,7 @@ function BotSettingsForm({
               <Button type="button" variant="outline" size="sm" onClick={onClose}>
                 {gt("Cancel")}
               </Button>
-              <Button type="submit" form={FORM_ID} size="sm" disabled={!name.trim() || submitting}>
+              <Button type="submit" form={FORM_ID} size="sm" disabled={!name.trim() || busy}>
                 {gt("Save changes")}
               </Button>
             </div>

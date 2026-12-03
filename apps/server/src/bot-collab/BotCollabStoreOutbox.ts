@@ -1,7 +1,12 @@
 import * as Effect from "effect/Effect";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
-import { type RawOutboxRow, type RawCheckpointRow, decodeOutbox } from "./BotCollabStoreShared.ts";
+import {
+  OUTBOX_QUEUE_NOTICE_PREFIX,
+  type RawOutboxRow,
+  type RawCheckpointRow,
+  decodeOutbox,
+} from "./BotCollabStoreShared.ts";
 
 export const makeOutboxOps = (ctx: StoreCtx) => {
   const { sql, bumpSnapshot, insertEventRow, insertOutboxRow } = ctx;
@@ -213,6 +218,76 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
       WHERE id = ${id} AND status = 'pending'
     `.pipe(Effect.asVoid, Effect.orDie);
 
+  const listStalledOutbox: BotCollabStore["Service"]["listStalledOutbox"] = Effect.fn(
+    "BotCollabStore.listStalledOutbox",
+  )(function* (before) {
+    // The IN clause matches the recovery index so the scan can start with queued runs.
+    const rows = yield* sql<{
+      readonly id: string;
+      readonly task_id: string | null;
+      readonly target_thread_id: string;
+      readonly notice_thread_id: string;
+      readonly notice_run_id: string | null;
+      readonly queued_run_id: string;
+      readonly active_attempt_id: string;
+      readonly already_noticed: 0 | 1;
+    }>`
+      SELECT o.id, o.task_id, o.target_thread_id,
+             COALESCE(coordinator.thread_id, o.target_thread_id) AS notice_thread_id,
+             CASE WHEN coordinator.thread_id IS NULL OR coordinator.thread_id = o.target_thread_id
+               THEN queued.run_id
+               ELSE (
+                 SELECT recent.run_id FROM orchestration_v2_projection_runs recent
+                 WHERE recent.thread_id = coordinator.thread_id AND recent.status <> 'rolled_back'
+                 ORDER BY recent.ordinal DESC LIMIT 1
+               )
+             END AS notice_run_id,
+             queued.run_id AS queued_run_id,
+             json_extract(queued.payload_json, '$.activeAttemptId') AS active_attempt_id,
+             notice.turn_item_id IS NOT NULL AS already_noticed
+      FROM orchestration_v2_projection_runs queued
+      CROSS JOIN orchestration_v2_projection_messages m
+        ON m.run_id = queued.run_id AND m.thread_id = queued.thread_id
+      CROSS JOIN bot_collab_outbox o
+        ON o.message_id = m.message_id AND o.target_thread_id = m.thread_id
+      JOIN orchestration_v2_projection_threads target
+        ON target.thread_id = o.target_thread_id
+        AND target.deleted_at IS NULL AND target.archived_at IS NULL
+      LEFT JOIN bot_collab_runs batch ON batch.id = o.run_id
+      LEFT JOIN orchestration_v2_projection_threads coordinator
+        ON coordinator.thread_id = batch.coordinator_thread_id
+        AND coordinator.deleted_at IS NULL AND coordinator.archived_at IS NULL
+      LEFT JOIN orchestration_v2_projection_turn_items notice
+        ON notice.turn_item_id = (${OUTBOX_QUEUE_NOTICE_PREFIX} || o.id)
+      WHERE queued.status = 'queued'
+        AND queued.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        AND queued.requested_at <= ${before}
+        AND json_type(queued.payload_json, '$.activeAttemptId') = 'text'
+        AND o.status = 'delivered' AND o.queue_noticed_at IS NULL
+      ORDER BY queued.requested_at ASC, o.id ASC
+      LIMIT 50
+    `;
+    return rows.map((row) => ({
+      id: row.id,
+      taskId: row.task_id,
+      targetThreadId: row.target_thread_id,
+      noticeThreadId: row.notice_thread_id,
+      noticeRunId: row.notice_run_id,
+      queuedRunId: row.queued_run_id,
+      activeAttemptId: row.active_attempt_id,
+      alreadyNoticed: row.already_noticed === 1,
+    }));
+  }, Effect.orDie);
+
+  const markOutboxQueueNoticed: BotCollabStore["Service"]["markOutboxQueueNoticed"] = Effect.fn(
+    "BotCollabStore.markOutboxQueueNoticed",
+  )(function* (id, now) {
+    yield* sql`
+      UPDATE bot_collab_outbox SET queue_noticed_at = ${now}
+      WHERE id = ${id} AND queue_noticed_at IS NULL
+    `;
+  }, Effect.orDie);
+
   const markOutboxRetry: BotCollabStore["Service"]["markOutboxRetry"] = (
     id,
     error,
@@ -262,6 +337,8 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
     listPendingOutbox,
     claimOutboxSend,
     markOutboxDelivered,
+    listStalledOutbox,
+    markOutboxQueueNoticed,
     markOutboxRetry,
     markOutboxDead,
     getCheckpoint,

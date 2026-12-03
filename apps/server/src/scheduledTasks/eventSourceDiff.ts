@@ -44,11 +44,14 @@ export interface DiffPollOutput {
   readonly updated: ReadonlyArray<PolledEventItem>;
   readonly unchangedCount: number;
   readonly truncated: boolean;
+  readonly hasMore: boolean;
   readonly nextState: EventSourceStateRow;
   readonly snapshotSummary: {
     readonly itemCount: number;
     readonly sampleIds: ReadonlyArray<string>;
   };
+  readonly cursor: string | null;
+  readonly watermark: string | null;
 }
 
 function extractPath(value: unknown, dotPath: string): unknown {
@@ -187,17 +190,6 @@ const extractItemId = (
   return fallbackHash;
 };
 
-const pruneSeenHashes = (hashes: Record<string, string>): Record<string, string> => {
-  const entries = Object.entries(hashes);
-  if (entries.length <= MAX_SEEN_HASHES) return hashes;
-  const kept = entries.slice(entries.length - MAX_SEEN_HASHES);
-  const pruned: Record<string, string> = {};
-  for (const [id, hash] of kept) {
-    pruned[id] = hash;
-  }
-  return pruned;
-};
-
 export function diffPollResult(input: DiffPollInput): DiffPollOutput {
   const payload = normalizeRawPollPayload(input.rawData);
   const items = extractItems(payload, input.itemsPath);
@@ -226,8 +218,8 @@ export function diffPollResult(input: DiffPollInput): DiffPollOutput {
       : false;
 
   const isBaseline = input.prevState === null;
-  const prevSeen = input.prevState?.seenHashes ?? {};
-  const nextSeen: Record<string, string> = { ...prevSeen };
+  const prevSeen = new Map(Object.entries(input.prevState?.seenHashes ?? {}));
+  const nextSeen = new Map(prevSeen);
 
   const addedAll: PolledEventItem[] = [];
   const updatedAll: PolledEventItem[] = [];
@@ -241,42 +233,40 @@ export function diffPollResult(input: DiffPollInput): DiffPollOutput {
       sampleIds.push(id);
     }
 
-    if (isBaseline) {
-      delete nextSeen[id];
-      nextSeen[id] = hash;
-      continue;
-    }
-
-    const prevHash = prevSeen[id];
-    if (prevHash === undefined) {
-      addedAll.push({ id, hash, data: item });
-    } else if (prevHash !== hash) {
+    if (isBaseline || prevSeen.get(id) === hash) {
+      if (!isBaseline) unchangedCount += 1;
+      nextSeen.delete(id);
+      nextSeen.set(id, hash);
+    } else if (prevSeen.has(id)) {
       updatedAll.push({ id, hash, data: item });
     } else {
-      unchangedCount += 1;
+      addedAll.push({ id, hash, data: item });
     }
-
-    delete nextSeen[id];
-    nextSeen[id] = hash;
   }
 
-  const totalChanged = addedAll.length + updatedAll.length;
-  const truncated = remoteHasMore || totalChanged > maxItems;
+  const localTruncation = addedAll.length + updatedAll.length > maxItems;
+  const truncated = remoteHasMore || localTruncation;
 
   const added = addedAll.slice(0, maxItems);
   const remainingBudget = Math.max(0, maxItems - added.length);
   const updated = updatedAll.slice(0, remainingBudget);
+  for (const { id, hash } of [...added, ...updated]) {
+    nextSeen.delete(id);
+    nextSeen.set(id, hash);
+  }
 
   const snapshotSummary = {
     itemCount: items.length,
     sampleIds,
   };
 
+  const cursor = extractedCursor ?? input.prevState?.cursor ?? null;
+  const watermark = extractedWatermark ?? input.prevState?.watermark ?? null;
   const nextState: EventSourceStateRow = {
     sourceId: input.sourceId ?? input.prevState?.sourceId ?? "",
-    cursor: extractedCursor ?? input.prevState?.cursor ?? null,
-    watermark: extractedWatermark ?? input.prevState?.watermark ?? null,
-    seenHashes: pruneSeenHashes(nextSeen),
+    cursor: localTruncation ? (input.prevState?.cursor ?? null) : cursor,
+    watermark: localTruncation ? (input.prevState?.watermark ?? null) : watermark,
+    seenHashes: Object.fromEntries([...nextSeen].slice(localTruncation ? 0 : -MAX_SEEN_HASHES)),
     lastSnapshotJson: JSON.stringify(snapshotSummary),
     consecutiveErrors: 0,
     lastHealthyAt: input.nowIso,
@@ -290,7 +280,10 @@ export function diffPollResult(input: DiffPollInput): DiffPollOutput {
     updated,
     unchangedCount,
     truncated,
+    hasMore: localTruncation || (remoteHasMore && cursor !== (input.prevState?.cursor ?? null)),
     nextState,
     snapshotSummary,
+    cursor,
+    watermark,
   };
 }

@@ -51,7 +51,7 @@ const PLACEHOLDER = /\{\{([^{}]*)\}\}/g;
 // Checked with Claude Code 2.1.296, Codex 0.162.1, Pi 1.2.0 and dsh 0.2.0-rc.2; others may parse more.
 const MENTION = /[\p{Sc}@]|(?<=^|\s)\/(?=[^\s/]+(?:\s|$))|t3-context(?=:)|webhook(?=-data)/giu;
 
-function parseBody(request: WebhookRequest): unknown {
+export function parseWebhookBody(request: WebhookRequest): unknown {
   const contentType = (request.headers["content-type"] ?? "").toLowerCase();
   if (contentType.includes("application/x-www-form-urlencoded")) {
     return Object.fromEntries(new URLSearchParams(request.bodyText));
@@ -120,7 +120,7 @@ export function webhookExpressionResolver(
   request: WebhookRequest,
 ): (expression: string) => unknown {
   let body: { parsed: unknown } | undefined;
-  const parsedBody = () => (body ??= { parsed: parseBody(request) }).parsed;
+  const parsedBody = () => (body ??= { parsed: parseWebhookBody(request) }).parsed;
 
   return (expression) => {
     const [root, ...segments] = expression.split(".");

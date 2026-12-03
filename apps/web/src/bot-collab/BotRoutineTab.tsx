@@ -72,6 +72,22 @@ import {
 import { useBotCollabState } from "./botCollabClient";
 import type { BotOverrideKey, BotRecord } from "./types";
 
+function isModelSelectionUnavailable(
+  value: ModelSelection,
+  providerCount: number,
+  entries: ReturnType<typeof providerInstanceEntriesFor>,
+): boolean {
+  if (providerCount === 0) return false;
+  const entry = entries.find((candidate) => candidate.instanceId === value.instanceId);
+  return (
+    !entry ||
+    !entry.enabled ||
+    !entry.installed ||
+    !entry.isAvailable ||
+    (entry.models.length > 0 && !entry.models.some((model) => model.slug === value.model))
+  );
+}
+
 export function BotModelSelectionControl({
   environmentId,
   projectId,
@@ -121,13 +137,7 @@ export function BotModelSelectionControl({
   const unavailable =
     unavailableHint !== undefined &&
     value !== null &&
-    providers.length > 0 &&
-    (!activeEntry ||
-      !activeEntry.enabled ||
-      !activeEntry.installed ||
-      !activeEntry.isAvailable ||
-      (activeEntry.models.length > 0 &&
-        !activeEntry.models.some((model) => model.slug === value.model)));
+    isModelSelectionUnavailable(value, providers.length, instanceEntries);
 
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -557,8 +567,10 @@ export function BotRoutineTab({
   const patrolDaysLabel = formatBotDaysSummary(patrolDays, messages);
   const tidyDaysLabel = formatBotDaysSummary(tidyDays, messages);
 
+  const patrolParked = !botDisabled && patrolOn && bot.patrol.parked;
+  const parkedText = gt("Resting", { $context: "patrol is parked until something new comes up" });
   const nextPatrolRun =
-    !botDisabled && patrolOn
+    !botDisabled && patrolOn && !patrolParked
       ? computeNextRoutineRun(patrolRunMinutes, patrolDays, nowMs, serverTimeZone)
       : null;
   const nextTidyRun =
@@ -591,11 +603,13 @@ export function BotRoutineTab({
     ? gt("Paused")
     : !patrolOn
       ? gt("Off")
-      : gt("{when} · {days} · Next {next}", {
-          when: patrolWhenSummary,
-          days: patrolDaysLabel,
-          next: nextPatrolText,
-        });
+      : patrolParked
+        ? [patrolWhenSummary, patrolDaysLabel, parkedText].join(" · ")
+        : gt("{when} · {days} · Next {next}", {
+            when: patrolWhenSummary,
+            days: patrolDaysLabel,
+            next: nextPatrolText,
+          });
 
   const tidyModelEntry = tidyModel
     ? instanceEntries.find((entry) => entry.instanceId === tidyModel.instanceId)
@@ -651,9 +665,11 @@ export function BotRoutineTab({
 
   const patrolStatusLine = botDisabled
     ? gt("{patrolInfo} · Paused", { patrolInfo: patrolCountsText })
-    : patrolOn
-      ? gt("{patrolInfo} · Next {next}", { patrolInfo: patrolCountsText, next: nextPatrolText })
-      : gt("{patrolInfo} · Off", { patrolInfo: patrolCountsText });
+    : patrolParked
+      ? [patrolCountsText, parkedText].join(" · ")
+      : patrolOn
+        ? gt("{patrolInfo} · Next {next}", { patrolInfo: patrolCountsText, next: nextPatrolText })
+        : gt("{patrolInfo} · Off", { patrolInfo: patrolCountsText });
 
   const lastTidyAt = bot.tidy.lastTidyAt
     ? formatDayAwareTimestamp(bot.tidy.lastTidyAt, timestampFormat, nowMs, ianaTimeZone, messages)
@@ -712,13 +728,13 @@ export function BotRoutineTab({
       onChange={(event) => onPatrolIntervalHoursInputChange(event.target.value)}
       onBlur={() => {
         const parsed = Number(patrolIntervalHoursInput);
-        if (!Number.isFinite(parsed) || patrolIntervalHoursInput.trim() === "") {
-          onPatrolIntervalHoursInputChange(String(bot.patrol?.intervalHours ?? 4));
-          return;
-        }
-        onPatrolIntervalHoursInputChange(
-          String(clampBotPatrolIntervalHours(parsed, bot.patrol?.intervalHours ?? 4)),
+        const fallback = bot.patrol?.intervalHours ?? 4;
+        const next = String(
+          !Number.isFinite(parsed) || patrolIntervalHoursInput.trim() === ""
+            ? fallback
+            : clampBotPatrolIntervalHours(parsed, fallback),
         );
+        if (next !== patrolIntervalHoursInput) onPatrolIntervalHoursInputChange(next);
       }}
     />
   );
@@ -764,17 +780,15 @@ export function BotRoutineTab({
       onChange={(event) => onStaleDaysInputChange(event.target.value)}
       onBlur={() => {
         const parsed = Number(staleDaysInput);
-        if (!Number.isFinite(parsed) || staleDaysInput.trim() === "") {
-          onStaleDaysInputChange(
-            String(bot.staleItems?.days ?? bot.staleAfterDays ?? DEFAULT_BOT_STALE_AFTER_DAYS),
-          );
-          return;
-        }
-        const clamped = Math.min(
-          BOT_STALE_AFTER_DAYS_MAX,
-          Math.max(BOT_STALE_AFTER_DAYS_MIN, Math.round(parsed)),
+        const next = String(
+          !Number.isFinite(parsed) || staleDaysInput.trim() === ""
+            ? (bot.staleItems?.days ?? bot.staleAfterDays ?? DEFAULT_BOT_STALE_AFTER_DAYS)
+            : Math.min(
+                BOT_STALE_AFTER_DAYS_MAX,
+                Math.max(BOT_STALE_AFTER_DAYS_MIN, Math.round(parsed)),
+              ),
         );
-        onStaleDaysInputChange(String(clamped));
+        if (next !== staleDaysInput) onStaleDaysInputChange(next);
       }}
     />
   );
@@ -795,11 +809,23 @@ export function BotRoutineTab({
       : undefined;
     const workLimit = Number(workLimitInput);
     switch (part) {
-      case "workerModelSelection":
-        return workerModel === null
-          ? gt("Follow this Bot's model")
-          : (workerModelEntry?.models.find((entry) => entry.slug === workerModel.model)?.name ??
-              workerModel.model);
+      case "workerModelSelection": {
+        if (workerModel === null) return gt("Follow this Bot's model");
+        const label =
+          workerModelEntry?.models.find((entry) => entry.slug === workerModel.model)?.name ??
+          workerModel.model;
+        if (!isModelSelectionUnavailable(workerModel, providers.length, instanceEntries)) {
+          return label;
+        }
+        return (
+          <>
+            {label}
+            <span className="block text-warning">
+              {gt("Unavailable, using the Bot's own model.")}
+            </span>
+          </>
+        );
+      }
       case "patrol":
         return patrolSummary;
       case "tidy":
@@ -1211,11 +1237,12 @@ export function BotRoutineTab({
           onChange={(event) => onWorkLimitInputChange(event.target.value)}
           onBlur={() => {
             const parsed = Number(workLimitInput);
-            onWorkLimitInputChange(
+            const next = String(
               !Number.isFinite(parsed) || workLimitInput.trim() === ""
-                ? String(bot.workLimitMinutes ?? 0)
-                : String(Math.min(1440, Math.max(0, Math.round(parsed)))),
+                ? (bot.workLimitMinutes ?? 0)
+                : Math.min(1440, Math.max(0, Math.round(parsed))),
             );
+            if (next !== workLimitInput) onWorkLimitInputChange(next);
           }}
         />
       </div>

@@ -335,6 +335,7 @@ export interface RawCheckpointRow {
 
 /** The answer T3 records for a question still open when its worker finishes. */
 export const SETTLED_BEFORE_REPLY_ANSWER = "[worker settled before reply]";
+export const OUTBOX_QUEUE_NOTICE_PREFIX = "bot:outbox-queue:";
 /** Archive reason of a Bot memory line its owner has not confirmed yet. */
 export const MEMORY_SUGGESTED_REASON = "Suggested";
 
@@ -372,13 +373,14 @@ export interface DispatchItemLink {
   readonly autoClose: boolean;
 }
 
-export interface DispatchBatchResult {
-  /** Set when an Item could not take its tasks; nothing was written then. */
-  readonly rejected: {
-    readonly itemId: string;
-    readonly reason: "not_found" | "closed";
-  } | null;
-}
+export type DispatchBatchResult =
+  | { readonly outcome: "created"; readonly itemLinks: ReadonlyArray<DispatchItemLink> }
+  | { readonly outcome: "existing"; readonly run: BotRunRecord }
+  | {
+      readonly outcome: "rejected";
+      readonly itemId: string;
+      readonly reason: "not_found" | "closed";
+    };
 
 export function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;

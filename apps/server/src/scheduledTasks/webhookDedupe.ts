@@ -1,7 +1,12 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Keys need a deterministic digest, not random bytes.
 import * as NodeCrypto from "node:crypto";
-import { ScheduledTask, ScheduledTaskError } from "@t3tools/contracts";
+import {
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  ScheduledTask,
+  ScheduledTaskError,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { renderWebhookPrompt, type WebhookRequest } from "./webhookTemplate.ts";
@@ -21,15 +26,22 @@ export const releaseWebhookReplay = Effect.fn("ScheduledTaskService.releaseWebho
   },
 );
 
-const hasReplayKey = Effect.fn(function* (taskId: string, replayKey: string, now: number) {
+const hasReplayKey = Effect.fn("ScheduledTaskService.hasWebhookReplayKey")(function* (
+  taskId: string,
+  replayKey: string,
+  now: number,
+) {
   const sql = yield* SqlClient.SqlClient;
   return (
     replayKey !== "" &&
-    (yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys
-    WHERE task_id = ${taskId} AND replay_key = ${replayKey} AND expires_at > ${now}`).length > 0
+    (yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys k
+    WHERE k.task_id = ${taskId} AND k.replay_key = ${replayKey}
+      AND (k.expires_at > ${now} OR EXISTS (
+        SELECT 1 FROM scheduled_task_webhook_pending p WHERE p.delivery_id = k.delivery_id
+      ))`).length > 0
   );
 });
-const claimReplayKey = Effect.fn(function* (
+const claimReplayKey = Effect.fn("ScheduledTaskService.claimWebhookReplayKey")(function* (
   taskId: string,
   replayKey: string,
   deliveryId: string,
@@ -37,94 +49,163 @@ const claimReplayKey = Effect.fn(function* (
 ) {
   if (replayKey === "") return;
   const sql = yield* SqlClient.SqlClient;
-  yield* sql`DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= ${now}`;
+  yield* sql`DELETE FROM scheduled_task_webhook_replay_keys AS k WHERE expires_at <= ${now}
+    AND NOT EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p WHERE p.delivery_id = k.delivery_id)`;
   yield* sql`INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at)
     VALUES (${taskId}, ${replayKey}, ${deliveryId}, ${now + 7 * 24 * 60 * 60 * 1000})`;
 });
 
-export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhookDedupe")(function* (
+export const webhookCoalesceKey = (task: ScheduledTask, request: WebhookRequest) =>
+  key(task.schedule.type === "webhook" ? task.schedule.dedupe?.coalesceKey : undefined, request);
+
+export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhookDedupe")(
+  function* (input: {
+    readonly task: ScheduledTask;
+    readonly request: WebhookRequest;
+    readonly deliveryId: string;
+    readonly now: number;
+    readonly coalesceKey: string;
+    readonly cooldownUntil: number | null;
+    readonly frameId?: string;
+    readonly reserve: Effect.Effect<void, "first_rejected" | "rejected">;
+    readonly reserveCoalescedLog: Effect.Effect<boolean>;
+    readonly checkCapacity: Effect.Effect<void, "queue_full" | ScheduledTaskError>;
+    readonly replaceDeliveryRequest: (ownerId: string) => Effect.Effect<void, ScheduledTaskError>;
+  }) {
+    const { task, request, deliveryId, now } = input;
+    const sql = yield* SqlClient.SqlClient;
+    const dedupe = task.schedule.type === "webhook" ? task.schedule.dedupe : undefined;
+    const replayKey = key(dedupe?.replayKey, request);
+    if (yield* hasReplayKey(task.id, replayKey, now)) return "duplicate" as const;
+    const cooldownDueAt =
+      input.cooldownUntil !== null && input.cooldownUntil > now ? input.cooldownUntil : null;
+    const coalesceKey = cooldownDueAt !== null ? "cooldown" : input.coalesceKey || deliveryId;
+    const dueAt =
+      cooldownDueAt ??
+      now + (input.coalesceKey === "" ? 0 : (dedupe?.coalesceWindowSeconds ?? 120) * 1000);
+    const [window] =
+      dueAt === now
+        ? []
+        : yield* sql<{
+            delivery_id: string;
+            due_at: number;
+            request_json: string;
+            collected_requests_json: string | null;
+          }>`
+      SELECT delivery_id, due_at, request_json, collected_requests_json FROM scheduled_task_webhook_pending
+      WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at > ${now}`;
+    const isCollectMode =
+      window?.collected_requests_json != null ||
+      (dueAt > now && dedupe?.coalesceMode === "collect");
+    const collected = isCollectMode ? parseCollectedRequests(window?.collected_requests_json) : [];
+    if (isCollectMode && window !== undefined && collected.length === 0) {
+      collected.push(yield* decodePendingRequest(window.request_json));
+    }
+    const nextCollection = [...collected, request];
+    const needsNewWindow =
+      isCollectMode &&
+      (nextCollection.length > (dedupe?.coalesceMaxItems ?? 20) ||
+        !fitsCollection(task.prompt, request, nextCollection));
+    const pending = needsNewWindow ? undefined : window;
+    if (pending === undefined) {
+      yield* input.checkCapacity;
+      yield* input.reserve;
+    }
+    const [latest] = yield* sql<{ accepted_order: number | null }>`
+    SELECT MAX(json_extract(request_json, '$.acceptedOrder')) AS accepted_order
+    FROM scheduled_task_webhook_pending WHERE task_id = ${task.id}`;
+    const requestPayload: PendingWebhookRequest = {
+      method: request.method,
+      path: request.path,
+      query: request.query,
+      headers: request.headers,
+      bodyText: request.bodyText,
+      acceptedOrder: (latest?.accepted_order ?? 0) + 1,
+      acceptedAt: now,
+      ...(input.frameId === undefined ? {} : { frameId: input.frameId }),
+    };
+    const requestJson = yield* encodePendingRequest(requestPayload);
+    const collectedJson = isCollectMode
+      ? yield* encodeCollectedRequests(
+          pending === undefined ? [requestPayload] : [...collected, requestPayload],
+        )
+      : null;
+    yield* claimReplayKey(task.id, replayKey, pending?.delivery_id ?? deliveryId, now);
+    if (pending !== undefined) {
+      yield* sql`UPDATE scheduled_task_webhook_pending SET request_json = ${requestJson},
+      collected_requests_json = ${collectedJson},
+      delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ${deliveryId}) WHERE delivery_id = ${pending.delivery_id}`;
+      yield* input.replaceDeliveryRequest(pending.delivery_id);
+      return (yield* input.reserveCoalescedLog)
+        ? ("coalesced" as const)
+        : ("coalesced_unlogged" as const);
+    }
+    // Closed and full windows keep their payload; overflow gets another durable slot.
+    yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching'
+    WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending'`;
+    yield* sql`INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json, collected_requests_json)
+    VALUES (${deliveryId}, ${task.id}, ${coalesceKey}, ${window?.due_at ?? dueAt}, ${yield* encodePendingTask(task)}, ${requestJson}, json_array(${deliveryId}), ${collectedJson})`;
+    return dueAt === now ? ("ready" as const) : ("pending" as const);
+  },
+);
+
+export const foldWebhookCooldown = Effect.fn("ScheduledTaskService.foldWebhookCooldown")(function* (
   task: ScheduledTask,
-  request: WebhookRequest,
-  deliveryId: string,
-  now: number,
-  reserve: Effect.Effect<void, "first_rejected" | "rejected">,
-  reserveCoalescedLog: Effect.Effect<boolean>,
-  checkCapacity: Effect.Effect<void, "queue_full" | ScheduledTaskError>,
-  replaceDeliveryRequest: (ownerId: string) => Effect.Effect<void, ScheduledTaskError>,
+  dueAt: number,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const dedupe = task.schedule.type === "webhook" ? task.schedule.dedupe : undefined;
-  if (dedupe === undefined) return "run" as const;
-  const replayKey = key(dedupe.replayKey, request);
-  if (yield* hasReplayKey(task.id, replayKey, now)) return "duplicate" as const;
-  const coalesceKey = key(dedupe.coalesceKey, request);
-  if (coalesceKey === "") return "run" as const;
-  const pending = yield* sql<{
+  const maxItems = dedupe?.coalesceMaxItems ?? 20;
+  const rows = yield* sql<{
     delivery_id: string;
+    request_json: string;
     collected_requests_json: string | null;
-  }>`SELECT delivery_id, collected_requests_json FROM scheduled_task_webhook_pending
-    WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at > ${now}`;
-  const logCoalesced = pending.length > 0 ? yield* reserveCoalescedLog : true;
-  if (pending.length === 0) {
-    yield* checkCapacity;
-    yield* reserve;
-  }
-  // Coalesced requests retain their validation slot, bounding writes without dropping accepted payloads.
-  yield* claimReplayKey(task.id, replayKey, pending[0]?.delivery_id ?? deliveryId, now);
-  const requestPayload: PendingWebhookRequest = {
-    method: request.method,
-    path: request.path,
-    query: request.query,
-    headers: request.headers,
-    bodyText: request.bodyText,
-  };
-  const requestJson = yield* encodePendingRequest(requestPayload);
-  const isCollectMode = dedupe.coalesceMode === "collect";
-  const maxItems = dedupe.coalesceMaxItems ?? 20;
-  if (pending.length > 0) {
-    const existingRow = pending[0]!;
-    if (isCollectMode) {
-      const collected = parseCollectedRequests(existingRow.collected_requests_json);
-      if (collected.length < maxItems) {
-        collected.push(requestPayload);
-      }
-      const nextCollectedJson = encodeCollectedRequests(collected);
-      yield* sql`UPDATE scheduled_task_webhook_pending SET request_json = ${requestJson},
-        collected_requests_json = ${nextCollectedJson},
-        delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ${deliveryId}) WHERE delivery_id = ${existingRow.delivery_id}`;
-    } else {
-      yield* sql`UPDATE scheduled_task_webhook_pending SET request_json = ${requestJson},
-        delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ${deliveryId}) WHERE delivery_id = ${existingRow.delivery_id}`;
+  }>`SELECT delivery_id, request_json, collected_requests_json FROM scheduled_task_webhook_pending
+    WHERE task_id = ${task.id} AND state IN ('pending', 'dispatching') AND due_at <= ${dueAt}
+    ORDER BY due_at, rowid`;
+  const [owner, ...followers] = rows;
+  if (owner === undefined || followers.length === 0) return;
+  const isCollect =
+    dedupe?.coalesceMode === "collect" || rows.some((row) => row.collected_requests_json !== null);
+  const mergedIds: string[] = [];
+  const requests: PendingWebhookRequest[] = [];
+  let latest: PendingWebhookRequest | undefined;
+  for (const row of rows) {
+    const decoded = yield* decodePendingRequest(row.request_json).pipe(Effect.option);
+    if (Option.isNone(decoded)) break;
+    const request = decoded.value;
+    const newest =
+      latest === undefined || (request.acceptedOrder ?? 0) >= (latest.acceptedOrder ?? 0)
+        ? request
+        : latest;
+    if (isCollect) {
+      const batch = parseCollectedRequests(row.collected_requests_json);
+      if (batch.length === 0) batch.push(request);
+      const collection = [...requests, ...batch];
+      if (collection.length > maxItems || !fitsCollection(task.prompt, newest, collection)) break;
+      requests.push(...batch);
     }
-    yield* replaceDeliveryRequest(existingRow.delivery_id);
-    return logCoalesced ? ("coalesced" as const) : ("coalesced_unlogged" as const);
+    latest = newest;
+    if (row !== owner) mergedIds.push(row.delivery_id);
   }
-  // Expired windows are immutable, even if the scheduler has not dispatched them yet.
-  yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching'
-    WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at <= ${now}`;
-  const initialCollectedJson = isCollectMode ? encodeCollectedRequests([requestPayload]) : null;
-  yield* sql`INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json, collected_requests_json)
-    VALUES (${deliveryId}, ${task.id}, ${coalesceKey}, ${now + (dedupe.coalesceWindowSeconds ?? 120) * 1000}, ${yield* encodePendingTask(task)}, ${requestJson}, json_array(${deliveryId}), ${initialCollectedJson})`;
-  return "pending" as const;
-});
-
-export const acceptImmediateWebhookDedupe = Effect.fn(
-  "ScheduledTaskService.acceptImmediateWebhookDedupe",
-)(function* (
-  task: ScheduledTask,
-  request: WebhookRequest,
-  deliveryId: string,
-  now: number,
-  reserve: Effect.Effect<void, "first_rejected" | "rejected" | "queue_full" | ScheduledTaskError>,
-) {
-  const replayKey = key(
-    task.schedule.type === "webhook" ? task.schedule.dedupe?.replayKey : undefined,
-    request,
-  );
-  if (yield* hasReplayKey(task.id, replayKey, now)) return "duplicate" as const;
-  yield* reserve;
-  yield* claimReplayKey(task.id, replayKey, deliveryId, now);
-  return "run" as const;
+  if (latest === undefined || mergedIds.length === 0) return;
+  const requestJson = yield* encodePendingRequest(latest);
+  const collectedJson = isCollect
+    ? yield* encodeCollectedRequests(
+        requests.sort((a, b) => (a.acceptedOrder ?? 0) - (b.acceptedOrder ?? 0)),
+      )
+    : null;
+  // Keep the oldest delivery's identity, including all members' claims until it finishes.
+  const memberIds = sql.in([owner.delivery_id, ...mergedIds]);
+  yield* sql`UPDATE scheduled_task_webhook_pending SET coalesce_key = ${`cooldown:${owner.delivery_id}`},
+    request_json = ${requestJson}, collected_requests_json = ${collectedJson},
+    delivery_ids_json = (SELECT json_group_array(member.value) FROM scheduled_task_webhook_pending AS p, json_each(p.delivery_ids_json) AS member
+      WHERE p.delivery_id IN ${memberIds}) WHERE delivery_id = ${owner.delivery_id}`;
+  yield* sql`UPDATE scheduled_task_webhook_replay_keys SET delivery_id = ${owner.delivery_id}
+    WHERE delivery_id IN ${sql.in(mergedIds)}`;
+  yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'coalesced'
+    WHERE delivery_id IN ${sql.in(mergedIds)} AND outcome = 'accepted'`;
+  yield* sql`DELETE FROM scheduled_task_webhook_pending WHERE delivery_id IN ${sql.in(mergedIds)}`;
 });
 
 const PendingTaskJson = Schema.fromJsonString(ScheduledTask);
@@ -136,40 +217,20 @@ const PendingRequestSchema = Schema.Struct({
   query: Schema.String,
   headers: Schema.Record(Schema.String, Schema.String),
   bodyText: Schema.String,
+  acceptedOrder: Schema.optionalKey(Schema.Int),
+  acceptedAt: Schema.optionalKey(Schema.Int),
+  frameId: Schema.optionalKey(Schema.String),
 });
 type PendingWebhookRequest = typeof PendingRequestSchema.Type;
 const PendingRequestJson = Schema.fromJsonString(PendingRequestSchema);
 const encodePendingRequest = Schema.encodeEffect(PendingRequestJson);
 export const decodePendingRequest = Schema.decodeUnknownEffect(PendingRequestJson);
-
-function encodeCollectedRequests(requests: ReadonlyArray<PendingWebhookRequest>): string {
-  return JSON.stringify(requests);
-}
+const CollectedRequestsJson = Schema.fromJsonString(Schema.Array(PendingRequestSchema));
+const encodeCollectedRequests = Schema.encodeEffect(CollectedRequestsJson);
+const decodeCollectedRequests = Schema.decodeUnknownOption(CollectedRequestsJson);
 
 function parseCollectedRequests(raw: string | null | undefined): PendingWebhookRequest[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const results: PendingWebhookRequest[] = [];
-    for (const item of parsed) {
-      if (
-        item !== null &&
-        typeof item === "object" &&
-        typeof (item as Record<string, unknown>).method === "string" &&
-        typeof (item as Record<string, unknown>).path === "string" &&
-        typeof (item as Record<string, unknown>).query === "string" &&
-        typeof (item as Record<string, unknown>).bodyText === "string" &&
-        typeof (item as Record<string, unknown>).headers === "object" &&
-        (item as Record<string, unknown>).headers !== null
-      ) {
-        results.push(item as PendingWebhookRequest);
-      }
-    }
-    return results;
-  } catch {
-    return [];
-  }
+  return raw == null ? [] : [...Option.getOrElse(decodeCollectedRequests(raw), () => [])];
 }
 
 function tryParseJsonBody(bodyText: string): unknown {
@@ -189,14 +250,31 @@ export function materializePendingWebhookRequest(
   latest: WebhookRequest,
   collectedRequestsJson: string | null | undefined,
 ): WebhookRequest {
-  const collected = parseCollectedRequests(collectedRequestsJson);
+  return withCollectedBodies(latest, parseCollectedRequests(collectedRequestsJson));
+}
+
+function fitsCollection(
+  prompt: string,
+  latest: WebhookRequest,
+  requests: ReadonlyArray<WebhookRequest>,
+): boolean {
+  if (requests.length <= 1) return true;
+  return (
+    renderWebhookPrompt(prompt, withCollectedBodies(latest, requests), "000000000000").prompt.trim()
+      .length <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+  );
+}
+
+function withCollectedBodies(
+  latest: WebhookRequest,
+  collected: ReadonlyArray<WebhookRequest>,
+): WebhookRequest {
   if (collected.length <= 1) return latest;
-  const last = collected[collected.length - 1]!;
   return {
-    method: last.method,
-    path: last.path,
-    query: last.query,
-    headers: { ...last.headers, "content-type": "application/json" },
+    method: latest.method,
+    path: latest.path,
+    query: latest.query,
+    headers: { ...latest.headers, "content-type": "application/json" },
     bodyText: JSON.stringify({
       collectedCount: collected.length,
       events: collected.map((item) => tryParseJsonBody(item.bodyText)),

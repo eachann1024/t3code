@@ -1,10 +1,11 @@
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   type BotGlobalDefaults,
   type EnvironmentId,
 } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
   readBotRepoSettings,
@@ -17,7 +18,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
-import { SettingsSection } from "./settingsLayout";
+import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
 type Commands = BotGlobalDefaults["repoDefaults"];
@@ -57,18 +58,47 @@ function sameCommands(left: Commands, right: Commands): boolean {
   );
 }
 
-function commandsKey(commands: Commands): string {
-  return JSON.stringify([commands.checkCommand, commands.installCommand, commands.prebuildCommand]);
+/** An unsaved edit; null shows the server's value, so a refresh never overwrites typing. */
+function useCommandDraft(saved: Commands) {
+  const [draft, setDraft] = useState<Commands | null>(null);
+  const shown = draft ?? saved;
+  return {
+    shown,
+    dirty: !sameCommands(shown, saved),
+    setDraft,
+    /** Clears the draft only if it is still the version that was saved. */
+    clear: (submitted: Commands) =>
+      setDraft((current) => (current && sameCommands(current, submitted) ? null : current)),
+  };
+}
+
+function changedCommands(draft: Commands, saved: Commands): Partial<Commands> {
+  return {
+    ...(draft.checkCommand === saved.checkCommand ? {} : { checkCommand: draft.checkCommand }),
+    ...(draft.installCommand === saved.installCommand
+      ? {}
+      : { installCommand: draft.installCommand }),
+    ...(draft.prebuildCommand === saved.prebuildCommand
+      ? {}
+      : { prebuildCommand: draft.prebuildCommand }),
+  };
 }
 
 function GlobalCommandsRow(props: {
   readonly saved: Commands;
   readonly disabled: boolean;
-  readonly onSave: (commands: Commands) => void;
+  readonly onSave: (commands: Partial<Commands>) => Promise<boolean>;
 }) {
   const gt = useGT();
-  const [draft, setDraft] = useState(props.saved);
-  const dirty = !sameCommands(draft, props.saved);
+  const { shown, dirty, setDraft, clear } = useCommandDraft(props.saved);
+  const [saving, setSaving] = useState(false);
+  const save = () => {
+    setSaving(true);
+    void props.onSave(changedCommands(shown, props.saved)).then((ok) => {
+      setSaving(false);
+      if (ok) clear(shown);
+    });
+  };
   return (
     <div className="flex flex-col gap-3 border-t border-border/60 p-3 first:border-t-0 sm:p-4">
       <div className="flex items-center justify-between gap-3">
@@ -76,13 +106,13 @@ function GlobalCommandsRow(props: {
         <Button
           type="button"
           size="xs"
-          disabled={!dirty || props.disabled}
-          onClick={() => props.onSave(draft)}
+          disabled={!dirty || saving || props.disabled}
+          onClick={save}
         >
-          {dirty ? gt("Save") : gt("Saved")}
+          {saving ? gt("Saving…") : dirty ? gt("Save") : gt("Saved")}
         </Button>
       </div>
-      <CommandFields draft={draft} disabled={props.disabled} onChange={setDraft} />
+      <CommandFields draft={shown} disabled={props.disabled} onChange={setDraft} />
     </div>
   );
 }
@@ -90,29 +120,50 @@ function GlobalCommandsRow(props: {
 function ProjectRow(props: {
   readonly environmentId: EnvironmentId;
   readonly saved: BotRepoSettingsEntry;
+  /** The global commands a project follows; null when the server has none. */
+  readonly repoDefaults: Commands | null;
   readonly disabled: boolean;
-  readonly onChanged: () => void;
+  readonly onWritten: (entry: BotRepoSettingsEntry) => void;
 }) {
   const gt = useGT();
-  const [draft, setDraft] = useState<Commands>(props.saved);
+  const { shown, dirty, setDraft, clear } = useCommandDraft(props.saved);
   const [saving, setSaving] = useState(false);
-  const dirty = !sameCommands(draft, props.saved);
-  const run = async (request: () => Promise<unknown>) => {
-    setSaving(true);
-    try {
-      await request();
-      setSaving(false);
-      props.onChanged();
-    } catch (error) {
-      setSaving(false);
-      toastManager.add({
-        type: "error",
-        title: gt("Could not save"),
-        description: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
   const { repoPath } = props.saved;
+  const run = (request: () => Promise<BotRepoSettingsEntry>) => {
+    const submitted = shown;
+    setSaving(true);
+    void request().then(
+      (entry) => {
+        setSaving(false);
+        props.onWritten(entry);
+        clear(submitted);
+      },
+      (error: unknown) => {
+        setSaving(false);
+        toastManager.add({
+          type: "error",
+          title: gt("Could not save"),
+          description: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
+  };
+  const save = () =>
+    run(async () => {
+      const written = await writeBotRepoSettings(props.environmentId, {
+        repoPath,
+        checkCommand: shown.checkCommand,
+        installCommand: shown.installCommand,
+        prebuildCommand: shown.prebuildCommand,
+      });
+      // Only servers with global defaults have exceptions to them.
+      return { ...written, repoPath, isOverride: props.repoDefaults !== null };
+    });
+  const followGlobal = () =>
+    run(async () => {
+      await resetBotRepoSettings(props.environmentId, repoPath);
+      return { ...props.saved, ...props.repoDefaults, isOverride: false };
+    });
   return (
     <div className="flex flex-col gap-3 border-t border-border/60 p-3 first:border-t-0 sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -131,7 +182,7 @@ function ProjectRow(props: {
               size="xs"
               variant="outline"
               disabled={saving || props.disabled}
-              onClick={() => void run(() => resetBotRepoSettings(props.environmentId, repoPath))}
+              onClick={followGlobal}
             >
               {gt("Follow global again")}
             </Button>
@@ -140,82 +191,128 @@ function ProjectRow(props: {
             type="button"
             size="xs"
             disabled={!dirty || saving || props.disabled}
-            onClick={() =>
-              void run(() =>
-                writeBotRepoSettings(props.environmentId, {
-                  repoPath,
-                  checkCommand: draft.checkCommand,
-                  installCommand: draft.installCommand,
-                  prebuildCommand: draft.prebuildCommand,
-                }),
-              )
-            }
+            onClick={save}
           >
             {saving ? gt("Saving…") : dirty ? gt("Save") : gt("Saved")}
           </Button>
         </div>
       </div>
-      <CommandFields draft={draft} disabled={props.disabled} onChange={setDraft} />
+      <CommandFields draft={shown} disabled={props.disabled} onChange={setDraft} />
     </div>
   );
 }
 
-function ProjectList(props: { readonly environmentId: EnvironmentId; readonly disabled: boolean }) {
-  const [rows, setRows] = useState<ReadonlyArray<BotRepoSettingsEntry>>([]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the project list from the server when the list mounts
+function ProjectList(props: {
+  readonly environmentId: EnvironmentId;
+  readonly repoDefaults: Commands | null;
+  readonly disabled: boolean;
+}) {
+  const gt = useGT();
+  const { environmentId } = props;
+  const [rows, setRows] = useState<ReadonlyArray<BotRepoSettingsEntry> | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  /** Bumped by every read and write, so an older list response is dropped. */
+  const sequenceRef = useRef(0);
+  // Reread after a retry or write, and when the global commands that projects inherit change.
+  const requestKey = JSON.stringify([environmentId, props.repoDefaults, attempt]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the project list from the server whenever the request key changes
   useEffect(() => {
-    let cancelled = false;
-    readBotRepoSettings(props.environmentId).then(
+    const request = ++sequenceRef.current;
+    const [target] = JSON.parse(requestKey) as [EnvironmentId];
+    readBotRepoSettings(target).then(
       (loaded) => {
-        if (!cancelled) setRows(loaded);
+        if (request !== sequenceRef.current) return;
+        setRows(loaded);
+        setLoadError(null);
       },
-      () => {
-        if (!cancelled) setRows([]);
+      (error: unknown) => {
+        if (request !== sequenceRef.current) return;
+        setLoadError(error instanceof Error ? error.message : String(error));
       },
     );
-    return () => {
-      cancelled = true;
-    };
-  }, [props.environmentId]);
-  const reload = () => {
-    // A failed reload keeps the list on screen.
-    void readBotRepoSettings(props.environmentId).then(setRows, () => undefined);
+  }, [requestKey]);
+
+  const onWritten = (entry: BotRepoSettingsEntry) => {
+    setRows((current) =>
+      current ? current.map((row) => (row.repoPath === entry.repoPath ? entry : row)) : current,
+    );
+    // The write outdates any list read still in flight, so read once more.
+    sequenceRef.current += 1;
+    setAttempt((current) => current + 1);
   };
-  return rows.map((row) => (
-    <ProjectRow
-      key={`${row.repoPath}:${commandsKey(row)}:${row.isOverride}`}
-      environmentId={props.environmentId}
-      saved={row}
-      disabled={props.disabled}
-      onChanged={reload}
-    />
-  ));
+
+  return (
+    <>
+      {loadError !== null ? (
+        <SettingsRow
+          title={gt("Could not load Bot projects")}
+          description={loadError}
+          control={
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => setAttempt((current) => current + 1)}
+            >
+              {gt("Retry")}
+            </Button>
+          }
+        />
+      ) : rows === null ? (
+        <SettingsRow title={gt("Loading Bot projects…")} />
+      ) : rows.length === 0 ? (
+        <SettingsRow title={gt("No Bot projects yet")} />
+      ) : null}
+      {rows?.map((row) => (
+        <ProjectRow
+          key={row.repoPath}
+          environmentId={environmentId}
+          saved={row}
+          repoDefaults={props.repoDefaults}
+          disabled={props.disabled}
+          onWritten={onWritten}
+        />
+      ))}
+    </>
+  );
 }
 
 /** Global default commands, then the projects a Bot has worked in. */
 export function BotProjectSettings(props: {
   readonly environmentId: EnvironmentId;
   readonly readOnly?: boolean;
-  /** The server's saved global commands; null until they load. */
+  /** The server's saved global commands; null until they load, or when it has none. */
   readonly repoDefaults: Commands | null;
-  readonly onSaveDefaults: (commands: Commands) => void;
+  readonly onSaveDefaults: (commands: Partial<Commands>) => Promise<boolean>;
 }) {
   const searchableSetting = useSearchableSetting();
+  const canRead = useEnvironmentScope(props.environmentId, AuthOrchestrationReadScope);
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const disabled = props.readOnly === true || !canOperate;
-  const defaultsKey = props.repoDefaults ? commandsKey(props.repoDefaults) : "";
+  const gt = useGT();
   return (
     <SettingsSection {...searchableSetting("bot-projects")}>
       {props.repoDefaults ? (
         <GlobalCommandsRow
-          key={defaultsKey}
           saved={props.repoDefaults}
           disabled={disabled}
           onSave={props.onSaveDefaults}
         />
       ) : null}
-      {/* Remounts when the global commands change, which changes what projects inherit. */}
-      <ProjectList key={defaultsKey} environmentId={props.environmentId} disabled={disabled} />
+      {canRead ? (
+        <ProjectList
+          environmentId={props.environmentId}
+          repoDefaults={props.repoDefaults}
+          disabled={disabled}
+        />
+      ) : (
+        <SettingsRow
+          title={gt("Limited permissions")}
+          description={gt("This session lacks permission to view Bot settings.")}
+        />
+      )}
     </SettingsSection>
   );
 }

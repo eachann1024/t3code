@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import {
@@ -10,6 +11,14 @@ import {
   decodeRun,
   decodeTask,
 } from "./BotCollabStoreShared.ts";
+
+class DispatchItemRejected extends Schema.TaggedError<DispatchItemRejected>()(
+  "DispatchItemRejected",
+  {
+    itemId: Schema.String,
+    reason: Schema.Literals(["not_found", "closed"]),
+  },
+) {}
 
 export const makeTasksOps = (ctx: StoreCtx) => {
   const { sql, bumpSnapshot, bumpSnapshotIf, insertEventRow } = ctx;
@@ -32,6 +41,15 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       Effect.map((rows) => (rows[0] ? decodeRun(rows[0]) : null)),
       Effect.orDie,
     );
+
+  const getRunByEventDedupeKey: BotCollabStore["Service"]["getRunByEventDedupeKey"] = Effect.fn(
+    "BotCollabStore.getRunByEventDedupeKey",
+  )(function* (dedupeKey) {
+    const rows = yield* sql<RawRunRow>`
+      SELECT * FROM bot_collab_runs WHERE event_dedupe_key = ${dedupeKey}
+    `;
+    return rows[0] ? decodeRun(rows[0]) : null;
+  }, Effect.orDie);
 
   const getActiveRunByCoordinator: BotCollabStore["Service"]["getActiveRunByCoordinator"] = (
     coordinatorThreadId,
@@ -181,31 +199,38 @@ export const makeTasksOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
-  const createDispatchBatch: BotCollabStore["Service"]["createDispatchBatch"] = (input) =>
-    sql
+  const createDispatchBatch: BotCollabStore["Service"]["createDispatchBatch"] = Effect.fn(
+    "BotCollabStore.createDispatchBatch",
+  )(function (input) {
+    return sql
       .withTransaction(
         Effect.gen(function* () {
-          // An Item that is gone, someone else's or closed refuses the whole batch before any write.
-          for (const link of input.itemLinks ?? []) {
+          const eventDedupeKey = input.createRun?.eventDedupeKey;
+          if (eventDedupeKey !== undefined) {
+            const run = yield* getRunByEventDedupeKey(eventDedupeKey);
+            if (run !== null) return { outcome: "existing" as const, run };
+          }
+          const itemLinks = yield* input.prepareItemLinks;
+          for (const link of itemLinks) {
             const itemRows = yield* sql<RawItemRow>`
               SELECT * FROM bot_collab_items WHERE id = ${link.itemId} LIMIT 1
             `;
             const item = itemRows[0];
             if (!item || item.bot_id !== link.botId) {
-              return { rejected: { itemId: link.itemId, reason: "not_found" as const } };
+              return yield* new DispatchItemRejected({ itemId: link.itemId, reason: "not_found" });
             }
             if (item.state === "done" || item.state === "dropped") {
-              return { rejected: { itemId: link.itemId, reason: "closed" as const } };
+              return yield* new DispatchItemRejected({ itemId: link.itemId, reason: "closed" });
             }
           }
           if (input.createRun) {
             const run = input.createRun;
             yield* sql`
               INSERT INTO bot_collab_runs (
-                id, project_id, coordinator_thread_id, objective, status, created_at, updated_at
+                id, project_id, coordinator_thread_id, objective, status, created_at, updated_at, event_dedupe_key
               ) VALUES (
                 ${run.id}, ${run.projectId}, ${run.coordinatorThreadId}, ${run.objective},
-                ${run.status}, ${run.createdAt}, ${run.updatedAt}
+                ${run.status}, ${run.createdAt}, ${run.updatedAt}, ${eventDedupeKey ?? null}
               )
             `;
             yield* insertEventRow({
@@ -297,7 +322,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
             });
           }
 
-          for (const link of input.itemLinks ?? []) {
+          for (const link of itemLinks) {
             const itemRows = yield* sql<RawItemRow>`
               SELECT * FROM bot_collab_items WHERE id = ${link.itemId} LIMIT 1
             `;
@@ -338,13 +363,18 @@ export const makeTasksOps = (ctx: StoreCtx) => {
               WHERE id = ${link.itemId}
             `;
           }
-          return { rejected: null };
+          return { outcome: "created" as const, itemLinks };
         }),
       )
       .pipe(
-        Effect.tap((res) => bumpSnapshotIf(res.rejected === null)),
+        Effect.tap((res) => bumpSnapshotIf(res.outcome === "created")),
+        Effect.catchTags({
+          DispatchItemRejected: ({ itemId, reason }) =>
+            Effect.succeed({ outcome: "rejected" as const, itemId, reason }),
+        }),
         Effect.orDie,
       );
+  });
 
   const claimTaskForLaunch: BotCollabStore["Service"]["claimTaskForLaunch"] = (input) =>
     sql
@@ -399,6 +429,7 @@ export const makeTasksOps = (ctx: StoreCtx) => {
   return {
     listTasksByCoordinator,
     getRun,
+    getRunByEventDedupeKey,
     getActiveRunByCoordinator,
     updateRunStatus,
     getTask,

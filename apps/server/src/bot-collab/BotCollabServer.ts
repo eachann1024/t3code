@@ -1,6 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  BotGlobalDefaultsPatch,
   BotPatrolUpdatePatch,
   BotQuickAskEscalateInput,
   BotQuickAskInput,
@@ -129,6 +130,7 @@ const UpdateBotBody = Schema.Struct({
   staleItems: Schema.optional(BotStaleItemsUpdatePatch),
   wrapUp: Schema.optional(BotWrapUpUpdatePatch),
   workLimitMinutes: Schema.optional(Schema.Int),
+  overrideFields: Schema.optional(Schema.Array(Schema.Literals(BOT_OVERRIDE_KEYS))),
 });
 const WriteBotFilesBody = Schema.Struct({
   botId: TrimmedNonEmptyString,
@@ -177,16 +179,22 @@ const RepoSettingsBody = Schema.Struct({
 });
 
 const GlobalDefaultsBody = Schema.Struct({
-  patch: Schema.Record(Schema.String, Schema.Unknown),
+  patch: BotGlobalDefaultsPatch,
 });
 const ResetOverridesBody = Schema.Struct({
   botId: Schema.optional(TrimmedNonEmptyString),
+  all: Schema.optional(Schema.Literal(true)),
   fields: Schema.optional(Schema.Array(Schema.Literals(BOT_OVERRIDE_KEYS))),
 });
 const ResetRepoSettingsBody = Schema.Struct({ repoPath: TrimmedNonEmptyString });
 
-const decodeGlobalDefaultsBody = Schema.decodeUnknownEffect(GlobalDefaultsBody);
-const decodeResetOverridesBody = Schema.decodeUnknownEffect(ResetOverridesBody);
+// These change many Bots at once, so a misspelt field is refused instead of silently dropped.
+const decodeGlobalDefaultsBody = Schema.decodeUnknownEffect(GlobalDefaultsBody, {
+  onExcessProperty: "error",
+});
+const decodeResetOverridesBody = Schema.decodeUnknownEffect(ResetOverridesBody, {
+  onExcessProperty: "error",
+});
 const decodeResetRepoSettingsBody = Schema.decodeUnknownEffect(ResetRepoSettingsBody);
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);
 const decodeGateResolveBody = Schema.decodeUnknownEffect(GateResolveBody);
@@ -735,7 +743,7 @@ const layerListRepoSettingsRoute = HttpRouter.add(
   "/api/bot/repo-settings",
   mapRouteError(
     Effect.gen(function* () {
-      yield* authenticate(AuthOrchestrationOperateScope);
+      yield* authenticate(AuthOrchestrationReadScope);
       const service = yield* BotCollabService;
       return HttpServerResponse.jsonUnsafe(yield* service.listRepoSettings());
     }),

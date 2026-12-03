@@ -154,6 +154,7 @@ export const makeTaskLifecycleOps = (
             WHERE id = ${input.taskId}
               AND ${sql.in("status", [...input.expectedStatuses])}
               AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
+              AND (${input.expectedWorkerThreadId ?? null} IS NULL OR worker_thread_id = ${input.expectedWorkerThreadId ?? null})
               AND takeover_state IS NULL
             RETURNING *
           `;

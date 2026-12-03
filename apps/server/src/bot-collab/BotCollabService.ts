@@ -4,25 +4,24 @@ import {
   DEFAULT_BOT_STALE_AFTER_DAYS,
   DEFAULT_BOT_STALE_ITEMS,
   DEFAULT_BOT_TIDY,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ScheduledTaskId,
   ScheduledTaskUpsertInput,
   ThreadId,
   TrimmedNonEmptyString,
+  TurnItemId,
   type EnvironmentId,
   applyBotPatrolPatch,
-  applyBotStaleItemsPatch,
-  applyBotWrapUpPatch,
   BOT_WRAP_UP_BUSY_PERCENT,
   DEFAULT_BOT_WRAP_UP,
-  applyBotTidyPatch,
   computePatrolTimesOfDay,
-  decodeBotStaleItemsSettings,
   isLiveSubagentShell,
   isProviderAvailable,
   isProviderTextGenerationCapable,
@@ -51,6 +50,7 @@ import {
   type ServerProvider,
   applyBotGlobalDefaultsPatch,
   BOT_OVERRIDE_KEYS,
+  type BotGlobalDefaultsPatch,
   DEFAULT_BOT_GLOBAL_DEFAULTS,
   type BotGlobalDefaults,
   type BotOverrideKey,
@@ -70,6 +70,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -81,6 +82,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import {
@@ -110,7 +112,9 @@ import { forkParked } from "../serverActivation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as BotAvatarImage from "./BotAvatarImage.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
+import { OUTBOX_QUEUE_NOTICE_PREFIX } from "./BotCollabStoreShared.ts";
 import {
+  planBotSettingsWrite,
   readBotGlobalDefaults,
   resolveEffectiveBot,
   writeBotGlobalDefaults,
@@ -165,7 +169,6 @@ import type {
   BotTaskTarget,
   BotTeamChangeFields,
   BotTeamChangeRecord,
-  BotTidySettings,
   BotTimelineRecord,
 } from "./types.ts";
 import { botTaskStatsFrom, type BotTaskStatsPricing } from "./BotTaskStats.ts";
@@ -208,6 +211,7 @@ const DEFAULT_PREP_WATCHDOG_TIMEOUT_MS = 10 * 60_000;
 /** A command, tool or subagent still running earns this much silence before the worker counts as stuck. */
 const RUNNING_TOOL_WATCHDOG_MIN_MS = 45 * 60_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 30_000;
+const OUTBOX_QUEUE_STALL_MINUTES = 5;
 /** A finished worker or upkeep thread stays listed this long, then is archived. */
 const FINISHED_THREAD_ARCHIVE_MS = 0;
 const DEFAULT_MAX_PARALLEL_TASKS = 16;
@@ -774,6 +778,18 @@ const patrolScheduleOf = (patrol: BotPatrolSettings): BotPatrolUpdatePatch => ({
   focus: patrol.focus,
 });
 
+/** The patrol fields `patch` really changes, as they were and as they become; null when none do. */
+const patrolFieldChanges = (current: BotPatrolSettings, patch: BotPatrolUpdatePatch) => {
+  const was = patrolScheduleOf(current);
+  const next = patrolScheduleOf(applyBotPatrolPatch(current, patch));
+  const keys = (Object.keys(was) as Array<keyof BotPatrolUpdatePatch>).filter(
+    (key) => !Equal.equals(was[key], next[key]),
+  );
+  return keys.length === 0
+    ? null
+    : { before: Struct.pick(was, keys), after: Struct.pick(next, keys) };
+};
+
 const nativeQuestionTimelineId = (requestId: string) => `bottl:native:${requestId}`;
 
 interface PendingNativeQuestion {
@@ -812,7 +828,7 @@ export class BotCollabService extends Context.Service<
       readonly builtInDefaults: BotGlobalDefaults;
     }>;
     readonly updateGlobalDefaults: (input: {
-      readonly patch: Partial<BotGlobalDefaults>;
+      readonly patch: BotGlobalDefaultsPatch;
     }) => Effect.Effect<{ readonly globalDefaults: BotGlobalDefaults }, BotCollabError>;
     readonly resetGlobalDefaults: () => Effect.Effect<
       { readonly globalDefaults: BotGlobalDefaults },
@@ -820,8 +836,13 @@ export class BotCollabService extends Context.Service<
     >;
     readonly resetBotOverrides: (input: {
       readonly botId?: string | undefined;
+      /** Required to reset every Bot, so a lost `botId` cannot widen the reset. */
+      readonly all?: boolean | undefined;
       readonly fields?: ReadonlyArray<BotOverrideKey> | undefined;
-    }) => Effect.Effect<{ readonly ok: true; readonly count: number }, BotCollabError>;
+    }) => Effect.Effect<
+      { readonly ok: true; readonly count: number; readonly bots: ReadonlyArray<BotRecord> },
+      BotCollabError
+    >;
     readonly subscribeChanges: Stream.Stream<BotCollabSnapshot>;
     readonly subscribeWithSnapshot: Stream.Stream<BotCollabSnapshot>;
     readonly dispatch: (
@@ -2180,6 +2201,37 @@ const make = Effect.fn("BotCollabService.make")(function* (
     } satisfies BotCollabStore.NewOutboxInput;
   });
 
+  const makeWorkerFailureOutbox = Effect.fn("BotCollabService.makeWorkerFailureOutbox")(
+    function* (input: {
+      readonly task: BotTaskRecord;
+      readonly run: BotRunRecord;
+      readonly failureId: string;
+      readonly reason: string;
+      readonly nextStep: string;
+      readonly now: string;
+    }) {
+      const { task, run } = input;
+      return yield* makeOutboxInput({
+        dedupeKey: `fail:${task.id}:${task.dispatchId ?? input.failureId}`,
+        kind: "coordinator_wake",
+        runId: run.id,
+        taskId: task.id,
+        projectId: run.projectId,
+        targetThreadId: run.coordinatorThreadId,
+        senderThreadId: task.workerThreadId,
+        text: [
+          "[Bot Worker Failed]",
+          `Task: ${task.id} (${task.title})`,
+          `Model: ${task.providerInstanceId ?? "?"} / ${task.model ?? "?"}`,
+          `Reason: ${input.reason}`,
+          input.nextStep,
+        ].join("\n"),
+        mode: "queue",
+        createdAt: input.now,
+      });
+    },
+  );
+
   /**
    * A successful read of a missing or deleted thread is absent. A failed read is unread.
    * `getThreadShell` returns null when the row is gone; it fails with `OrchestratorProjectionError`
@@ -2397,6 +2449,73 @@ const make = Effect.fn("BotCollabService.make")(function* (
       yield* maybeRunPendingWrapUpByThread(threadId);
     }
   }).pipe(Effect.ignoreCause({ log: true }));
+
+  const checkOutboxQueue = Effect.fn("BotCollabService.checkOutboxQueue")(
+    function* () {
+      const now = yield* DateTime.now;
+      const checkedAt = DateTime.formatIso(now);
+      const before = DateTime.formatIso(
+        DateTime.subtract(now, { minutes: OUTBOX_QUEUE_STALL_MINUTES }),
+      );
+      for (const check of yield* store.listStalledOutbox(before)) {
+        if (check.alreadyNoticed) {
+          yield* store.markOutboxQueueNoticed(check.id, checkedAt);
+          continue;
+        }
+        const id = `${OUTBOX_QUEUE_NOTICE_PREFIX}${check.id}`;
+        const noticeThreadId = ThreadId.make(check.noticeThreadId);
+        const noticeRunId = check.noticeRunId === null ? null : RunId.make(check.noticeRunId);
+        const taskLabel = check.taskId === null ? "" : ` for task ${check.taskId}`;
+        const committed = yield* eventSink
+          .writeIfRunCurrent({
+            threadId: ThreadId.make(check.targetThreadId),
+            runId: RunId.make(check.queuedRunId),
+            activeAttemptId: RunAttemptId.make(check.activeAttemptId),
+            expectedStatus: "queued",
+            events: [
+              {
+                id: EventId.make(id),
+                type: "turn-item.updated",
+                threadId: noticeThreadId,
+                ...(noticeRunId === null ? {} : { runId: noticeRunId }),
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(id),
+                  threadId: noticeThreadId,
+                  runId: noticeRunId,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 0,
+                  status: "completed",
+                  title: "Bot message stuck in queue",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "system_notice",
+                  level: "warning",
+                  message: `A Bot message${taskLabel} has been queued for at least ${OUTBOX_QUEUE_STALL_MINUTES} minutes. Its turn has not started.`,
+                },
+              },
+            ],
+          })
+          .pipe(
+            Effect.map((result) => result.committed),
+            Effect.tapError((error) =>
+              Effect.logWarning("Could not record a queued Bot message notice", {
+                outboxId: check.id,
+                error,
+              }),
+            ),
+            Effect.orElseSucceed(() => false),
+          );
+        if (committed) yield* store.markOutboxQueueNoticed(check.id, checkedAt);
+      }
+    },
+    Effect.ignoreCause({ log: true }),
+  );
 
   const enqueueWake = Effect.fn("BotCollabService.enqueueWake")(function* (input: {
     readonly run: BotRunRecord;
@@ -3371,6 +3490,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
       now: failNow,
       eventType: "task.failed",
       payload: { reason: "launch_failed", error: reason },
+      outbox: yield* makeWorkerFailureOutbox({
+        task: activeTask,
+        run,
+        failureId: activeDispatchId,
+        reason: `The worker could not start. ${clipText(String(Cause.squash(exit.cause)), 300)}`,
+        nextStep: "Check the worker model and workspace, then retry the task when ready.",
+        now: failNow,
+      }),
     });
     if (failed) {
       yield* rollbackAndMaybeClearBaseline(activeTask);
@@ -3468,6 +3595,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
 
   const scheduleRun = Effect.fn("BotCollabService.scheduleRun")(function* (runId: string) {
     let earliestCooldownWakeMs: number | null = null;
+    let workerFailed = false;
     yield* withRunLock(
       runId,
       Effect.gen(function* () {
@@ -3634,16 +3762,26 @@ const make = Effect.fn("BotCollabService.make")(function* (
                 continue;
               }
               if (selection.kind === "exhausted") {
+                const reason = task.modelFallbackReason ?? "All candidate worker models failed.";
                 const failed = yield* store.failTaskFromNonTerminal({
                   taskId: task.id,
                   expectedStatuses: ["queued", "waiting_gate"],
                   summary: "All candidate worker models failed.",
-                  errorMessage: task.modelFallbackReason ?? "All candidate worker models failed.",
+                  errorMessage: reason,
                   now,
                   eventType: "task.failed",
                   payload: { reason: "launch_failed" },
+                  outbox: yield* makeWorkerFailureOutbox({
+                    task,
+                    run,
+                    failureId: task.updatedAt,
+                    reason,
+                    nextStep: "Choose an available worker model before retrying the task.",
+                    now,
+                  }),
                 });
                 if (failed) {
+                  workerFailed = true;
                   yield* maybeTriggerPostMergeForRepo(task.repoPath);
                   yield* releaseItemsFromEndedTask(task, now);
                   yield* maybeAutoCloseItemsForTask(task.id);
@@ -3662,6 +3800,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
             concurrency: "unbounded",
           });
           for (const outcome of outcomes) {
+            if (outcome.kind === "failed" && outcome.task !== null) workerFailed = true;
             if (outcome.kind === "cooldown_wait") {
               earliestCooldownWakeMs =
                 earliestCooldownWakeMs === null
@@ -3677,6 +3816,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* publishSnapshot;
       }),
     );
+    if (workerFailed) yield* flushOutbox;
     if (earliestCooldownWakeMs !== null) {
       yield* scheduleCooldownRetry(runId, earliestCooldownWakeMs);
     }
@@ -4068,9 +4208,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
         });
       }
 
-      // The Items are linked in the same transaction that creates their tasks.
-      const itemLinks: Array<BotCollabStore.DispatchItemLink> = [];
-      if (coordinatorIsBot) {
+      // Create and link Items only after the batch's event key has been checked in the transaction.
+      const prepareItemLinks = Effect.gen(function* () {
+        const itemLinks: Array<BotCollabStore.DispatchItemLink> = [];
+        if (!coordinatorIsBot) return itemLinks;
+
         // A task that names no Item gets its own, titled like the task and closing by itself.
         const autoItemIdByIndex = new Map<number, string>();
         const runningPatrol = effectiveItemIds.some((entry) => entry === undefined)
@@ -4136,38 +4278,44 @@ const make = Effect.fn("BotCollabService.make")(function* (
             autoClose: entry.autoClose,
           });
         }
-      }
 
-      // More work on a finished Item reopens it; accepting it again is a new close.
-      for (const link of itemLinks) {
-        const linked = yield* store.getItem(link.itemId);
-        if (linked?.state === "done") {
-          yield* store.updateItem({
-            itemId: link.itemId,
-            state: "in_progress",
-            waitingReason: null,
-            bumpMovedAt: true,
-            now,
-          });
+        // More work on a finished Item reopens it; accepting it again is a new close.
+        for (const link of itemLinks) {
+          const linked = yield* store.getItem(link.itemId);
+          if (linked?.state === "done") {
+            yield* store.updateItem({
+              itemId: link.itemId,
+              state: "in_progress",
+              waitingReason: null,
+              bumpMovedAt: true,
+              now,
+            });
+          }
         }
-      }
+        return itemLinks;
+      });
 
       const batch = yield* store.createDispatchBatch({
-        ...(createRunRecord ? { createRun: createRunRecord } : { reactivateRunId: runId }),
+        ...(createRunRecord
+          ? { createRun: { ...createRunRecord, eventDedupeKey: input.eventDedupeKey } }
+          : { reactivateRunId: runId }),
         gates: gatesToCreate,
         tasks: tasksToCreate,
-        itemLinks,
+        prepareItemLinks,
         now,
       });
-      if (batch.rejected !== null) {
+      if (batch.outcome === "existing") {
+        return { run: batch.run, tasks: yield* store.listTasksByRun(batch.run.id) };
+      }
+      if (batch.outcome === "rejected") {
         return yield* makeBotCollabError(
-          batch.rejected.reason === "closed" ? "invalid_state" : "item_not_found",
-          batch.rejected.reason === "closed"
-            ? `Item ${batch.rejected.itemId} was closed while this dispatch was being made. Nothing was dispatched.`
-            : `Item ${batch.rejected.itemId} was not found for this Bot. Nothing was dispatched.`,
+          batch.reason === "closed" ? "invalid_state" : "item_not_found",
+          batch.reason === "closed"
+            ? `Item ${batch.itemId} was closed while this dispatch was being made. Nothing was dispatched.`
+            : `Item ${batch.itemId} was not found for this Bot. Nothing was dispatched.`,
         );
       }
-      for (const link of itemLinks) {
+      for (const link of batch.itemLinks) {
         yield* linkItemToActiveRun(link.botId, link.itemId);
       }
 
@@ -4251,6 +4399,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
       const allTasks = yield* store.listTasksByRun(runId);
       const createdTasks = allTasks.filter((task) => preparedIdSet.has(task.id));
+      if (input.eventDedupeKey !== undefined && coordinatorIsBot) {
+        yield* wakePatrol(coordinatorBot.id).pipe(Effect.ignoreCause({ log: true }));
+      }
       return { run: updatedRun, tasks: createdTasks };
     },
   );
@@ -6586,6 +6737,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
           takeoverLeftAsIs(initialTask.id, launched.task),
         );
       }
+      if (launched.kind === "failed" && launched.task !== null) yield* flushOutbox;
       const detail =
         launched.kind === "failed"
           ? (launched.task?.errorMessage ?? "The replacement failed to start.")
@@ -7093,17 +7245,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
           ? `Worker run ended with status "${input.runStatus}": ${runtimeFailureText.slice(0, 300)}`
           : `Worker run ended with status "${input.runStatus}".`;
         const failOutbox = run
-          ? yield* makeOutboxInput({
-              dedupeKey: `fail:${task.id}:${input.runId}`,
-              kind: "coordinator_wake",
-              runId: run.id,
-              taskId: task.id,
-              projectId: run.projectId,
-              targetThreadId: run.coordinatorThreadId,
-              senderThreadId: task.workerThreadId,
-              text: `[Bot Worker Failed]\nTask: ${task.id} (${task.title})\nModel: ${task.providerInstanceId ?? "?"} / ${task.model ?? "?"}\nReason: ${reason}\nRead thread ${task.workerThreadId} to see why before you decide what to do.`,
-              mode: "queue",
-              createdAt: now,
+          ? yield* makeWorkerFailureOutbox({
+              task,
+              run,
+              failureId: input.runId,
+              reason,
+              nextStep: `Read thread ${task.workerThreadId} to see why before you decide what to do.`,
+              now,
             })
           : undefined;
         const failed = yield* store.failTaskFromNonTerminal({
@@ -8674,9 +8822,55 @@ const make = Effect.fn("BotCollabService.make")(function* (
     yield* maybeRequestWrapUp(bot.id, "memory_upkeep");
   });
 
+  const failDeletedWorkerTask = Effect.fn("BotCollabService.failDeletedWorkerTask")(function* (
+    task: BotTaskRecord,
+    now: string,
+  ) {
+    if (task.workerThreadId === null || !isRunningTaskStatus(task.status)) return;
+    const run = yield* store.getRun(task.runId);
+    const reason = "Worker thread was deleted.";
+    const failed = yield* store.failTaskFromNonTerminal({
+      taskId: task.id,
+      expectedStatuses: ["running", "stuck", "waiting_reply"],
+      ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
+      expectedWorkerThreadId: task.workerThreadId,
+      summary: reason,
+      errorMessage: reason,
+      now,
+      eventType: "task.failed",
+      payload: { reason: "worker_thread_deleted" },
+      outbox: run
+        ? yield* makeWorkerFailureOutbox({
+            task,
+            run,
+            failureId: task.workerThreadId,
+            reason,
+            nextStep: "Check any work left by the worker and retry the task if it is still needed.",
+            now,
+          })
+        : undefined,
+    });
+    if (!failed) return;
+    yield* rollbackAndMaybeClearBaseline(task);
+    yield* releaseItemsFromEndedTask(task, now);
+    yield* scheduleReadyTasks(task.runId);
+    yield* maybeAutoCloseItemsForTask(task.id);
+    yield* flushOutbox;
+    yield* publishSnapshot;
+    if (run) yield* maybeRunPendingWrapUpByThread(run.coordinatorThreadId);
+  });
+
   const handleDomainEvent = Effect.fn("BotCollabService.handleDomainEvent")(function* (
     event: OrchestrationV2DomainEvent,
   ) {
+    // A queue notice is bookkeeping, so it must not revive a stuck worker.
+    if (
+      event.type === "turn-item.updated" &&
+      event.payload.type === "system_notice" &&
+      event.payload.id.startsWith(OUTBOX_QUEUE_NOTICE_PREFIX)
+    ) {
+      return;
+    }
     const now = yield* nowIso;
     if (event.type === "thread.deleted") {
       const bot = yield* store.getBotByHomeThread(event.threadId);
@@ -9157,6 +9351,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     const task = yield* store.getTaskByWorkerThread(event.threadId);
     if (!task) return;
 
+    if (event.type === "thread.deleted") {
+      yield* failDeletedWorkerTask(task, now);
+      return;
+    }
+
     if (event.type === "thread.created" || event.type === "thread.metadata-updated") {
       const worktreePath = event.payload.worktreePath ?? task.worktreePath;
       const branch = event.payload.branch ?? task.branch;
@@ -9539,21 +9738,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (shellRead._tag === "unread") continue;
       if (shellRead._tag === "absent" || shellRead.shell.deletedAt !== null) {
         turnUnreadIds.delete(taskId);
-        const failed = yield* store.failTaskFromNonTerminal({
-          taskId: task.id,
-          expectedStatuses: ["stuck"],
-          ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
-          summary: "Worker thread no longer exists.",
-          errorMessage: "Worker thread deleted.",
-          now,
-        });
-        if (failed) {
-          yield* maybeTriggerPostMergeForRepo(task.repoPath);
-          yield* scheduleReadyTasks(task.runId);
-          yield* releaseItemsFromEndedTask(task, now);
-          yield* maybeAutoCloseItemsForTask(task.id);
-          yield* publishSnapshot;
-        }
+        yield* failDeletedWorkerTask(task, now);
         continue;
       }
       if (shellRead.shell.activeRunId !== null) {
@@ -9625,14 +9810,16 @@ const make = Effect.fn("BotCollabService.make")(function* (
     }
 
     for (const task of activeTasks) {
-      if (task.status !== "running" || task.dispatchId === null) continue;
+      if (!isRunningTaskStatus(task.status)) continue;
       // Takeover owns this run until it has stopped. Silence must not fail it or start another.
       if (task.takeoverState === "stopping") continue;
       const anchorStr = task.lastActivityAt ?? task.updatedAt;
       const lastMs = Date.parse(anchorStr);
-      if (!Number.isFinite(lastMs)) continue;
 
       if (task.workerThreadId === null) {
+        if (task.status !== "running" || task.dispatchId === null || !Number.isFinite(lastMs)) {
+          continue;
+        }
         if (nowMs - lastMs < prepTimeoutMs) continue;
         // The list was read before this pass began: judge the deadline again on the newest anchor.
         const latestPrepTask = yield* store.getTask(task.id);
@@ -9681,25 +9868,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
       if (shellRead._tag === "unread") continue;
       const shell = shellRead._tag === "present" ? shellRead.shell : null;
       if (shell === null || shell.deletedAt !== null) {
-        const failed = yield* store.failTaskFromNonTerminal({
-          taskId: task.id,
-          expectedStatuses: ["running", "stuck", "waiting_reply"],
-          dispatchId: task.dispatchId,
-          summary: "Worker thread no longer exists.",
-          errorMessage: "Worker thread deleted.",
-          now,
-          eventType: "task.failed",
-          payload: { reason: "worker_thread_deleted" },
-        });
-        if (failed) {
-          yield* rollbackAndMaybeClearBaseline(task);
-          yield* releaseItemsFromEndedTask(task, now);
-          yield* scheduleReadyTasks(task.runId);
-          yield* maybeAutoCloseItemsForTask(task.id);
-          yield* publishSnapshot;
-          const deletedRun = yield* store.getRun(task.runId);
-          if (deletedRun) yield* maybeRunPendingWrapUpByThread(deletedRun.coordinatorThreadId);
-        }
+        yield* failDeletedWorkerTask(task, now);
+        continue;
+      }
+      if (task.status !== "running" || task.dispatchId === null || !Number.isFinite(lastMs)) {
         continue;
       }
 
@@ -9967,7 +10139,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
         if (outcome !== "active") continue;
       }
-      if ((task.status === "running" || task.status === "stuck") && task.workerThreadId) {
+      if (isRunningTaskStatus(task.status) && task.workerThreadId) {
         const workerThreadId = ThreadId.make(task.workerThreadId);
         const shellRead = yield* readThreadShell(task.workerThreadId);
         if (shellRead._tag === "unread") {
@@ -9976,21 +10148,14 @@ const make = Effect.fn("BotCollabService.make")(function* (
         }
         const shell = shellRead._tag === "present" ? shellRead.shell : null;
         if (shell === null || shell.deletedAt !== null) {
-          const failed = yield* store.failTaskFromNonTerminal({
-            taskId: task.id,
-            expectedStatuses: ["running", "stuck", "waiting_reply"],
-            ...(task.dispatchId ? { dispatchId: task.dispatchId } : {}),
-            summary: "Worker thread no longer exists.",
-            errorMessage: "Worker thread deleted.",
-            now,
-          });
-          if (failed) {
-            yield* releaseItemsFromEndedTask(task, now);
-            yield* maybeAutoCloseItemsForTask(task.id);
-          }
+          yield* failDeletedWorkerTask(task, now);
           continue;
         }
-        if (shell.activeRunId === null && workIsWithWorker(task)) {
+        if (
+          task.status !== "waiting_reply" &&
+          shell.activeRunId === null &&
+          workIsWithWorker(task)
+        ) {
           const recordsRead = yield* readThreadRecords(
             threadManagement.getThreadRecords(workerThreadId, ["runs"], { latestRunLimit: 3 }),
           );
@@ -10067,7 +10232,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return true;
   };
 
-  const syncTidyTask = Effect.fn("BotCollabService.syncTidyTask")(function* (bot: BotRecord) {
+  // One sync per Bot at a time. Each reads the settings inside the lock, so the last one to run
+  // schedules the latest values.
+  const routineSyncLocks = new Map<string, Semaphore.Semaphore>();
+  const scheduleTidyTask = Effect.fn("BotCollabService.syncTidyTask")(function* (bot: BotRecord) {
     const live = yield* store.getBot(bot.id);
     if (!live || live.deletedAt !== null || deletedBotIds.has(bot.id)) return bot;
     const shell = yield* threadManagement
@@ -10169,7 +10337,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return stored ?? live;
   });
 
-  const syncPatrolTask = Effect.fn("BotCollabService.syncPatrolTask")(function* (bot: BotRecord) {
+  const schedulePatrolTask = Effect.fn("BotCollabService.syncPatrolTask")(function* (
+    bot: BotRecord,
+  ) {
     const live = yield* store.getBot(bot.id);
     if (!live || live.deletedAt !== null || deletedBotIds.has(bot.id)) return bot;
     const shell = yield* threadManagement
@@ -10253,20 +10423,24 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return stored ?? live;
   });
 
+  const syncTidyTask = (bot: BotRecord) =>
+    withKeyedLock(routineSyncLocks, bot.id, scheduleTidyTask(bot));
+  const syncPatrolTask = (bot: BotRecord) =>
+    withKeyedLock(routineSyncLocks, bot.id, schedulePatrolTask(bot));
+
   const setPatrolParked = Effect.fn("BotCollabService.setPatrolParked")(function* (
     bot: BotRecord,
     parked: boolean,
   ) {
     if (bot.patrol.parked === parked) return;
-    const own = yield* rawStore.getBot(bot.id);
-    if (!own) return;
     const stored = yield* store.updateBot({
       botId: bot.id,
-      patrol: { ...own.patrol, parked },
+      patrolPatch: { parked },
       updatedAt: yield* nowIso,
     });
     if (!stored) return;
     yield* syncPatrolTask(stored);
+    yield* store.bumpSnapshot;
     yield* publishSnapshot;
   });
 
@@ -10493,6 +10667,13 @@ const make = Effect.fn("BotCollabService.make")(function* (
     "BotCollabService.routeEventToBot",
   )(
     function* (input) {
+      if (
+        !input.dryRun &&
+        input.tier === "dispatch_worker" &&
+        (yield* store.getRunByEventDedupeKey(input.dedupeKey)) !== null
+      ) {
+        return { tier: "dispatch_worker" as const, wouldWakeCoordinator: false };
+      }
       const bot = yield* store.getBot(input.botId);
       if (!bot || bot.deletedAt !== null || bot.paused || deletedBotIds.has(input.botId)) {
         return {
@@ -10559,10 +10740,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
         yield* dispatch({
           coordinatorThreadId: ThreadId.make(bot.homeThreadId),
           newRun: true,
+          eventDedupeKey: input.dedupeKey,
           objective: input.title,
           tasks: [{ title: input.title, spec: effectivePayload }],
         });
-        yield* wakePatrol(bot.id).pipe(Effect.ignoreCause({ log: true }));
         return { tier: "dispatch_worker" as const, wouldWakeCoordinator: false };
       }
 
@@ -11121,6 +11302,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       return yield* Effect.forever(
         Effect.sleep(Duration.millis(WATCHDOG_CHECK_INTERVAL_MS)).pipe(
           Effect.andThen(flushOutbox),
+          Effect.andThen(checkOutboxQueue()),
           Effect.andThen(runWatchdogPass),
         ),
       );
@@ -11294,11 +11476,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
       readonly tidy: boolean;
     }>,
   ) {
-    yield* store.bumpSnapshot;
     for (const target of targets) {
       if (target.tidy) yield* syncTidyTask(target.bot).pipe(Effect.ignoreCause({ log: true }));
       if (target.patrol) yield* syncPatrolTask(target.bot).pipe(Effect.ignoreCause({ log: true }));
     }
+    // Bumped only now, so no client keeps a snapshot with new settings and old run times.
+    yield* store.bumpSnapshot;
     yield* publishSnapshot;
   });
 
@@ -11350,37 +11533,42 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const resetGlobalDefaults: BotCollabService["Service"]["resetGlobalDefaults"] = Effect.fn(
     "BotCollabService.resetGlobalDefaults",
   )(function* () {
-    return yield* saveGlobalDefaults(() => DEFAULT_BOT_GLOBAL_DEFAULTS);
+    // Repository commands are edited in their own section, so this reset leaves them alone.
+    return yield* saveGlobalDefaults((current) => ({
+      ...DEFAULT_BOT_GLOBAL_DEFAULTS,
+      repoDefaults: current.repoDefaults,
+    }));
   });
 
   const resetBotOverrides: BotCollabService["Service"]["resetBotOverrides"] = Effect.fn(
     "BotCollabService.resetBotOverrides",
   )(function* (input) {
+    if ((input.botId === undefined) !== (input.all === true)) {
+      return yield* makeBotCollabError(
+        "invalid_request",
+        "Send either `botId` for one Bot or `all: true` for every Bot.",
+      );
+    }
     const bots = yield* store.listBots();
     const selected =
       input.botId === undefined ? bots : bots.filter((bot) => bot.id === input.botId);
     if (input.botId !== undefined && selected.length === 0) {
       return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
     }
-    const fields: ReadonlyArray<BotOverrideKey> = input.fields ?? BOT_OVERRIDE_KEYS;
     const targets: Array<{ bot: BotRecord; patrol: boolean; tidy: boolean }> = [];
     for (const bot of selected) {
-      const removed = bot.overrides.filter((key) => fields.includes(key));
-      if (removed.length === 0) continue;
-      const stored = yield* store.updateBot({
+      const removed = yield* store.removeBotOverrides({
         botId: bot.id,
-        overrides: bot.overrides.filter((key) => !fields.includes(key)),
+        keys: input.fields ?? BOT_OVERRIDE_KEYS,
         updatedAt: yield* nowIso,
       });
-      if (!stored) continue;
-      targets.push({
-        bot: stored,
-        patrol: removed.includes("patrol"),
-        tidy: removed.includes("tidy"),
-      });
+      if (removed.length === 0) continue;
+      targets.push({ bot, patrol: removed.includes("patrol"), tidy: removed.includes("tidy") });
     }
     if (targets.length > 0) yield* resyncRoutines(targets);
-    return { ok: true as const, count: targets.length };
+    const reset = new Set(targets.map((target) => target.bot.id));
+    const updated = (yield* store.listBots()).filter((bot) => reset.has(bot.id));
+    return { ok: true as const, count: updated.length, bots: updated };
   });
 
   const resolveBotProjectId = Effect.fn("BotCollabService.resolveBotProjectId")(function* (
@@ -11813,43 +12001,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
       nextProjectId = target;
     }
     const now = yield* nowIso;
-    const nextTidy: BotTidySettings | undefined =
-      input.tidy === undefined ? undefined : applyBotTidyPatch(existing.tidy, input.tidy);
+    const settings = planBotSettingsWrite(existing, input);
     // Editing the schedule or switching the Bot back on starts patrols again.
     const resumesPatrol =
       existing.patrol.parked && (input.patrol !== undefined || input.paused === false);
-    // `focus` is always the Bot's own, so changing only it leaves the schedule following global.
-    const touched: Record<BotOverrideKey, boolean> = {
-      workerModelSelection: input.workerModelSelection !== undefined,
-      patrol: Object.entries(input.patrol ?? {}).some(
-        ([key, value]) => key !== "focus" && value !== undefined,
-      ),
-      tidy: Object.values(input.tidy ?? {}).some((value) => value !== undefined),
-      staleItems: input.staleItems !== undefined || input.staleAfterDays !== undefined,
-      wrapUp: input.wrapUp !== undefined,
-      workLimitMinutes: input.workLimitMinutes !== undefined,
-    };
-    const overrides = BOT_OVERRIDE_KEYS.filter(
-      (key) => touched[key] || existing.overrides.includes(key),
-    );
-    const patrolBase = overrides.includes("patrol")
-      ? existing.patrol
-      : ((yield* rawStore.getBot(input.botId))?.patrol ?? existing.patrol);
-    const patchedPatrol =
-      input.patrol === undefined ? undefined : applyBotPatrolPatch(patrolBase, input.patrol);
-    const nextPatrol: BotPatrolSettings | undefined = resumesPatrol
-      ? { ...(patchedPatrol ?? patrolBase), parked: false }
-      : patchedPatrol;
-    const existingStaleItems =
-      existing.staleItems ?? decodeBotStaleItemsSettings(undefined, existing.staleAfterDays);
-    const nextStaleItems =
-      input.staleItems !== undefined
-        ? applyBotStaleItemsPatch(existingStaleItems, input.staleItems)
-        : input.staleAfterDays === undefined
-          ? undefined
-          : input.staleAfterDays === null
-            ? { on: false, days: existingStaleItems.days }
-            : { on: true, days: input.staleAfterDays };
     const stored = yield* store.updateBot({
       botId: input.botId,
       name: nextName,
@@ -11859,20 +12014,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
       projectId: nextProjectId,
       paused: input.paused,
       role: input.role,
-      tidy: nextTidy,
-      patrol: nextPatrol,
-      workerModelSelection: input.workerModelSelection,
-      staleAfterDays: input.staleAfterDays,
-      staleItems: nextStaleItems,
-      wrapUp:
-        input.wrapUp === undefined
-          ? undefined
-          : applyBotWrapUpPatch(existing.wrapUp ?? DEFAULT_BOT_WRAP_UP, input.wrapUp),
-      workLimitMinutes:
-        input.workLimitMinutes === undefined
-          ? undefined
-          : Math.min(1440, Math.max(0, input.workLimitMinutes)),
-      overrides,
+      ...settings,
+      patrolPatch: { ...settings.patrolPatch, ...(resumesPatrol ? { parked: false } : {}) },
       updatedAt: now,
     });
     if (!stored) {
@@ -11926,6 +12069,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       const run = yield* store.getActiveRunByCoordinator(updated.homeThreadId);
       if (run) yield* scheduleReadyTasks(run.id).pipe(Effect.ignoreCause({ log: true }));
     }
+    yield* store.bumpSnapshot;
     yield* publishSnapshot;
     if (Result.isFailure(tidySync)) {
       return yield* tidySync.failure;
@@ -13582,9 +13726,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
       before.paused = false;
       after.paused = true;
     }
-    if (input.patrol !== undefined) {
-      before.patrol = patrolScheduleOf(target.patrol);
-      after.patrol = input.patrol;
+    const patrolChange =
+      input.patrol === undefined ? null : patrolFieldChanges(target.patrol, input.patrol);
+    if (patrolChange !== null) {
+      before.patrol = patrolChange.before;
+      before.patrolOverridden = target.overrides.includes("patrol");
+      after.patrol = patrolChange.after;
     }
     if (input.soul !== undefined) {
       const writtenSoul = BotHome.persistedBotFileText(input.soul);
@@ -13739,12 +13886,29 @@ const make = Effect.fn("BotCollabService.make")(function* (
       }
     }
     const before = change.before;
+    // Only what the lead really changed goes back; older records hold the whole schedule.
+    const reverted =
+      before.patrol === undefined || change.after.patrol === undefined
+        ? null
+        : patrolFieldChanges(
+            applyBotPatrolPatch(DEFAULT_BOT_PATROL, before.patrol),
+            change.after.patrol,
+          );
+    const restoresInheritance =
+      before.patrolOverridden === false &&
+      reverted !== null &&
+      Object.keys(reverted.before).some((key) => key !== "focus");
+    const patrolRestore = !restoresInheritance
+      ? reverted?.before
+      : reverted.before.focus === undefined
+        ? undefined
+        : { focus: reverted.before.focus };
     if (
       before.name !== undefined ||
       before.description !== undefined ||
       before.avatarColor !== undefined ||
       before.paused !== undefined ||
-      before.patrol !== undefined
+      patrolRestore !== undefined
     ) {
       yield* updateBot({
         botId: target.id,
@@ -13752,8 +13916,12 @@ const make = Effect.fn("BotCollabService.make")(function* (
         ...(before.description !== undefined ? { description: before.description } : {}),
         ...(before.avatarColor !== undefined ? { avatarPatch: { color: before.avatarColor } } : {}),
         ...(before.paused !== undefined ? { paused: before.paused } : {}),
-        ...(before.patrol !== undefined ? { patrol: before.patrol } : {}),
+        ...(patrolRestore !== undefined ? { patrol: patrolRestore } : {}),
       });
+    }
+    if (restoresInheritance) {
+      yield* resetBotOverrides({ botId: target.id, fields: ["patrol"] });
+      yield* wakePatrol(target.id).pipe(Effect.ignoreCause({ log: true }));
     }
     const now = yield* nowIso;
     yield* store.markTeamChangeUndone({ changeId: change.id, now });

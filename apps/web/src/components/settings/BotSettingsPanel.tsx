@@ -13,7 +13,11 @@ export function BotSettingsPanel({ environmentId }: { readonly environmentId: En
   return (
     <SettingsPageContainer>
       <BotGlobalDefaultsSettings environmentId={environmentId} store={store} readOnly={readOnly} />
-      <BotOverridesSettings environmentId={environmentId} readOnly={readOnly} />
+      <BotOverridesSettings
+        environmentId={environmentId}
+        readOnly={readOnly}
+        unsupported={store.unsupported}
+      />
       <BotModelRoutingSettings environmentId={environmentId} readOnly={readOnly} />
       <BotProjectSettings
         environmentId={environmentId}

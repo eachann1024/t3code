@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { BotAvatar } from "../../bot-collab/BotAvatar";
 import { resetBotOverrides, useBotCollabState } from "../../bot-collab/botCollabClient";
+import { useEnvironments } from "../../state/environments";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -15,15 +16,15 @@ import {
 } from "../ui/alert-dialog";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import { toastManager } from "../ui/toast";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
+import { settingsScopeEnvironmentLabel } from "./settingsScopeAxis";
 import { useSearchableSetting } from "./settingsSearch";
 
 const OVERRIDE_LABELS: Readonly<Record<BotOverrideKey, string>> = {
   workerModelSelection: msg("Worker model"),
   patrol: msg("Patrol"),
   tidy: msg("Memory upkeep"),
-  staleItems: msg("Stale items"),
+  staleItems: msg("Expired item cleanup"),
   wrapUp: msg("Auto wrap-up"),
   workLimitMinutes: msg("Work time limit"),
 };
@@ -32,9 +33,12 @@ const OVERRIDE_LABELS: Readonly<Record<BotOverrideKey, string>> = {
 export function BotOverridesSettings({
   environmentId,
   readOnly,
+  unsupported,
 }: {
   readonly environmentId: EnvironmentId;
   readonly readOnly: boolean;
+  /** The server has no global defaults to inherit. */
+  readonly unsupported: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -42,20 +46,44 @@ export function BotOverridesSettings({
   const { snapshot, connected } = useBotCollabState(environmentId);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const bots = (snapshot.bots ?? []).filter(
-    (bot) => bot.deletedAt === null && bot.overrides.length > 0,
-  );
+  const [failure, setFailure] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly botId: string | undefined;
+  } | null>(null);
+  const { environments } = useEnvironments();
+  const environment = environments.find((candidate) => candidate.environmentId === environmentId);
+  const environmentName = environment
+    ? settingsScopeEnvironmentLabel(environment, environments)
+    : environmentId;
+  const liveBots = (snapshot.bots ?? []).filter((bot) => bot.deletedAt === null);
+  const inheritanceUnsupported = unsupported || liveBots.some((bot) => bot.overrides === null);
+  const bots = inheritanceUnsupported
+    ? []
+    : liveBots.flatMap((bot) =>
+        bot.overrides && bot.overrides.length > 0 ? [{ ...bot, overrides: bot.overrides }] : [],
+      );
 
   const reset = (botId?: string) => {
     setBusy(true);
-    void resetBotOverrides(environmentId, botId === undefined ? {} : { botId }).then(
-      () => setBusy(false),
+    setFailure(null);
+    void resetBotOverrides(environmentId, botId === undefined ? { all: true } : { botId }).then(
+      (result) => {
+        setBusy(false);
+        if (result.refreshError !== null) {
+          setFailure({
+            title: gt("Reset saved, but the Bot list could not be refreshed"),
+            message: result.refreshError,
+            botId,
+          });
+        }
+      },
       (error: unknown) => {
         setBusy(false);
-        toastManager.add({
-          type: "error",
-          title: gt("Could not save"),
-          description: error instanceof Error ? error.message : String(error),
+        setFailure({
+          title: gt("Could not follow the global setting"),
+          message: error instanceof Error ? error.message : String(error),
+          botId,
         });
       },
     );
@@ -76,7 +104,26 @@ export function BotOverridesSettings({
         </Button>
       }
     >
-      {bots.length === 0 ? (
+      {failure ? (
+        <SettingsRow
+          title={failure.title}
+          description={failure.message}
+          control={
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={readOnly || busy}
+              onClick={() => reset(failure.botId)}
+            >
+              {gt("Retry")}
+            </Button>
+          }
+        />
+      ) : null}
+      {inheritanceUnsupported ? (
+        <SettingsRow title={gt("Update the server to see which Bots differ")} />
+      ) : bots.length === 0 ? (
         <SettingsRow
           title={
             connected || snapshot.bots?.length
@@ -120,9 +167,16 @@ export function BotOverridesSettings({
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>{gt("Reset all Bots to the global defaults?")}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {gt("Reset all Bots in {environment} to the global defaults?", {
+                environment: environmentName,
+              })}
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              {gt("Every setting a Bot set for itself is cleared. This cannot be undone.")}
+              {gt(
+                "Every setting a Bot in {environment} set for itself is cleared. This cannot be undone.",
+                { environment: environmentName },
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

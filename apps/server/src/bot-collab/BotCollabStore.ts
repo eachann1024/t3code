@@ -148,18 +148,25 @@ export class BotCollabStore extends Context.Service<
       readonly projectId?: string | undefined;
       readonly homeThreadId?: string | undefined;
       readonly homeDir?: string | undefined;
-      readonly tidy?: BotTidySettings | undefined;
-      readonly patrol?: BotPatrolSettings | undefined;
+      /** Merged over the stored row inside the write, so runtime fields saved meanwhile survive. */
+      readonly tidyPatch?: Partial<BotTidySettings> | undefined;
+      readonly patrolPatch?: Partial<BotPatrolSettings> | undefined;
       readonly workerModelSelection?: ModelSelection | null | undefined;
       readonly staleAfterDays?: BotStaleAfterDays | undefined;
       readonly staleItems?: BotStaleItemsSettings | undefined;
       readonly wrapUp?: BotWrapUpSettings | undefined;
       readonly workLimitMinutes?: number | undefined;
-      readonly overrides?: ReadonlyArray<BotOverrideKey> | undefined;
+      readonly addOverrides?: ReadonlyArray<BotOverrideKey> | undefined;
       readonly paused?: boolean | undefined;
       readonly role?: BotRole | undefined;
       readonly updatedAt: string;
     }) => Effect.Effect<BotRecord | null>;
+    /** Returns the keys it removed. Leaves the snapshot bump to the caller. */
+    readonly removeBotOverrides: (input: {
+      readonly botId: string;
+      readonly keys: ReadonlyArray<BotOverrideKey>;
+      readonly updatedAt: string;
+    }) => Effect.Effect<ReadonlyArray<BotOverrideKey>>;
     readonly insertTeamChange: (change: BotTeamChangeRecord) => Effect.Effect<BotTeamChangeRecord>;
     readonly getTeamChange: (changeId: string) => Effect.Effect<BotTeamChangeRecord | null>;
     readonly listTeamChanges: (limit: number) => Effect.Effect<ReadonlyArray<BotTeamChangeRecord>>;
@@ -353,6 +360,7 @@ export class BotCollabStore extends Context.Service<
 
     // Runs, Tasks, Questions, Gates, Events, Outbox, Checkpoints
     readonly getRun: (runId: string) => Effect.Effect<BotRunRecord | null>;
+    readonly getRunByEventDedupeKey: (dedupeKey: string) => Effect.Effect<BotRunRecord | null>;
     readonly getActiveRunByCoordinator: (
       coordinatorThreadId: string,
     ) => Effect.Effect<BotRunRecord | null>;
@@ -384,11 +392,13 @@ export class BotCollabStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly listInterruptedLaunches: () => Effect.Effect<ReadonlyArray<BotTaskRecord>>;
     readonly createDispatchBatch: (input: {
-      readonly createRun?: BotRunRecord | undefined;
+      readonly createRun?:
+        | (BotRunRecord & { readonly eventDedupeKey?: string | undefined })
+        | undefined;
       readonly reactivateRunId?: string | undefined;
       readonly gates: ReadonlyArray<BotGateRecord>;
       readonly tasks: ReadonlyArray<BotTaskRecord>;
-      readonly itemLinks?: ReadonlyArray<DispatchItemLink> | undefined;
+      readonly prepareItemLinks: Effect.Effect<ReadonlyArray<DispatchItemLink>>;
       readonly now: string;
     }) => Effect.Effect<DispatchBatchResult>;
     /** Starts a queued task whose dependencies are done. Overlapping scopes do not block it. */
@@ -427,6 +437,7 @@ export class BotCollabStore extends Context.Service<
       readonly taskId: string;
       readonly expectedStatuses: ReadonlyArray<BotTaskStatus>;
       readonly dispatchId?: string | undefined;
+      readonly expectedWorkerThreadId?: string | undefined;
       readonly summary: string;
       readonly errorMessage: string;
       readonly now: string;
@@ -841,6 +852,19 @@ export class BotCollabStore extends Context.Service<
     readonly claimOutboxSend: (id: string) => Effect.Effect<string | null>;
     readonly listPendingOutbox: (nowMs: number) => Effect.Effect<ReadonlyArray<BotOutboxRecord>>;
     readonly markOutboxDelivered: (id: string, now: string) => Effect.Effect<void>;
+    readonly listStalledOutbox: (before: string) => Effect.Effect<
+      ReadonlyArray<{
+        readonly id: string;
+        readonly taskId: string | null;
+        readonly targetThreadId: string;
+        readonly noticeThreadId: string;
+        readonly noticeRunId: string | null;
+        readonly queuedRunId: string;
+        readonly activeAttemptId: string;
+        readonly alreadyNoticed: boolean;
+      }>
+    >;
+    readonly markOutboxQueueNoticed: (id: string, now: string) => Effect.Effect<void>;
     readonly markOutboxRetry: (
       id: string,
       error: string,

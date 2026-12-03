@@ -1,6 +1,14 @@
-import type { ScheduledTaskFilterCombinator, ScheduledTaskWebhookFilter } from "@t3tools/contracts";
+import type {
+  ScheduledTask,
+  ScheduledTaskFilterCombinator,
+  ScheduledTaskWebhookFilter,
+} from "@t3tools/contracts";
 
-import { webhookExpressionResolver, type WebhookRequest } from "./webhookTemplate.ts";
+import {
+  parseWebhookBody,
+  webhookExpressionResolver,
+  type WebhookRequest,
+} from "./webhookTemplate.ts";
 
 export interface EventFilterPayload {
   readonly body?: unknown;
@@ -54,11 +62,21 @@ function isWebhookRequest(input: FilterableEventInput): input is WebhookRequest 
 function createFilterExpressionResolver(
   input: FilterableEventInput,
 ): (expression: string) => unknown {
-  const webhookResolve = isWebhookRequest(input) ? webhookExpressionResolver(input) : null;
+  const request = isWebhookRequest(input) ? input : null;
+  const webhookResolve = request === null ? null : webhookExpressionResolver(request);
   const payload = input as EventFilterPayload;
+  let webhookEvent: { readonly body: unknown } | undefined;
 
   return (expression) => {
     const [root, ...segments] = expression.split(".");
+    if (root === "event" && request !== null) {
+      const body = (webhookEvent ??= { body: parseWebhookBody(request) }).body;
+      return segments.length === 0
+        ? body === undefined
+          ? request.bodyText
+          : body
+        : lookup(body, segments);
+    }
     if (root === "event" || root === "diff" || root === "prev") {
       const rootValue = payload[root];
       return segments.length === 0 ? rootValue : lookup(rootValue, segments);
@@ -200,6 +218,27 @@ export function findFailedWebhookFilter(
     if (!matchesWebhookFilter(filter, resolve(filter.path))) return { index, path: filter.path };
   }
   return null;
+}
+
+export function findFailedTaskEventFilter(
+  task: ScheduledTask,
+  input: FilterableEventInput,
+): FailedWebhookFilter | null {
+  const scheduleFilters = task.schedule.type === "webhook" ? (task.schedule.filters ?? []) : [];
+  const failedScheduleFilter = findFailedWebhookFilter(
+    scheduleFilters,
+    input,
+    task.eventFilterCombinator,
+  );
+  if (failedScheduleFilter !== null) return failedScheduleFilter;
+  const failedEventFilter = findFailedWebhookFilter(
+    task.eventFilters ?? [],
+    input,
+    task.eventFilterCombinator,
+  );
+  return failedEventFilter === null
+    ? null
+    : { ...failedEventFilter, index: scheduleFilters.length + failedEventFilter.index };
 }
 
 /** Filters are numbered from 1, in the order the settings form lists them. */

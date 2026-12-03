@@ -555,12 +555,12 @@ export interface BotGlobalDefaults {
   };
 }
 
-function pickGlobalPatrol(patrol: BotPatrolSettings): BotGlobalDefaults["patrol"] {
+export function pickGlobalPatrol(patrol: BotPatrolSettings): BotGlobalDefaults["patrol"] {
   const { on, mode, intervalHours, from, to, times, days } = patrol;
   return { on, mode, intervalHours, from, to, times, days };
 }
 
-function pickGlobalTidy(tidy: BotTidySettings): BotGlobalDefaults["tidy"] {
+export function pickGlobalTidy(tidy: BotTidySettings): BotGlobalDefaults["tidy"] {
   const { on, timeOfDay, days, modelSelection } = tidy;
   return { on, timeOfDay, days, modelSelection };
 }
@@ -602,10 +602,50 @@ export function decodeBotGlobalDefaults(raw: unknown): BotGlobalDefaults {
   };
 }
 
+/** What a client may send to change the global defaults; every level may be partial. */
+export const BotGlobalDefaultsPatch = Schema.Struct({
+  workerModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  patrol: Schema.optional(
+    Schema.Struct({
+      on: BotPatrolUpdatePatch.fields.on,
+      mode: BotPatrolUpdatePatch.fields.mode,
+      intervalHours: BotPatrolUpdatePatch.fields.intervalHours,
+      from: BotPatrolUpdatePatch.fields.from,
+      to: BotPatrolUpdatePatch.fields.to,
+      times: BotPatrolUpdatePatch.fields.times,
+      days: Schema.optional(Schema.Array(BotWeekday)),
+    }),
+  ),
+  tidy: Schema.optional(
+    Schema.Struct({
+      on: BotTidyUpdatePatch.fields.on,
+      timeOfDay: BotTidyUpdatePatch.fields.timeOfDay,
+      days: BotTidyUpdatePatch.fields.days,
+      modelSelection: BotTidyUpdatePatch.fields.modelSelection,
+    }),
+  ),
+  staleItems: Schema.optional(BotStaleItemsUpdatePatch),
+  wrapUp: Schema.optional(BotWrapUpUpdatePatch),
+  workLimitMinutes: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1440 })),
+  ),
+  maxParallelWorkers: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: BOT_MAX_PARALLEL_WORKERS_MAX })),
+  ),
+  repoDefaults: Schema.optional(
+    Schema.Struct({
+      checkCommand: Schema.optional(Schema.String),
+      installCommand: Schema.optional(Schema.String),
+      prebuildCommand: Schema.optional(Schema.String),
+    }),
+  ),
+});
+export type BotGlobalDefaultsPatch = typeof BotGlobalDefaultsPatch.Type;
+
 /** Merges each sub-object one level deep, so a patch may carry only the fields that change. */
 export function applyBotGlobalDefaultsPatch(
   current: BotGlobalDefaults,
-  patch: Partial<BotGlobalDefaults>,
+  patch: BotGlobalDefaultsPatch,
 ): BotGlobalDefaults {
   return decodeBotGlobalDefaults({
     workerModelSelection:

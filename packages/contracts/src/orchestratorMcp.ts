@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import * as Struct from "effect/Struct";
 
 import { AuthMcpClientAccess } from "./auth.ts";
 import {
@@ -23,6 +24,7 @@ import {
 import {
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
+  ScheduledTaskUpsertInput,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
@@ -723,7 +725,23 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
 
+export const ORCHESTRATOR_MCP_SCHEDULED_TASK_EVENT_KEYS = [
+  "eventSource",
+  "eventFilters",
+  "eventFilterCombinator",
+  "cooldownSeconds",
+  "semanticGate",
+  "targetBotId",
+  "botActionTier",
+] as const;
+
+const scheduledTaskEventFields = Struct.pick(
+  ScheduledTaskUpsertInput.fields,
+  ORCHESTRATOR_MCP_SCHEDULED_TASK_EVENT_KEYS,
+);
+
 export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
+  ...scheduledTaskEventFields,
   environmentId: OrchestratorMcpEnvironmentTarget,
   projectId: OrchestratorMcpProjectTarget,
   prompt: OrchestratorMcpPrompt,
@@ -757,6 +775,14 @@ export type OrchestratorMcpSaveScheduledTaskInput =
   typeof OrchestratorMcpSaveScheduledTaskInput.Type;
 
 export const OrchestratorMcpScheduledTask = Schema.Struct({
+  ...scheduledTaskEventFields,
+  eventSource: scheduledTaskEventFields.eventSource.annotate({
+    description:
+      "Polling source summary. HTTP URLs show only the origin. Request values are omitted.",
+  }),
+  botActionTier: scheduledTaskEventFields.botActionTier.annotate({
+    description: "When unset, a bound Bot uses wake_coordinator.",
+  }),
   scheduledTaskId: ScheduledTaskId,
   title: Schema.String,
   prompt: Schema.String,
@@ -800,6 +826,7 @@ export type OrchestratorMcpListScheduledTasksResult =
   typeof OrchestratorMcpListScheduledTasksResult.Type;
 
 export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
+  ...scheduledTaskEventFields,
   environmentId: OrchestratorMcpEnvironmentTarget,
   scheduledTaskId: ScheduledTaskId,
   prompt: Schema.optional(OrchestratorMcpPrompt),

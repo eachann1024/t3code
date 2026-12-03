@@ -1,4 +1,5 @@
 import {
+  BOT_OVERRIDE_KEYS,
   DEFAULT_BOT_STALE_ITEMS,
   decodeBotStaleItemsSettings,
   type BotStaleItemsSettings,
@@ -234,8 +235,8 @@ export const makeBotsOps = (ctx: StoreCtx) => {
               projectId: input.projectId ?? existing.projectId,
               homeThreadId: input.homeThreadId ?? existing.homeThreadId,
               homeDir: input.homeDir ?? existing.homeDir,
-              tidy: input.tidy ?? existing.tidy,
-              patrol: input.patrol ?? existing.patrol,
+              tidy: { ...existing.tidy, ...input.tidyPatch },
+              patrol: { ...existing.patrol, ...input.patrolPatch },
               workerModelSelection:
                 input.workerModelSelection === undefined
                   ? existing.workerModelSelection
@@ -244,7 +245,9 @@ export const makeBotsOps = (ctx: StoreCtx) => {
               staleItems: nextStaleItems,
               wrapUp: input.wrapUp ?? existing.wrapUp,
               workLimitMinutes: input.workLimitMinutes ?? existing.workLimitMinutes ?? 0,
-              overrides: input.overrides ?? existing.overrides,
+              overrides: BOT_OVERRIDE_KEYS.filter(
+                (key) => existing.overrides.includes(key) || input.addOverrides?.includes(key),
+              ),
               paused: input.paused ?? existing.paused,
               role: input.role ?? existing.role ?? "member",
               updatedAt: input.updatedAt,
@@ -294,6 +297,35 @@ export const makeBotsOps = (ctx: StoreCtx) => {
       return next;
     },
   );
+
+  const removeBotOverrides: BotCollabStore["Service"]["removeBotOverrides"] = Effect.fn(
+    "BotCollabStore.removeBotOverrides",
+  )(function* (input) {
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawBotRow>`
+            SELECT * FROM bot_collab_bots
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+            LIMIT 1
+          `;
+          const existing = rows[0] ? decodeBot(rows[0]) : null;
+          if (!existing) return [];
+          const removed = existing.overrides.filter((key) => input.keys.includes(key));
+          if (removed.length === 0) return removed;
+          yield* sql`
+            UPDATE bot_collab_bots
+            SET overrides_json = ${encodeJson(
+              existing.overrides.filter((key) => !input.keys.includes(key)),
+            )},
+                updated_at = ${input.updatedAt}
+            WHERE id = ${input.botId} AND deleted_at IS NULL
+          `;
+          return removed;
+        }),
+      )
+      .pipe(Effect.orDie);
+  });
 
   const recordTidyRunCompletion: BotCollabStore["Service"]["recordTidyRunCompletion"] = Effect.fn(
     "BotCollabStore.recordTidyRunCompletion",
@@ -430,6 +462,7 @@ export const makeBotsOps = (ctx: StoreCtx) => {
     insertBot,
     reorderBots,
     updateBot,
+    removeBotOverrides,
     insertTeamChange,
     getTeamChange,
     listTeamChanges,
