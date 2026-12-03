@@ -316,11 +316,7 @@ function computeTargetInputHash({
       ];
       break;
     case "desktop":
-      inputEntries = [
-        ...commonRootEntries,
-        ...resolveTransitiveDirs(packages, "@t3tools/desktop"),
-        "native/apple-speech",
-      ];
+      inputEntries = [...commonRootEntries, ...resolveTransitiveDirs(packages, "@t3tools/desktop")];
       break;
   }
 
@@ -535,7 +531,6 @@ function computeDesktopBaseInputHash({
     "scripts/prepare-server-compile-cache.cjs",
     "scripts/update-release-package-versions.ts",
     "scripts/sign-macos.ts",
-    "native/apple-speech",
     "assets",
     "patches",
     "apps/desktop/resources",
@@ -693,24 +688,14 @@ async function runBuildUnit({
       return;
     case "desktop": {
       const desktopDir = NodePath.join(repoRoot, "apps/desktop");
-      await Promise.all([
-        runCommand({
-          label: "desktop (apple-speech)",
-          command: process.execPath,
-          args: ["scripts/build-apple-speech.mjs"],
-          cwd: desktopDir,
-          baseEnv,
-          verbose,
-        }),
-        runCommand({
-          label: "desktop (preview-annotation-css)",
-          command: process.execPath,
-          args: ["scripts/build-preview-annotation-css.mjs"],
-          cwd: desktopDir,
-          baseEnv,
-          verbose,
-        }),
-      ]);
+      await runCommand({
+        label: "desktop (preview-annotation-css)",
+        command: process.execPath,
+        args: ["scripts/build-preview-annotation-css.mjs"],
+        cwd: desktopDir,
+        baseEnv,
+        verbose,
+      });
       await runCommand({
         label: "desktop (vp pack)",
         command: vpBin,
