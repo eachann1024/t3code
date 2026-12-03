@@ -6,6 +6,7 @@ import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
 import { BotSettingsDialog } from "../bot-collab/BotDialogs";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { openBotDemand } from "../bot-collab/BotDemandCard";
+import { isBotNoticeText } from "../bot-collab/botNotice";
 import { requestBotQuickAskFocus, submitBotQuickAsk } from "../bot-collab/BotQuickAskPane";
 import { triggerBotWrapUp } from "../bot-collab/botCollabClient";
 import type { BotSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -3523,6 +3524,7 @@ export default function ChatView(props: ChatViewProps) {
           onEditQueuedRun={queuedRunEdit.beginEdit}
           onCancelEdit={queuedRunEdit.cancelEdit}
           timestampFormat={timestampFormat}
+          hideBotNotices={activeBot !== null}
           onOpenThread={onOpenRelatedThreadStable}
           onImageExpand={onExpandTimelineImageStable}
         />
@@ -3573,7 +3575,15 @@ export default function ChatView(props: ChatViewProps) {
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   const hasThreadNow =
     attentionNow !== null || workNow !== null || goalNow !== null || shownThreadSyncPhase !== null;
-  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
+  const queuedRunCount = serverProjection
+    ? getUserQueuedThreadRuns(serverProjection).filter((run) => {
+        if (activeBot === null) return true;
+        const message = serverProjection.messages.find(
+          (candidate) => candidate.id === run.userMessageId,
+        );
+        return message === undefined || !isBotNoticeText(message.text);
+      }).length
+    : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
   const hasQueuedTurns =

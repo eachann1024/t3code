@@ -25,8 +25,11 @@ const NOTICE_HEADER_PREFIXES = [
   "[Peer Bot Reply from ",
   "[Peer Bot Handover from ",
   "[Peer Bot Ask from ",
+  "[Handover finished by ",
+  "[Handover dropped by ",
   "[Wrap-up blocked ",
   "[Wrap-up · ",
+  "[Context rebuilt · ",
   "[Event: ",
 ];
 
