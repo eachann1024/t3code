@@ -49,6 +49,11 @@ import {
   type RuntimeMode,
   type ScheduledTask,
   type ServerProvider,
+  applyBotGlobalDefaultsPatch,
+  BOT_OVERRIDE_KEYS,
+  DEFAULT_BOT_GLOBAL_DEFAULTS,
+  type BotGlobalDefaults,
+  type BotOverrideKey,
 } from "@t3tools/contracts";
 import {
   BOT_STUCK_REWAKE_MAX,
@@ -105,6 +110,11 @@ import { forkParked } from "../serverActivation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as BotAvatarImage from "./BotAvatarImage.ts";
 import * as BotCollabStore from "./BotCollabStore.ts";
+import {
+  readBotGlobalDefaults,
+  resolveEffectiveBot,
+  writeBotGlobalDefaults,
+} from "./BotGlobalDefaults.ts";
 import * as BotHome from "./BotHome.ts";
 import * as BotLegacyMigration from "./BotLegacyMigration.ts";
 import { ownerStartedTurn } from "./BotTurnOrigin.ts";
@@ -126,7 +136,6 @@ import {
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
-  defaultRepoSettings,
   workIsWithWorker,
   type BotRepoSettings,
 } from "./types.ts";
@@ -781,7 +790,27 @@ export class BotCollabService extends Context.Service<
       readonly runId?: string | undefined;
     }) => Effect.Effect<BotStatusExtras, BotCollabError>;
     readonly setRepoSettings: (input: BotRepoSettings) => Effect.Effect<BotRepoSettings>;
-    readonly listRepoSettings: () => Effect.Effect<ReadonlyArray<BotRepoSettings>>;
+    readonly listRepoSettings: () => Effect.Effect<
+      ReadonlyArray<BotRepoSettings & { readonly isOverride: boolean }>
+    >;
+    readonly resetRepoSettings: (input: {
+      readonly repoPath: string;
+    }) => Effect.Effect<{ readonly ok: true }>;
+    readonly getGlobalDefaults: () => Effect.Effect<{
+      readonly globalDefaults: BotGlobalDefaults;
+      readonly builtInDefaults: BotGlobalDefaults;
+    }>;
+    readonly updateGlobalDefaults: (input: {
+      readonly patch: Partial<BotGlobalDefaults>;
+    }) => Effect.Effect<{ readonly globalDefaults: BotGlobalDefaults }, BotCollabError>;
+    readonly resetGlobalDefaults: () => Effect.Effect<
+      { readonly globalDefaults: BotGlobalDefaults },
+      BotCollabError
+    >;
+    readonly resetBotOverrides: (input: {
+      readonly botId?: string | undefined;
+      readonly fields?: ReadonlyArray<BotOverrideKey> | undefined;
+    }) => Effect.Effect<{ readonly ok: true; readonly count: number }, BotCollabError>;
     readonly subscribeChanges: Stream.Stream<BotCollabSnapshot>;
     readonly subscribeWithSnapshot: Stream.Stream<BotCollabSnapshot>;
     readonly dispatch: (
@@ -1004,7 +1033,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
 ) {
   const downloadAvatarImage =
     serviceOptions?.downloadAvatarImage ?? BotAvatarImage.downloadAndShrinkAvatarImage;
-  const store = yield* BotCollabStore.BotCollabStore;
+  const rawStore = yield* BotCollabStore.BotCollabStore;
   const projects = yield* ProjectService.ProjectService;
   const managedFoldersOption = yield* Effect.serviceOption(
     ManagedProjectFolders.ManagedProjectFolders,
@@ -1036,6 +1065,59 @@ const make = Effect.fn("BotCollabService.make")(function* (
     secretsDir: serverConfig.secretsDir,
   });
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+
+  const readGlobalDefaults = readBotGlobalDefaults(fs, pathService, serverConfig.stateDir);
+  const effectiveBots = (bots: ReadonlyArray<BotRecord>) =>
+    readGlobalDefaults.pipe(
+      Effect.map((defaults) => bots.map((bot) => resolveEffectiveBot(bot, defaults))),
+    );
+  const effectiveStoredBot = (bot: BotRecord) =>
+    readGlobalDefaults.pipe(Effect.map((defaults) => resolveEffectiveBot(bot, defaults)));
+  const effectiveBot = (bot: BotRecord | null) =>
+    bot === null ? Effect.succeed(null) : effectiveStoredBot(bot);
+  // Every Bot read here sees the settings it runs with; `rawStore` holds only the Bot's own.
+  // Untraced: the store operation underneath already has the span.
+  const store = BotCollabStore.BotCollabStore.of({
+    ...rawStore,
+    getBot: Effect.fnUntraced(function* (botId: string) {
+      return yield* effectiveBot(yield* rawStore.getBot(botId));
+    }),
+    getBotByHomeThread: Effect.fnUntraced(function* (threadId: string) {
+      return yield* effectiveBot(yield* rawStore.getBotByHomeThread(threadId));
+    }),
+    listBots: Effect.fnUntraced(function* () {
+      return yield* effectiveBots(yield* rawStore.listBots());
+    }),
+    insertBot: Effect.fnUntraced(function* (bot: BotRecord) {
+      return yield* effectiveStoredBot(yield* rawStore.insertBot(bot));
+    }),
+    updateBot: Effect.fnUntraced(function* (
+      input: Parameters<BotCollabStore.BotCollabStore["Service"]["updateBot"]>[0],
+    ) {
+      return yield* effectiveBot(yield* rawStore.updateBot(input));
+    }),
+    recordTidyRunCompletion: Effect.fnUntraced(function* (
+      input: Parameters<BotCollabStore.BotCollabStore["Service"]["recordTidyRunCompletion"]>[0],
+    ) {
+      return yield* effectiveBot(yield* rawStore.recordTidyRunCompletion(input));
+    }),
+    recordPatrolRunCompletion: Effect.fnUntraced(function* (
+      input: Parameters<BotCollabStore.BotCollabStore["Service"]["recordPatrolRunCompletion"]>[0],
+    ) {
+      return yield* effectiveBot(yield* rawStore.recordPatrolRunCompletion(input));
+    }),
+    setRoutineTaskId: Effect.fnUntraced(function* (
+      input: Parameters<BotCollabStore.BotCollabStore["Service"]["setRoutineTaskId"]>[0],
+    ) {
+      return yield* effectiveBot(yield* rawStore.setRoutineTaskId(input));
+    }),
+    getSnapshot: Effect.fnUntraced(function* (
+      filter?: Parameters<BotCollabStore.BotCollabStore["Service"]["getSnapshot"]>[0],
+    ) {
+      const snapshot = yield* rawStore.getSnapshot(filter);
+      return { ...snapshot, bots: yield* effectiveBots(snapshot.bots) };
+    }),
+  });
 
   const activePatrolTimelineByBotId = new Map<string, string>();
   /** Bots whose last patrol reported nothing found; cleared by any later activity. */
@@ -4891,7 +4973,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
   const repoSettingsFor = Effect.fn("BotCollabService.repoSettingsFor")(function* (
     repoPath: string,
   ) {
-    return (yield* store.getRepoSettings(repoPath)) ?? defaultRepoSettings(repoPath);
+    const own = yield* store.getRepoSettings(repoPath);
+    return own ?? { repoPath, ...(yield* readGlobalDefaults).repoDefaults };
   });
 
   const hasCjk = (...texts: ReadonlyArray<string | null | undefined>) =>
@@ -10106,9 +10189,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     parked: boolean,
   ) {
     if (bot.patrol.parked === parked) return;
+    const own = yield* rawStore.getBot(bot.id);
+    if (!own) return;
     const stored = yield* store.updateBot({
       botId: bot.id,
-      patrol: { ...bot.patrol, parked },
+      patrol: { ...own.patrol, parked },
       updatedAt: yield* nowIso,
     });
     if (!stored) return;
@@ -11106,16 +11191,127 @@ const make = Effect.fn("BotCollabService.make")(function* (
     return settings;
   });
 
-  /** Every project a Bot has worked in, with its settings (off and empty until set). */
+  /** Every project a Bot has worked in, with the commands it runs and whether they are its own. */
   const listRepoSettings: BotCollabService["Service"]["listRepoSettings"] = Effect.fn(
     "BotCollabService.listRepoSettings",
   )(function* () {
     const saved = yield* store.listRepoSettings();
     const known = new Set(saved.map((row) => row.repoPath));
+    const { repoDefaults } = yield* readGlobalDefaults;
     const unset = (yield* store.listTaskRepoPaths())
       .filter((repoPath) => !known.has(repoPath))
-      .map(defaultRepoSettings);
-    return [...saved, ...unset].toSorted((a, b) => a.repoPath.localeCompare(b.repoPath));
+      .map((repoPath) => ({ repoPath, ...repoDefaults, isOverride: false }));
+    return [...saved.map((row) => ({ ...row, isOverride: true })), ...unset].toSorted((a, b) =>
+      a.repoPath.localeCompare(b.repoPath),
+    );
+  });
+
+  const resetRepoSettings: BotCollabService["Service"]["resetRepoSettings"] = Effect.fn(
+    "BotCollabService.resetRepoSettings",
+  )(function* (input) {
+    const repoPath = pathService.resolve(input.repoPath);
+    yield* store.deleteRepoSettings(repoPath);
+    yield* maybeTriggerPostMergeForRepo(repoPath).pipe(Effect.ignoreCause({ log: true }));
+    return { ok: true as const };
+  });
+
+  const globalDefaultsWriteLock = yield* Semaphore.make(1);
+
+  /** Reschedules the patrol and upkeep each Bot now follows, then pushes the change to clients. */
+  const resyncRoutines = Effect.fn("BotCollabService.resyncRoutines")(function* (
+    targets: ReadonlyArray<{
+      readonly bot: BotRecord;
+      readonly patrol: boolean;
+      readonly tidy: boolean;
+    }>,
+  ) {
+    yield* store.bumpSnapshot;
+    for (const target of targets) {
+      if (target.tidy) yield* syncTidyTask(target.bot).pipe(Effect.ignoreCause({ log: true }));
+      if (target.patrol) yield* syncPatrolTask(target.bot).pipe(Effect.ignoreCause({ log: true }));
+    }
+    yield* publishSnapshot;
+  });
+
+  const saveGlobalDefaults = Effect.fn("BotCollabService.saveGlobalDefaults")(function* (
+    next: (current: BotGlobalDefaults) => BotGlobalDefaults,
+  ) {
+    const globalDefaults = yield* globalDefaultsWriteLock.withPermits(1)(
+      Effect.gen(function* () {
+        const saved = next(yield* readGlobalDefaults);
+        yield* writeBotGlobalDefaults(fs, pathService, serverConfig.stateDir, saved).pipe(
+          Effect.mapError((cause) =>
+            makeBotCollabError(
+              "bot_files_failed",
+              `Could not save the Bot global defaults: ${cause.message}`,
+            ),
+          ),
+        );
+        return saved;
+      }),
+    );
+    const bots = yield* store.listBots();
+    yield* resyncRoutines(
+      bots.map((bot) => ({
+        bot,
+        patrol: !bot.overrides.includes("patrol"),
+        tidy: !bot.overrides.includes("tidy"),
+      })),
+    );
+    return { globalDefaults };
+  });
+
+  const getGlobalDefaults: BotCollabService["Service"]["getGlobalDefaults"] = Effect.fn(
+    "BotCollabService.getGlobalDefaults",
+  )(function* () {
+    return {
+      globalDefaults: yield* readGlobalDefaults,
+      builtInDefaults: DEFAULT_BOT_GLOBAL_DEFAULTS,
+    };
+  });
+
+  const updateGlobalDefaults: BotCollabService["Service"]["updateGlobalDefaults"] = Effect.fn(
+    "BotCollabService.updateGlobalDefaults",
+  )(function* (input) {
+    return yield* saveGlobalDefaults((current) =>
+      applyBotGlobalDefaultsPatch(current, input.patch),
+    );
+  });
+
+  const resetGlobalDefaults: BotCollabService["Service"]["resetGlobalDefaults"] = Effect.fn(
+    "BotCollabService.resetGlobalDefaults",
+  )(function* () {
+    return yield* saveGlobalDefaults(() => DEFAULT_BOT_GLOBAL_DEFAULTS);
+  });
+
+  const resetBotOverrides: BotCollabService["Service"]["resetBotOverrides"] = Effect.fn(
+    "BotCollabService.resetBotOverrides",
+  )(function* (input) {
+    const bots = yield* store.listBots();
+    const selected =
+      input.botId === undefined ? bots : bots.filter((bot) => bot.id === input.botId);
+    if (input.botId !== undefined && selected.length === 0) {
+      return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
+    }
+    const fields: ReadonlyArray<BotOverrideKey> = input.fields ?? BOT_OVERRIDE_KEYS;
+    const targets: Array<{ bot: BotRecord; patrol: boolean; tidy: boolean }> = [];
+    for (const bot of selected) {
+      const removed = bot.overrides.filter((key) => fields.includes(key));
+      if (removed.length === 0) continue;
+      const stored = yield* store.updateBot({
+        botId: bot.id,
+        overrides: bot.overrides.filter((key) => !fields.includes(key)),
+        updatedAt: yield* nowIso,
+      });
+      if (!stored) continue;
+      targets.push({
+        bot: stored,
+        patrol: removed.includes("patrol"),
+        tidy: removed.includes("tidy"),
+      });
+    }
+    if (targets.length > 0) yield* resyncRoutines(targets);
+    return { ok: true as const, count: targets.length };
   });
 
   const resolveBotProjectId = Effect.fn("BotCollabService.resolveBotProjectId")(function* (
@@ -11346,6 +11542,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
       workerModelSelection: input.workerModelSelection ?? null,
       staleAfterDays: DEFAULT_BOT_STALE_AFTER_DAYS,
       staleItems: DEFAULT_BOT_STALE_ITEMS,
+      overrides: input.workerModelSelection ? ["workerModelSelection"] : [],
       nextItemNumber: 1,
       // A Bot the lead made costs nothing until the owner switches it on.
       paused: input.createdByBotId !== undefined,
@@ -11359,10 +11556,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
       try: () => BotHome.ensureBotHome(record.homeDir, { ...record, locale: input.locale }),
       catch: fileFailure("create"),
     });
-    yield* store.insertBot(record);
+    const created = yield* store.insertBot(record);
     yield* ensureDefaultRules(record, input.locale ?? "en").pipe(Effect.ignoreCause({ log: true }));
     yield* ensureAllBotsPinnedAtTop;
-    const withTidy = yield* syncTidyTask(record).pipe(Effect.orElseSucceed(() => record));
+    const withTidy = yield* syncTidyTask(created).pipe(Effect.orElseSucceed(() => created));
     const withPatrol = yield* syncPatrolTask(withTidy).pipe(Effect.orElseSucceed(() => withTidy));
     yield* publishSnapshot;
     if (input.createdByBotId !== undefined) return withPatrol;
@@ -11552,10 +11749,27 @@ const make = Effect.fn("BotCollabService.make")(function* (
     // Editing the schedule or switching the Bot back on starts patrols again.
     const resumesPatrol =
       existing.patrol.parked && (input.patrol !== undefined || input.paused === false);
+    // `focus` is always the Bot's own, so changing only it leaves the schedule following global.
+    const touched: Record<BotOverrideKey, boolean> = {
+      workerModelSelection: input.workerModelSelection !== undefined,
+      patrol: Object.entries(input.patrol ?? {}).some(
+        ([key, value]) => key !== "focus" && value !== undefined,
+      ),
+      tidy: Object.values(input.tidy ?? {}).some((value) => value !== undefined),
+      staleItems: input.staleItems !== undefined || input.staleAfterDays !== undefined,
+      wrapUp: input.wrapUp !== undefined,
+      workLimitMinutes: input.workLimitMinutes !== undefined,
+    };
+    const overrides = BOT_OVERRIDE_KEYS.filter(
+      (key) => touched[key] || existing.overrides.includes(key),
+    );
+    const patrolBase = overrides.includes("patrol")
+      ? existing.patrol
+      : ((yield* rawStore.getBot(input.botId))?.patrol ?? existing.patrol);
     const patchedPatrol =
-      input.patrol === undefined ? undefined : applyBotPatrolPatch(existing.patrol, input.patrol);
+      input.patrol === undefined ? undefined : applyBotPatrolPatch(patrolBase, input.patrol);
     const nextPatrol: BotPatrolSettings | undefined = resumesPatrol
-      ? { ...(patchedPatrol ?? existing.patrol), parked: false }
+      ? { ...(patchedPatrol ?? patrolBase), parked: false }
       : patchedPatrol;
     const existingStaleItems =
       existing.staleItems ?? decodeBotStaleItemsSettings(undefined, existing.staleAfterDays);
@@ -11589,6 +11803,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         input.workLimitMinutes === undefined
           ? undefined
           : Math.min(1440, Math.max(0, input.workLimitMinutes)),
+      overrides,
       updatedAt: now,
     });
     if (!stored) {
@@ -14071,6 +14286,11 @@ const make = Effect.fn("BotCollabService.make")(function* (
     getStatusExtrasForCaller,
     setRepoSettings,
     listRepoSettings,
+    resetRepoSettings,
+    getGlobalDefaults,
+    updateGlobalDefaults,
+    resetGlobalDefaults,
+    resetBotOverrides,
     subscribeChanges: Stream.fromPubSub(updatesPubSub),
     subscribeWithSnapshot,
     dispatch,

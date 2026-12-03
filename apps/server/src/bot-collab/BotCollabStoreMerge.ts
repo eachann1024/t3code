@@ -357,6 +357,12 @@ export const makeMergeOps = (ctx: StoreCtx) => {
         updated_at = excluded.updated_at
     `.pipe(Effect.asVoid, Effect.orDie);
 
+  const deleteRepoSettings: BotCollabStore["Service"]["deleteRepoSettings"] = (repoPath) =>
+    sql`DELETE FROM bot_collab_repo_settings WHERE repo_path = ${repoPath}`.pipe(
+      Effect.asVoid,
+      Effect.orDie,
+    );
+
   const listLegacyPostMergeFlags: BotCollabStore["Service"]["listLegacyPostMergeFlags"] = () =>
     sql<{ readonly repo_path: string; readonly post_merge_enabled: number }>`
       SELECT repo_path, post_merge_enabled FROM bot_collab_repo_settings WHERE auto_merge IS NULL
@@ -422,6 +428,7 @@ export const makeMergeOps = (ctx: StoreCtx) => {
     getRepoSettings,
     listRepoSettings,
     setRepoSettings,
+    deleteRepoSettings,
     listLegacyPostMergeFlags,
     setWorkLimitWhereUnset,
     listTaskRepoPaths,

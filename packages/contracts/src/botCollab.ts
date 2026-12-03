@@ -522,6 +522,101 @@ export function applyBotWrapUpPatch(
   return { on: patch.on ?? existing.on };
 }
 
+/** Bot settings a single Bot may override; anything not listed follows the global defaults. */
+export const BOT_OVERRIDE_KEYS = [
+  "workerModelSelection",
+  "patrol",
+  "tidy",
+  "staleItems",
+  "wrapUp",
+  "workLimitMinutes",
+] as const;
+export type BotOverrideKey = (typeof BOT_OVERRIDE_KEYS)[number];
+
+export interface BotGlobalDefaults {
+  readonly workerModelSelection: ModelSelection | null;
+  readonly patrol: Pick<
+    BotPatrolSettings,
+    "on" | "mode" | "intervalHours" | "from" | "to" | "times" | "days"
+  >;
+  readonly tidy: Pick<BotTidySettings, "on" | "timeOfDay" | "days" | "modelSelection">;
+  readonly staleItems: BotStaleItemsSettings;
+  readonly wrapUp: BotWrapUpSettings;
+  /** 0 turns the limit off. */
+  readonly workLimitMinutes: number;
+  readonly repoDefaults: {
+    readonly checkCommand: string;
+    readonly installCommand: string;
+    readonly prebuildCommand: string;
+  };
+}
+
+function pickGlobalPatrol(patrol: BotPatrolSettings): BotGlobalDefaults["patrol"] {
+  const { on, mode, intervalHours, from, to, times, days } = patrol;
+  return { on, mode, intervalHours, from, to, times, days };
+}
+
+function pickGlobalTidy(tidy: BotTidySettings): BotGlobalDefaults["tidy"] {
+  const { on, timeOfDay, days, modelSelection } = tidy;
+  return { on, timeOfDay, days, modelSelection };
+}
+
+export const DEFAULT_BOT_GLOBAL_DEFAULTS: BotGlobalDefaults = {
+  workerModelSelection: null,
+  patrol: pickGlobalPatrol(DEFAULT_BOT_PATROL),
+  tidy: pickGlobalTidy(DEFAULT_BOT_TIDY),
+  staleItems: DEFAULT_BOT_STALE_ITEMS,
+  wrapUp: DEFAULT_BOT_WRAP_UP,
+  workLimitMinutes: 0,
+  repoDefaults: { checkCommand: "", installCommand: "", prebuildCommand: "" },
+};
+
+export function decodeBotGlobalDefaults(raw: unknown): BotGlobalDefaults {
+  if (!isRecord(raw)) return DEFAULT_BOT_GLOBAL_DEFAULTS;
+  const repo = isRecord(raw.repoDefaults) ? raw.repoDefaults : {};
+  const command = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+  return {
+    workerModelSelection: Option.getOrNull(decodeModelSelectionOption(raw.workerModelSelection)),
+    patrol: pickGlobalPatrol(decodeBotPatrolSettings(raw.patrol)),
+    tidy: pickGlobalTidy(decodeBotTidySettings(raw.tidy)),
+    staleItems: decodeBotStaleItemsSettings(raw.staleItems),
+    wrapUp: decodeBotWrapUpSettings(raw.wrapUp),
+    workLimitMinutes:
+      typeof raw.workLimitMinutes === "number" && Number.isFinite(raw.workLimitMinutes)
+        ? Math.min(1440, Math.max(0, Math.round(raw.workLimitMinutes)))
+        : DEFAULT_BOT_GLOBAL_DEFAULTS.workLimitMinutes,
+    repoDefaults: {
+      checkCommand: command(repo.checkCommand),
+      installCommand: command(repo.installCommand),
+      prebuildCommand: command(repo.prebuildCommand),
+    },
+  };
+}
+
+/** Merges each sub-object one level deep, so a patch may carry only the fields that change. */
+export function applyBotGlobalDefaultsPatch(
+  current: BotGlobalDefaults,
+  patch: Partial<BotGlobalDefaults>,
+): BotGlobalDefaults {
+  return decodeBotGlobalDefaults({
+    workerModelSelection:
+      patch.workerModelSelection === undefined
+        ? current.workerModelSelection
+        : patch.workerModelSelection,
+    patrol: { ...current.patrol, ...patch.patrol },
+    tidy: { ...current.tidy, ...patch.tidy },
+    staleItems: { ...current.staleItems, ...patch.staleItems },
+    wrapUp: { ...current.wrapUp, ...patch.wrapUp },
+    workLimitMinutes: patch.workLimitMinutes ?? current.workLimitMinutes,
+    repoDefaults: { ...current.repoDefaults, ...patch.repoDefaults },
+  });
+}
+
+export function decodeBotOverrideKeys(raw: unknown): BotOverrideKey[] {
+  if (!Array.isArray(raw)) return [];
+  return BOT_OVERRIDE_KEYS.filter((key) => raw.includes(key));
+}
+
 /** Lightweight mapping between a Bot Item and a home-thread run so the UI can fold process turns. */
 export interface BotItemRunLink {
   readonly botId: string;

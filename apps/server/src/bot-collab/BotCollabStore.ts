@@ -4,6 +4,7 @@ import {
   type ModelSelection,
   type ProviderInteractionMode,
   type RuntimeMode,
+  type BotOverrideKey,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -154,6 +155,7 @@ export class BotCollabStore extends Context.Service<
       readonly staleItems?: BotStaleItemsSettings | undefined;
       readonly wrapUp?: BotWrapUpSettings | undefined;
       readonly workLimitMinutes?: number | undefined;
+      readonly overrides?: ReadonlyArray<BotOverrideKey> | undefined;
       readonly paused?: boolean | undefined;
       readonly role?: BotRole | undefined;
       readonly updatedAt: string;
@@ -647,6 +649,9 @@ export class BotCollabStore extends Context.Service<
       readonly settings: BotRepoSettings;
       readonly now: string;
     }) => Effect.Effect<void>;
+    readonly deleteRepoSettings: (repoPath: string) => Effect.Effect<void>;
+    /** Marks the snapshot changed when something it carries from outside the database did. */
+    readonly bumpSnapshot: Effect.Effect<void>;
     /** The yes/no an owner once gave per project for checks after a merge; before project settings existed. */
     readonly listLegacyPostMergeFlags: () => Effect.Effect<
       ReadonlyArray<{ readonly repoPath: string; readonly enabled: boolean }>
@@ -1191,6 +1196,7 @@ const make = Effect.gen(function* () {
 
   return BotCollabStore.of({
     getSnapshot,
+    bumpSnapshot: ctx.bumpSnapshot,
     ...bots,
     ...items,
     ...memory,

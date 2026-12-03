@@ -38,6 +38,7 @@ export type SettingsPath =
   | "/settings/keybindings"
   | "/settings/snap-shot"
   | "/settings/providers"
+  | "/settings/bots"
   | "/settings/threads"
   | "/settings/browser"
   | "/settings/devices"
@@ -116,6 +117,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/keybindings": msg("Keybindings"),
   "/settings/snap-shot": msg("SnapShots"),
   "/settings/providers": msg("Providers"),
+  "/settings/bots": msg("Bots", { $context: "settings page for Bot defaults" }),
   "/settings/threads": msg("Threads"),
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
@@ -164,6 +166,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     heading: msg("Agents"),
     paths: [
       "/settings/providers",
+      "/settings/bots",
       "/settings/threads",
       "/settings/browser",
       "/settings/devices",
@@ -1039,9 +1042,65 @@ export const SETTINGS_SEARCH_ITEMS = [
     textGeneratorsOnly: true,
   },
   {
+    id: "bot-global-defaults",
+    title: msg("General defaults"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot global defaults restore built-in")],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "bot-worker-model",
+    title: msg("Worker model"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot worker model default")],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "bot-patrol",
+    title: msg("Patrol"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot patrol schedule interval fixed times hours days")],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "bot-memory-upkeep",
+    title: msg("Memory upkeep"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot memory upkeep tidy time days model")],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "bot-stale-items",
+    title: msg("Expired item cleanup"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot stale items expire days")],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "bot-auto-wrap-up",
+    title: msg("Auto wrap-up"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot wrap up fold context idle")],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "bot-work-limit",
+    title: msg("Work time limit"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot maximum work duration minutes worker wake")],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "bot-overrides",
+    title: msg("Bot differences"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot overrides exceptions follow global reset")],
+    providerSettingsOnly: true,
+  },
+  {
     id: "bot-model-routing",
     title: msg("Bot model routing"),
-    to: "/settings/providers",
+    to: "/settings/bots",
     searchTerms: [
       msg(
         "bot model routing fallback implement fix investigate chore review web design hard gate semantic gate",
@@ -1052,7 +1111,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "bot-projects",
     title: msg("Bot projects"),
-    to: "/settings/providers",
+    to: "/settings/bots",
     searchTerms: [msg("bot projects folders merge setup check install commands")],
     providerSettingsOnly: true,
   },
@@ -1490,6 +1549,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/snap-shot": null,
   "/settings/keybindings": null,
   "/settings/providers": null,
+  "/settings/bots": null,
   "/settings/threads": null,
   "/settings/browser": null,
   "/settings/devices": null,
@@ -1515,6 +1575,8 @@ const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/appearance",
   "/settings/source-control",
   "/settings/connections",
+  // Bot settings moved off this page.
+  "/settings/providers",
   ...Object.keys(RENAMED_SETTINGS_PATHS),
 ]);
 // Section anchors that moved but are not search results themselves.

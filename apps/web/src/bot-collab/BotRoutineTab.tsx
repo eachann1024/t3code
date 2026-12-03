@@ -70,7 +70,7 @@ import {
   timelinePercent,
 } from "./botRoutine.logic";
 import { useBotCollabState } from "./botCollabClient";
-import type { BotRecord } from "./types";
+import type { BotOverrideKey, BotRecord } from "./types";
 
 export function BotModelSelectionControl({
   environmentId,
@@ -411,8 +411,12 @@ function BotEventTriggersSection({
   );
 }
 
+/** One inheritable setting, or the settings only this Bot has (`solo`). */
 export function BotRoutineTab({
   part,
+  summaryOnly = false,
+  workerModel,
+  onWorkerModelChange,
   environmentId,
   bot,
   botModelSelection,
@@ -455,7 +459,11 @@ export function BotRoutineTab({
   workLimitInput,
   onWorkLimitInputChange,
 }: {
-  readonly part: "patrol" | "tidy" | "behavior";
+  readonly part: BotOverrideKey | "solo";
+  /** Renders just the value in effect, for a setting that follows the global defaults. */
+  readonly summaryOnly?: boolean;
+  readonly workerModel: ModelSelection | null;
+  readonly onWorkerModelChange: (model: ModelSelection | null) => void;
   readonly environmentId: EnvironmentId;
   readonly bot: BotRecord;
   readonly botModelSelection: ModelSelection | null;
@@ -781,16 +789,67 @@ export function BotRoutineTab({
     patrolFromMin < patrolToMin;
   const weekdaysPreset = BOT_WEEKDAY_ORDER_MON_FIRST.slice(0, 5);
 
+  if (summaryOnly) {
+    const workerModelEntry = workerModel
+      ? instanceEntries.find((entry) => entry.instanceId === workerModel.instanceId)
+      : undefined;
+    const workLimit = Number(workLimitInput);
+    switch (part) {
+      case "workerModelSelection":
+        return workerModel === null
+          ? gt("Follow this Bot's model")
+          : (workerModelEntry?.models.find((entry) => entry.slug === workerModel.model)?.name ??
+              workerModel.model);
+      case "patrol":
+        return patrolSummary;
+      case "tidy":
+        return tidySummary;
+      case "staleItems":
+        return staleOn
+          ? gt("{days, plural, one {{days} day} other {{days} days}} without movement", {
+              days: Number(staleDaysInput),
+            })
+          : gt("Off");
+      case "wrapUp":
+        return wrapUpOn ? gt("On", { $context: "setting is switched on" }) : gt("Off");
+      case "workLimitMinutes":
+        return workLimit > 0
+          ? gt("{minutes, plural, one {{minutes} minute} other {{minutes} minutes}}", {
+              minutes: workLimit,
+            })
+          : gt("Off");
+      case "solo":
+        return null;
+    }
+  }
+
+  if (part === "workerModelSelection") {
+    return (
+      <div className="flex flex-col gap-2">
+        <span className="text-xs text-muted-foreground">
+          {gt(
+            "Tried first, including fixes after a merge, patrols and wrap-up notes. Bot model routing is the fallback when it runs out of quota or fails.",
+          )}
+        </span>
+        <BotModelSelectionControl
+          environmentId={environmentId}
+          projectId={bot.projectId}
+          botModelSelection={botModelSelection}
+          value={workerModel}
+          onChange={onWorkerModelChange}
+          unavailableHint={gt("Unavailable, using the Bot's own model.")}
+        />
+      </div>
+    );
+  }
+
   if (part === "patrol") {
     return (
       <div className="flex flex-col gap-5">
         <div className="flex items-center gap-3">
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="text-sm font-medium text-foreground">{gt("Patrol")}</span>
-            <span className="truncate text-xs text-muted-foreground tabular-nums">
-              {patrolSummary}
-            </span>
-          </div>
+          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground tabular-nums">
+            {patrolSummary}
+          </span>
           <Switch
             aria-label={gt("Enable patrol")}
             checked={patrolOn}
@@ -1041,60 +1100,17 @@ export function BotRoutineTab({
             onChange={onPatrolDaysChange}
           />
         </div>
-
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="bot-patrol-focus" className="text-xs text-muted-foreground">
-            {gt("Focus (optional)")}
-          </label>
-          <Textarea
-            id="bot-patrol-focus"
-            rows={2}
-            disabled={!patrolOn}
-            value={patrolFocus}
-            onChange={(event) => onPatrolFocusChange(event.target.value)}
-            placeholder={gt("Expiring certificates, disk usage, failed scheduled jobs")}
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="min-w-0 flex-1 text-xs text-muted-foreground tabular-nums">
-            {patrolStatusLine}
-          </span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={patrolling || botDisabled}
-            onClick={onPatrolNow}
-          >
-            {gt("Patrol now")}
-          </Button>
-        </div>
-
-        <BotEventTriggersSection environmentId={environmentId} botId={bot.id} />
       </div>
     );
   }
 
   if (part === "tidy") {
     return (
-      <div className="flex flex-col gap-3.5 rounded-xl bg-muted/35 p-4">
+      <div className="flex flex-col gap-3.5">
         <div className="flex items-center gap-3">
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="text-sm font-medium text-foreground">{gt("Memory upkeep")}</span>
-            <span className="truncate text-xs text-muted-foreground tabular-nums">
-              {tidySummary}
-            </span>
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={tidying || botDisabled}
-            onClick={onTidyNow}
-          >
-            {gt("Tidy now")}
-          </Button>
+          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground tabular-nums">
+            {tidySummary}
+          </span>
           <Switch
             aria-label={gt("Memory upkeep")}
             checked={tidyOn}
@@ -1140,55 +1156,48 @@ export function BotRoutineTab({
             />
           </div>
         </div>
-
-        <span className="text-xs text-muted-foreground tabular-nums">{tidyStatusLine}</span>
       </div>
     );
   }
 
-  return (
-    <div className="flex flex-col divide-y divide-border/50 rounded-xl bg-muted/35">
-      <section className="flex items-center gap-3 px-4 py-3.5">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h2 className="text-sm font-medium text-foreground">{gt("Stale items")}</h2>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            <T>
-              Move from In progress to Stale after <Var>{staleDaysEl}</Var> days without movement
-            </T>
-          </div>
+  if (part === "staleItems") {
+    return (
+      <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+          <T>
+            Move from In progress to Stale after <Var>{staleDaysEl}</Var> days without movement
+          </T>
         </div>
         <Switch
           aria-label={gt("Enable stale items")}
           checked={staleOn}
           onCheckedChange={onStaleOnChange}
         />
-      </section>
+      </div>
+    );
+  }
 
-      <section className="flex items-center gap-3 px-4 py-3.5">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h2 className="text-sm font-medium text-foreground">
-            {gt("Wrap up and fold context when idle")}
-          </h2>
-          <p className="m-0 text-xs text-muted-foreground">
-            {gt("Fold finished items with a short summary as soon as nothing is running")}
-          </p>
-        </div>
+  if (part === "wrapUp") {
+    return (
+      <div className="flex items-center gap-3">
+        <p className="m-0 min-w-0 flex-1 text-xs text-muted-foreground">
+          {gt("Fold finished items with a short summary as soon as nothing is running")}
+        </p>
         <Switch
           aria-label={gt("Enable wrap-up when idle")}
           checked={wrapUpOn}
           onCheckedChange={onWrapUpOnChange}
         />
-      </section>
+      </div>
+    );
+  }
 
-      <section className="flex items-center gap-3 px-4 py-3.5">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h2 className="text-sm font-medium text-foreground">
-            {gt("Wake me when a worker runs long")}
-          </h2>
-          <p className="m-0 text-xs text-muted-foreground">
-            {gt("Minutes of work before a worker wakes this Bot; 0 turns it off")}
-          </p>
-        </div>
+  if (part === "workLimitMinutes") {
+    return (
+      <div className="flex items-center gap-3">
+        <p className="m-0 min-w-0 flex-1 text-xs text-muted-foreground">
+          {gt("Minutes of work before a worker wakes this Bot; 0 turns it off")}
+        </p>
         <Input
           nativeInput
           size="sm"
@@ -1209,7 +1218,56 @@ export function BotRoutineTab({
             );
           }}
         />
-      </section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor="bot-patrol-focus" className="text-xs font-medium text-foreground">
+          {gt("Focus (optional)")}
+        </label>
+        <Textarea
+          id="bot-patrol-focus"
+          rows={2}
+          value={patrolFocus}
+          onChange={(event) => onPatrolFocusChange(event.target.value)}
+          placeholder={gt("Expiring certificates, disk usage, failed scheduled jobs")}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 text-xs text-muted-foreground tabular-nums">
+          {patrolStatusLine}
+        </span>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={patrolling || botDisabled}
+          onClick={onPatrolNow}
+        >
+          {gt("Patrol now")}
+        </Button>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 text-xs text-muted-foreground tabular-nums">
+          {tidyStatusLine}
+        </span>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={tidying || botDisabled}
+          onClick={onTidyNow}
+        >
+          {gt("Tidy now")}
+        </Button>
+      </div>
+
+      <BotEventTriggersSection environmentId={environmentId} botId={bot.id} />
     </div>
   );
 }

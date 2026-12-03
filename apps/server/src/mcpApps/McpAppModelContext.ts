@@ -3,12 +3,17 @@ import * as Context from "effect/Context";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { readBotGlobalDefaults } from "../bot-collab/BotGlobalDefaults.ts";
 import * as BotHome from "../bot-collab/BotHome.ts";
 import * as BotVault from "../bot-collab/BotVault.ts";
+import * as ServerConfig from "../config.ts";
 import {
   type BotAvatarColor,
   type BotAvatarSpec,
@@ -109,6 +114,15 @@ export const layer = Layer.effect(
   McpAppModelContext,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const path = yield* Effect.serviceOption(Path.Path);
+    const globalWorkLimitMinutes =
+      Option.isSome(config) && Option.isSome(fs) && Option.isSome(path)
+        ? readBotGlobalDefaults(fs.value, path.value, config.value.stateDir).pipe(
+            Effect.map((defaults) => defaults.workLimitMinutes),
+          )
+        : Effect.succeed(0);
     const fail = (cause: unknown) => new McpAppModelContextError({ cause });
 
     const set = Effect.fn("McpAppModelContext.set")(function* (input: {
@@ -197,6 +211,7 @@ export const layer = Layer.effect(
         readonly paused: number;
         readonly role: string | null;
         readonly work_limit_minutes: number | null;
+        readonly overrides_json: string | null;
         readonly updated_at: string;
       }>`
         SELECT
@@ -210,6 +225,7 @@ export const layer = Layer.effect(
           paused,
           role,
           work_limit_minutes,
+          overrides_json,
           updated_at
         FROM bot_collab_bots
         WHERE home_thread_id = ${threadId} AND deleted_at IS NULL
@@ -243,6 +259,15 @@ export const layer = Layer.effect(
               },
             ];
       }
+
+      // A row without recorded overrides keeps its own limit when it set one.
+      const ownsWorkLimit =
+        selfBot.overrides_json === null
+          ? (selfBot.work_limit_minutes ?? 0) !== 0
+          : selfBot.overrides_json.includes('"workLimitMinutes"');
+      const workLimitMinutes = ownsWorkLimit
+        ? (selfBot.work_limit_minutes ?? 0)
+        : yield* globalWorkLimitMinutes;
 
       const peerRows = yield* sql<{
         readonly id: string;
@@ -429,7 +454,7 @@ export const layer = Layer.effect(
             threadId: selfBot.home_thread_id,
             homeDir: selfBot.home_dir,
             vaultBin: BotVault.configuredPaths()?.vaultBin ?? null,
-            workLimitMinutes: selfBot.work_limit_minutes ?? 0,
+            workLimitMinutes,
           }),
           updatedAt: selfBot.updated_at,
           system: true as const,

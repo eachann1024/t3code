@@ -18,6 +18,7 @@ import {
   RuntimeMode,
   ThreadId,
   TrimmedNonEmptyString,
+  BOT_OVERRIDE_KEYS,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -175,6 +176,18 @@ const RepoSettingsBody = Schema.Struct({
   prebuildCommand: Schema.String,
 });
 
+const GlobalDefaultsBody = Schema.Struct({
+  patch: Schema.Record(Schema.String, Schema.Unknown),
+});
+const ResetOverridesBody = Schema.Struct({
+  botId: Schema.optional(TrimmedNonEmptyString),
+  fields: Schema.optional(Schema.Array(Schema.Literals(BOT_OVERRIDE_KEYS))),
+});
+const ResetRepoSettingsBody = Schema.Struct({ repoPath: TrimmedNonEmptyString });
+
+const decodeGlobalDefaultsBody = Schema.decodeUnknownEffect(GlobalDefaultsBody);
+const decodeResetOverridesBody = Schema.decodeUnknownEffect(ResetOverridesBody);
+const decodeResetRepoSettingsBody = Schema.decodeUnknownEffect(ResetRepoSettingsBody);
 const decodeReplyBody = Schema.decodeUnknownEffect(ReplyBody);
 const decodeGateResolveBody = Schema.decodeUnknownEffect(GateResolveBody);
 const decodeTaskIdBody = Schema.decodeUnknownEffect(TaskIdBody);
@@ -742,6 +755,69 @@ const layerSetRepoSettingsRoute = HttpRouter.add(
   ),
 );
 
+const layerGetGlobalDefaultsRoute = HttpRouter.add(
+  "GET",
+  "/api/bot/global-defaults",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationReadScope);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.getGlobalDefaults());
+    }),
+  ),
+);
+
+const layerUpdateGlobalDefaultsRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/global-defaults",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeGlobalDefaultsBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.updateGlobalDefaults(body));
+    }),
+  ),
+);
+
+const layerResetGlobalDefaultsRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/global-defaults/reset",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.resetGlobalDefaults());
+    }),
+  ),
+);
+
+const layerResetBotOverridesRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/reset-overrides",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeResetOverridesBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.resetBotOverrides(body));
+    }),
+  ),
+);
+
+const layerResetRepoSettingsRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/repo-settings/reset",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeResetRepoSettingsBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.resetRepoSettings(body));
+    }),
+  ),
+);
+
 const layerGetModelRoutingRoute = HttpRouter.add(
   "GET",
   "/api/bot/model-routing",
@@ -853,6 +929,11 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerMemoryUndoRoute,
   layerListRepoSettingsRoute,
   layerSetRepoSettingsRoute,
+  layerResetRepoSettingsRoute,
+  layerGetGlobalDefaultsRoute,
+  layerUpdateGlobalDefaultsRoute,
+  layerResetGlobalDefaultsRoute,
+  layerResetBotOverridesRoute,
   layerGetModelRoutingRoute,
   layerUpdateModelRoutingRoute,
   layerResetModelRoutingRoute,

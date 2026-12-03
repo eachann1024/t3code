@@ -314,6 +314,8 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* ensureColumn("bot_collab_bots", "sidebar_order", "INTEGER NOT NULL DEFAULT 0");
     yield* ensureColumn("bot_collab_bots", "role", "TEXT NOT NULL DEFAULT 'member'");
     yield* ensureColumn("bot_collab_bots", "created_by_bot_id", "TEXT");
+    // NULL means the row predates overrides; decodeBot infers them.
+    yield* ensureColumn("bot_collab_bots", "overrides_json", "TEXT");
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_team_changes (
         id TEXT PRIMARY KEY,

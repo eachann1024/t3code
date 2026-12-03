@@ -1,6 +1,7 @@
 import {
   DEFAULT_BOT_STALE_AFTER_DAYS,
   decodeBotBoard,
+  decodeBotOverrideKeys,
   decodeBotPatrolSettings,
   decodeBotStaleAfterDays,
   decodeBotStaleItemsSettings,
@@ -12,6 +13,7 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts";
+import { inferBotOverrides } from "./BotGlobalDefaults.ts";
 import {
   type BotAvatarSpec,
   type BotCollabEventRecord,
@@ -63,6 +65,7 @@ export interface RawBotRow {
   readonly tidy_json: string;
   readonly patrol_json: string;
   readonly worker_model_json: string | null;
+  readonly overrides_json?: string | null | undefined;
   readonly stale_after_days: number | null;
   readonly stale_items_on?: number | null | undefined;
   readonly wrap_up_json?: string | null | undefined;
@@ -398,6 +401,14 @@ export function decodeBot(row: RawBotRow): BotRecord {
           on: row.stale_items_on === 1,
           days: decodeBotStaleAfterDays(row.stale_after_days) ?? DEFAULT_BOT_STALE_AFTER_DAYS,
         };
+  const settings = {
+    tidy: decodeBotTidySettings(parseJson<unknown>(row.tidy_json, {})),
+    patrol: decodeBotPatrolSettings(parseJson<unknown>(row.patrol_json, {})),
+    workerModelSelection: parseJson<ModelSelection | null>(row.worker_model_json, null),
+    staleItems,
+    wrapUp: decodeBotWrapUpSettings(parseJson<unknown>(row.wrap_up_json, {})),
+    workLimitMinutes: row.work_limit_minutes ?? 0,
+  };
   return {
     id: row.id,
     name: row.name,
@@ -407,13 +418,12 @@ export function decodeBot(row: RawBotRow): BotRecord {
     projectId: row.project_id,
     homeThreadId: row.home_thread_id,
     homeDir: row.home_dir,
-    tidy: decodeBotTidySettings(parseJson<unknown>(row.tidy_json, {})),
-    patrol: decodeBotPatrolSettings(parseJson<unknown>(row.patrol_json, {})),
-    workerModelSelection: parseJson<ModelSelection | null>(row.worker_model_json, null),
+    ...settings,
     staleAfterDays: staleItems.on ? staleItems.days : null,
-    staleItems,
-    wrapUp: decodeBotWrapUpSettings(parseJson<unknown>(row.wrap_up_json, {})),
-    workLimitMinutes: row.work_limit_minutes ?? 0,
+    overrides:
+      row.overrides_json === null || row.overrides_json === undefined
+        ? inferBotOverrides(settings)
+        : decodeBotOverrideKeys(parseJson<unknown>(row.overrides_json, [])),
     nextItemNumber: row.next_item_number ?? 1,
     paused: row.paused === 1,
     sidebarOrder: row.sidebar_order ?? 0,

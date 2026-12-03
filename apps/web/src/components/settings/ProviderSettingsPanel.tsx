@@ -101,8 +101,6 @@ import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
-import { BotModelRoutingSettings } from "./BotModelRoutingSettings";
-import { BotProjectSettings } from "./BotProjectSettings";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
@@ -389,8 +387,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
     if (
       !target.scoped &&
       (searchTargetId === searchableSetting("provider-health-check-interval").id ||
-        searchTargetId === searchableSetting("usage-providers").id ||
-        searchTargetId === searchableSetting("bot-model-routing").id) &&
+        searchTargetId === searchableSetting("usage-providers").id) &&
       !selectedEnvironmentCanRenderSettings &&
       searchableEnvironmentId !== undefined
     ) {
@@ -1171,18 +1168,6 @@ export function EnvironmentProviderSettings({
           readOnly={readOnly}
         />
       ) : null}
-
-      <BotModelRoutingSettings
-        key={`bot-model-routing:${environmentId}`}
-        environmentId={environmentId}
-        readOnly={readOnly}
-      />
-
-      <BotProjectSettings
-        key={`bot-projects:${environmentId}`}
-        environmentId={environmentId}
-        readOnly={readOnly}
-      />
 
       <SettingsSection title={gt("Advanced")}>
         <SettingsRow

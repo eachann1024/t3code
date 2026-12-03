@@ -6,6 +6,8 @@ import {
   decodeBotWrapUpSettings,
   decodeBotTidySettings,
   hasModernBotRoutineShape,
+  type BotGlobalDefaults,
+  type BotOverrideKey,
   type BotQuickAskEscalateInput,
   type BotQuickAskEscalateResult,
   type BotQuickAskResult,
@@ -91,6 +93,8 @@ function normalizeBotRecord(raw: BotRecord): BotRecord {
     staleItems,
     staleAfterDays: staleItems.on ? staleItems.days : null,
     wrapUp: decodeBotWrapUpSettings(raw.wrapUp),
+    // Older servers do not report which settings a Bot overrides.
+    overrides: raw.overrides ?? [],
   };
 }
 
@@ -570,10 +574,19 @@ export interface BotRepoSettings {
   readonly prebuildCommand: string;
 }
 
+export interface BotRepoSettingsEntry extends BotRepoSettings {
+  /** True when this repository overrides the global default commands. */
+  readonly isOverride: boolean;
+}
+
 export async function readBotRepoSettings(
   environmentId: EnvironmentId | null,
-): Promise<ReadonlyArray<BotRepoSettings>> {
-  return await requestJson<ReadonlyArray<BotRepoSettings>>(environmentId, "/api/bot/repo-settings");
+): Promise<ReadonlyArray<BotRepoSettingsEntry>> {
+  const entries = await requestJson<ReadonlyArray<BotRepoSettingsEntry>>(
+    environmentId,
+    "/api/bot/repo-settings",
+  );
+  return entries.map((entry) => ({ ...entry, isOverride: entry.isOverride ?? false }));
 }
 
 export async function writeBotRepoSettings(
@@ -584,6 +597,66 @@ export async function writeBotRepoSettings(
     method: "POST",
     body: JSON.stringify(settings),
   });
+}
+
+export async function resetBotRepoSettings(
+  environmentId: EnvironmentId | null,
+  repoPath: string,
+): Promise<void> {
+  await requestJson(environmentId, "/api/bot/repo-settings/reset", {
+    method: "POST",
+    body: JSON.stringify({ repoPath }),
+  });
+}
+
+export interface BotGlobalDefaultsResponse {
+  readonly globalDefaults: BotGlobalDefaults;
+  readonly builtInDefaults: BotGlobalDefaults;
+}
+
+export async function readBotGlobalDefaults(
+  environmentId: EnvironmentId | null,
+): Promise<BotGlobalDefaultsResponse> {
+  return await requestJson<BotGlobalDefaultsResponse>(environmentId, "/api/bot/global-defaults");
+}
+
+export async function writeBotGlobalDefaults(
+  environmentId: EnvironmentId | null,
+  patch: Partial<BotGlobalDefaults>,
+): Promise<BotGlobalDefaults> {
+  const result = await requestJson<{ readonly globalDefaults: BotGlobalDefaults }>(
+    environmentId,
+    "/api/bot/global-defaults",
+    { method: "POST", body: JSON.stringify({ patch }) },
+  );
+  void refreshBotSnapshot(environmentId);
+  return result.globalDefaults;
+}
+
+export async function resetBotGlobalDefaults(
+  environmentId: EnvironmentId | null,
+): Promise<BotGlobalDefaults> {
+  const result = await requestJson<{ readonly globalDefaults: BotGlobalDefaults }>(
+    environmentId,
+    "/api/bot/global-defaults/reset",
+    { method: "POST", body: "{}" },
+  );
+  void refreshBotSnapshot(environmentId);
+  return result.globalDefaults;
+}
+
+/** Makes one Bot, or every Bot, follow the global defaults again. */
+export async function resetBotOverrides(
+  environmentId: EnvironmentId | null,
+  input: { readonly botId?: string; readonly fields?: ReadonlyArray<BotOverrideKey> },
+): Promise<{ readonly ok: boolean; readonly count: number }> {
+  const result = await requestJson<{ readonly ok: boolean; readonly count: number }>(
+    environmentId,
+    "/api/bot/bots/reset-overrides",
+    { method: "POST", body: JSON.stringify(input) },
+  );
+  await refreshBotSnapshot(environmentId);
+  return result;
 }
 
 export async function tidyBotNow(

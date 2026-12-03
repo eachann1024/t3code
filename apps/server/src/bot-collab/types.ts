@@ -96,6 +96,8 @@ export interface BotRecord {
   readonly wrapUp?: import("@t3tools/contracts").BotWrapUpSettings | undefined;
   /** Wake this Bot when a worker has counted this many minutes of work; 0 or missing is off. */
   readonly workLimitMinutes?: number | undefined;
+  /** Settings this Bot keeps for itself; the rest follow the global defaults. */
+  readonly overrides: ReadonlyArray<import("@t3tools/contracts").BotOverrideKey>;
   readonly nextItemNumber: number;
   readonly paused: boolean;
   /** Sidebar position. 0 means "not reordered yet", so created_at still decides. */
@@ -572,10 +574,3 @@ export interface BotRepoSettings {
 export function workIsWithWorker(task: { readonly workerDoneSubmittedAt: string | null }): boolean {
   return task.workerDoneSubmittedAt === null;
 }
-
-export const defaultRepoSettings = (repoPath: string): BotRepoSettings => ({
-  repoPath,
-  checkCommand: "",
-  installCommand: "",
-  prebuildCommand: "",
-});

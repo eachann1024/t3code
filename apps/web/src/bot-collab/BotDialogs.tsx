@@ -1,5 +1,6 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
+  BOT_OVERRIDE_KEYS,
   BOT_STALE_AFTER_DAYS_MAX,
   BOT_STALE_AFTER_DAYS_MIN,
   decodeBotWrapUpSettings,
@@ -14,20 +15,19 @@ import {
   toLegacyBotPatrolUpdate,
   toLegacyBotTidyUpdate,
 } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import { useGT, useLocale, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
   CheckIcon,
-  ClockIcon,
   CopyIcon,
   FolderIcon,
-  LayersIcon,
-  PlayIcon,
   SlidersHorizontalIcon,
   UserIcon,
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
+import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import {
   Dialog,
@@ -70,6 +70,7 @@ import {
   readBotModelOptions,
   readBotFiles,
   readBotSupportsCustomRoutine,
+  resetBotOverrides,
   tidyBotNow,
   undoBotMemoryBatch,
   undoBotTeamChange,
@@ -83,6 +84,7 @@ import {
   type BotAvatarColor,
   type BotFiles,
   type BotMemoryBatchRecord,
+  type BotOverrideKey,
   type BotPatrolMode,
   type BotRecord,
   type BotWeekday,
@@ -628,7 +630,12 @@ function parseLastTidy(line: string): LastTidy | null {
   };
 }
 
-export type BotSettingsTab = "basic" | "behavior" | "memory" | "patrol";
+type BotSettingsPane = "identity" | "overrides";
+
+/** "basic" and "memory" are the chat view's entry points into the identity pane. */
+export type BotSettingsTab = BotSettingsPane | "basic" | "memory";
+
+const revealSection = (node: HTMLElement | null) => node?.scrollIntoView({ block: "start" });
 
 const FORM_ID = "bot-settings-form";
 
@@ -638,7 +645,7 @@ function BotSettingsForm({
   environmentId,
   onColorPreviewChange,
   onClose,
-  initialTab = "basic",
+  initialTab = "identity",
 }: {
   readonly bot: BotRecord;
   readonly botModelSelection: ModelSelection | null;
@@ -649,6 +656,7 @@ function BotSettingsForm({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const navigate = useNavigate();
   const botState = useBotCollabState(environmentId);
   const serverConfig = useServerConfigs().get(environmentId);
   const supportsCustomRoutine =
@@ -656,7 +664,15 @@ function BotSettingsForm({
       ? serverConfig.environment.capabilities.botCustomRoutine === true
       : (readBotSupportsCustomRoutine(environmentId, bot) ?? true);
 
-  const [activeTab, setActiveTab] = useState<BotSettingsTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<BotSettingsPane>(
+    initialTab === "overrides" ? "overrides" : "identity",
+  );
+  // Settings edited here since opening. Only these are saved: sending one marks it overridden.
+  const [dirty, setDirty] = useState<ReadonlySet<BotOverrideKey>>(new Set());
+  // Overrides reset here that the Bot snapshot may not reflect yet.
+  const [released, setReleased] = useState<ReadonlySet<BotOverrideKey>>(new Set());
+  const [resettingKey, setResettingKey] = useState<BotOverrideKey | null>(null);
+  const [focusDirty, setFocusDirty] = useState(false);
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description);
   const [color, setColor] = useState<BotAvatarColor>(bot.avatar.color);
@@ -746,7 +762,6 @@ function BotSettingsForm({
     setUndoingChangeId(null);
   };
   const memoryLines = (botState.snapshot.memoryLines ?? []).filter((line) => line.botId === bot.id);
-  const activeMemoryCount = memoryLines.filter((line) => line.kind !== "archived").length;
   const memoryBatches = (botState.snapshot.memoryBatches ?? [])
     .filter((batch) => batch.botId === bot.id)
     .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -801,15 +816,18 @@ function BotSettingsForm({
             )
           : initialStaleItems.days;
       const normalizedPatrolTimes = normalizeBotTimesList(patrolTimes);
-      await updateBot(environmentId, {
-        botId: bot.id,
-        name: trimmed,
-        description: description.trim(),
-        avatar: { color, ...(image ? { image } : {}) },
-        paused: !enabled,
-        ...(lead !== (bot.role === "lead") ? { role: lead ? "lead" : "member" } : {}),
-        ...(projectId !== bot.projectId ? { projectId } : {}),
-        patrol: supportsCustomRoutine
+      const patrolPatch = !supportsCustomRoutine
+        ? dirty.has("patrol") || focusDirty
+          ? toLegacyBotPatrolUpdate({
+              on: patrolOn,
+              mode: patrolMode,
+              intervalHours: parsedIntervalHours,
+              times: normalizedPatrolTimes,
+              days: patrolDays,
+              focus: patrolFocus,
+            })
+          : undefined
+        : dirty.has("patrol")
           ? {
               on: patrolOn,
               mode: patrolMode,
@@ -820,35 +838,50 @@ function BotSettingsForm({
               days: [...patrolDays],
               focus: patrolFocus,
             }
-          : toLegacyBotPatrolUpdate({
-              on: patrolOn,
-              mode: patrolMode,
-              intervalHours: parsedIntervalHours,
-              times: normalizedPatrolTimes,
-              days: patrolDays,
-              focus: patrolFocus,
-            }),
-        tidy: supportsCustomRoutine
+          : // The focus belongs to this Bot alone, so on its own it must not override the schedule.
+            focusDirty
+            ? { focus: patrolFocus }
+            : undefined;
+      await updateBot(environmentId, {
+        botId: bot.id,
+        name: trimmed,
+        description: description.trim(),
+        avatar: { color, ...(image ? { image } : {}) },
+        paused: !enabled,
+        ...(lead !== (bot.role === "lead") ? { role: lead ? "lead" : "member" } : {}),
+        ...(projectId !== bot.projectId ? { projectId } : {}),
+        ...(patrolPatch ? { patrol: patrolPatch } : {}),
+        ...(dirty.has("tidy")
           ? {
-              on: tidyOn,
-              timeOfDay: normalizeBotTimeOfDay(tidyTimeOfDay) ?? initialTidy.timeOfDay,
-              days: [...tidyDays],
-              modelSelection: tidyModel,
+              tidy: supportsCustomRoutine
+                ? {
+                    on: tidyOn,
+                    timeOfDay: normalizeBotTimeOfDay(tidyTimeOfDay) ?? initialTidy.timeOfDay,
+                    days: [...tidyDays],
+                    modelSelection: tidyModel,
+                  }
+                : toLegacyBotTidyUpdate({
+                    on: tidyOn,
+                    days: tidyDays,
+                    modelSelection: tidyModel,
+                  }),
             }
-          : toLegacyBotTidyUpdate({
-              on: tidyOn,
-              days: tidyDays,
-              modelSelection: tidyModel,
-            }),
-        workerModelSelection: workerModel,
-        ...(supportsCustomRoutine ? { staleItems: { on: staleOn, days: parsedStaleDays } } : {}),
-        ...(supportsCustomRoutine ? { wrapUp: { on: wrapUpOn } } : {}),
-        workLimitMinutes: (() => {
-          const parsed = Number(workLimitInput);
-          return Number.isFinite(parsed) && workLimitInput.trim() !== ""
-            ? Math.min(1440, Math.max(0, Math.round(parsed)))
-            : (bot.workLimitMinutes ?? 0);
-        })(),
+          : {}),
+        ...(dirty.has("workerModelSelection") ? { workerModelSelection: workerModel } : {}),
+        ...(supportsCustomRoutine && dirty.has("staleItems")
+          ? { staleItems: { on: staleOn, days: parsedStaleDays } }
+          : {}),
+        ...(supportsCustomRoutine && dirty.has("wrapUp") ? { wrapUp: { on: wrapUpOn } } : {}),
+        ...(dirty.has("workLimitMinutes")
+          ? {
+              workLimitMinutes: (() => {
+                const parsed = Number(workLimitInput);
+                return Number.isFinite(parsed) && workLimitInput.trim() !== ""
+                  ? Math.min(1440, Math.max(0, Math.round(parsed)))
+                  : (bot.workLimitMinutes ?? 0);
+              })(),
+            }
+          : {}),
       });
       setSubmitting(false);
       onClose();
@@ -927,114 +960,157 @@ function BotSettingsForm({
     </p>
   ) : null;
 
+  const isStoredOverride = (key: BotOverrideKey) =>
+    bot.overrides.includes(key) && !released.has(key);
+  // Servers without custom routines have no global defaults, so every setting is the Bot's own.
+  const isOwn = (key: BotOverrideKey) =>
+    !supportsCustomRoutine || dirty.has(key) || isStoredOverride(key);
+
+  const markDirty = (key: BotOverrideKey) => setDirty((current) => new Set(current).add(key));
+  const edits =
+    <Value,>(key: BotOverrideKey, set: (value: Value) => void) =>
+    (value: Value) => {
+      set(value);
+      markDirty(key);
+    };
+
+  // Copies the values in effect into the form, so editing starts from what the Bot does now.
+  const loadEffective = (key: BotOverrideKey) => {
+    switch (key) {
+      case "workerModelSelection":
+        setWorkerModel(bot.workerModelSelection ?? null);
+        break;
+      case "patrol":
+        setPatrolOn(initialPatrol.on);
+        setPatrolMode(initialPatrol.mode);
+        setPatrolIntervalHoursInput(String(initialPatrol.intervalHours));
+        setPatrolFrom(initialPatrol.from);
+        setPatrolTo(initialPatrol.to);
+        setPatrolTimes(initialPatrol.times);
+        setPatrolDays(initialPatrol.days);
+        break;
+      case "tidy":
+        setTidyOn(initialTidy.on);
+        setTidyTimeOfDay(initialTidy.timeOfDay);
+        setTidyDays(initialTidy.days);
+        setTidyModel(initialTidy.modelSelection);
+        break;
+      case "staleItems":
+        setStaleOn(initialStaleItems.on);
+        setStaleDaysInput(String(initialStaleItems.days));
+        break;
+      case "wrapUp":
+        setWrapUpOn(initialWrapUp.on);
+        break;
+      case "workLimitMinutes":
+        setWorkLimitInput(String(bot.workLimitMinutes ?? 0));
+        break;
+    }
+  };
+
+  const startOverride = (key: BotOverrideKey) => {
+    loadEffective(key);
+    markDirty(key);
+  };
+
+  const followGlobal = async (key: BotOverrideKey) => {
+    if (resettingKey !== null) return;
+    if (isStoredOverride(key)) {
+      setResettingKey(key);
+      try {
+        await resetBotOverrides(environmentId, { botId: bot.id, fields: [key] });
+      } catch (error) {
+        setResettingKey(null);
+        toastManager.add({
+          type: "error",
+          title: gt("Could not follow the global setting"),
+          description: errorText(error),
+        });
+        return;
+      }
+      setResettingKey(null);
+      setReleased((current) => new Set(current).add(key));
+    }
+    setDirty((current) => new Set([...current].filter((entry) => entry !== key)));
+  };
+
+  // A setting that follows the global defaults shows the live value, not the form's copy.
+  const ownPatrol = isOwn("patrol");
+  const ownTidy = isOwn("tidy");
+  const ownStaleItems = isOwn("staleItems");
   const routineProps = {
     environmentId,
     bot,
     botModelSelection,
     botDisabled: bot.paused || !enabled,
-    patrolOn,
-    onPatrolOnChange: setPatrolOn,
-    patrolMode,
-    onPatrolModeChange: setPatrolMode,
-    patrolIntervalHoursInput,
-    onPatrolIntervalHoursInputChange: setPatrolIntervalHoursInput,
-    patrolFrom,
-    onPatrolFromChange: setPatrolFrom,
-    patrolTo,
-    onPatrolToChange: setPatrolTo,
-    patrolTimes,
-    onPatrolTimesChange: setPatrolTimes,
-    patrolDays,
-    onPatrolDaysChange: setPatrolDays,
+    workerModel: isOwn("workerModelSelection") ? workerModel : (bot.workerModelSelection ?? null),
+    onWorkerModelChange: edits("workerModelSelection", setWorkerModel),
+    patrolOn: ownPatrol ? patrolOn : initialPatrol.on,
+    onPatrolOnChange: edits("patrol", setPatrolOn),
+    patrolMode: ownPatrol ? patrolMode : initialPatrol.mode,
+    onPatrolModeChange: edits("patrol", setPatrolMode),
+    patrolIntervalHoursInput: ownPatrol
+      ? patrolIntervalHoursInput
+      : String(initialPatrol.intervalHours),
+    onPatrolIntervalHoursInputChange: edits("patrol", setPatrolIntervalHoursInput),
+    patrolFrom: ownPatrol ? patrolFrom : initialPatrol.from,
+    onPatrolFromChange: edits("patrol", setPatrolFrom),
+    patrolTo: ownPatrol ? patrolTo : initialPatrol.to,
+    onPatrolToChange: edits("patrol", setPatrolTo),
+    patrolTimes: ownPatrol ? patrolTimes : initialPatrol.times,
+    onPatrolTimesChange: edits("patrol", setPatrolTimes),
+    patrolDays: ownPatrol ? patrolDays : initialPatrol.days,
+    onPatrolDaysChange: edits("patrol", setPatrolDays),
     patrolFocus,
-    onPatrolFocusChange: setPatrolFocus,
+    onPatrolFocusChange: (focus: string) => {
+      setPatrolFocus(focus);
+      setFocusDirty(true);
+    },
     patrolling,
     onPatrolNow: () => void handlePatrolNow(),
-    tidyOn,
-    onTidyOnChange: setTidyOn,
-    tidyTimeOfDay,
-    onTidyTimeOfDayChange: setTidyTimeOfDay,
-    tidyDays,
-    onTidyDaysChange: setTidyDays,
-    tidyModel,
-    onTidyModelChange: setTidyModel,
+    tidyOn: ownTidy ? tidyOn : initialTidy.on,
+    onTidyOnChange: edits("tidy", setTidyOn),
+    tidyTimeOfDay: ownTidy ? tidyTimeOfDay : initialTidy.timeOfDay,
+    onTidyTimeOfDayChange: edits("tidy", setTidyTimeOfDay),
+    tidyDays: ownTidy ? tidyDays : initialTidy.days,
+    onTidyDaysChange: edits("tidy", setTidyDays),
+    tidyModel: ownTidy ? tidyModel : initialTidy.modelSelection,
+    onTidyModelChange: edits("tidy", setTidyModel),
     lastTidyTextFallback: lastTidyText,
     tidying,
     onTidyNow: () => void handleTidyNow(),
-    staleOn,
-    onStaleOnChange: setStaleOn,
-    staleDaysInput,
-    onStaleDaysInputChange: setStaleDaysInput,
-    wrapUpOn,
-    onWrapUpOnChange: setWrapUpOn,
-    workLimitInput,
-    onWorkLimitInputChange: setWorkLimitInput,
+    staleOn: ownStaleItems ? staleOn : initialStaleItems.on,
+    onStaleOnChange: edits("staleItems", setStaleOn),
+    staleDaysInput: ownStaleItems ? staleDaysInput : String(initialStaleItems.days),
+    onStaleDaysInputChange: edits("staleItems", setStaleDaysInput),
+    wrapUpOn: isOwn("wrapUp") ? wrapUpOn : initialWrapUp.on,
+    onWrapUpOnChange: edits("wrapUp", setWrapUpOn),
+    workLimitInput: isOwn("workLimitMinutes") ? workLimitInput : String(bot.workLimitMinutes ?? 0),
+    onWorkLimitInputChange: edits("workLimitMinutes", setWorkLimitInput),
   } as const;
 
-  const navGroups: ReadonlyArray<{
-    readonly heading: string;
-    readonly items: ReadonlyArray<{
-      readonly id: BotSettingsTab;
-      readonly label: string;
-      readonly icon: ReactNode;
-      readonly badge?: ReactNode;
-    }>;
-  }> = [
-    {
-      heading: gt("General", { $context: "Bot settings nav group" }),
-      items: [
-        {
-          id: "basic",
-          label: gt("Basic info", { $context: "Bot settings section" }),
-          icon: <UserIcon aria-hidden="true" className="size-4 shrink-0" />,
-        },
-        {
-          id: "behavior",
-          label: gt("Behavior & model", { $context: "Bot settings section" }),
-          icon: <SlidersHorizontalIcon aria-hidden="true" className="size-4 shrink-0" />,
-        },
-      ],
-    },
-    {
-      heading: gt("Autonomy", { $context: "Bot settings nav group" }),
-      items: [
-        {
-          id: "memory",
-          label: gt("Long-term memory", { $context: "Bot settings section" }),
-          icon: <LayersIcon aria-hidden="true" className="size-4 shrink-0" />,
-          badge:
-            activeMemoryCount > 0 ? (
-              <span className="rounded-full bg-muted px-1.5 py-px text-2xs font-medium text-muted-foreground tabular-nums">
-                {activeMemoryCount}
-              </span>
-            ) : null,
-        },
-        {
-          id: "patrol",
-          label: gt("Patrol schedule", { $context: "Bot settings section" }),
-          icon: <ClockIcon aria-hidden="true" className="size-4 shrink-0" />,
-          badge: (
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                enabled && patrolOn ? "bg-success" : "bg-muted-foreground/35",
-              )}
-            />
-          ),
-        },
-      ],
-    },
-  ];
+  const overrideLabels: Record<BotOverrideKey, string> = {
+    workerModelSelection: gt("Model for the tasks it hands out"),
+    patrol: gt("Patrol"),
+    tidy: gt("Memory upkeep"),
+    staleItems: gt("Stale items"),
+    wrapUp: gt("Wrap up and fold context when idle"),
+    workLimitMinutes: gt("Wake me when a worker runs long"),
+  };
 
-  const activeSectionTitle =
-    activeTab === "basic"
-      ? gt("Basic info", { $context: "Bot settings section" })
-      : activeTab === "behavior"
-        ? gt("Behavior & model", { $context: "Bot settings section" })
-        : activeTab === "memory"
-          ? gt("Long-term memory", { $context: "Bot settings section" })
-          : gt("Patrol schedule", { $context: "Bot settings section" });
+  const navItems = [
+    {
+      id: "identity",
+      label: gt("Identity & personality", { $context: "Bot settings section" }),
+      icon: <UserIcon aria-hidden="true" className="size-4 shrink-0" />,
+    },
+    {
+      id: "overrides",
+      label: gt("Inherit & override", { $context: "Bot settings section" }),
+      icon: <SlidersHorizontalIcon aria-hidden="true" className="size-4 shrink-0" />,
+    },
+  ] as const;
+  const activeSectionTitle = navItems.find((item) => item.id === activeTab)?.label;
 
   return (
     <>
@@ -1077,58 +1153,50 @@ function BotSettingsForm({
 
           <nav
             aria-label={gt("Bot settings")}
-            className="flex flex-row gap-1 overflow-x-auto px-3 py-2 md:flex-1 md:flex-col md:gap-4 md:overflow-x-visible md:overflow-y-auto md:px-2.5 md:py-4"
+            className="flex flex-row gap-1 overflow-x-auto px-3 py-2 md:flex-1 md:flex-col md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:px-2.5 md:py-4"
           >
-            {navGroups.map((group) => (
-              <div
-                key={group.heading}
-                className="flex shrink-0 flex-row gap-1 md:flex-col md:gap-0.5"
-              >
-                <span className="hidden px-2.5 pb-1 text-2xs font-medium text-muted-foreground md:block">
-                  {group.heading}
-                </span>
-                {group.items.map((item) => {
-                  const active = activeTab === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      aria-current={active ? "page" : undefined}
-                      onClick={() => setActiveTab(item.id)}
-                      className={cn(
-                        "flex h-9 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:w-full",
-                        active
-                          ? "bg-accent font-medium text-foreground"
-                          : "font-normal text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "inline-flex shrink-0",
-                          active ? "text-primary" : "text-muted-foreground",
-                        )}
-                      >
-                        {item.icon}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                      {item.badge ?? null}
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => setActiveTab(item.id)}
+                  className={cn(
+                    "flex h-9 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:w-full",
+                    active
+                      ? "bg-accent font-medium text-foreground"
+                      : "font-normal text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0",
+                      active ? "text-primary" : "text-muted-foreground",
+                    )}
+                  >
+                    {item.icon}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                </button>
+              );
+            })}
           </nav>
 
-          <div className="hidden border-t border-border/60 p-2.5 md:block">
-            <button
+          <div className="border-t border-border/60 p-2.5">
+            <Button
               type="button"
-              disabled={patrolling || bot.paused || !enabled}
-              onClick={() => void handlePatrolNow()}
-              className="flex h-8.5 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45"
+              variant="ghost-muted"
+              size="sm"
+              onClick={() => {
+                onClose();
+                void navigate({ to: "/settings/bots", search: { environmentId } });
+              }}
             >
-              <PlayIcon aria-hidden="true" className="size-3.5 shrink-0" />
-              <span>{gt("Patrol now")}</span>
-            </button>
+              <ArrowUpRightIcon aria-hidden="true" className="size-3.5 shrink-0" />
+              {gt("Global bot settings")}
+            </Button>
           </div>
         </aside>
 
@@ -1151,7 +1219,7 @@ function BotSettingsForm({
           >
             <ScrollArea scrollFade className="min-h-0 flex-1">
               <div className="flex flex-col gap-5 px-6 py-5">
-                {activeTab === "basic" ? (
+                {activeTab === "identity" ? (
                   <>
                     <BotIdentityFields
                       idPrefix="bot-edit"
@@ -1275,11 +1343,7 @@ function BotSettingsForm({
                         </ul>
                       </div>
                     ) : null}
-                  </>
-                ) : null}
 
-                {activeTab === "behavior" ? (
-                  <>
                     <div className="flex flex-col gap-2">
                       <div className="flex items-center justify-between gap-2">
                         <label
@@ -1307,45 +1371,65 @@ function BotSettingsForm({
                       {filesNotice}
                     </div>
 
-                    <div className="flex flex-col gap-2">
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-xs font-medium text-foreground">
-                          {gt("Model for the tasks it hands out")}
-                        </span>
-                        <span className="text-xs text-muted-foreground">
-                          {gt(
-                            "Tried first, including fixes after a merge, patrols and wrap-up notes. Bot model routing is the fallback when it runs out of quota or fails.",
-                          )}
-                        </span>
-                      </div>
-                      <BotModelSelectionControl
+                    <div
+                      ref={initialTab === "memory" ? revealSection : undefined}
+                      className="flex flex-col gap-5"
+                    >
+                      <BotMemoryTab
                         environmentId={environmentId}
-                        projectId={bot.projectId}
-                        botModelSelection={botModelSelection}
-                        value={workerModel}
-                        onChange={setWorkerModel}
-                        unavailableHint={gt("Unavailable, using the Bot's own model.")}
+                        botId={bot.id}
+                        lines={memoryLines}
+                        batches={memoryBatches}
+                        onOpenDiffBatch={setDiffBatch}
                       />
                     </div>
 
-                    <BotRoutineTab part="behavior" {...routineProps} />
+                    <BotRoutineTab part="solo" {...routineProps} />
                   </>
                 ) : null}
 
-                {activeTab === "memory" ? (
-                  <>
-                    <BotMemoryTab
-                      environmentId={environmentId}
-                      botId={bot.id}
-                      lines={memoryLines}
-                      batches={memoryBatches}
-                      onOpenDiffBatch={setDiffBatch}
-                    />
-                    <BotRoutineTab part="tidy" {...routineProps} />
-                  </>
+                {activeTab === "overrides" ? (
+                  <div className="flex flex-col divide-y divide-border/50">
+                    {BOT_OVERRIDE_KEYS.map((key) => {
+                      const own = isOwn(key);
+                      return (
+                        <section key={key} className="flex flex-col gap-3 py-4 first:pt-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-sm font-medium text-foreground">
+                              {overrideLabels[key]}
+                            </h3>
+                            {supportsCustomRoutine ? (
+                              <>
+                                <Badge variant={own ? "info" : "outline"} size="sm">
+                                  {own ? gt("Overridden") : gt("Follows global")}
+                                </Badge>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="compact"
+                                  className="ml-auto"
+                                  disabled={resettingKey !== null || submitting}
+                                  onClick={() =>
+                                    own ? void followGlobal(key) : startOverride(key)
+                                  }
+                                >
+                                  {own ? gt("Follow global again") : gt("Set separately")}
+                                </Button>
+                              </>
+                            ) : null}
+                          </div>
+                          {own ? (
+                            <BotRoutineTab part={key} {...routineProps} />
+                          ) : (
+                            <p className="m-0 text-xs text-muted-foreground tabular-nums">
+                              <BotRoutineTab part={key} summaryOnly {...routineProps} />
+                            </p>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </div>
                 ) : null}
-
-                {activeTab === "patrol" ? <BotRoutineTab part="patrol" {...routineProps} /> : null}
               </div>
             </ScrollArea>
 

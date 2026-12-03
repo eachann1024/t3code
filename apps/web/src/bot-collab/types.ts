@@ -1,6 +1,7 @@
 import type {
   BotBoard,
   BotItemRunLink,
+  BotOverrideKey,
   BotPatrolSettings,
   BotStaleAfterDays,
   BotStaleItemsSettings,
@@ -11,6 +12,7 @@ import type {
 export type {
   BotBoard,
   BotItemRunLink,
+  BotOverrideKey,
   BotPatrolMode,
   BotPatrolSettings,
   BotPatrolUpdatePatch,
@@ -69,6 +71,8 @@ export interface BotRecord {
   readonly wrapUp?: BotWrapUpSettings | undefined;
   /** Minutes of counted work after which a worker wakes this Bot; 0 or missing is off. */
   readonly workLimitMinutes?: number | undefined;
+  /** Settings this Bot sets itself; the rest follow the global defaults. */
+  readonly overrides: ReadonlyArray<BotOverrideKey>;
   readonly nextItemNumber: number;
   readonly paused: boolean;
   /** Sidebar position. Missing or 0 keeps the historical created-at order. */
