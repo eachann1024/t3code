@@ -31,6 +31,8 @@ import {
   redactBotBoard,
   scheduledTaskThreadMode,
   validateBotBoard,
+  type BotQuickAskEscalateInput,
+  type BotQuickAskEscalateResult,
   type BotQuickAskInput,
   type BotQuickAskResult,
   type BotWrapUpTriggerInput,
@@ -856,6 +858,9 @@ export class BotCollabService extends Context.Service<
     readonly quickAsk: (
       input: BotQuickAskInput,
     ) => Effect.Effect<BotQuickAskResult, BotCollabError>;
+    readonly escalateQuickAsk: (
+      input: BotQuickAskEscalateInput,
+    ) => Effect.Effect<BotQuickAskEscalateResult, BotCollabError>;
     readonly triggerDeterministicWrapUp: (
       input: BotWrapUpTriggerInput,
     ) => Effect.Effect<BotWrapUpTriggerResult, BotCollabError>;
@@ -13277,6 +13282,48 @@ const make = Effect.fn("BotCollabService.make")(function* (
     );
   });
 
+  const QuickAskStructuredOutput = Schema.Struct({
+    answer: Schema.String,
+    needsMainBot: Schema.optional(Schema.Boolean),
+  });
+
+  const queueOwnerFollowUpToMainBot = Effect.fn("BotCollabService.queueOwnerFollowUpToMainBot")(
+    function* (input: {
+      readonly bot: BotRecord;
+      readonly prompt: string;
+      readonly quickAnswer: string;
+      readonly askId: string;
+    }) {
+      const text = [
+        "[Bot Owner Follow-up]",
+        "The owner sent this message while you were busy:",
+        input.prompt,
+        "",
+        "You already gave them this immediate brief reply:",
+        input.quickAnswer,
+        "",
+        "Now carry out their request directly. Do not repeat the acknowledgement above.",
+      ].join("\n");
+      yield* threadManagement
+        .sendToThread({
+          projectId: ProjectId.make(input.bot.projectId),
+          commandId: CommandId.make(yield* newId("botcmd")),
+          threadId: ThreadId.make(input.bot.homeThreadId),
+          messageId: MessageId.make(yield* newId("botmsg")),
+          text,
+          attachments: [],
+          mode: "queue",
+          createdBy: "agent",
+          creationSource: "server",
+        })
+        .pipe(
+          Effect.mapError((err) =>
+            makeBotCollabError("invalid_state", `Failed to queue follow-up to main bot: ${err}`),
+          ),
+        );
+    },
+  );
+
   const quickAsk: BotCollabService["Service"]["quickAsk"] = Effect.fn("BotCollabService.quickAsk")(
     function* (input) {
       const bot = yield* store.getBot(input.botId);
@@ -13299,20 +13346,65 @@ const make = Effect.fn("BotCollabService.make")(function* (
           `Bot home thread ${bot.homeThreadId} was not found.`,
         );
       }
+
+      const askId = yield* newId("botqa");
+      const createdAt = yield* nowIso;
+      yield* store.insertTimelineRecord({
+        id: askId,
+        botId: bot.id,
+        threadId: bot.homeThreadId,
+        kind: "quick_ask",
+        anchorRunId: null,
+        anchorMessageId: null,
+        title: input.prompt,
+        detail: null,
+        secondaryDetail: null,
+        status: "loading",
+        noActionNeeded: true,
+        relatedTaskId: null,
+        relatedPeerBotId: null,
+        relatedPeerRequestId: null,
+        relatedBatchId: null,
+        lookedAt: null,
+        found: null,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      yield* publishSnapshot;
+
       const ensured = yield* ensureHome(bot);
       const files = yield* Effect.tryPromise({
         try: () => BotHome.readBotFiles(ensured.homeDir),
         catch: fileFailure("read"),
       });
-      const [memoryLines, items, tasks, records, unreadQuietEvents] = yield* Effect.all([
-        store.listMemoryLines(bot.id),
-        store.listItemsByBot(bot.id),
-        store.listTasksByCoordinator(bot.homeThreadId),
-        threadManagement
-          .getThreadRecords(homeThreadId, ["runs", "messages"], { latestRunLimit: 24 })
-          .pipe(Effect.orElseSucceed(() => null)),
-        store.listUndeliveredQuietEvents(bot.homeThreadId),
-      ]);
+      const [memoryLines, items, tasks, records, unreadQuietEvents, storeSnapshot] =
+        yield* Effect.all([
+          store.listMemoryLines(bot.id),
+          store.listItemsByBot(bot.id),
+          store.listTasksByCoordinator(bot.homeThreadId),
+          threadManagement
+            .getThreadRecords(homeThreadId, ["runs", "messages"], { latestRunLimit: 24 })
+            .pipe(Effect.orElseSucceed(() => null)),
+          store.listUndeliveredQuietEvents(bot.homeThreadId),
+          store.getSnapshot({ coordinatorThreadId: bot.homeThreadId }),
+        ]);
+
+      const recentQuickAsks = storeSnapshot.timelineRecords
+        .filter(
+          (row) =>
+            row.kind === "quick_ask" &&
+            row.id !== askId &&
+            (row.status === "done" || row.status === "escalated") &&
+            row.detail !== null &&
+            row.detail.trim().length > 0,
+        )
+        .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .slice(-4)
+        .map((row) => ({
+          prompt: row.title,
+          answer: row.detail ?? "",
+          escalated: row.status === "escalated",
+        }));
 
       const activeItems = items
         .filter((item) => item.state !== "done" && item.state !== "dropped")
@@ -13380,6 +13472,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
         activeTasks,
         recentTurns,
         unreadQuietEvents,
+        recentQuickAsks,
       });
 
       const table = yield* loadBotModelRouting(fs, pathService, serverConfig.stateDir);
@@ -13410,8 +13503,9 @@ const make = Effect.fn("BotCollabService.make")(function* (
         key: workerModelKey(selection),
         selection,
       }));
-      const cwd = yield* fs
-        .makeTempDirectoryScoped({ prefix: "t3-bot-quick-ask-" })
+      const cwd = pathService.join(serverConfig.stateDir, "bot-collab", "quick-ask-cwd");
+      yield* fs
+        .makeDirectory(cwd, { recursive: true })
         .pipe(Effect.mapError(fileFailure("create")));
       const fullPrompt = [
         snapshot,
@@ -13419,7 +13513,10 @@ const make = Effect.fn("BotCollabService.make")(function* (
         "Owner's quick question:",
         input.prompt,
         "",
-        'Answer concisely in the language of the owner\'s question using only the snapshot above. Return only a JSON object with a single "transcription" string containing your answer. Do not include Markdown fences or commentary.',
+        "Reply concisely in first person in the Bot's voice (matching SOUL and the owner's language), like a responsive teammate chatting directly in the same dialog.",
+        '- If the owner is asking a read-only question, status check, or clarification answerable from the snapshot: answer directly and set "needsMainBot": false.',
+        '- If the owner is asking you to DO something that requires tools/execution (edit files, run commands, log in, inspect live files/terminal, change or cancel ongoing work, dispatch workers, save memory): STILL reply naturally in one short friendly sentence first acknowledging what you\'ll do right after the current step finishes, and set "needsMainBot": true.',
+        'Return ONLY JSON: {"answer": "...", "needsMainBot": false} (or true). Do not include Markdown fences or commentary.',
       ].join("\n");
 
       let activeCandidate: ModelSelection | null = null;
@@ -13462,18 +13559,20 @@ const make = Effect.fn("BotCollabService.make")(function* (
           }
           activeCandidate = candidateSelection;
           const attempt = yield* textGenerationOption.value
-            .generateTranscriptionPostProcessing({
+            .generateStructured({
               cwd,
               prompt: fullPrompt,
+              outputSchema: QuickAskStructuredOutput,
               modelSelection: candidateSelection,
             })
             .pipe(Effect.result);
           activeCandidate = null;
           if (Result.isSuccess(attempt)) {
-            const text = attempt.success.transcription.trim();
+            const text = attempt.success.answer.trim();
             if (text.length > 0) {
               return {
                 answer: text,
+                needsMainBot: attempt.success.needsMainBot === true,
                 modelLabel: candidateSelection.model,
               };
             }
@@ -13518,32 +13617,68 @@ const make = Effect.fn("BotCollabService.make")(function* (
       );
 
       if (generated === null) {
-        return yield* makeBotCollabError(
-          "invalid_state",
-          lastErrorSummary
-            ? `Quick ask could not generate an answer right now: ${lastErrorSummary}`
-            : "Quick ask could not generate an answer right now.",
+        const errorMessage = lastErrorSummary
+          ? `Quick ask could not generate an answer right now: ${lastErrorSummary}`
+          : "Quick ask could not generate an answer right now.";
+        yield* store.updateTimelineRecord({
+          id: askId,
+          status: "error",
+          detail: errorMessage,
+          now: yield* nowIso,
+        });
+        yield* publishSnapshot;
+        return yield* makeBotCollabError("invalid_state", errorMessage);
+      }
+
+      const shouldEscalate = generated.needsMainBot && input.autoEscalate !== false;
+      let escalated = false;
+      if (shouldEscalate) {
+        escalated = yield* queueOwnerFollowUpToMainBot({
+          bot,
+          prompt: input.prompt,
+          quickAnswer: generated.answer,
+          askId,
+        }).pipe(
+          Effect.as(true),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("failed to auto-escalate quick ask to main bot", {
+              botId: bot.id,
+              askId,
+              cause,
+            }).pipe(Effect.as(false)),
+          ),
         );
       }
 
-      const askId = yield* newId("botqa");
-      const summarySynced = yield* recordQuiet({
-        threadId: bot.homeThreadId,
-        dedupeKey: `quick-ask:${askId}`,
-        line: BotHome.formatQuickAskDigestLine({
-          question: input.prompt,
-          answer: generated.answer,
-        }),
-      }).pipe(
-        Effect.as(true),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("failed to record quick ask quiet digest", {
-            botId: bot.id,
-            askId,
-            cause,
-          }).pipe(Effect.as(false)),
-        ),
-      );
+      const summarySynced = escalated
+        ? true
+        : yield* recordQuiet({
+            threadId: bot.homeThreadId,
+            dedupeKey: `quick-ask:${askId}`,
+            line: BotHome.formatQuickAskDigestLine({
+              question: input.prompt,
+              answer: generated.answer,
+            }),
+          }).pipe(
+            Effect.as(true),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("failed to record quick ask quiet digest", {
+                botId: bot.id,
+                askId,
+                cause,
+              }).pipe(Effect.as(false)),
+            ),
+          );
+
+      yield* store.updateTimelineRecord({
+        id: askId,
+        status: escalated ? "escalated" : "done",
+        detail: generated.answer,
+        secondaryDetail: generated.modelLabel,
+        noActionNeeded: !escalated,
+        now: yield* nowIso,
+      });
+      yield* publishSnapshot;
 
       return {
         askId,
@@ -13551,10 +13686,44 @@ const make = Effect.fn("BotCollabService.make")(function* (
         answer: generated.answer,
         summarySynced,
         modelLabel: generated.modelLabel,
+        escalated,
+        timelineRecordId: askId,
       };
     },
-    Effect.scoped,
   );
+
+  const escalateQuickAsk: BotCollabService["Service"]["escalateQuickAsk"] = Effect.fn(
+    "BotCollabService.escalateQuickAsk",
+  )(function* (input) {
+    const bot = yield* store.getBot(input.botId);
+    if (!bot || bot.deletedAt !== null) {
+      return yield* makeBotCollabError("bot_not_found", `Bot ${input.botId} was not found.`);
+    }
+    const record = yield* store.getTimelineRecord(input.timelineRecordId);
+    if (!record || record.botId !== bot.id || record.kind !== "quick_ask") {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        `Quick ask record ${input.timelineRecordId} was not found for bot ${bot.id}.`,
+      );
+    }
+    if (record.status === "escalated") {
+      return { ok: true, alreadyEscalated: true };
+    }
+    yield* queueOwnerFollowUpToMainBot({
+      bot,
+      prompt: record.title,
+      quickAnswer: record.detail ?? "",
+      askId: record.id,
+    });
+    yield* store.updateTimelineRecord({
+      id: record.id,
+      status: "escalated",
+      noActionNeeded: false,
+      now: yield* nowIso,
+    });
+    yield* publishSnapshot;
+    return { ok: true, alreadyEscalated: false };
+  });
 
   const triggerDeterministicWrapUp: BotCollabService["Service"]["triggerDeterministicWrapUp"] =
     Effect.fn("BotCollabService.triggerDeterministicWrapUp")(function* (input) {
@@ -13661,6 +13830,7 @@ const make = Effect.fn("BotCollabService.make")(function* (
     updateModelRouting,
     resetModelRouting,
     quickAsk,
+    escalateQuickAsk,
     triggerDeterministicWrapUp,
     tidyNow,
     patrolNow,

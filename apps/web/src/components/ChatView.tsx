@@ -3311,9 +3311,9 @@ export default function ChatView(props: ChatViewProps) {
     setThreadError,
   });
   const handleBotQuickAsk = (question: string) => {
-    if (!activeBot || !routeThreadRef) return;
-    useRightPanelStore.getState().openBotQuickAsk(routeThreadRef, activeBot.id, "ask");
+    if (!activeBot) return;
     void submitBotQuickAsk(environmentId, activeBot.id, question);
+    scrollToEnd();
   };
   const handleBotQuickAskStable = useStableCallback(handleBotQuickAsk);
 
@@ -3324,10 +3324,11 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     if (command.kind === "ask") {
-      useRightPanelStore.getState().openBotQuickAsk(routeThreadRef, activeBot.id, "ask");
       if (command.prompt.length > 0) {
         void submitBotQuickAsk(environmentId, activeBot.id, command.prompt);
+        scrollToEnd();
       } else {
+        useRightPanelStore.getState().openBotQuickAsk(routeThreadRef, activeBot.id, "ask");
         requestBotQuickAskFocus(activeBot.id);
       }
       return;
@@ -3444,6 +3445,7 @@ export default function ChatView(props: ChatViewProps) {
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     onBotSlashCommand: activeBot !== null ? handleBotSlashCommandStable : undefined,
+    onBotBusyQuickReply: activeBot !== null ? handleBotQuickAskStable : undefined,
     sideChatDisabledReason,
     handleNewThreadInActiveProject,
     persistThreadSettingsForNextTurn,
@@ -4255,9 +4257,6 @@ export default function ChatView(props: ChatViewProps) {
                                 sideChatAvailable={sideChat.available}
                                 sideChatDisabledReason={sideChatDisabledReason}
                                 isBotThread={activeBot !== null}
-                                onBotQuickAsk={
-                                  activeBot !== null ? handleBotQuickAskStable : undefined
-                                }
                                 onFreshSession={
                                   freshSessionCommandAvailable ? armFreshSessionStable : undefined
                                 }

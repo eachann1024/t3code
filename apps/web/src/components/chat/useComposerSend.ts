@@ -297,6 +297,7 @@ interface ComposerSendInput {
   /** Resolves true once the side chat started and got the message. */
   readonly onSideChat?: ((message: SideChatMessage | undefined) => Promise<boolean>) | undefined;
   readonly onBotSlashCommand?: ((command: BotSlashCommand) => void) | undefined;
+  readonly onBotBusyQuickReply?: ((prompt: string) => void) | undefined;
   /** Refuses `/side` with this reason and keeps the draft. */
   readonly sideChatDisabledReason: string | null;
   readonly handleNewThreadInActiveProject: () => void;
@@ -390,6 +391,7 @@ export function useComposerSend(input: ComposerSendInput) {
     acknowledgeActiveThreadWoke,
     onSideChat,
     onBotSlashCommand,
+    onBotBusyQuickReply,
     sideChatDisabledReason,
     handleNewThreadInActiveProject,
     persistThreadSettingsForNextTurn,
@@ -982,6 +984,25 @@ export function useComposerSend(input: ComposerSendInput) {
         : null;
     if (botSlashCommand !== null && onBotSlashCommand !== undefined) {
       onBotSlashCommand(botSlashCommand);
+      clearComposerDraftContent(composerDraftTarget);
+      if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        promptRef.current = "";
+        composerRef.current?.resetCursorState();
+      }
+      return;
+    }
+    if (
+      onBotBusyQuickReply !== undefined &&
+      (phase === "running" || phase === "connecting") &&
+      dispatchMode === "auto" &&
+      composerHoldsOnlyText &&
+      trimmed.length > 0 &&
+      !trimmed.startsWith("/") &&
+      !answeringQuestion &&
+      !queuedRunEdit.isEditing &&
+      !directAnnotation
+    ) {
+      onBotBusyQuickReply(trimmed);
       clearComposerDraftContent(composerDraftTarget);
       if (currentRouteThreadKeyRef.current === routeThreadKey) {
         promptRef.current = "";

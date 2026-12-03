@@ -829,6 +829,7 @@ export function redactBotBoard(board: BotBoard, redact: (text: string) => string
 export const BotQuickAskInput = Schema.Struct({
   botId: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
+  autoEscalate: Schema.optional(Schema.Boolean),
 });
 export type BotQuickAskInput = typeof BotQuickAskInput.Type;
 
@@ -838,8 +839,22 @@ export const BotQuickAskResult = Schema.Struct({
   answer: Schema.String,
   summarySynced: Schema.Boolean,
   modelLabel: Schema.NullOr(Schema.String),
+  escalated: Schema.Boolean,
+  timelineRecordId: Schema.NullOr(Schema.String),
 });
 export type BotQuickAskResult = typeof BotQuickAskResult.Type;
+
+export const BotQuickAskEscalateInput = Schema.Struct({
+  botId: TrimmedNonEmptyString,
+  timelineRecordId: TrimmedNonEmptyString,
+});
+export type BotQuickAskEscalateInput = typeof BotQuickAskEscalateInput.Type;
+
+export const BotQuickAskEscalateResult = Schema.Struct({
+  ok: Schema.Boolean,
+  alreadyEscalated: Schema.Boolean,
+});
+export type BotQuickAskEscalateResult = typeof BotQuickAskEscalateResult.Type;
 
 export const BotWrapUpTriggerInput = Schema.Struct({
   botId: TrimmedNonEmptyString,

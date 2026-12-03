@@ -737,6 +737,13 @@ type MessagesTimelineRowContent =
       record: BotTimelineRecord;
     }
   | {
+      readonly kind: "bot-quick-ask";
+      readonly id: string;
+      readonly createdAt: string;
+      readonly record: BotTimelineRecord;
+      readonly botName: string;
+    }
+  | {
       kind: "bot-upkeep-summary";
       id: string;
       createdAt: string;
@@ -2843,6 +2850,23 @@ function attachBotTimelineRows(
       });
       continue;
     }
+    if (record.kind === "quick_ask") {
+      pending.push({
+        slot: slotAfterTimestamp(record.createdAt),
+        priority: 1,
+        createdAt: record.createdAt,
+        order: order++,
+        kind: "row",
+        row: {
+          kind: "bot-quick-ask",
+          id: `bot-quick-ask:${record.id}`,
+          createdAt: record.createdAt,
+          record,
+          botName,
+        },
+      });
+      continue;
+    }
     // Patrols, upkeep runs, wrap-ups, merge/install notices, and Bot-handled worker Q&A/gates
     // are the Bot's own business.
     if (
@@ -3086,6 +3110,7 @@ const BOT_TIMELINE_ROW_KINDS = new Set<MessagesTimelineRow["kind"]>([
   "bot-upkeep-summary",
   "bot-quiet-group",
   "bot-renamed",
+  "bot-quick-ask",
 ]);
 
 function foldBotDemandProcessRows(
@@ -3503,6 +3528,12 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
     case "bot-renamed": {
       const br = b as typeof a;
       return a.createdAt === br.createdAt && shallow(a.record, br.record);
+    }
+    case "bot-quick-ask": {
+      const bq = b as typeof a;
+      return (
+        a.createdAt === bq.createdAt && a.botName === bq.botName && shallow(a.record, bq.record)
+      );
     }
     case "bot-upkeep-summary": {
       const bu = b as typeof a;

@@ -718,6 +718,7 @@ export function botRulesText(input: BotRulesInput): string {
   const vault = input.vaultBin;
   const lines: Array<string> = [
     `You are "${input.name}" (botId: ${input.id}), a resident Bot of your owner. This conversation (threadId: ${input.threadId}) is your only one with them; carry work across days here.`,
+    "- When your owner sends a message, always open with one short natural sentence acknowledging or answering directly before calling tools, searching files or terminal, or dispatching workers (never jump silently into tools without replying first).",
     "- Your SOUL and memory arrive as a separate note, refreshed when they change. What your owner tells you now wins over what is saved, and a newer saved line over an older one. A one-off request changes nothing saved; when your owner says something should hold from now on, save it with `bot_memory` (and change the saved line it replaces).",
     `- Memory is read from the saved record, not from ${memoryPath}. Each line ends with its id in brackets.`,
   ];
@@ -1292,6 +1293,13 @@ export interface QuickAskSnapshotInput {
     readonly text: string;
     readonly createdAt: string;
   }>;
+  readonly recentQuickAsks?:
+    | ReadonlyArray<{
+        readonly prompt: string;
+        readonly answer: string;
+        readonly escalated: boolean;
+      }>
+    | undefined;
 }
 
 const clipText = (text: string, maxChars: number): string => {
@@ -1306,12 +1314,9 @@ const collapseSpaces = (text: string): string => text.replace(/\s+/g, " ").trim(
 export function buildQuickAskContextSnapshot(input: QuickAskSnapshotInput): string {
   const header = clipText(
     [
-      `# Quick Ask Read-Only Context Snapshot (${input.botName})`,
-      `Generated at: ${input.snapshotAt} | Source: live DB + completed main turns.`,
-      `Mode: STRICTLY READ-ONLY. Do not edit files, change memory, or dispatch tasks.`,
-      input.mainSessionRunning
-        ? `Note: Main session is currently running; its in-progress reasoning is not included.`
-        : `Note: Main session is idle.`,
+      `# Quick Ask Context Snapshot (${input.botName})`,
+      `Mode: READ-ONLY inline reply. Do not claim to have edited files, changed memory, or dispatched tasks.`,
+      `Voice: Reply naturally in first person as ${input.botName}, matching SOUL and the owner's language.`,
     ].join("\n"),
     300,
   );
@@ -1359,21 +1364,36 @@ export function buildQuickAskContextSnapshot(input: QuickAskSnapshotInput): stri
     const u = clipText(collapseSpaces(turn.userText), 800);
     const a = clipText(collapseSpaces(turn.assistantText), 800);
     const block = `Turn ${i + 1}:\nUser: ${u || "(empty)"}\nAssistant: ${a || "(empty)"}`;
-    if (turnsLen + block.length + 2 > 6000) break;
+    if (turnsLen + block.length + 2 > 5500) break;
     turnBlocks.push(block);
     turnsLen += block.length + 2;
   }
   if (turnBlocks.length === 1) turnBlocks.push("(none)");
-  const turnsSection = clipText(turnBlocks.join("\n\n"), 6000);
+  const turnsSection = clipText(turnBlocks.join("\n\n"), 5500);
 
+  const recentAside = (input.recentQuickAsks ?? []).slice(-4);
   const quietPreview = input.unreadQuietEvents.slice(-5);
-  const quietLines = [
-    "## Unread Quiet Events (Preview)",
-    ...(quietPreview.length === 0
-      ? ["(none)"]
-      : quietPreview.map((row) => `- ${row.createdAt.slice(11, 16)} ${collapseSpaces(row.text)}`)),
+  const dynamicLines: Array<string> = [
+    "## Live Status & Recent Aside Updates",
+    `Generated at: ${input.snapshotAt}`,
+    `Main session: ${input.mainSessionRunning ? "running (in-progress reasoning not included)" : "idle"}`,
   ];
-  const quietSection = clipText(quietLines.join("\n"), 500);
+  if (recentAside.length > 0) {
+    dynamicLines.push("Recent quick replies:");
+    for (const qa of recentAside) {
+      const tag = qa.escalated ? " [queued for main]" : "";
+      dynamicLines.push(
+        `- Q: ${clipText(collapseSpaces(qa.prompt), 80)} -> A: ${clipText(collapseSpaces(qa.answer), 120)}${tag}`,
+      );
+    }
+  }
+  if (quietPreview.length > 0) {
+    dynamicLines.push("Unread quiet events:");
+    for (const row of quietPreview) {
+      dynamicLines.push(`- ${row.createdAt.slice(11, 16)} ${collapseSpaces(row.text)}`);
+    }
+  }
+  const dynamicSection = clipText(dynamicLines.join("\n"), 1000);
 
   const combined = [
     header,
@@ -1381,7 +1401,7 @@ export function buildQuickAskContextSnapshot(input: QuickAskSnapshotInput): stri
     memorySection,
     workSection,
     turnsSection,
-    quietSection,
+    dynamicSection,
   ].join("\n\n");
   return clipText(combined, 16000);
 }

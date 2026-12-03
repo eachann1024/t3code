@@ -18,6 +18,7 @@ const NOTICE_HEADERS = new Set([
   "[Bot Report Reminder]",
   "[Patrol Report]",
   "[Peer Bot Request Closed]",
+  "[Bot Owner Follow-up]",
 ]);
 
 const NOTICE_HEADER_PREFIXES = [

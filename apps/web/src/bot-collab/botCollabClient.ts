@@ -6,6 +6,8 @@ import {
   decodeBotWrapUpSettings,
   decodeBotTidySettings,
   hasModernBotRoutineShape,
+  type BotQuickAskEscalateInput,
+  type BotQuickAskEscalateResult,
   type BotQuickAskResult,
   type BotWrapUpTriggerResult,
   type EnvironmentId,
@@ -302,6 +304,16 @@ export async function runBotQuickAsk(
   input: { readonly botId: string; readonly prompt: string },
 ): Promise<BotQuickAskResult> {
   return requestJson<BotQuickAskResult>(environmentId, "/api/bot/bots/quick-ask", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function escalateBotQuickAsk(
+  environmentId: EnvironmentId | null,
+  input: BotQuickAskEscalateInput,
+): Promise<BotQuickAskEscalateResult> {
+  return requestJson<BotQuickAskEscalateResult>(environmentId, "/api/bot/bots/quick-ask/escalate", {
     method: "POST",
     body: JSON.stringify(input),
   });

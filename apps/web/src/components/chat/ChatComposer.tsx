@@ -425,7 +425,6 @@ export interface ChatComposerProps {
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   isBotThread?: boolean;
-  onBotQuickAsk?: ((prompt: string) => void) | undefined;
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   onFreshSession?: (() => void) | undefined;
   environmentUnavailable: {
@@ -4049,27 +4048,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     {composerControls}
                   </div>
-                  {props.isBotThread === true &&
-                  props.onBotQuickAsk !== undefined &&
-                  (phase === "running" || phase === "connecting") &&
-                  !draftRunsLocally &&
-                  composerSendState.trimmedPrompt.length > 0 ? (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => {
-                        const question = composerSendState.trimmedPrompt;
-                        if (!question) return;
-                        props.onBotQuickAsk?.(question);
-                        useComposerDraftStore.getState().clearComposerContent(composerDraftTarget);
-                        promptRef.current = "";
-                        composerEditorRef.current?.focusAtEnd();
-                      }}
-                    >
-                      {gt("Ask aside")}
-                    </Button>
-                  ) : null}
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}

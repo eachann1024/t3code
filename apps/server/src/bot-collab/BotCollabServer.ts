@@ -2,6 +2,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   BotPatrolUpdatePatch,
+  BotQuickAskEscalateInput,
   BotQuickAskInput,
   BotStaleAfterDays,
   BotStaleItemsUpdatePatch,
@@ -779,6 +780,7 @@ const layerResetModelRoutingRoute = HttpRouter.add(
 );
 
 const decodeQuickAskBody = Schema.decodeUnknownEffect(BotQuickAskInput);
+const decodeQuickAskEscalateBody = Schema.decodeUnknownEffect(BotQuickAskEscalateInput);
 const decodeWrapUpTriggerBody = Schema.decodeUnknownEffect(BotWrapUpTriggerInput);
 
 const layerQuickAskRoute = HttpRouter.add(
@@ -790,6 +792,19 @@ const layerQuickAskRoute = HttpRouter.add(
       const body = yield* readJsonBody(decodeQuickAskBody);
       const service = yield* BotCollabService;
       return HttpServerResponse.jsonUnsafe(yield* service.quickAsk(body));
+    }),
+  ),
+);
+
+const layerQuickAskEscalateRoute = HttpRouter.add(
+  "POST",
+  "/api/bot/bots/quick-ask/escalate",
+  mapRouteError(
+    Effect.gen(function* () {
+      yield* authenticate(AuthOrchestrationOperateScope);
+      const body = yield* readJsonBody(decodeQuickAskEscalateBody);
+      const service = yield* BotCollabService;
+      return HttpServerResponse.jsonUnsafe(yield* service.escalateQuickAsk(body));
     }),
   ),
 );
@@ -842,6 +857,7 @@ export const httpRoutesLayer = Layer.mergeAll(
   layerUpdateModelRoutingRoute,
   layerResetModelRoutingRoute,
   layerQuickAskRoute,
+  layerQuickAskEscalateRoute,
   layerWrapUpTriggerRoute,
 );
 

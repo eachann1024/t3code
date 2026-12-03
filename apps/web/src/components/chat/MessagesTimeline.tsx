@@ -156,6 +156,7 @@ import {
   BotRenamedRow,
   BotUpkeepSummaryRow,
 } from "../../bot-collab/BotTimelineRows";
+import { BotQuickAskTimelineRow } from "../../bot-collab/BotQuickAskTimelineRow";
 import { BotDemandCard } from "../../bot-collab/BotDemandCard";
 import type { BotDemand } from "../../bot-collab/botDemands";
 import { useStableBotDemandAnchors } from "../../bot-collab/useBotDemands";
@@ -1893,12 +1894,20 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "bot-quiet-group" ? <BotQuietGroupTimelineRow row={row} /> : null}
       {row.kind === "bot-peer-request" ? <BotPeerRequestTimelineRow row={row} /> : null}
       {row.kind === "bot-renamed" ? <BotRenamedRow record={row.record} /> : null}
+      {row.kind === "bot-quick-ask" ? <BotQuickAskRowItem row={row} /> : null}
       {row.kind === "bot-upkeep-summary" ? <BotUpkeepSummaryTimelineRow row={row} /> : null}
       {row.kind === "bot-memory-note" ? <BotMemoryNoteTimelineRow row={row} /> : null}
       {row.kind === "bot-demand" ? <BotDemandTimelineRow row={row} /> : null}
     </div>
   );
 });
+
+function BotQuickAskRowItem({ row }: { row: Extract<TimelineRow, { kind: "bot-quick-ask" }> }) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <BotQuickAskTimelineRow environmentId={ctx.activeThreadEnvironmentId} record={row.record} />
+  );
+}
 
 function BotQuietGroupTimelineRow({
   row,

@@ -109,9 +109,13 @@ export async function submitBotQuickAsk(
   try {
     const result = await runBotQuickAsk(environmentId, { botId, prompt });
     const latest = getSession(botId);
+    const nextLatestSnapshotAt =
+      !latest.latestSnapshotAt || result.snapshotAt > latest.latestSnapshotAt
+        ? result.snapshotAt
+        : latest.latestSnapshotAt;
     emitSession(botId, {
       ...latest,
-      latestSnapshotAt: result.snapshotAt,
+      latestSnapshotAt: nextLatestSnapshotAt,
       entries: latest.entries.map((entry) =>
         entry.id === entryId
           ? {
@@ -200,7 +204,6 @@ export function BotQuickAskPane(props: {
     ? scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(bot.homeThreadId)))
     : null;
 
-  const isLoading = session.entries.some((entry) => entry.status === "loading");
   const snapshotTime = formatShortTime(session.latestSnapshotAt);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the quick-ask DOM input when /ask opens without a prompt
@@ -224,7 +227,7 @@ export function BotQuickAskPane(props: {
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed || isLoading) return;
+    if (!trimmed) return;
     setDraft("");
     void submitBotQuickAsk(environmentId, botId, trimmed);
   };
@@ -476,7 +479,7 @@ export function BotQuickAskPane(props: {
             type="submit"
             size="icon-sm"
             variant="secondary"
-            disabled={isLoading || draft.trim().length === 0}
+            disabled={draft.trim().length === 0}
             aria-label={gt("Send")}
           >
             <SendHorizontalIcon className="size-3.5" />
