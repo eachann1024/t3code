@@ -631,8 +631,9 @@ const makeAntigravityQuotaProbe = Effect.fn("AntigravityQuota.makeProbe")(functi
 function mergeUsageLimits(
   snapshot: ServerProvider,
   probed: ServerProviderUsageLimits | undefined,
+  allowDisabledUsage: boolean,
 ): ServerProvider {
-  if (!snapshot.enabled || snapshot.auth.status === "unauthenticated") {
+  if ((!snapshot.enabled && !allowDisabledUsage) || snapshot.auth.status === "unauthenticated") {
     if (snapshot.usageLimits === undefined) return snapshot;
     const { usageLimits: _dropped, ...rest } = snapshot;
     return rest;
@@ -754,7 +755,8 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
   const getSnapshot = Effect.all([
     input.instance.snapshot.getSnapshot,
     SubscriptionRef.get(usageRef),
-  ]).pipe(Effect.map(([snapshot, limits]) => mergeUsageLimits(snapshot, limits)));
+    allowDisabledUsage,
+  ]).pipe(Effect.map(([snapshot, limits, allowed]) => mergeUsageLimits(snapshot, limits, allowed)));
 
   const streamChanges = Stream.merge(
     input.instance.snapshot.streamChanges,
@@ -763,8 +765,8 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
     ),
   ).pipe(
     Stream.mapEffect((snapshot) =>
-      SubscriptionRef.get(usageRef).pipe(
-        Effect.map((limits) => mergeUsageLimits(snapshot, limits)),
+      Effect.all([SubscriptionRef.get(usageRef), allowDisabledUsage]).pipe(
+        Effect.map(([limits, allowed]) => mergeUsageLimits(snapshot, limits, allowed)),
       ),
     ),
   );
@@ -784,9 +786,13 @@ export const withAntigravityQuota = Effect.fn("AntigravityQuota.attach")(functio
     ...(input.instance.snapshotForCwd
       ? {
           snapshotForCwd: (cwd: string) =>
-            Effect.all([input.instance.snapshotForCwd!(cwd), SubscriptionRef.get(usageRef)]).pipe(
-              Effect.map(([snapshot, limits]) => ({
-                ...mergeUsageLimits(snapshot, limits),
+            Effect.all([
+              input.instance.snapshotForCwd!(cwd),
+              SubscriptionRef.get(usageRef),
+              allowDisabledUsage,
+            ]).pipe(
+              Effect.map(([snapshot, limits, allowed]) => ({
+                ...mergeUsageLimits(snapshot, limits, allowed),
               })),
             ),
         }
