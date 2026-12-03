@@ -362,17 +362,6 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
       reason: `git status failed: ${tail(status.stderr)}`,
     } satisfies LandOutcome;
   }
-  const alreadyLanded =
-    status.stdout === "" ? yield* landedWorktreeCommit(git, worktreePath, targetRef) : null;
-  if (alreadyLanded !== null) {
-    if (alreadyLanded.commitSha === input.verifiedSha) {
-      return { ...alreadyLanded, hookVerified: true } satisfies LandOutcome;
-    }
-    const reason = yield* checkFailure(alreadyLanded.baseHead);
-    return reason === null
-      ? alreadyLanded
-      : ({ kind: "check_failed", reason, commit: alreadyLanded } satisfies LandOutcome);
-  }
   let autoCommitted = false;
   if (status.stdout !== "") {
     const added = yield* run(git, worktreePath, ["add", "-A"]);
@@ -402,11 +391,22 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
       } satisfies LandOutcome;
     }
     const ahead = yield* run(git, worktreePath, ["rev-list", "--count", `${tip.stdout}..HEAD`]);
-    if (ahead.ok && ahead.stdout === "0") {
-      return (
-        (yield* landedWorktreeCommit(git, worktreePath, targetRef)) ??
-        ({ kind: "nothing", changedFiles: [] } satisfies LandOutcome)
-      );
+    if (!ahead.ok) {
+      return {
+        kind: "not_ready",
+        reason: `Could not read the task commits in ${worktreePath}.`,
+      } satisfies LandOutcome;
+    }
+    if (ahead.stdout === "0") {
+      const landed = yield* landedWorktreeCommit(git, worktreePath, targetRef);
+      if (landed === null) return { kind: "nothing", changedFiles: [] } satisfies LandOutcome;
+      if (landed.commitSha === input.verifiedSha) {
+        return { ...landed, hookVerified: true } satisfies LandOutcome;
+      }
+      const reason = yield* checkFailure(landed.baseHead);
+      return reason === null
+        ? landed
+        : ({ kind: "check_failed", reason, commit: landed } satisfies LandOutcome);
     }
     const base = yield* run(git, worktreePath, ["merge-base", "HEAD", tip.stdout]);
     if (!base.ok) {
@@ -431,7 +431,7 @@ export const landTaskWorktree = Effect.fn("BotTaskWorktree.landTaskWorktree")(fu
         } satisfies LandOutcome;
       }
     }
-    if (!autoCommitted || attempt > 0 || base.stdout !== tip.stdout) {
+    if (!autoCommitted || ahead.stdout !== "1" || attempt > 0 || base.stdout !== tip.stdout) {
       // Verify the complete staged patch on the exact base being landed.
       const rebasedHead = yield* run(git, worktreePath, ["rev-parse", "HEAD"]);
       if (!rebasedHead.ok) {
