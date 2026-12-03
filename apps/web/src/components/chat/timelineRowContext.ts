@@ -123,6 +123,8 @@ export interface TimelineRowSharedState {
   onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
   onOpenBotMemoryDiff?: ((batch: BotMemoryBatchRecord) => void) | undefined;
   onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
+  onOpenBotMemory?: (() => void) | undefined;
+  onOpenBotClosedItems?: (() => void) | undefined;
   botMemoryLinesById?: ReadonlyMap<string, BotMemoryLineRecord> | undefined;
 }
 

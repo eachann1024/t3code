@@ -3,7 +3,8 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import { BotChatHeaderContent } from "../bot-collab/BotChatHeaderContent";
-import { BotSettingsDialog } from "../bot-collab/BotDialogs";
+import { BotSettingsDialog, type BotSettingsTab } from "../bot-collab/BotDialogs";
+import { BotClosedItemsDialog } from "../bot-collab/BotDetailsSections";
 import { BotStatusBar } from "../bot-collab/BotStatusBar";
 import { openBotDemand } from "../bot-collab/BotDemandCard";
 import { isBotNoticeText } from "../bot-collab/botNotice";
@@ -3700,9 +3701,12 @@ export default function ChatView(props: ChatViewProps) {
     openToolDiff: onOpenToolDiffStable,
     runShellCommand: runSideChatShellCommandStable,
   };
-  const [botSettingsOpen, setBotSettingsOpen] = useState(false);
+  const [botSettingsTab, setBotSettingsTab] = useState<BotSettingsTab | null>(null);
+  const [botClosedItemsOpen, setBotClosedItemsOpen] = useState(false);
   const [undoingBotMemoryBatchId, setUndoingBotMemoryBatchId] = useState<string | null>(null);
-  const openBotSettingsStable = useStableCallback(() => setBotSettingsOpen(true));
+  const openBotSettingsStable = useStableCallback(() => setBotSettingsTab("basic"));
+  const openBotMemoryStable = useStableCallback(() => setBotSettingsTab("memory"));
+  const openBotClosedItemsStable = useStableCallback(() => setBotClosedItemsOpen(true));
   const handleUndoBotMemoryBatchStable = useStableCallback((batchId: string) => {
     if (undoingBotMemoryBatchId !== null || !activeBot) return;
     setUndoingBotMemoryBatchId(batchId);
@@ -4088,6 +4092,8 @@ export default function ChatView(props: ChatViewProps) {
                         undoingBotMemoryBatchId,
                         onUndoBotMemoryBatch: handleUndoBotMemoryBatchStable,
                         onOpenBotPeerThread: handleOpenBotPeerThreadStable,
+                        onOpenBotMemory: openBotMemoryStable,
+                        onOpenBotClosedItems: openBotClosedItemsStable,
                       }
                     : {})}
                 />
@@ -4701,10 +4707,21 @@ export default function ChatView(props: ChatViewProps) {
       <ExpandedImageDialogHost threadKey={routeThreadKey} />
       {embedded ? null : (
         <BotSettingsDialog
-          bot={botSettingsOpen ? activeBot : null}
+          bot={botSettingsTab ? activeBot : null}
           botModelSelection={activeThread?.modelSelection ?? null}
           environmentId={environmentId}
-          onOpenChange={setBotSettingsOpen}
+          initialTab={botSettingsTab ?? undefined}
+          onOpenChange={(open) => {
+            if (!open) setBotSettingsTab(null);
+          }}
+        />
+      )}
+      {embedded || !activeBot ? null : (
+        <BotClosedItemsDialog
+          open={botClosedItemsOpen}
+          onOpenChange={setBotClosedItemsOpen}
+          environmentId={environmentId}
+          bot={activeBot}
         />
       )}
     </div>

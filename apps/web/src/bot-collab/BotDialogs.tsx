@@ -628,7 +628,7 @@ function parseLastTidy(line: string): LastTidy | null {
   };
 }
 
-type BotSettingsTab = "basic" | "behavior" | "memory" | "patrol";
+export type BotSettingsTab = "basic" | "behavior" | "memory" | "patrol";
 
 const FORM_ID = "bot-settings-form";
 
@@ -638,12 +638,14 @@ function BotSettingsForm({
   environmentId,
   onColorPreviewChange,
   onClose,
+  initialTab = "basic",
 }: {
   readonly bot: BotRecord;
   readonly botModelSelection: ModelSelection | null;
   readonly environmentId: EnvironmentId;
   readonly onColorPreviewChange?: (color: BotAvatarColor) => void;
   readonly onClose: () => void;
+  readonly initialTab?: BotSettingsTab | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -654,7 +656,7 @@ function BotSettingsForm({
       ? serverConfig.environment.capabilities.botCustomRoutine === true
       : (readBotSupportsCustomRoutine(environmentId, bot) ?? true);
 
-  const [activeTab, setActiveTab] = useState<BotSettingsTab>("basic");
+  const [activeTab, setActiveTab] = useState<BotSettingsTab>(initialTab);
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description);
   const [color, setColor] = useState<BotAvatarColor>(bot.avatar.color);
@@ -1396,11 +1398,13 @@ export function BotSettingsDialog({
   botModelSelection,
   onOpenChange,
   environmentId,
+  initialTab,
 }: {
   readonly bot: BotRecord | null;
   readonly botModelSelection: ModelSelection | null;
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId: EnvironmentId;
+  readonly initialTab?: BotSettingsTab | undefined;
 }) {
   const [colorPreview, setColorPreview] = useState<{
     readonly botId: string;
@@ -1435,6 +1439,7 @@ export function BotSettingsDialog({
             setColorPreview({ botId: bot.id, baseColor: bot.avatar.color, color: nextColor })
           }
           onClose={() => handleOpenChange(false)}
+          initialTab={initialTab}
         />
       </DialogPopup>
     </Dialog>

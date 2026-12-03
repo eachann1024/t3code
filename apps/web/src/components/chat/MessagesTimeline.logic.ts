@@ -755,6 +755,15 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       batch: BotMemoryBatchRecord;
+      readonly batches?: ReadonlyArray<BotMemoryBatchRecord> | undefined;
+    }
+  | {
+      readonly kind: "bot-history-fold";
+      readonly id: string;
+      readonly createdAt: string;
+      readonly latestAt: string;
+      readonly demandKeys: ReadonlyArray<string>;
+      readonly memoryBatches: ReadonlyArray<BotMemoryBatchRecord>;
     }
   | {
       /** One thing the owner asked for, however many workers it took; the card reads it by key. */
@@ -776,6 +785,8 @@ export interface BotFoldedProcessMessage {
 export interface BotDemandAnchor {
   readonly key: string;
   readonly anchorAt: string;
+  readonly status?: "needs_you" | "in_progress" | "accepted" | undefined;
+  readonly sortAt?: string | undefined;
 }
 
 export interface StableMessagesTimelineRowsState {
@@ -2974,6 +2985,28 @@ function attachBotTimelineRows(
     else bySlot.set(item.slot, [item]);
   }
 
+  const lineById = input.botMemoryLines
+    ? new Map(input.botMemoryLines.map((line) => [line.id, line]))
+    : undefined;
+  const anchorByKey = new Map(demandAnchors.map((anchor) => [anchor.key, anchor]));
+
+  let firstRowMs: number | null = null;
+  let latestRowMs: number | null = null;
+  for (const timeMs of rowTimes) {
+    if (timeMs === null) continue;
+    if (firstRowMs === null) firstRowMs = timeMs;
+    if (latestRowMs === null || timeMs > latestRowMs) latestRowMs = timeMs;
+  }
+  if (rows.length === 0) {
+    for (const item of pending) {
+      const itemMs = timelineRowTimestampMs(item.createdAt);
+      if (itemMs !== null && (latestRowMs === null || itemMs > latestRowMs)) {
+        latestRowMs = itemMs;
+      }
+    }
+  }
+  const staleCutoffMs = latestRowMs !== null ? latestRowMs - STALE_WINDOW_MS : null;
+
   const buildBucketRows = (slot: number): MessagesTimelineRow[] => {
     const items = bySlot.get(slot);
     if (!items || items.length === 0) return [];
@@ -2982,7 +3015,62 @@ function attachBotTimelineRows(
       const cmp = a.createdAt.localeCompare(b.createdAt);
       return cmp !== 0 ? cmp : a.order - b.order;
     });
-    const emitted: MessagesTimelineRow[] = [];
+
+    let slot0FoldRow: Extract<MessagesTimelineRow, { kind: "bot-history-fold" }> | null = null;
+    let remaining = sorted;
+    if (slot === 0 && rows.length > 0) {
+      const foldable: PendingBotSlotItem[] = [];
+      for (const item of sorted) {
+        if (item.kind !== "row") continue;
+        if (
+          item.row.kind === "bot-demand" &&
+          anchorByKey.get(item.row.demandKey)?.status === "accepted"
+        ) {
+          foldable.push(item);
+        } else if (
+          item.row.kind === "bot-memory-note" &&
+          !hasPendingMemorySuggestions(item.row.batch, lineById)
+        ) {
+          foldable.push(item);
+        }
+      }
+      const shouldFold =
+        foldable.length >= 2 ||
+        (foldable.length === 1 &&
+          (() => {
+            const itemMs = timelineRowTimestampMs(foldable[0]!.createdAt);
+            return (
+              itemMs !== null &&
+              ((staleCutoffMs !== null && itemMs < staleCutoffMs) ||
+                (firstRowMs !== null && itemMs < firstRowMs))
+            );
+          })());
+      if (shouldFold) {
+        const foldableSet = new Set(foldable);
+        remaining = sorted.filter((item) => !foldableSet.has(item));
+        const byTime = [...foldable].toSorted((a, b) => {
+          const cmp = a.createdAt.localeCompare(b.createdAt);
+          return cmp !== 0 ? cmp : a.order - b.order;
+        });
+        const demandKeys: string[] = [];
+        const memoryBatches: BotMemoryBatchRecord[] = [];
+        for (const item of byTime) {
+          if (item.kind !== "row") continue;
+          if (item.row.kind === "bot-demand") demandKeys.push(item.row.demandKey);
+          else if (item.row.kind === "bot-memory-note") memoryBatches.push(item.row.batch);
+        }
+        slot0FoldRow = {
+          kind: "bot-history-fold",
+          id: "bot-history-fold:slot-0",
+          createdAt: byTime[0]!.createdAt,
+          latestAt: byTime[byTime.length - 1]!.createdAt,
+          demandKeys,
+          memoryBatches,
+        };
+      }
+    }
+
+    const emitted: MessagesTimelineRow[] = slot0FoldRow ? [slot0FoldRow] : [];
     let quietGroup: BotTimelineRecord[] = [];
     const flushQuiet = () => {
       if (quietGroup.length === 0) return;
@@ -2995,7 +3083,7 @@ function attachBotTimelineRows(
       });
       quietGroup = [];
     };
-    for (const item of sorted) {
+    for (const item of remaining) {
       if (item.kind === "quiet") {
         quietGroup.push(item.record);
       } else {
@@ -3014,7 +3102,7 @@ function attachBotTimelineRows(
     if (row) result.push(row);
   }
   const afterWrapUp = hideBotWrapUpFoldedRows(result, records, input.revealedBotWrapUpRunIds);
-  return foldBotDemandProcessRows(
+  const afterDemandFold = foldBotDemandProcessRows(
     afterWrapUp,
     botId,
     demandAnchors,
@@ -3022,6 +3110,13 @@ function attachBotTimelineRows(
     input.runningRunId,
     input.revealedBotWrapUpRunIds,
   );
+  const afterStaleFold = foldStaleBotHistoryRows(
+    afterDemandFold,
+    anchorByKey,
+    lineById,
+    staleCutoffMs,
+  );
+  return mergeAdjacentBotMemoryNotes(afterStaleFold, lineById);
 }
 
 function foldedRowRunId(row: MessagesTimelineRow): string | null {
@@ -3103,8 +3198,138 @@ function hideBotWrapUpFoldedRows(
   return visible;
 }
 
+const STALE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function hasPendingMemorySuggestions(
+  batch: BotMemoryBatchRecord,
+  lineById: ReadonlyMap<string, BotMemoryLineRecord> | undefined,
+): boolean {
+  return batch.changes.some(
+    (change) =>
+      change.suggested === true && lineById?.get(change.lineId)?.archiveReason === "Suggested",
+  );
+}
+
+function foldStaleBotHistoryRows(
+  rows: MessagesTimelineRow[],
+  anchorByKey: ReadonlyMap<string, BotDemandAnchor>,
+  lineById: ReadonlyMap<string, BotMemoryLineRecord> | undefined,
+  staleCutoffMs: number | null,
+): MessagesTimelineRow[] {
+  if (staleCutoffMs === null || rows.length < 2) return rows;
+
+  const isStaleFoldableRow = (row: MessagesTimelineRow): boolean => {
+    if (row.kind === "bot-demand") {
+      const anchor = anchorByKey.get(row.demandKey);
+      if (anchor?.status !== "accepted") return false;
+      const timeMs =
+        timelineRowTimestampMs(anchor.sortAt ?? row.createdAt) ??
+        timelineRowTimestampMs(row.createdAt);
+      return timeMs !== null && timeMs < staleCutoffMs;
+    }
+    if (row.kind === "bot-memory-note") {
+      const batches = row.batches ?? [row.batch];
+      if (batches.some((batch) => hasPendingMemorySuggestions(batch, lineById))) return false;
+      const timeMs = timelineRowTimestampMs(row.createdAt);
+      return timeMs !== null && timeMs < staleCutoffMs;
+    }
+    return false;
+  };
+
+  const output: MessagesTimelineRow[] = [];
+  let run: Array<Extract<MessagesTimelineRow, { kind: "bot-demand" | "bot-memory-note" }>> = [];
+
+  const flushRun = () => {
+    if (run.length === 0) return;
+    if (run.length === 1) {
+      output.push(run[0]!);
+      run = [];
+      return;
+    }
+    const demandKeys: string[] = [];
+    const memoryBatches: BotMemoryBatchRecord[] = [];
+    let earliestAt = run[0]!.createdAt;
+    let latestAt = run[0]!.createdAt;
+    for (const item of run) {
+      if (item.createdAt.localeCompare(earliestAt) < 0) earliestAt = item.createdAt;
+      if (item.createdAt.localeCompare(latestAt) > 0) latestAt = item.createdAt;
+      if (item.kind === "bot-demand") {
+        demandKeys.push(item.demandKey);
+      } else {
+        memoryBatches.push(...(item.batches ?? [item.batch]));
+      }
+    }
+    output.push({
+      kind: "bot-history-fold",
+      id: `bot-history-fold:${run[0]!.id}`,
+      createdAt: earliestAt,
+      latestAt,
+      demandKeys,
+      memoryBatches,
+    });
+    run = [];
+  };
+
+  for (const row of rows) {
+    if (isStaleFoldableRow(row)) {
+      run.push(row as Extract<MessagesTimelineRow, { kind: "bot-demand" | "bot-memory-note" }>);
+    } else {
+      flushRun();
+      output.push(row);
+    }
+  }
+  flushRun();
+  return output;
+}
+
+function mergeAdjacentBotMemoryNotes(
+  rows: MessagesTimelineRow[],
+  lineById: ReadonlyMap<string, BotMemoryLineRecord> | undefined,
+): MessagesTimelineRow[] {
+  if (rows.length < 2) return rows;
+  const output: MessagesTimelineRow[] = [];
+  let run: Array<Extract<MessagesTimelineRow, { kind: "bot-memory-note" }>> = [];
+
+  const flushRun = () => {
+    if (run.length === 0) return;
+    if (run.length === 1) {
+      output.push(run[0]!);
+      run = [];
+      return;
+    }
+    const first = run[0]!;
+    const batches: BotMemoryBatchRecord[] = [];
+    for (const item of run) {
+      batches.push(...(item.batches ?? [item.batch]));
+    }
+    output.push({
+      kind: "bot-memory-note",
+      id: first.id,
+      createdAt: first.createdAt,
+      batch: first.batch,
+      batches,
+    });
+    run = [];
+  };
+
+  for (const row of rows) {
+    if (
+      row.kind === "bot-memory-note" &&
+      !(row.batches ?? [row.batch]).some((batch) => hasPendingMemorySuggestions(batch, lineById))
+    ) {
+      run.push(row);
+    } else {
+      flushRun();
+      output.push(row);
+    }
+  }
+  flushRun();
+  return output;
+}
+
 const BOT_TIMELINE_ROW_KINDS = new Set<MessagesTimelineRow["kind"]>([
   "bot-demand",
+  "bot-history-fold",
   "bot-memory-note",
   "bot-peer-request",
   "bot-upkeep-summary",
@@ -3545,7 +3770,25 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
     }
     case "bot-memory-note": {
       const bm = b as typeof a;
-      return a.createdAt === bm.createdAt && botMemoryBatchEqual(a.batch, bm.batch);
+      if (a.createdAt !== bm.createdAt || !botMemoryBatchEqual(a.batch, bm.batch)) return false;
+      const aBatches = a.batches;
+      const bBatches = bm.batches;
+      if (aBatches === bBatches) return true;
+      if (!aBatches || !bBatches || aBatches.length !== bBatches.length) return false;
+      return aBatches.every((batch, index) => botMemoryBatchEqual(batch, bBatches[index] ?? null));
+    }
+    case "bot-history-fold": {
+      const bf = b as typeof a;
+      return (
+        a.createdAt === bf.createdAt &&
+        a.latestAt === bf.latestAt &&
+        a.demandKeys.length === bf.demandKeys.length &&
+        a.demandKeys.every((key, index) => key === bf.demandKeys[index]) &&
+        a.memoryBatches.length === bf.memoryBatches.length &&
+        a.memoryBatches.every((batch, index) =>
+          botMemoryBatchEqual(batch, bf.memoryBatches[index] ?? null),
+        )
+      );
     }
     case "bot-demand": {
       const bd = b as typeof a;

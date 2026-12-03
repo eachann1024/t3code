@@ -255,6 +255,74 @@ export function BotDemandCard(props: {
     return () => observer.disconnect();
   };
 
+  if (demand.status === "accepted") {
+    return (
+      <div
+        ref={seenRef}
+        className="my-0.5 flex w-full max-w-xl flex-col gap-1.5 rounded-xl border border-border/60 bg-card/70 px-3 py-2 text-xs text-foreground"
+      >
+        <button
+          type="button"
+          onClick={open}
+          className="group/receipt flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span
+            aria-hidden="true"
+            className="inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-success/16 text-success-foreground"
+          >
+            <CheckIcon className="size-2.5" strokeWidth={3} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate font-medium text-foreground">{demand.title}</span>
+            <span className="block line-clamp-1 text-muted-foreground">
+              {botDemandConclusion(gt, demand)}
+            </span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1 text-muted-foreground transition-colors group-hover/receipt:text-foreground">
+            {demand.board ? <span>{gt("View board")}</span> : null}
+            <ArrowUpRightIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          </span>
+        </button>
+        {foldedMessages && foldedMessages.length > 0 ? (
+          <div className="flex flex-col">
+            <button
+              type="button"
+              aria-expanded={processOpen}
+              onClick={() => setProcessOpen((value) => !value)}
+              className="flex w-fit cursor-pointer items-center gap-1 rounded-md py-0.5 text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <LayersIcon aria-hidden="true" className="size-3 shrink-0" />
+              <span>
+                {gt(
+                  "{count, plural, one {{count} process message} other {{count} process messages}}",
+                  {
+                    count: foldedMessages.length,
+                  },
+                )}
+              </span>
+              <ChevronDownIcon
+                aria-hidden="true"
+                className={cn("size-3 shrink-0 transition-transform", processOpen && "rotate-180")}
+              />
+            </button>
+            {processOpen ? (
+              <div className="mt-1 flex flex-col divide-y divide-border/50 rounded-lg border border-border/50 bg-muted/25 px-2.5 py-1">
+                {foldedMessages.map((message) => (
+                  <p
+                    key={message.id}
+                    className="py-1.5 leading-relaxed break-words whitespace-pre-wrap text-foreground/85"
+                  >
+                    {message.text}
+                  </p>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div
       ref={seenRef}
@@ -270,7 +338,6 @@ export function BotDemandCard(props: {
             "size-2 shrink-0 rounded-full",
             demand.status === "needs_you" && "bg-warning",
             demand.status === "in_progress" && "bg-info",
-            demand.status === "accepted" && "bg-success",
           )}
         />
         <button

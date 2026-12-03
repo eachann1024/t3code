@@ -304,6 +304,34 @@ export function BotItemsSection({
   );
 }
 
+/** The Bot's finished and dropped items, opened from the chat's history fold. */
+export function BotClosedItemsDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  bot,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId: EnvironmentId;
+  readonly bot: BotRecord;
+}) {
+  const { snapshot } = useBotCollabState(environmentId);
+  const closed = getBotItems(snapshot, bot.id).filter(
+    (item) => item.state === "done" || item.state === "dropped",
+  );
+  return (
+    <ClosedItemsDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      environmentId={environmentId}
+      botName={bot.name}
+      accentColor={bot.avatar.color}
+      items={closed}
+    />
+  );
+}
+
 type ClosedFilter = "all" | "done" | "dropped";
 
 const closedAtMs = (item: BotItemRecord) => {

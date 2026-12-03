@@ -27,10 +27,17 @@ const NO_ANCHORS: ReadonlyArray<BotDemandAnchor> = [];
 export function useStableBotDemandAnchors(
   demands: ReadonlyArray<BotDemand> | undefined,
 ): ReadonlyArray<BotDemandAnchor> {
-  const signature = (demands ?? []).map((demand) => `${demand.key}@${demand.anchorAt}`).join("\n");
+  const signature = (demands ?? [])
+    .map((demand) => `${demand.key}@${demand.anchorAt}@${demand.status}@${demand.sortAt}`)
+    .join("\n");
   const [state, setState] = useState({ signature: "", anchors: NO_ANCHORS });
   if (state.signature === signature) return state.anchors;
-  const anchors = (demands ?? []).map((demand) => ({ key: demand.key, anchorAt: demand.anchorAt }));
+  const anchors = (demands ?? []).map((demand) => ({
+    key: demand.key,
+    anchorAt: demand.anchorAt,
+    status: demand.status,
+    sortAt: demand.sortAt,
+  }));
   setState({ signature, anchors });
   return anchors;
 }

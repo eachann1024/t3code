@@ -151,6 +151,7 @@ import { useClientSettings } from "../../hooks/useSettings";
 import {
   BotMemoryDiffDialog,
   BotMemoryNoteRow,
+  BotHistoryFoldRow,
   BotPeerRequestRow,
   BotQuietGroupRow,
   BotRenamedRow,
@@ -386,6 +387,8 @@ interface MessagesTimelineProps {
   undoingBotMemoryBatchId?: string | null | undefined;
   onUndoBotMemoryBatch?: ((batchId: string) => void) | undefined;
   onOpenBotPeerThread?: ((threadId: string) => void) | undefined;
+  onOpenBotMemory?: (() => void) | undefined;
+  onOpenBotClosedItems?: (() => void) | undefined;
 }
 
 export function MessagesTimeline(props: MessagesTimelineProps) {
@@ -494,6 +497,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
   undoingBotMemoryBatchId,
   onUndoBotMemoryBatch,
   onOpenBotPeerThread,
+  onOpenBotMemory,
+  onOpenBotClosedItems,
 }: MessagesTimelineProps) {
   const gt = useGT();
   const canvas = useChatCanvas();
@@ -1306,6 +1311,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onUndoBotMemoryBatch,
     onOpenBotMemoryDiff: setBotMemoryDiffBatch,
     onOpenBotPeerThread,
+    onOpenBotMemory,
+    onOpenBotClosedItems,
     botMemoryLinesById: new Map((botMemoryLines ?? []).map((line) => [line.id, line] as const)),
   };
   const compactionAwaitingRow =
@@ -1898,6 +1905,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "bot-upkeep-summary" ? <BotUpkeepSummaryTimelineRow row={row} /> : null}
       {row.kind === "bot-memory-note" ? <BotMemoryNoteTimelineRow row={row} /> : null}
       {row.kind === "bot-demand" ? <BotDemandTimelineRow row={row} /> : null}
+      {row.kind === "bot-history-fold" ? <BotHistoryFoldTimelineRow row={row} /> : null}
     </div>
   );
 });
@@ -1987,8 +1995,30 @@ function BotMemoryNoteTimelineRow({
       environmentId={ctx.activeThreadEnvironmentId}
       linesById={ctx.botMemoryLinesById}
       batch={row.batch}
+      batches={row.batches}
       undoing={ctx.undoingBotMemoryBatchId === row.batch.id}
       onUndo={ctx.onUndoBotMemoryBatch}
+      onOpenMemory={ctx.onOpenBotMemory}
+    />
+  );
+}
+
+function BotHistoryFoldTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "bot-history-fold" }>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <BotHistoryFoldRow
+      environmentId={ctx.activeThreadEnvironmentId}
+      homeThreadKey={ctx.botHomeThreadKey}
+      demandKeys={row.demandKeys}
+      demandsByKey={ctx.botDemandsByKey}
+      memoryBatches={row.memoryBatches}
+      linesById={ctx.botMemoryLinesById}
+      onOpenClosedItems={ctx.onOpenBotClosedItems}
+      onOpenMemory={ctx.onOpenBotMemory}
     />
   );
 }

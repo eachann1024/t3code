@@ -1,4 +1,4 @@
-import { AlignLeftIcon, LockIcon } from "lucide-react";
+import { AlignLeftIcon, ChevronDownIcon, HistoryIcon, LockIcon } from "lucide-react";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { cn } from "~/lib/utils";
@@ -21,6 +21,8 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 import { BotAvatar } from "./BotAvatar";
+import { openBotDemand } from "./BotDemandCard";
+import type { BotDemand } from "./botDemands";
 import type {
   BotAvatarColor,
   BotMemoryBatchRecord,
@@ -410,15 +412,19 @@ export function BotUpkeepSummaryRow({
 export function BotMemoryNoteRow({
   environmentId,
   batch,
+  batches,
   linesById,
   undoing,
   onUndo,
+  onOpenMemory,
 }: {
   readonly environmentId: EnvironmentId;
   readonly batch: BotMemoryBatchRecord;
+  readonly batches?: ReadonlyArray<BotMemoryBatchRecord> | undefined;
   readonly linesById?: ReadonlyMap<string, BotMemoryLineRecord> | undefined;
   readonly undoing: boolean;
   readonly onUndo: (batchId: string) => void;
+  readonly onOpenMemory?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const [editingLineId, setEditingLineId] = useState<string | null>(null);
@@ -426,19 +432,32 @@ export function BotMemoryNoteRow({
   const [baseUpdatedAt, setBaseUpdatedAt] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [keeping, setKeeping] = useState(false);
-  if (batch.undoneByBatchId !== null || batch.changes.length === 0) return null;
+  const [expanded, setExpanded] = useState(false);
+
+  const activeBatches = (batches && batches.length > 0 ? batches : [batch]).filter(
+    (item) => item.undoneByBatchId === null && item.changes.length > 0,
+  );
+  if (activeBatches.length === 0) return null;
+
+  const entries = activeBatches.flatMap((itemBatch) =>
+    itemBatch.changes.map((change) => ({ batch: itemBatch, change })),
+  );
+  const totalCount = entries.length;
 
   // Lines the Bot offered without being asked; they stay archived until the owner keeps them.
-  const pendingSuggestions = batch.changes.filter(
-    (change) =>
+  const pendingSuggestions = entries.filter(
+    ({ change }) =>
       change.suggested === true && linesById?.get(change.lineId)?.archiveReason === "Suggested",
   );
   const keepSuggestions = async () => {
     if (keeping) return;
     setKeeping(true);
     try {
-      for (const change of pendingSuggestions) {
-        await restoreBotMemoryLine(environmentId, { botId: batch.botId, lineId: change.lineId });
+      for (const { batch: itemBatch, change } of pendingSuggestions) {
+        await restoreBotMemoryLine(environmentId, {
+          botId: itemBatch.botId,
+          lineId: change.lineId,
+        });
       }
     } catch (error) {
       toastManager.add({
@@ -450,15 +469,22 @@ export function BotMemoryNoteRow({
     setKeeping(false);
   };
 
+  const dismissSuggestions = () => {
+    const batchIds = new Set(pendingSuggestions.map((entry) => entry.batch.id));
+    for (const batchId of batchIds) {
+      onUndo(batchId);
+    }
+  };
+
   // A line edited since shows its current words; one archived or forgotten since is read-only.
   const liveLine = (change: BotMemoryChangeItem) => {
     const line = linesById?.get(change.lineId);
     return line && line.archivedAt === null ? line : null;
   };
-  const editingChange =
+  const editingEntry =
     editingLineId === null
       ? null
-      : (batch.changes.find((change) => change.lineId === editingLineId) ?? null);
+      : (entries.find((entry) => entry.change.lineId === editingLineId) ?? null);
 
   const startEdit = (change: BotMemoryChangeItem) => {
     const line = liveLine(change);
@@ -473,8 +499,8 @@ export function BotMemoryNoteRow({
     setDraft("");
   };
   const saveEdit = async () => {
-    if (editingChange === null || saving) return;
-    const line = liveLine(editingChange);
+    if (editingEntry === null || saving) return;
+    const line = liveLine(editingEntry.change);
     const text = draft.trim();
     if (!line || text.length === 0) return;
     if (text === line.text) {
@@ -484,7 +510,7 @@ export function BotMemoryNoteRow({
     setSaving(true);
     try {
       await editBotMemoryLine(environmentId, {
-        botId: batch.botId,
+        botId: editingEntry.batch.botId,
         lineId: line.id,
         text,
         ...(baseUpdatedAt === undefined ? {} : { expectedUpdatedAt: baseUpdatedAt }),
@@ -503,26 +529,20 @@ export function BotMemoryNoteRow({
     }
   };
 
-  return (
-    <div className="flex flex-col gap-2 rounded-xl border border-border/50 bg-muted/30 px-3.5 py-3 text-xs">
-      <div className="flex items-center justify-between gap-2">
-        {pendingSuggestions.length > 0 ? (
+  if (pendingSuggestions.length > 0) {
+    return (
+      <div className="flex flex-col gap-2 rounded-xl border border-border/50 bg-muted/30 px-3.5 py-3 text-xs">
+        <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-2xs font-medium text-muted-foreground">
             {gt("Remember this?")}
           </span>
-        ) : (
-          <span className="inline-flex items-center rounded-full bg-success/14 px-2 py-0.5 text-2xs font-medium text-success-foreground">
-            {gt("Memory +{count}", { count: batch.changes.length })}
-          </span>
-        )}
-        {pendingSuggestions.length > 0 ? (
           <span className="flex shrink-0 items-center gap-1">
             <Button
               type="button"
               variant="ghost-muted"
               size="xs"
               disabled={undoing || keeping}
-              onClick={() => onUndo(batch.id)}
+              onClick={dismissSuggestions}
             >
               {gt("Dismiss")}
             </Button>
@@ -535,68 +555,91 @@ export function BotMemoryNoteRow({
               {gt("Remember")}
             </Button>
           </span>
-        ) : editingChange !== null ? (
-          <span className="flex shrink-0 items-center gap-1">
-            <Button type="button" variant="ghost" size="xs" disabled={saving} onClick={cancelEdit}>
-              {gt("Cancel")}
-            </Button>
-            <Button
-              type="button"
-              size="xs"
-              disabled={saving || draft.trim().length === 0}
-              onClick={() => void saveEdit()}
-            >
-              {gt("Save")}
-            </Button>
-          </span>
-        ) : (
-          <Button
-            type="button"
-            variant="ghost-muted"
-            size="xs"
-            disabled={undoing}
-            onClick={() => onUndo(batch.id)}
-            className="shrink-0"
-          >
-            {gt("Undo")}
-          </Button>
-        )}
-      </div>
-      {batch.changes.map((change) => {
-        const line = liveLine(change);
-        const text = line?.text ?? change.text;
-        if (editingChange !== null && change.lineId === editingChange.lineId) {
+        </div>
+        {entries.map(({ batch: itemBatch, change }) => {
+          const line = liveLine(change);
+          const text = line?.text ?? change.text;
           return (
-            <Textarea
-              key={change.lineId}
-              size="sm"
-              rows={1}
-              autoFocus
-              value={draft}
-              disabled={saving}
-              aria-label={gt("Edit memory")}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  cancelEdit();
-                } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                  event.preventDefault();
-                  void saveEdit();
-                }
-              }}
-            />
+            <p
+              key={`${itemBatch.id}:${change.lineId}`}
+              className="leading-relaxed whitespace-pre-wrap text-muted-foreground"
+            >
+              {text}
+            </p>
           );
-        }
-        return line ? (
+        })}
+      </div>
+    );
+  }
+
+  if (totalCount === 1) {
+    const entry = entries[0];
+    if (!entry) return null;
+    const line = liveLine(entry.change);
+    const text = line?.text ?? entry.change.text;
+
+    if (editingEntry !== null) {
+      return (
+        <div className="flex flex-col gap-2 rounded-lg border border-border/50 bg-muted/25 px-2.5 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center rounded-full bg-success/14 px-2 py-0.5 text-2xs font-medium text-success-foreground">
+              {gt("Remembered")}
+            </span>
+            <span className="flex shrink-0 items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={saving}
+                onClick={cancelEdit}
+              >
+                {gt("Cancel")}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                disabled={saving || draft.trim().length === 0}
+                onClick={() => void saveEdit()}
+              >
+                {gt("Save")}
+              </Button>
+            </span>
+          </div>
+          <Textarea
+            size="sm"
+            rows={1}
+            autoFocus
+            value={draft}
+            disabled={saving}
+            aria-label={gt("Edit memory")}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelEdit();
+              } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                void saveEdit();
+              }
+            }}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-border/50 bg-muted/25 px-2.5 py-1.5 text-xs">
+        <span className="inline-flex shrink-0 items-center rounded-full bg-success/14 px-2 py-0.5 text-2xs font-medium text-success-foreground">
+          {gt("Remembered")}
+        </span>
+        {line ? (
           <SharedTooltipTrigger
-            key={change.lineId}
             render={
               <button
                 type="button"
-                onClick={() => startEdit(change)}
-                className="-mx-1 cursor-text rounded-md px-1 py-0.5 text-left leading-relaxed whitespace-pre-wrap text-foreground/85 outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                onClick={() => startEdit(entry.change)}
+                className="min-w-0 flex-1 cursor-text truncate rounded-md px-1 py-0.5 text-left text-foreground/85 outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
                 {text}
               </button>
@@ -604,14 +647,286 @@ export function BotMemoryNoteRow({
             label={gt("Click to edit")}
           />
         ) : (
-          <p
-            key={change.lineId}
-            className="leading-relaxed whitespace-pre-wrap text-muted-foreground"
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">{text}</span>
+        )}
+        <button
+          type="button"
+          disabled={undoing}
+          onClick={() => onUndo(entry.batch.id)}
+          className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground disabled:pointer-events-none disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          {gt("Undo")}
+        </button>
+      </div>
+    );
+  }
+
+  const firstEntry = entries[0];
+  const firstPreview = firstEntry
+    ? (liveLine(firstEntry.change)?.text ?? firstEntry.change.text)
+    : "";
+  const isOpen = expanded || editingEntry !== null;
+
+  return (
+    <div className="flex flex-col overflow-hidden rounded-lg border border-border/50 bg-muted/25 text-xs">
+      <div className="flex items-center gap-2 px-2.5 py-1.5">
+        <span className="inline-flex shrink-0 items-center rounded-full bg-success/14 px-2 py-0.5 text-2xs font-medium text-success-foreground">
+          {gt("Memory +{count}", { count: totalCount })}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground">{firstPreview}</span>
+        {onOpenMemory ? (
+          <button
+            type="button"
+            onClick={onOpenMemory}
+            className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            {text}
-          </p>
-        );
-      })}
+            {gt("Manage")}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          aria-expanded={isOpen}
+          onClick={() => setExpanded((value) => !value)}
+          className="flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span>{isOpen ? gt("Hide") : gt("Show")}</span>
+          <ChevronDownIcon
+            aria-hidden="true"
+            className={cn("size-3 transition-transform", isOpen && "rotate-180")}
+          />
+        </button>
+      </div>
+      {isOpen ? (
+        <div className="flex flex-col gap-1.5 border-t border-border/50 px-2.5 py-2">
+          {entries.map(({ batch: itemBatch, change }) => {
+            const line = liveLine(change);
+            const text = line?.text ?? change.text;
+            const isEditing = editingEntry !== null && change.lineId === editingEntry.change.lineId;
+            if (isEditing) {
+              return (
+                <div key={`${itemBatch.id}:${change.lineId}`} className="flex flex-col gap-1.5">
+                  <Textarea
+                    size="sm"
+                    rows={1}
+                    autoFocus
+                    value={draft}
+                    disabled={saving}
+                    aria-label={gt("Edit memory")}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        cancelEdit();
+                      } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                        event.preventDefault();
+                        void saveEdit();
+                      }
+                    }}
+                  />
+                  <div className="flex items-center justify-end gap-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={saving}
+                      onClick={cancelEdit}
+                    >
+                      {gt("Cancel")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={saving || draft.trim().length === 0}
+                      onClick={() => void saveEdit()}
+                    >
+                      {gt("Save")}
+                    </Button>
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <div
+                key={`${itemBatch.id}:${change.lineId}`}
+                className="flex items-start justify-between gap-2"
+              >
+                {line ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        onClick={() => startEdit(change)}
+                        className="-mx-1 min-w-0 flex-1 cursor-text rounded-md px-1 py-0.5 text-left leading-relaxed whitespace-pre-wrap text-foreground/85 outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      >
+                        {text}
+                      </button>
+                    }
+                    label={gt("Click to edit")}
+                  />
+                ) : (
+                  <p className="min-w-0 flex-1 leading-relaxed whitespace-pre-wrap text-muted-foreground">
+                    {text}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  disabled={undoing}
+                  onClick={() => onUndo(itemBatch.id)}
+                  className="mt-0.5 shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground disabled:pointer-events-none disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  {gt("Undo")}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function BotHistoryFoldRow({
+  environmentId,
+  homeThreadKey,
+  demandKeys,
+  demandsByKey,
+  memoryBatches,
+  linesById,
+  onOpenClosedItems,
+  onOpenMemory,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly homeThreadKey?: string | undefined;
+  readonly demandKeys: ReadonlyArray<string>;
+  readonly demandsByKey?: ReadonlyMap<string, BotDemand> | undefined;
+  readonly memoryBatches: ReadonlyArray<BotMemoryBatchRecord>;
+  readonly linesById?: ReadonlyMap<string, BotMemoryLineRecord> | undefined;
+  readonly onOpenClosedItems?: (() => void) | undefined;
+  readonly onOpenMemory?: (() => void) | undefined;
+}) {
+  const gt = useGT();
+  const [expanded, setExpanded] = useState(false);
+
+  const demands = demandKeys
+    .map((key) => demandsByKey?.get(key))
+    .filter((demand): demand is BotDemand => demand !== undefined);
+  const taskCount = demandKeys.length;
+  const activeBatches = memoryBatches.filter(
+    (batch) => batch.undoneByBatchId === null && batch.changes.length > 0,
+  );
+  const memoryItems = activeBatches.flatMap((batch) =>
+    batch.changes.map((change) => ({ batchId: batch.id, change })),
+  );
+  const memoryCount = memoryItems.length;
+
+  if (taskCount === 0 && memoryCount === 0) return null;
+
+  const summary =
+    taskCount > 0 && memoryCount > 0
+      ? gt(
+          "Earlier · {tasks, plural, one {{tasks} completed task} other {{tasks} completed tasks}} · {memories, plural, one {{memories} memory} other {{memories} memories}}",
+          { tasks: taskCount, memories: memoryCount },
+        )
+      : taskCount > 0
+        ? gt(
+            "Earlier · {tasks, plural, one {{tasks} completed task} other {{tasks} completed tasks}}",
+            { tasks: taskCount },
+          )
+        : gt("Earlier · {memories, plural, one {{memories} memory} other {{memories} memories}}", {
+            memories: memoryCount,
+          });
+
+  const previewDemands = demands.slice(-5);
+  const previewMemories = memoryItems.slice(-3);
+  const hasMoreTasks = demands.length > previewDemands.length;
+  const hasMoreMemories = memoryItems.length > previewMemories.length;
+
+  return (
+    <div className="my-1 flex flex-col overflow-hidden rounded-xl border border-border/50 bg-muted/30 text-xs">
+      <div className="flex items-center gap-2 px-3 py-2">
+        <HistoryIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate text-muted-foreground">{summary}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+            className="flex cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <span>{expanded ? gt("Hide") : gt("Preview")}</span>
+            <ChevronDownIcon
+              aria-hidden="true"
+              className={cn("size-3 transition-transform", expanded && "rotate-180")}
+            />
+          </button>
+          {taskCount > 0 && onOpenClosedItems ? (
+            <button
+              type="button"
+              onClick={onOpenClosedItems}
+              className="cursor-pointer rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              {gt("Tasks")}
+            </button>
+          ) : null}
+          {memoryCount > 0 && onOpenMemory ? (
+            <button
+              type="button"
+              onClick={onOpenMemory}
+              className="cursor-pointer rounded-md px-1.5 py-0.5 text-2xs text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              {gt("Memory", { $context: "Bot long-term memory" })}
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {expanded ? (
+        <div className="flex flex-col gap-2 border-t border-border/50 px-3 py-2">
+          {previewDemands.length > 0 ? (
+            <div className="flex flex-col gap-0.5">
+              {previewDemands.map((demand) => (
+                <button
+                  key={demand.key}
+                  type="button"
+                  disabled={!homeThreadKey}
+                  onClick={() => {
+                    if (homeThreadKey) openBotDemand(environmentId, homeThreadKey, demand);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-foreground/85 outline-none transition-colors hover:bg-accent/50 disabled:cursor-default disabled:hover:bg-transparent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-success" />
+                  <span className="min-w-0 flex-1 truncate">{demand.title}</span>
+                </button>
+              ))}
+              {hasMoreTasks ? (
+                <p className="px-1.5 text-2xs text-muted-foreground">
+                  {gt("Open Tasks to view all completed tasks.")}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+          {previewMemories.length > 0 ? (
+            <div className="flex flex-col gap-0.5">
+              {previewMemories.map(({ batchId, change }) => {
+                const text = linesById?.get(change.lineId)?.text ?? change.text;
+                return (
+                  <p
+                    key={`${batchId}:${change.lineId}`}
+                    className="truncate px-1.5 py-0.5 text-muted-foreground"
+                  >
+                    {text}
+                  </p>
+                );
+              })}
+              {hasMoreMemories ? (
+                <p className="px-1.5 text-2xs text-muted-foreground">
+                  {gt("Open Memory to view all memories.")}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
