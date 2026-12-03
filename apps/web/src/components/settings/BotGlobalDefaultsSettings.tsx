@@ -85,6 +85,7 @@ function createDefaultsStore(environmentId: EnvironmentId) {
   let queue: Promise<unknown> = Promise.resolve();
   /** Bumped by every read and every answered write, so an older read is dropped. */
   let sequence = 0;
+  let activeLoad: number | null = null;
 
   const set = (patch: Partial<DefaultsState>) => {
     state = { ...state, ...patch };
@@ -92,10 +93,13 @@ function createDefaultsStore(environmentId: EnvironmentId) {
   };
 
   const load = () => {
+    if (activeLoad === sequence) return;
     const request = ++sequence;
+    activeLoad = request;
     void readBotGlobalDefaults(environmentId).then(
       (response) => {
         if (request !== sequence) return;
+        activeLoad = null;
         if (response === "unsupported") {
           set({ confirmed: null, unsupported: true, loadError: null });
           return;
@@ -104,6 +108,7 @@ function createDefaultsStore(environmentId: EnvironmentId) {
       },
       (error: unknown) => {
         if (request !== sequence) return;
+        activeLoad = null;
         set({ loadError: error instanceof Error ? error.message : String(error) });
       },
     );

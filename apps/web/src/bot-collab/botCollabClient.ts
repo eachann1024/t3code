@@ -17,7 +17,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type { HttpMethod } from "effect/http";
-import { useSyncExternalStore } from "react";
+import { useSyncExternalStoreWithSelector } from "use-sync-external-store/with-selector";
 
 import { resolvePrimaryEnvironmentHttpUrl } from "../environments/primary";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
@@ -60,6 +60,7 @@ interface StoreState {
   readonly environmentId: EnvironmentId | null;
   readonly snapshot: BotCollabSnapshot;
   readonly connected: boolean;
+  readonly hasSnapshot: boolean;
   readonly loading: boolean;
   readonly error: string | null;
 }
@@ -68,8 +69,10 @@ interface EnvEntry {
   state: StoreState;
   listeners: Set<() => void>;
   streamController: AbortController | null;
-  reconnectTimer: ReturnType<typeof setTimeout> | null;
-  subscriberCount: number;
+  streamEpoch: number;
+  refreshing: Promise<string | null> | null;
+  queuedRefresh: Promise<string | null> | null;
+  readonly markingSeen: Map<string, Promise<void>>;
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => StoreState;
 }
@@ -137,13 +140,16 @@ function getEntry(environmentId: EnvironmentId | null): EnvEntry {
         environmentId,
         snapshot: EMPTY_SNAPSHOT,
         connected: false,
+        hasSnapshot: false,
         loading: false,
         error: null,
       },
       listeners: new Set(),
       streamController: null,
-      reconnectTimer: null,
-      subscriberCount: 0,
+      streamEpoch: 0,
+      refreshing: null,
+      queuedRefresh: null,
+      markingSeen: new Map(),
       subscribe: (listener) => subscribe(environmentId, listener),
       getSnapshot: () => getEntry(environmentId).state,
     };
@@ -155,7 +161,17 @@ function getEntry(environmentId: EnvironmentId | null): EnvEntry {
 
 function setEntryState(environmentId: EnvironmentId | null, patch: Partial<StoreState>) {
   const entry = getEntry(environmentId);
-  entry.state = { ...entry.state, ...patch };
+  const next = { ...entry.state, ...patch };
+  if (
+    next.snapshot === entry.state.snapshot &&
+    next.connected === entry.state.connected &&
+    next.hasSnapshot === entry.state.hasSnapshot &&
+    next.loading === entry.state.loading &&
+    next.error === entry.state.error
+  ) {
+    return;
+  }
+  entry.state = next;
   for (const listener of entry.listeners) {
     listener();
   }
@@ -268,29 +284,119 @@ async function requestJson<T>(
   return (text ? JSON.parse(text) : {}) as T;
 }
 
-/** Resolves to why the reload failed, or null. The reason also lands in the store. */
-async function refreshBotSnapshot(environmentId: EnvironmentId | null): Promise<string | null> {
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function snapshotRecordId(value: unknown): string | null {
+  return isJsonObject(value) && typeof value.id === "string" ? value.id : null;
+}
+
+function shareSnapshotValue(previous: unknown, next: unknown): unknown {
+  if (previous === next) return previous;
+  if (Array.isArray(previous) && Array.isArray(next)) {
+    let previousById: Map<string, unknown> | undefined;
+    const shared = next.map((value, index) => {
+      const id = snapshotRecordId(value);
+      const old = previous[index];
+      if (id === null || snapshotRecordId(old) === id) return shareSnapshotValue(old, value);
+      if (previousById === undefined) {
+        previousById = new Map();
+        for (const previousValue of previous) {
+          const previousId = snapshotRecordId(previousValue);
+          if (previousId !== null) previousById.set(previousId, previousValue);
+        }
+      }
+      return shareSnapshotValue(previousById.get(id), value);
+    });
+    return shared.length === previous.length &&
+      shared.every((value, index) => value === previous[index])
+      ? previous
+      : shared;
+  }
+  if (isJsonObject(previous) && isJsonObject(next)) {
+    const entries = Object.entries(next);
+    let changed = entries.length !== Object.keys(previous).length;
+    const shared = entries.map(([key, value]) => {
+      const oldValue = Object.hasOwn(previous, key) ? previous[key] : undefined;
+      const retained = shareSnapshotValue(oldValue, value);
+      changed ||= retained !== oldValue || !Object.hasOwn(previous, key);
+      return [key, retained];
+    });
+    return changed ? Object.fromEntries(shared) : previous;
+  }
+  return next;
+}
+
+function applyBotSnapshot(entry: EnvEntry, raw: BotCollabSnapshot, connected: boolean) {
+  const { environmentId, snapshot: previous } = entry.state;
+  const snapshot = shareSnapshotValue(
+    previous,
+    normalizeBotCollabSnapshot(environmentId, raw),
+  ) as BotCollabSnapshot;
+  setEntryState(environmentId, {
+    snapshot,
+    connected,
+    hasSnapshot: true,
+    loading: false,
+    error: null,
+  });
+}
+
+async function loadBotSnapshot(environmentId: EnvironmentId | null): Promise<string | null> {
+  const entry = getEntry(environmentId);
+  const { streamEpoch } = entry;
+  const baseline = entry.state.snapshot;
   setEntryState(environmentId, { loading: true, error: null });
   try {
-    const rawSnapshot = await requestJson<BotCollabSnapshot>(environmentId, "/api/bot/state");
-    const snapshot = normalizeBotCollabSnapshot(environmentId, rawSnapshot);
-    // A live push may have landed a newer version while this request was in flight.
-    const currentVersion = getEntry(environmentId).state.snapshot.version;
+    const snapshot = await requestJson<BotCollabSnapshot>(environmentId, "/api/bot/state");
+    if (entry.streamEpoch !== streamEpoch) return null;
+    const current = entry.state.snapshot;
     if (
-      snapshot.version !== undefined &&
-      currentVersion !== undefined &&
-      snapshot.version < currentVersion
+      (entry.state.connected || current !== baseline) &&
+      (snapshot.version === undefined ||
+        (current.version !== undefined && snapshot.version <= current.version))
     ) {
-      setEntryState(environmentId, { loading: false, error: null });
+      setEntryState(environmentId, { loading: false });
       return null;
     }
-    setEntryState(environmentId, { snapshot, loading: false, error: null });
+    applyBotSnapshot(entry, snapshot, entry.state.connected);
     return null;
   } catch (error) {
+    if (entry.streamEpoch !== streamEpoch || entry.state.snapshot !== baseline) return null;
     const message = error instanceof Error ? error.message : String(error);
-    setEntryState(environmentId, { loading: false, error: message });
+    setEntryState(environmentId, {
+      loading: false,
+      ...(entry.state.connected ? {} : { error: message }),
+    });
     return message;
   }
+}
+
+/** An offline mutation can share a trailing reload, but only one that starts after it finishes. */
+function refreshBotSnapshot(
+  environmentId: EnvironmentId | null,
+  force = false,
+): Promise<string | null> {
+  const entry = getEntry(environmentId);
+  if (entry.state.connected && !force) return Promise.resolve(null);
+  if (entry.queuedRefresh !== null) return entry.queuedRefresh;
+  const start = () => {
+    entry.queuedRefresh = null;
+    const refresh = loadBotSnapshot(environmentId).then((result) => {
+      entry.refreshing = null;
+      return result;
+    });
+    entry.refreshing = refresh;
+    return refresh;
+  };
+  if (entry.refreshing === null) return start();
+  entry.queuedRefresh = entry.refreshing.then(start);
+  return entry.queuedRefresh;
+}
+
+export function reloadBotSnapshot(environmentId: EnvironmentId | null): Promise<string | null> {
+  return refreshBotSnapshot(environmentId, true);
 }
 
 export async function replyBotQuestion(
@@ -302,6 +408,7 @@ export async function replyBotQuestion(
     method: "POST",
     body: JSON.stringify({ questionId, answer }),
   });
+  void refreshBotSnapshot(environmentId);
 }
 
 export async function runBotQuickAsk(
@@ -389,6 +496,7 @@ export async function resolveBotGate(
     method: "POST",
     body: JSON.stringify({ gateId, decision, ...(note?.trim() ? { note: note.trim() } : {}) }),
   });
+  void refreshBotSnapshot(environmentId);
 }
 
 export async function readBotModelOptions(
@@ -486,7 +594,7 @@ export async function reorderBots(
       body: JSON.stringify({ botIds }),
     },
   );
-  await refreshBotSnapshot(environmentId);
+  await reloadBotSnapshot(environmentId);
   return result.botIds;
 }
 
@@ -669,21 +777,6 @@ export async function resetBotGlobalDefaults(
   return result.globalDefaults;
 }
 
-/** Puts Bots the server just returned on screen without waiting for the next snapshot. */
-function mergeBotRecords(
-  environmentId: EnvironmentId | null,
-  records: ReadonlyArray<BotRecord>,
-): void {
-  const byId = new Map(records.map((bot) => [bot.id, normalizeBotRecord(bot)] as const));
-  const { snapshot } = getEntry(environmentId).state;
-  setEntryState(environmentId, {
-    snapshot: {
-      ...snapshot,
-      bots: (snapshot.bots ?? []).map((bot) => byId.get(bot.id) ?? bot),
-    },
-  });
-}
-
 /**
  * Makes one Bot, or with `all` every Bot, follow the global defaults again. Rejects when the reset
  * fails; `refreshError` is set when it succeeded but the Bot list could not be reloaded.
@@ -710,8 +803,7 @@ export async function resetBotOverrides(
     body: JSON.stringify(input),
   });
   const bots = result.bots ?? [];
-  mergeBotRecords(environmentId, bots);
-  const refreshError = await refreshBotSnapshot(environmentId);
+  const refreshError = await reloadBotSnapshot(environmentId);
   return { ok: result.ok, count: result.count, bots, refreshError };
 }
 
@@ -765,14 +857,25 @@ export async function continueBotItem(
 }
 
 /** Tells the server the owner has seen a finished item, so the lists can drop it later. */
-export async function markBotItemSeen(
+export function markBotItemSeen(
   environmentId: EnvironmentId | null,
   itemId: string,
 ): Promise<void> {
-  await requestJson(environmentId, "/api/bot/items/seen", {
+  const { markingSeen } = getEntry(environmentId);
+  const pending = markingSeen.get(itemId);
+  if (pending) return pending;
+  const request = requestJson(environmentId, "/api/bot/items/seen", {
     method: "POST",
     body: JSON.stringify({ itemId }),
-  });
+  })
+    .then(() => {
+      void refreshBotSnapshot(environmentId);
+    })
+    .finally(() => {
+      markingSeen.delete(itemId);
+    });
+  markingSeen.set(itemId, request);
+  return request;
 }
 
 export async function dropBotItem(
@@ -910,98 +1013,139 @@ export async function deleteBot(
   void refreshBotSnapshot(environmentId);
 }
 
-async function connectSseLoop(environmentId: EnvironmentId | null, signal: AbortSignal) {
-  let backoffMs = 1_000;
-  while (!signal.aborted) {
-    try {
-      const { url, fetchInit } = await resolveTargetAndAuthInit(environmentId, "/api/bot/events", {
-        signal,
-      });
-      const response = await fetch(url, fetchInit);
-      if (!response.ok || !response.body) {
-        throw new Error(`SSE HTTP ${response.status}`);
-      }
-      setEntryState(environmentId, { connected: true, error: null });
-      backoffMs = 1_000;
+function waitForStreamRetry(signal: AbortSignal, delayMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delayMs);
+    signal.addEventListener("abort", finish, { once: true });
+    if (signal.aborted) finish();
+  });
+}
 
-      let streamLastVersion = -1;
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (!signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let boundary = buffer.indexOf("\n\n");
-        while (boundary !== -1) {
-          const chunk = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          for (const line of chunk.split("\n")) {
-            if (line.startsWith("data: ")) {
-              try {
-                const rawSnapshot = JSON.parse(line.slice(6)) as BotCollabSnapshot;
-                const snapshot = normalizeBotCollabSnapshot(environmentId, rawSnapshot);
-                if (snapshot.version !== undefined) {
-                  if (snapshot.version <= streamLastVersion) continue;
-                  streamLastVersion = snapshot.version;
-                }
-                setEntryState(environmentId, {
-                  snapshot,
-                  connected: true,
-                  loading: false,
-                  error: null,
-                });
-              } catch {
-                // Ignore malformed event line and keep stream alive.
-              }
-            }
-          }
-          boundary = buffer.indexOf("\n\n");
-        }
-      }
-    } catch {
-      const entry = getEntry(environmentId);
-      if (signal.aborted || entry.subscriberCount === 0) break;
-      setEntryState(environmentId, { connected: false });
-      await new Promise<void>((resolve) => {
-        entry.reconnectTimer = setTimeout(() => {
-          entry.reconnectTimer = null;
-          resolve();
-        }, backoffMs);
-      });
-      backoffMs = Math.min(10_000, backoffMs * 2);
-    }
+function parseStreamSnapshot(frame: string): BotCollabSnapshot | null {
+  const data = frame
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).replace(/^ /, ""))
+    .join("\n");
+  if (!data) return null;
+  try {
+    const snapshot = JSON.parse(data) as BotCollabSnapshot | null;
+    return Array.isArray(snapshot?.runs) &&
+      Array.isArray(snapshot.tasks) &&
+      Array.isArray(snapshot.questions) &&
+      Array.isArray(snapshot.gates) &&
+      Array.isArray(snapshot.events)
+      ? snapshot
+      : null;
+  } catch {
+    return null;
   }
 }
 
-function ensureStarted(environmentId: EnvironmentId | null) {
-  if (environmentId === null || typeof window === "undefined") return;
-  const entry = getEntry(environmentId);
-  if (entry.streamController !== null) return;
-  entry.streamController = new AbortController();
-  void connectSseLoop(environmentId, entry.streamController.signal);
-}
-
-function maybeStop(environmentId: EnvironmentId | null) {
-  const entry = getEntry(environmentId);
-  if (entry.subscriberCount > 0) return;
-  entry.streamController?.abort();
-  entry.streamController = null;
-  if (entry.reconnectTimer !== null) {
-    clearTimeout(entry.reconnectTimer);
-    entry.reconnectTimer = null;
+async function connectSseLoop(entry: EnvEntry, signal: AbortSignal) {
+  const { environmentId } = entry.state;
+  let backoffMs = 1_000;
+  while (!signal.aborted) {
+    const openedAt = Date.now();
+    const connection = new AbortController();
+    const connectionSignal = AbortSignal.any([signal, connection.signal]);
+    const armTimeout = () =>
+      setTimeout(() => connection.abort(new Error("Bot event stream timed out.")), 60_000);
+    let timeout = armTimeout();
+    let error = "Bot event stream closed.";
+    try {
+      const { url, fetchInit } = await resolveTargetAndAuthInit(environmentId, "/api/bot/events", {
+        signal: connectionSignal,
+      });
+      const response = await fetch(url, fetchInit);
+      if (!response.ok || !response.body) {
+        await response.body?.cancel();
+        throw new Error(`SSE HTTP ${response.status}`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamLastVersion: number | undefined;
+      let initial = true;
+      try {
+        while (!connectionSignal.aborted) {
+          const { done, value } = await reader.read();
+          if (done || connectionSignal.aborted) break;
+          if (!initial) {
+            clearTimeout(timeout);
+            timeout = armTimeout();
+          }
+          buffer += decoder.decode(value, { stream: true });
+          let latest: BotCollabSnapshot | null = null;
+          for (
+            let boundary = /\r?\n\r?\n/.exec(buffer);
+            boundary;
+            boundary = /\r?\n\r?\n/.exec(buffer)
+          ) {
+            const frame = buffer.slice(0, boundary.index);
+            buffer = buffer.slice(boundary.index + boundary[0].length);
+            const snapshot = parseStreamSnapshot(frame);
+            if (snapshot === null) continue;
+            const { version } = snapshot;
+            if (version !== undefined) {
+              if (streamLastVersion !== undefined && version <= streamLastVersion) continue;
+              streamLastVersion = version;
+            }
+            latest = snapshot;
+          }
+          if (latest === null) continue;
+          if (initial) {
+            entry.streamEpoch += 1;
+            initial = false;
+            clearTimeout(timeout);
+            timeout = armTimeout();
+          } else if (
+            latest.version !== undefined &&
+            entry.state.snapshot.version !== undefined &&
+            latest.version < entry.state.snapshot.version
+          ) {
+            continue;
+          }
+          applyBotSnapshot(entry, latest, true);
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }
+    } catch (cause) {
+      const reason = connection.signal.aborted ? connection.signal.reason : cause;
+      error = reason instanceof Error ? reason.message : String(reason);
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (signal.aborted) break;
+    if (entry.state.connected && Date.now() - openedAt >= 10_000) backoffMs = 1_000;
+    setEntryState(environmentId, { connected: false, loading: entry.refreshing !== null, error });
+    await waitForStreamRetry(signal, backoffMs);
+    backoffMs = Math.min(10_000, backoffMs * 2);
   }
 }
 
 function subscribe(environmentId: EnvironmentId | null, listener: () => void): () => void {
   const entry = getEntry(environmentId);
-  entry.listeners.add(listener);
-  entry.subscriberCount += 1;
-  ensureStarted(environmentId);
+  const notify = () => listener();
+  entry.listeners.add(notify);
+  if (environmentId !== null && typeof window !== "undefined" && entry.streamController === null) {
+    entry.streamController = new AbortController();
+    setEntryState(environmentId, { loading: !entry.state.hasSnapshot, error: null });
+    void connectSseLoop(entry, entry.streamController.signal);
+  }
   return () => {
-    entry.listeners.delete(listener);
-    entry.subscriberCount = Math.max(0, entry.subscriberCount - 1);
-    maybeStop(environmentId);
+    entry.listeners.delete(notify);
+    if (entry.listeners.size > 0 || entry.streamController === null) return;
+    entry.streamController.abort();
+    entry.streamController = null;
+    setEntryState(environmentId, { connected: false, loading: false });
   };
 }
 
@@ -1016,7 +1160,25 @@ export function subscribeBotCollab(
   return subscribe(environmentId, listener);
 }
 
-export function useBotCollabState(environmentId: EnvironmentId | null): StoreState {
+export function useBotCollabSelector<T>(
+  environmentId: EnvironmentId | null,
+  selector: (state: StoreState) => T,
+  isEqual?: (previous: T, next: T) => boolean,
+): T {
   const entry = getEntry(environmentId);
-  return useSyncExternalStore(entry.subscribe, entry.getSnapshot, entry.getSnapshot);
+  return useSyncExternalStoreWithSelector(
+    entry.subscribe,
+    entry.getSnapshot,
+    entry.getSnapshot,
+    selector,
+    isEqual,
+  );
+}
+
+function selectStoreState(state: StoreState): StoreState {
+  return state;
+}
+
+export function useBotCollabState(environmentId: EnvironmentId | null): StoreState {
+  return useBotCollabSelector(environmentId, selectStoreState);
 }

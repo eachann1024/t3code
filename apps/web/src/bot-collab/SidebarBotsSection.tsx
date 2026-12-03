@@ -52,7 +52,7 @@ import { BotDemandRow } from "./BotDemandRow";
 import { BotSettingsDialog, NewBotDialog } from "./BotDialogs";
 import { BotTakeoverBeacon } from "./BotTakeoverBeacon";
 import { botLiveStateLabel } from "./botStatusWords";
-import { deleteBot, reorderBots, useBotCollabState } from "./botCollabClient";
+import { deleteBot, reorderBots, useBotCollabSelector } from "./botCollabClient";
 import { orderBots } from "./botSidebarOrder";
 import type { BotRecord } from "./types";
 import { useBotDemands } from "./useBotDemands";
@@ -480,8 +480,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   readonly onBotDeleted?: (homeThreadKey: string) => void;
 }) {
   const gt = useGT();
-  const botState = useBotCollabState(environmentId);
-  const bots = botState.snapshot.bots ?? [];
+  const bots = useBotCollabSelector(environmentId, ({ snapshot }) => snapshot.bots) ?? [];
 
   const [sectionExpanded, setSectionExpanded] = useLocalStorage(
     "t3code:sidebar:bots-expanded",
@@ -519,12 +518,6 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   };
   const sensors = useSensors(useSensor(BotRowPointerSensor, sensorOptions));
   const visibleBots = orderBots(bots, pendingOrder);
-  const serverKey = orderBots(bots, null)
-    .map((bot) => bot.id)
-    .join("\0");
-  if (pendingOrder !== null && visibleBots.map((bot) => bot.id).join("\0") === serverKey) {
-    setPendingOrder(null);
-  }
 
   if (environmentId === null) return null;
 
@@ -552,6 +545,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
       if (saveGen.current !== gen) return;
       try {
         await reorderBots(environmentId, next);
+        if (saveGen.current === gen) setPendingOrder(null);
       } catch (error) {
         if (saveGen.current !== gen) return;
         setPendingOrder(null);
