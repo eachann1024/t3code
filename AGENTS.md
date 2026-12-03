@@ -8,7 +8,7 @@
 - 不做验收：不打开 App、浏览器或窗口，不启动开发服务，不截图、录屏、实测；主人明说才做。下文英文部分的 Verifying、前后对比图、逐入口走查等要求与此冲突的，一律不执行。
 - 翻译：全仓只保留 `en` 和 `zh`，英文写在源码里，只手改 `zh.json`；改文案后在受影响的 `apps/web`、`apps/desktop` 各跑 `vp run i18n:generate`。
 - 改了代码的任务结束前，在仓库根目录跑一次 `node fork/fast-build.mjs --target desktop-install`：不会退出正在运行的 App，运行中会先暂存、等 App 退出后替换。只汇报结果（已安装 / 已是最新 / 已暂存 / 失败）。
-- **强制：只在 `main` 分支开发，仓库只保留 `main` 一个分支，禁止创建新分支和工作树（worktree / wt）**。不得用 `git branch`、`git checkout -b`、`git switch -c`、`git worktree add` 或 `isolation:"worktree"` / `workspaceStrategy` 等任何方式新建分支或工作树，也不得把新分支推到任何远端；下文英文部分关于 worktree、分支的说明与此冲突的，一律不执行。没有例外，派子任务也只用共享目录（`isolation:"shared"`）。若程序已把你放进工作树，只在原处提交，不再新建、不切换，合入 `main` 后由协调者删除。
+- **强制：主线只有 `main`，不建长期分支，不把任何其他分支推到远端。** 允许为并行开发开短期工作树（worktree / wt）：Bot 写任务、并行组子任务（`isolation:"worktree"`）都可以各用一个，只在自己的工作树里提交，由系统合并队列 rebase 后快进合入 `main`，合入后立即删除工作树及其临时分支。不需要并行时仍用共享目录（`isolation:"shared"`）。下文英文部分关于分支的说明与此冲突的，以本条为准。
 - `upstream` 只跟踪 `main`，不得改回拉取全部分支。
 - 同步上游：在干净的 `main` 上跑 `./fork/sync-upstream.sh`（默认 rebase，要合并加 `--merge`），用户明确要求推送才加 `--push`。
 - 多会话共用同一目录：开工前先 `git status` 看清别人未提交的文件，不碰、不还原、不格式化、不整文件重写；同一文件别人正在改就先等或只做精确小编辑；做完一小块就只提交自己的改动（文件混着别人的改动时，只摘自己的部分提交）。改动被冲掉时用线程快照找回，不要拿旧快照整份覆盖。
