@@ -219,6 +219,10 @@ export class BotCollabStore extends Context.Service<
     }) => Effect.Effect<BotItemRecord | null>;
     readonly updateItem: (input: {
       readonly itemId: string;
+      readonly expectedOpenUpdate?: {
+        readonly at: string;
+        readonly taskIds: ReadonlyArray<string>;
+      };
       readonly title?: string | undefined;
       readonly assigneeType?: BotItemAssigneeType | undefined;
       readonly assigneeLabel?: string | null | undefined;
@@ -403,7 +407,7 @@ export class BotCollabStore extends Context.Service<
       readonly prepareItemLinks: Effect.Effect<ReadonlyArray<DispatchItemLink>>;
       readonly now: string;
     }) => Effect.Effect<DispatchBatchResult>;
-    /** Starts a queued task whose dependencies are done. Overlapping scopes do not block it. */
+    /** Starts a queued task whose dependencies are done. The runtime admits scopes and slots first. */
     readonly claimTaskForLaunch: (input: {
       readonly taskId: string;
       readonly runId: string;
@@ -423,7 +427,7 @@ export class BotCollabStore extends Context.Service<
     readonly updateTaskWorkspace: (input: {
       readonly taskId: string;
       readonly dispatchId: string | null;
-      readonly workerThreadId: string;
+      readonly workerThreadId: string | null;
       readonly worktreePath: string | null;
       readonly branch: string | null;
       readonly now: string;
@@ -593,6 +597,15 @@ export class BotCollabStore extends Context.Service<
       readonly workerThreadId: string;
       readonly dispatchId: string;
       readonly latestRunId: string | null;
+      readonly now: string;
+    }) => Effect.Effect<boolean>;
+    readonly returnWorkerLanding: (input: {
+      readonly taskId: string;
+      readonly workerThreadId: string;
+      readonly dispatchId: string;
+      readonly latestRunId: string;
+      readonly note: string;
+      readonly outbox: NewOutboxInput;
       readonly now: string;
     }) => Effect.Effect<boolean>;
     readonly settleWorkerTask: (input: {

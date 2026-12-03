@@ -46,7 +46,8 @@ export const makeQuestionsGatesOps = (
       WHERE task_id = ${input.taskId}
         AND kind = 'worker_reply'
         AND status = 'pending'
-        AND dedupe_key LIKE ${`reply-batch:${input.taskId}:${input.dispatchId}:%`}
+        AND (dedupe_key LIKE ${`reply-batch:${input.taskId}:${input.dispatchId}:%`}
+          OR dedupe_key = ${`merge-return:${input.taskId}:${input.dispatchId}`})
     `.pipe(
       Effect.map((rows) => (rows[0]?.cnt ?? 0) > 0),
       Effect.orDie,

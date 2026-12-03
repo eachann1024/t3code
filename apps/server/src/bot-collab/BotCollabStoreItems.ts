@@ -60,6 +60,21 @@ export const makeItemsOps = (ctx: StoreCtx) => {
           `;
           const existing = existingRows[0] ? decodeItem(existingRows[0]) : null;
           if (!existing) return null;
+          const expected = input.expectedOpenUpdate;
+          if (expected !== undefined) {
+            const linked =
+              existing.workerTaskIds ?? (existing.workerTaskId ? [existing.workerTaskId] : []);
+            if (
+              existing.updatedAt !== expected.at ||
+              existing.closedAt !== null ||
+              existing.state === "done" ||
+              existing.state === "dropped" ||
+              existing.autoClose !== true ||
+              linked.length !== expected.taskIds.length ||
+              linked.some((id, index) => id !== expected.taskIds[index])
+            )
+              return null;
+          }
           const nextState = input.state ?? existing.state;
           const nextClosedAt =
             nextState === "done" || nextState === "dropped"

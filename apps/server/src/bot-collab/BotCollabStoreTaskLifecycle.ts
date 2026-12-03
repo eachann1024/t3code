@@ -122,7 +122,8 @@ export const makeTaskLifecycleOps = (
         branch = COALESCE(${input.branch}, branch),
         updated_at = ${input.now}
       WHERE id = ${input.taskId}
-        AND worker_thread_id = ${input.workerThreadId}
+        AND worker_thread_id IS ${input.workerThreadId}
+        AND status IN ('running', 'stuck', 'waiting_reply')
         AND (${input.dispatchId ?? null} IS NULL OR dispatch_id = ${input.dispatchId ?? null})
       RETURNING *
     `.pipe(
@@ -975,7 +976,7 @@ export const makeTaskLifecycleOps = (
       WHERE thread_id = ${input.workerThreadId} AND status = 'pending')
     AND NOT EXISTS (SELECT 1 FROM bot_collab_outbox
       WHERE task_id = ${input.taskId} AND kind = 'worker_reply' AND status = 'pending'
-        AND dedupe_key GLOB 'reply-batch:*')
+        AND target_thread_id = ${input.workerThreadId})
     AND NOT EXISTS (SELECT 1 FROM bot_collab_questions
       WHERE task_id = ${input.taskId} AND status = 'pending')
   `;
@@ -1033,6 +1034,38 @@ export const makeTaskLifecycleOps = (
               createdAt: input.now,
             });
           }
+          return true;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
+
+  const returnWorkerLanding: BotCollabStore["Service"]["returnWorkerLanding"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<RawTaskRow>`
+        UPDATE bot_collab_tasks
+        SET status = 'running', merge_state = NULL, merge_stage = NULL,
+          merge_attempts = 1, merge_note = ${input.note}, merge_started_at = NULL,
+          merge_alerts_sent = 0, stuck_notified_at = NULL, last_activity_at = ${input.now},
+          updated_at = ${input.now}
+        WHERE id = ${input.taskId} AND dispatch_id = ${input.dispatchId}
+          AND worker_thread_id = ${input.workerThreadId} AND takeover_state IS NULL
+          AND status IN ('running', 'stuck') AND merge_state = 'merging'
+          AND merge_attempts = 0
+          ${idleWorker(input)}
+        RETURNING *
+      `;
+          const row = rows[0];
+          if (!row) return false;
+          yield* insertOutboxRow(input.outbox);
+          yield* insertEventRow({
+            runId: row.run_id,
+            taskId: row.id,
+            eventType: "task.merge_returned",
+            payload: { dispatchId: input.dispatchId },
+            createdAt: input.now,
+          });
           return true;
         }),
       )
@@ -1180,6 +1213,7 @@ export const makeTaskLifecycleOps = (
     markTaskWorktreeCleaned,
     saveWorkerReport,
     beginWorkerLanding,
+    returnWorkerLanding,
     settleWorkerTask,
     setTaskQueue,
   };
