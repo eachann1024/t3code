@@ -294,56 +294,6 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   }
   yield* Console.log(`check:changed: ${files.length} files since ${base.slice(0, 12)} (${ref})`);
 
-  // Ignored generated sources, declarations, env files, and install state affect check results.
-  // Include them in the key, but skip large ignored folders that no check reads.
-  // Recompute after a passing run so edits made during it are never cached as passing.
-  const ci = Option.getOrElse(yield* Config.option(Config.String("CI")), () => "");
-  const inputKey = Effect.gen(function* () {
-    const hash = NodeCrypto.createHash("sha256");
-    // CI changes test behavior (vite.config.ts rejects .only under CI).
-    hash.update(`no-tests-v1\0${process.version}\0${base}\0${ci}\0`);
-    hash.update(
-      yield* git(root, [
-        "diff",
-        "--binary",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        base,
-        "--",
-      ]),
-    );
-    const ignored = yield* ignoredCheckInputs(root);
-    for (const file of [
-      // Raw bytes of changed files too: .gitattributes normalizes line endings in
-      // the diff, but the formatter reads the file as it is on disk.
-      ...(yield* changedFiles),
-      ...(yield* untrackedFiles),
-      ...ignored,
-      "node_modules/.modules.yaml",
-      "node_modules/.pnpm/lock.yaml",
-    ]) {
-      hash.update(`\0${file}\0`);
-      // Untracked nested repositories are listed as directories.
-      const info = yield* Effect.option(fs.stat(inRoot(file)));
-      if (Option.isSome(info) && info.value.type === "File") {
-        hash.update(yield* fs.readFile(inRoot(file)));
-      }
-    }
-    return hash.digest("hex");
-  });
-  const key = yield* inputKey;
-  const cachePath = inRoot("node_modules/.cache/check-changed.json");
-  // A missing or unreadable cache is a miss, never a failure.
-  const cached = yield* fs
-    .readFileString(cachePath)
-    .pipe(Effect.flatMap(decodeCacheEntry), Effect.option);
-  if (Option.isSome(cached) && cached.value.key === key) {
-    yield* Console.log("Nothing changed since the last passing run.\n");
-    for (const line of cached.value.summary) yield* Console.log(line);
-    return true;
-  }
-
   const present = yield* Effect.filter(files, (file) => fs.exists(inRoot(file)));
   const code = present.filter((file) => CODE.test(file));
   const packages = readWorkspace();
@@ -378,12 +328,100 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     return pattern.length > 0 ? [{ test, names, pattern }] : [];
   });
 
+  const isKnipFile = (file: string) =>
+    CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc";
+  const isPatchFile = (file: string) =>
+    file === "pnpm-workspace.yaml" ||
+    file === "pnpm-lock.yaml" ||
+    file === ".pnpmfile.cjs" ||
+    file.startsWith("patches/") ||
+    file.startsWith("apps/web/deps/") ||
+    path.basename(file) === "package.json";
+
   // knip:check cannot be scoped to a package. Any code change can leave a file,
   // export, or dependency unused (removing the last import of a helper does), so
   // it runs whenever code or a manifest changes.
-  const runKnip = files.some(
-    (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
+  const runKnip = files.some(isKnipFile);
+  // A version bump can leave a patch unused, causing pnpm to reject the install
+  // with ERR_PNPM_UNUSED_PATCH. Check it here as Release Smoke does in CI.
+  const runPatchCheck = files.some(isPatchFile);
+  // CI's Lint job checks that generated GraphQL operations match their sources.
+  const graphql = ["apps/server", "packages/source-control-github"].filter((dir) =>
+    files.some((file) => file.startsWith(`${dir}/`)),
   );
+
+  // Only hash files that actually participate in the selected checks so unrelated
+  // changes (such as deleted pure-doc files) do not bust the cache.
+  const affectedDirs = packages
+    .filter((pkg) => affected.includes(pkg.name))
+    .map((pkg) => `${pkg.dir}/`);
+  const checkedFiles = [
+    ...new Set([
+      ...present,
+      ...files.filter(
+        (file) =>
+          isKnipFile(file) ||
+          isPatchFile(file) ||
+          graphql.some((dir) => file.startsWith(`${dir}/`)) ||
+          affectedDirs.some((dir) => file.startsWith(dir)),
+      ),
+    ]),
+  ].sort();
+
+  // Ignored generated sources, declarations, env files, and install state affect check results.
+  // Include them in the key, but skip large ignored folders that no check reads.
+  // Recompute after a passing run so edits made during it are never cached as passing.
+  const ci = Option.getOrElse(yield* Config.option(Config.String("CI")), () => "");
+  const inputKey = Effect.gen(function* () {
+    const hash = NodeCrypto.createHash("sha256");
+    // CI changes test behavior (vite.config.ts rejects .only under CI).
+    hash.update(
+      `no-tests-v2\0${process.version}\0${base}\0${ci}\0${affected.join(",")}\0${String(runKnip)}\0${String(runPatchCheck)}\0${graphql.join(",")}\0`,
+    );
+    if (checkedFiles.length > 0) {
+      hash.update(
+        yield* git(root, [
+          "diff",
+          "--binary",
+          "--no-renames",
+          "--no-ext-diff",
+          "--no-textconv",
+          base,
+          "--",
+          ...checkedFiles.map((file) => `:(literal)${file}`),
+        ]),
+      );
+    }
+    const ignored = yield* ignoredCheckInputs(root);
+    for (const file of [
+      // Raw bytes of checked files too: .gitattributes normalizes line endings in
+      // the diff, but the formatter reads the file as it is on disk.
+      ...checkedFiles,
+      ...ignored,
+      "node_modules/.modules.yaml",
+      "node_modules/.pnpm/lock.yaml",
+    ]) {
+      hash.update(`\0${file}\0`);
+      // Untracked nested repositories are listed as directories.
+      const info = yield* Effect.option(fs.stat(inRoot(file)));
+      if (Option.isSome(info) && info.value.type === "File") {
+        hash.update(yield* fs.readFile(inRoot(file)));
+      }
+    }
+    return hash.digest("hex");
+  });
+  const key = yield* inputKey;
+  const cachePath = inRoot("node_modules/.cache/check-changed.json");
+  // A missing or unreadable cache is a miss, never a failure.
+  const cached = yield* fs
+    .readFileString(cachePath)
+    .pipe(Effect.flatMap(decodeCacheEntry), Effect.option);
+  if (Option.isSome(cached) && cached.value.key === key) {
+    yield* Console.log("Nothing changed since the last passing run.\n");
+    for (const line of cached.value.summary) yield* Console.log(line);
+    return true;
+  }
+
   // CI runs knip:check as a task that depends on one script per pass. The passes
   // do not depend on each other, so they run side by side here.
   const rootPackage = yield* fs
@@ -408,18 +446,6 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       ...(exportsPass ? ["--cache", "--cache-location", "node_modules/.cache/knip-exports"] : []),
     ]);
   }
-
-  // A version bump can leave a patch unused, causing pnpm to reject the install
-  // with ERR_PNPM_UNUSED_PATCH. Check it here as Release Smoke does in CI.
-  const runPatchCheck = files.some(
-    (file) =>
-      file === "pnpm-workspace.yaml" ||
-      file === "pnpm-lock.yaml" ||
-      file === ".pnpmfile.cjs" ||
-      file.startsWith("patches/") ||
-      file.startsWith("apps/web/deps/") ||
-      path.basename(file) === "package.json",
-  );
 
   // Output is piped, so keep the colors a terminal would get.
   const env = process.stdout.isTTY ? { FORCE_COLOR: "1" } : {};
@@ -473,10 +499,6 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     }),
   ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
 
-  // CI's Lint job checks that generated GraphQL operations match their sources.
-  const graphql = ["apps/server", "packages/source-control-github"].filter((dir) =>
-    files.some((file) => file.startsWith(`${dir}/`)),
-  );
   const filters = (names: ReadonlyArray<string>) => names.flatMap((name) => ["--filter", name]);
   // React compiler runs in vitest and holds one slot, so typecheck leaves it that slot and both run at once.
   const typecheckWorkers = Math.min(
@@ -486,14 +508,17 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const command = (name: string, args: ReadonlyArray<string>) => ({ name, run: vp(args) });
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
 
-  const steps: Array<Step<never>> = [
-    ...(runPatchCheck ? [{ name: "unused patches", run: checkPatches }] : []),
+  const fastSteps: Array<Step<never>> = [
     ...(present.length > 0
       ? [command("format", ["fmt", "--check", "--no-error-on-unmatched-pattern", ...present])]
       : []),
     ...(code.length > 0
       ? [command("lint", ["lint", "--no-error-on-unmatched-pattern", ...code])]
       : []),
+  ];
+
+  const heavySteps: Array<Step<never>> = [
+    ...(runPatchCheck ? [{ name: "unused patches", run: checkPatches }] : []),
     ...(runKnip
       ? knipPasses.map((args, index) => command(`knip ${index + 1}/${knipPasses.length}`, args))
       : []),
@@ -534,29 +559,55 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       : []),
   ];
 
-  const results = yield* runSteps(steps, { concurrency, timeoutSeconds });
+  const buildSummary = (
+    stepResults: ReadonlyArray<{
+      readonly name: string;
+      readonly outcome: Outcome;
+      readonly time: string;
+    }>,
+    skippedHeavy: boolean,
+  ) => {
+    const linesOut = ["check:changed summary"];
+    for (const result of stepResults) {
+      linesOut.push(`  ${result.outcome}  ${result.name}  ${result.time}`);
+    }
+    if (skippedHeavy && heavySteps.length > 0) {
+      linesOut.push(
+        `  skipped after fast-check failure: ${heavySteps.map((step) => step.name).join(", ")}`,
+      );
+    }
+    if (stepResults.some((result) => result.outcome === "TIMEOUT")) {
+      linesOut.push(
+        `  TIMEOUT: ran past ${timeoutSeconds}s and was killed; this is not a check failure. ` +
+          "Raise --timeout or lower --concurrency.",
+      );
+    }
+    const ciOnly = Object.entries({
+      "full test suites": outputs.test || outputs.test_web || outputs.test_server,
+      build: outputs.build,
+      rust: outputs.rust,
+      "mobile native lint": outputs.mobile_native,
+      "release smoke": outputs.release_smoke,
+    }).flatMap(([job, runs]) => (runs ? [job] : []));
+    if (ciOnly.length > 0) linesOut.push(`  CI also runs: ${ciOnly.join(", ")}`);
+    linesOut.push("  tests skipped: local check:changed skips vitest and node --test");
+    if (!runPatchCheck) linesOut.push("  unused patch check skipped: no dependency files changed");
+    if (!runKnip) linesOut.push("  knip skipped: no code or manifest changed");
+    return linesOut;
+  };
 
-  const summary = ["check:changed summary"];
-  for (const result of results) {
-    summary.push(`  ${result.outcome}  ${result.name}  ${result.time}`);
+  const fastResults =
+    fastSteps.length > 0 ? yield* runSteps(fastSteps, { concurrency, timeoutSeconds }) : [];
+  if (fastResults.some((result) => result.outcome !== "pass")) {
+    const summary = buildSummary(fastResults, true);
+    yield* Console.log(`\n${summary.join("\n")}`);
+    return false;
   }
-  if (results.some((result) => result.outcome === "TIMEOUT")) {
-    summary.push(
-      `  TIMEOUT: ran past ${timeoutSeconds}s and was killed; this is not a check failure. ` +
-        "Raise --timeout or lower --concurrency.",
-    );
-  }
-  const ciOnly = Object.entries({
-    "full test suites": outputs.test || outputs.test_web || outputs.test_server,
-    build: outputs.build,
-    rust: outputs.rust,
-    "mobile native lint": outputs.mobile_native,
-    "release smoke": outputs.release_smoke,
-  }).flatMap(([job, runs]) => (runs ? [job] : []));
-  if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
-  summary.push("  tests skipped: local check:changed skips vitest and node --test");
-  if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
-  if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
+
+  const heavyResults =
+    heavySteps.length > 0 ? yield* runSteps(heavySteps, { concurrency, timeoutSeconds }) : [];
+  const results = [...fastResults, ...heavyResults];
+  const summary = buildSummary(results, false);
   yield* Console.log(`\n${summary.join("\n")}`);
 
   if (results.some((result) => result.outcome !== "pass")) return false;

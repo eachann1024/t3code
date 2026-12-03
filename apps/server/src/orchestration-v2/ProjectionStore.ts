@@ -1069,14 +1069,9 @@ export function applyToProjection(
         thread: applyThreadPullRequestLinkUpdate(projection.thread, event.payload),
       };
     case "thread.created":
-    case "thread.archived":
-    case "thread.unarchived":
     case "thread.deleted":
-    case "thread.settled":
-    case "thread.unsettled":
     case "thread.snoozed":
     case "thread.unsnoozed":
-    case "thread.auto-settle-set":
     case "thread.pinned":
     case "thread.unpinned":
     case "thread.pin-reordered":
@@ -1090,7 +1085,12 @@ export function applyToProjection(
         ...base,
         thread: event.payload,
       };
-    // Reordering and PR refreshes preserve the orchestrator's activity timestamp.
+    // Reordering, lifecycle state changes, and PR refreshes preserve the orchestrator's activity timestamp.
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.settled":
+    case "thread.unsettled":
+    case "thread.auto-settle-set":
     case "thread.active-reordered":
     case "thread.tags-updated":
     case "thread.tool-overrides-updated":
@@ -1168,32 +1168,32 @@ export function applyToProjection(
     case "provider-session.attached":
     case "provider-session.updated":
       return {
-        ...base,
-        providerSessions: upsertById(base.providerSessions, event.payload),
+        ...projection,
+        providerSessions: upsertById(projection.providerSessions, event.payload),
       };
     case "provider-session.detached":
       return {
-        ...base,
-        providerSessions: base.providerSessions.filter(
+        ...projection,
+        providerSessions: projection.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
         ),
       };
     case "provider-thread.updated":
       return {
-        ...base,
+        ...projection,
         thread:
-          event.payload.appThreadId === base.thread.id &&
+          event.payload.appThreadId === projection.thread.id &&
           !isQueuedProviderThreadPlaceholder(event.payload)
             ? {
-                ...base.thread,
+                ...projection.thread,
                 activeProviderThreadId: event.payload.id,
               }
-            : base.thread,
+            : projection.thread,
         providerThreads: upsertById(
-          base.providerThreads,
+          projection.providerThreads,
           attributePendingBackgroundTasks(
             event.payload,
-            base.providerThreads.find((thread) => thread.id === event.payload.id),
+            projection.providerThreads.find((thread) => thread.id === event.payload.id),
             event.runId,
           ),
         ),
@@ -3040,20 +3040,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 const threadRow = threadRows[0];
                 if (threadRow !== undefined) {
                   const thread = yield* decodeThreadPayload(threadRow.payload_json);
-                  const updatedThread = {
-                    ...thread,
-                    activeProviderThreadId: event.payload.id,
-                    updatedAt: event.payload.updatedAt,
-                  };
-                  const updatedThreadPayloadJson = yield* encodeThreadPayload(updatedThread);
-                  yield* sql`
-                  UPDATE orchestration_v2_projection_threads
-                  SET
-                    active_provider_thread_id = ${event.payload.id},
-                    updated_at = ${stringField(parseEncodedPayload(updatedThreadPayloadJson), "updatedAt")},
-                    payload_json = ${updatedThreadPayloadJson}
-                  WHERE thread_id = ${event.payload.appThreadId}
-                `;
+                  if (thread.activeProviderThreadId !== event.payload.id) {
+                    const updatedThread = {
+                      ...thread,
+                      activeProviderThreadId: event.payload.id,
+                    };
+                    const updatedThreadPayloadJson = yield* encodeThreadPayload(updatedThread);
+                    yield* sql`
+                    UPDATE orchestration_v2_projection_threads
+                    SET
+                      active_provider_thread_id = ${event.payload.id},
+                      payload_json = ${updatedThreadPayloadJson}
+                    WHERE thread_id = ${event.payload.appThreadId}
+                  `;
+                  }
                 }
               }
               break;
@@ -3470,7 +3470,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             event.type !== "thread.interaction-mode-updated" &&
             event.type !== "thread.model-selection-updated" &&
             event.type !== "thread.provider-switched" &&
-            event.type !== "thread.guest-share-updated"
+            event.type !== "thread.guest-share-updated" &&
+            event.type !== "provider-session.attached" &&
+            event.type !== "provider-session.updated" &&
+            event.type !== "provider-session.detached" &&
+            event.type !== "provider-thread.updated"
           ) {
             const updatedAt = yield* encodeThreadUpdatedAt(event.occurredAt);
             if (batch !== undefined) batch.threadTouches.set(event.threadId, updatedAt);

@@ -318,14 +318,9 @@ export function applyOrchestrationV2ProjectionEvent(
         thread: applyThreadPullRequestLinkUpdate(projection.thread, event.payload),
       };
     case "thread.created":
-    case "thread.archived":
-    case "thread.unarchived":
     case "thread.deleted":
-    case "thread.settled":
-    case "thread.unsettled":
     case "thread.snoozed":
     case "thread.unsnoozed":
-    case "thread.auto-settle-set":
     case "thread.pinned":
     case "thread.unpinned":
     case "thread.pin-reordered":
@@ -336,7 +331,12 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.provider-switched":
     case "thread.guest-share-updated":
       return { ...base, thread: event.payload };
-    // Reordering and PR refreshes keep the orchestrator's activity time, as the server does.
+    // Reordering, lifecycle state changes, and PR refreshes keep the orchestrator's activity time, as the server does.
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.settled":
+    case "thread.unsettled":
+    case "thread.auto-settle-set":
     case "thread.active-reordered":
     case "thread.pull-request-synced":
     case "thread.issue-synced":
@@ -408,25 +408,25 @@ export function applyOrchestrationV2ProjectionEvent(
     case "provider-session.attached":
     case "provider-session.updated":
       return {
-        ...base,
-        providerSessions: upsertEntity(base.providerSessions, event.payload),
+        ...projection,
+        providerSessions: upsertEntity(projection.providerSessions, event.payload),
       };
     case "provider-session.detached":
       return {
-        ...base,
-        providerSessions: base.providerSessions.filter(
+        ...projection,
+        providerSessions: projection.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
         ),
       };
     case "provider-thread.updated":
       return {
-        ...base,
+        ...projection,
         thread:
-          event.payload.appThreadId === base.thread.id &&
+          event.payload.appThreadId === projection.thread.id &&
           !isQueuedProviderThreadPlaceholder(event.payload)
-            ? { ...base.thread, activeProviderThreadId: event.payload.id }
-            : base.thread,
-        providerThreads: upsertEntity(base.providerThreads, event.payload),
+            ? { ...projection.thread, activeProviderThreadId: event.payload.id }
+            : projection.thread,
+        providerThreads: upsertEntity(projection.providerThreads, event.payload),
       };
     case "provider-turn.updated":
       return {
