@@ -511,6 +511,7 @@ export const makeBotItems = (
     if (input.action === "list") {
       return { items: yield* store.listItemsByBot(bot.id) };
     }
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
     if (input.action === "open") {
       const title = input.title?.trim();
       if (!title) {
@@ -536,15 +537,17 @@ export const makeBotItems = (
       const created = yield* store.openItem({
         id: yield* newId("botitem"),
         botId: bot.id,
-        title,
+        title: redact(title),
         origin,
-        originDetail: input.originDetail?.trim() ?? null,
+        originDetail: input.originDetail === undefined ? null : redact(input.originDetail.trim()),
         sourceBotId: null,
         assigneeType: input.assigneeType ?? (input.workerTaskId ? "worker" : "bot"),
-        assigneeLabel: input.assigneeLabel?.trim() ?? null,
+        assigneeLabel:
+          input.assigneeLabel === undefined ? null : redact(input.assigneeLabel.trim()),
         workerTaskId: input.workerTaskId ?? null,
         state: input.state ?? "in_progress",
-        waitingReason: input.waitingReason?.trim() ?? null,
+        waitingReason:
+          input.waitingReason === undefined ? null : redact(input.waitingReason.trim()),
         now,
       });
       if (!created) {
@@ -568,7 +571,19 @@ export const makeBotItems = (
       nextState = "waiting";
       waitingReason ??= input.note?.trim() || undefined;
     } else if (input.action === "close") {
-      nextState = input.state === "dropped" ? "dropped" : "done";
+      if (input.state !== undefined && input.state !== "done" && input.state !== "dropped") {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "Close an Item as `done` or `dropped`.",
+        );
+      }
+      nextState = input.state ?? "done";
+    }
+    if (existing.closedAt !== null && input.action === "wait") {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        "Reopen the Item before putting it on hold.",
+      );
     }
     // Only the server decides an Item went stale, from how long it has sat untouched.
     if (nextState === "stale" && existing.state !== "stale") {
@@ -585,10 +600,6 @@ export const makeBotItems = (
     }
     const linkedTask =
       input.workerTaskId === undefined ? null : yield* ownedWorkerTask(bot, input.workerTaskId);
-    const redact =
-      input.board !== undefined
-        ? yield* Effect.promise(() => BotVault.secretRedactor())
-        : (s: string) => s;
     const boardRes = yield* resolveOptionalBoard(`item:${existing.id}`, input.board, redact);
     const nextBoard = boardRes.provided
       ? boardRes.board
@@ -597,23 +608,24 @@ export const makeBotItems = (
         : undefined;
     const updated = yield* store.updateItem({
       itemId: existing.id,
-      title: input.title?.trim(),
+      expected: existing,
+      title: input.title === undefined ? undefined : redact(input.title.trim()),
       assigneeType: input.assigneeType ?? (linkedTask ? "worker" : undefined),
       assigneeLabel:
         input.assigneeLabel !== undefined
-          ? input.assigneeLabel.trim() || null
+          ? redact(input.assigneeLabel.trim()) || null
           : linkedTask && existing.assigneeLabel === null
-            ? linkedTask.title
+            ? redact(linkedTask.title)
             : undefined,
       workerTaskId: input.workerTaskId,
       state: nextState,
       waitingReason:
         waitingReason !== undefined
-          ? waitingReason
+          ? redact(waitingReason)
           : nextState === "in_progress"
             ? null
             : undefined,
-      closeNote: input.note?.trim() ?? undefined,
+      closeNote: input.note === undefined ? undefined : redact(input.note.trim()),
       ...(nextState === "done" && existing.state !== "done"
         ? { conclusion: yield* latestItemConclusion(existing) }
         : {}),
@@ -622,7 +634,10 @@ export const makeBotItems = (
       now,
     });
     if (!updated) {
-      return yield* makeBotCollabError("item_not_found", `Item ${input.itemId} was not found.`);
+      return yield* makeBotCollabError(
+        "invalid_state",
+        "The Item changed while you were updating it. Read it again before retrying.",
+      );
     }
     yield* linkItemToActiveRun(bot.id, updated.id);
     yield* publishSnapshot;

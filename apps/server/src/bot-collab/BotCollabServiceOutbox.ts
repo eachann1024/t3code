@@ -221,7 +221,7 @@ export const makeBotOutbox = (
           permanent: boolean,
         ) {
           if (permanent || item.attempts >= 12) {
-            yield* store.markOutboxDead(item.id, errMsg);
+            yield* store.markOutboxDead(item.id, errMsg, now);
             if (item.kind === "coordinator_wake") deadThreads.add(item.targetThreadId);
             return;
           }
@@ -229,16 +229,22 @@ export const makeBotOutbox = (
           yield* store.markOutboxRetry(item.id, errMsg, nowMs + backoffMs);
         });
         for (const item of pending) {
+          if (item.sendAttempted && (yield* store.acknowledgeOutbox(item.id, now))) continue;
           if (
             item.kind === "coordinator_wake" &&
             item.runId !== null &&
             deferredBatchRunIds.has(item.runId)
           ) {
+            yield* store.deferOutbox(item.id, nowMs + 5_000);
             continue;
           }
           if (item.kind === "worker_reply" && item.taskId !== null) {
             if (item.dedupeKey.startsWith("report-reminder:")) {
-              yield* store.markOutboxDead(item.id, "Worker completion is handled by the runtime.");
+              yield* store.markOutboxDead(
+                item.id,
+                "Worker completion is handled by the runtime.",
+                now,
+              );
               continue;
             }
             const task = yield* store.getTask(item.taskId);
@@ -250,10 +256,13 @@ export const makeBotOutbox = (
               task.workerThreadId !== item.targetThreadId ||
               !workIsWithWorker(task)
             ) {
-              yield* store.markOutboxDead(item.id, "Worker attempt is no longer current.");
+              yield* store.markOutboxDead(item.id, "Worker attempt is no longer current.", now);
               continue;
             }
-            if (task.takeoverState === "stopping") continue;
+            if (task.takeoverState === "stopping") {
+              yield* store.deferOutbox(item.id, nowMs + 5_000);
+              continue;
+            }
           }
 
           const read = yield* readThreadShell(item.targetThreadId);
@@ -267,10 +276,7 @@ export const makeBotOutbox = (
           }
           const shell = read._tag === "present" ? read.shell : null;
           if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) {
-            yield* store.markOutboxDead(
-              item.id,
-              `Target thread ${item.targetThreadId} is no longer available.`,
-            );
+            yield* store.markOutboxDead(item.id, "The target thread is no longer available.", now);
             if (item.kind === "coordinator_wake") deadThreads.add(item.targetThreadId);
             continue;
           }
@@ -280,6 +286,7 @@ export const makeBotOutbox = (
             item.waitForRunId !== null &&
             shell.activeRunId === item.waitForRunId
           ) {
+            yield* store.deferOutbox(item.id, nowMs + 5_000);
             continue;
           }
 
@@ -288,7 +295,7 @@ export const makeBotOutbox = (
               { id: MessageId.make(item.messageId), text: item.text },
             ]);
             if (live.size === 0) {
-              yield* store.markOutboxDead(item.id, "Bot wake was superseded.");
+              yield* store.markOutboxDead(item.id, "Bot wake was superseded.", now);
               deadThreads.add(item.targetThreadId);
               continue;
             }
@@ -303,11 +310,7 @@ export const makeBotOutbox = (
               selection: shell.modelSelection,
             })) === "unavailable"
           ) {
-            yield* store.markOutboxRetry(
-              item.id,
-              "No Bot model is currently available.",
-              nowMs + 60_000,
-            );
+            yield* store.deferOutbox(item.id, nowMs + 60_000);
             continue;
           }
           const text = yield* store.claimOutboxSend(item.id);
@@ -331,23 +334,15 @@ export const makeBotOutbox = (
             .pipe(Effect.exit);
 
           if (sendExit._tag === "Success") {
-            if (item.kind === "coordinator_wake" && item.taskId !== null) {
-              const linkedItem = yield* store.getItemByWorkerTask(item.taskId);
-              if (linkedItem && linkedItem.state !== "dropped") {
-                yield* store.linkItemRun({
-                  botId: linkedItem.botId,
-                  itemId: linkedItem.id,
-                  runId: String(sendExit.value.run.id),
-                  now,
-                });
-              }
-            }
-            yield* store.markOutboxDelivered(item.id, now);
-          } else {
+            yield* store.acknowledgeOutbox(item.id, now);
+          } else if (!(yield* store.acknowledgeOutbox(item.id, now))) {
+            const permanent = isPermanentDeliveryCause(sendExit.cause);
             yield* giveUpOrRetry(
               item,
-              String(sendExit.cause),
-              isPermanentDeliveryCause(sendExit.cause),
+              permanent
+                ? "The target rejected the Bot message."
+                : "Could not send the Bot message.",
+              permanent,
             );
           }
         }

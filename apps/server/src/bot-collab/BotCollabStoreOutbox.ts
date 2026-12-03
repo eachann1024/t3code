@@ -10,8 +10,14 @@ import {
   taskAlertPrefixes,
 } from "./BotCollabStoreShared.ts";
 
-export const makeOutboxOps = (ctx: StoreCtx) => {
-  const { sql, bumpSnapshot, insertEventRow, insertOutboxRow } = ctx;
+export const makeOutboxOps = (
+  ctx: StoreCtx,
+  items: Pick<
+    BotCollabStore["Service"],
+    "getItem" | "getItemByWorkerTask" | "linkItemRun" | "updateItem"
+  >,
+) => {
+  const { sql, bumpSnapshot, bumpSnapshotIf, insertEventRow, insertOutboxRow } = ctx;
 
   const appendEvent: BotCollabStore["Service"]["appendEvent"] = (input) =>
     insertEventRow(input).pipe(
@@ -201,10 +207,48 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
       )
       .pipe(Effect.orDie);
 
-  const markOutboxDelivered: BotCollabStore["Service"]["markOutboxDelivered"] = (id, now) =>
+  const acknowledgeOutbox: BotCollabStore["Service"]["acknowledgeOutbox"] = (id, now) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [delivery] = yield* sql<{
+            readonly run_id: string;
+            readonly task_id: string | null;
+            readonly kind: string;
+          }>`
+        SELECT m.run_id, o.task_id, o.kind
+        FROM bot_collab_outbox o
+        JOIN orchestration_v2_projection_messages m
+          ON m.message_id = o.message_id AND m.thread_id = o.target_thread_id
+        WHERE o.id = ${id} AND o.status = 'pending' AND m.run_id IS NOT NULL
+      `;
+          if (!delivery) return null;
+          yield* sql`
+        UPDATE bot_collab_outbox
+        SET status = 'delivered', delivered_at = ${now}, last_error = NULL, text = ''
+        WHERE id = ${id}
+      `;
+          if (delivery.kind !== "coordinator_wake" || delivery.task_id === null) return false;
+          const item = yield* items.getItemByWorkerTask(delivery.task_id);
+          if (!item || item.state === "dropped") return false;
+          yield* items.linkItemRun({
+            botId: item.botId,
+            itemId: item.id,
+            runId: delivery.run_id,
+            now,
+          });
+          return true;
+        }),
+      )
+      .pipe(
+        Effect.tap(bumpSnapshotIf),
+        Effect.map((linked) => linked !== null),
+        Effect.orDie,
+      );
+
+  const deferOutbox: BotCollabStore["Service"]["deferOutbox"] = (id, nextAttemptAtMs) =>
     sql`
-      UPDATE bot_collab_outbox
-      SET status = 'delivered', delivered_at = ${now}, last_error = NULL
+      UPDATE bot_collab_outbox SET next_attempt_at_ms = ${nextAttemptAtMs}
       WHERE id = ${id} AND status = 'pending'
     `.pipe(Effect.asVoid, Effect.orDie);
 
@@ -289,12 +333,41 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
       WHERE id = ${id} AND status = 'pending'
     `.pipe(Effect.asVoid, Effect.orDie);
 
-  const markOutboxDead: BotCollabStore["Service"]["markOutboxDead"] = (id, error) =>
-    sql`
-      UPDATE bot_collab_outbox
-      SET status = 'dead', last_error = ${error}
-      WHERE id = ${id} AND status = 'pending'
-    `.pipe(Effect.asVoid, Effect.orDie);
+  const markOutboxDead: BotCollabStore["Service"]["markOutboxDead"] = (id, error, now) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [letter] = yield* sql<{ readonly dedupe_key: string }>`
+        UPDATE bot_collab_outbox
+        SET status = 'dead', last_error = ${error}
+        WHERE id = ${id} AND status = 'pending'
+        RETURNING dedupe_key
+      `;
+          if (!letter?.dedupe_key.startsWith("peer-wake:")) return false;
+          const requestId = letter.dedupe_key.slice("peer-wake:".length);
+          const [peer] = yield* sql<{ readonly status: string; readonly item_id: string | null }>`
+        SELECT status, item_id FROM bot_collab_peer_requests WHERE id = ${requestId}
+      `;
+          if (!peer || (peer.status !== "pending" && peer.status !== "accepted")) return false;
+          if (peer.item_id !== null) {
+            const item = yield* items.getItem(peer.item_id);
+            if (!item || item.closedAt !== null) return false;
+            yield* items.updateItem({ itemId: item.id, state: "dropped", closeNote: error, now });
+          }
+          yield* sql`
+        UPDATE bot_collab_peer_requests
+        SET status = 'refused', refusal_reason = ${error}, resolved_at = ${now}
+        WHERE id = ${requestId}
+      `;
+          yield* sql`
+        UPDATE bot_collab_timeline
+        SET status = 'refused', secondary_detail = ${error}, no_action_needed = 1, updated_at = ${now}
+        WHERE related_peer_request_id = ${requestId}
+      `;
+          return true;
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.asVoid, Effect.orDie);
 
   const getCheckpoint: BotCollabStore["Service"]["getCheckpoint"] = (name) =>
     sql<RawCheckpointRow>`
@@ -325,7 +398,8 @@ export const makeOutboxOps = (ctx: StoreCtx) => {
     appendLineToPendingWake,
     listPendingOutbox,
     claimOutboxSend,
-    markOutboxDelivered,
+    acknowledgeOutbox,
+    deferOutbox,
     listStalledOutbox,
     markOutboxQueueNoticed,
     markOutboxRetry,

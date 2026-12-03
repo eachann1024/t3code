@@ -109,11 +109,8 @@ export const withKeyedLock = <A, E, R>(
 
 export const repoLockKey = (task: BotTaskRecord) => BotRepoWorkspace.repoIdentity(task) ?? task.id;
 
-export const fileFailure = (action: string) => (cause: unknown) =>
-  makeBotCollabError(
-    "bot_files_failed",
-    `Could not ${action} the Bot's files: ${cause instanceof Error ? cause.message : String(cause)}`,
-  );
+export const fileFailure = (action: string) => () =>
+  makeBotCollabError("bot_files_failed", `Could not ${action} the Bot's files.`);
 
 export const readThreadRecords = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(

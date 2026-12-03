@@ -59,7 +59,7 @@ export const writeBotGlobalDefaults = Effect.fn("BotGlobalDefaults.write")(funct
     yield* fs.makeDirectory(stateDir, { recursive: true });
     yield* fs.writeFileString(tempPath, `${encodeJsonText({ version: 1, ...defaults })}\n`);
     yield* fs.rename(tempPath, path.join(stateDir, GLOBAL_DEFAULTS_FILENAME));
-  }).pipe(Effect.tapError(() => fs.remove(tempPath).pipe(Effect.ignore)));
+  }).pipe(Effect.ensuring(fs.remove(tempPath).pipe(Effect.ignore)));
 });
 
 /**

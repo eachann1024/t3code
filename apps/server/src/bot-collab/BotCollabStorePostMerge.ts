@@ -137,7 +137,7 @@ const decodePhase = (row: RawPostMergeRow): PostMergePhase => ({
   projectId: row.project_id,
   coordinatorThreadId: row.coordinator_thread_id,
   targetBranch: row.target_branch,
-  taskIds: parseJson<string[]>(row.task_ids_json, []).filter((id) => typeof id === "string"),
+  taskIds: decodeTaskIds(row.task_ids_json),
   step: row.step,
   startedAt: row.started_at,
   alertsSent: row.alerts_sent ?? 0,
@@ -299,9 +299,12 @@ export const makePostMergeOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
-  const deletePostMergePending: BotCollabStore["Service"]["deletePostMergePending"] = (repoPath) =>
+  const deletePostMergePending: BotCollabStore["Service"]["deletePostMergePending"] = (
+    repoPath,
+    latestSha,
+  ) =>
     sql`
-      DELETE FROM bot_collab_post_merge_pending WHERE repo_path = ${repoPath}
+      DELETE FROM bot_collab_post_merge_pending WHERE repo_path = ${repoPath} AND latest_sha = ${latestSha}
     `.pipe(Effect.asVoid, Effect.orDie);
 
   const claimPostMergePending: BotCollabStore["Service"]["claimPostMergePending"] = (input) =>

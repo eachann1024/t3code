@@ -3,25 +3,40 @@ import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import { type RawPeerRequestRow, decodePeerRequest } from "./BotCollabStoreShared.ts";
 
-export const makePeersOps = (ctx: StoreCtx) => {
-  const { sql, bumpSnapshot, bumpVersion } = ctx;
+export const makePeersOps = (ctx: StoreCtx, openItem: BotCollabStore["Service"]["openItem"]) => {
+  const { sql, bumpSnapshotIf, insertOutboxRow } = ctx;
 
-  const createPeerRequest: BotCollabStore["Service"]["createPeerRequest"] = (req) =>
-    sql`
-      INSERT INTO bot_collab_peer_requests (
-        id, kind, from_bot_id, to_bot_id, from_thread_id, to_thread_id,
-        title, body, status, reply, refusal_reason, item_id, created_at, resolved_at
-      ) VALUES (
-        ${req.id}, ${req.kind}, ${req.fromBotId}, ${req.toBotId},
-        ${req.fromThreadId}, ${req.toThreadId}, ${req.title}, ${req.body},
-        ${req.status}, ${req.reply}, ${req.refusalReason}, ${req.itemId},
-        ${req.createdAt}, ${req.resolvedAt}
+  const createPeerRequest: BotCollabStore["Service"]["createPeerRequest"] = (input) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const { request, rateLimit } = input;
+          const [recent] = yield* sql<{ readonly total: number }>`
+        SELECT count(*) AS total FROM bot_collab_peer_requests
+        WHERE from_bot_id = ${request.fromBotId} AND to_bot_id = ${request.toBotId}
+          AND created_at >= ${rateLimit.sinceIso}
+      `;
+          if ((recent?.total ?? 0) >= rateLimit.max) return null;
+          const item =
+            input.handoverItem === undefined ? null : yield* openItem(input.handoverItem);
+          if (input.handoverItem !== undefined && item === null) return null;
+          const req = { ...request, itemId: item?.id ?? null };
+          yield* sql`
+        INSERT INTO bot_collab_peer_requests (
+          id, kind, from_bot_id, to_bot_id, from_thread_id, to_thread_id,
+          title, body, status, reply, refusal_reason, item_id, created_at, resolved_at
+        ) VALUES (
+          ${req.id}, ${req.kind}, ${req.fromBotId}, ${req.toBotId},
+          ${req.fromThreadId}, ${req.toThreadId}, ${req.title}, ${req.body},
+          ${req.status}, ${req.reply}, ${req.refusalReason}, ${req.itemId},
+          ${req.createdAt}, ${req.resolvedAt}
+        )
+      `;
+          if (input.makeOutbox) yield* insertOutboxRow(input.makeOutbox(item));
+          return { request: req, item };
+        }),
       )
-    `.pipe(
-      Effect.tap(() => bumpSnapshot),
-      Effect.as(req),
-      Effect.orDie,
-    );
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
   const getPeerRequest: BotCollabStore["Service"]["getPeerRequest"] = (requestId) =>
     sql<RawPeerRequestRow>`
@@ -39,39 +54,34 @@ export const makePeersOps = (ctx: StoreCtx) => {
       Effect.orDie,
     );
 
-  const countPeerRequestsSince: BotCollabStore["Service"]["countPeerRequestsSince"] = (input) =>
-    sql<{ readonly total: number }>`
-      SELECT COUNT(*) AS total FROM bot_collab_peer_requests
-      WHERE from_bot_id = ${input.fromBotId} AND to_bot_id = ${input.toBotId}
-        AND created_at >= ${input.sinceIso}
-    `.pipe(
-      Effect.map((rows) => Number(rows[0]?.total ?? 0)),
-      Effect.orDie,
-    );
-
   const resolvePeerRequest: BotCollabStore["Service"]["resolvePeerRequest"] = (input) =>
-    sql<RawPeerRequestRow>`
-      UPDATE bot_collab_peer_requests
-      SET status = ${input.status},
-          reply = COALESCE(${input.reply ?? null}, reply),
-          refusal_reason = COALESCE(${input.refusalReason ?? null}, refusal_reason),
-          item_id = COALESCE(${input.itemId ?? null}, item_id),
-          resolved_at = ${input.now}
-      WHERE id = ${input.requestId}
-      RETURNING *
-    `.pipe(
-      Effect.map((rows) => {
-        if (rows[0]) bumpVersion();
-        return rows[0] ? decodePeerRequest(rows[0]) : null;
-      }),
-      Effect.orDie,
-    );
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [row] = yield* sql<RawPeerRequestRow>`
+        UPDATE bot_collab_peer_requests
+        SET status = ${input.status}, reply = ${input.reply ?? null},
+            refusal_reason = ${input.refusalReason ?? null}, resolved_at = ${input.now}
+        WHERE id = ${input.requestId} AND status = 'pending'
+        RETURNING *
+      `;
+          if (!row) return null;
+          if (input.outbox) yield* insertOutboxRow(input.outbox);
+          yield* sql`
+        UPDATE bot_collab_timeline
+        SET secondary_detail = ${input.reply ?? input.refusalReason ?? null},
+            status = ${input.status}, no_action_needed = 1, updated_at = ${input.now}
+        WHERE related_peer_request_id = ${input.requestId}
+      `;
+          return decodePeerRequest(row);
+        }),
+      )
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
   return {
     createPeerRequest,
     getPeerRequest,
     listPendingPeerRequests,
-    countPeerRequestsSince,
     resolvePeerRequest,
   };
 };

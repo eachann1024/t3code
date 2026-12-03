@@ -11,7 +11,6 @@ import type { StoreCtx } from "./BotCollabStoreCtx.ts";
 import {
   type RawMemoryLineRow,
   type RawMemoryBatchRow,
-  type RawCountRow,
   MEMORY_SUGGESTED_REASON,
   encodeJson,
   decodeMemoryLine,
@@ -19,7 +18,7 @@ import {
 } from "./BotCollabStoreShared.ts";
 
 export const makeMemoryOps = (ctx: StoreCtx) => {
-  const { sql, bumpSnapshot, bumpSnapshotIf } = ctx;
+  const { sql, bumpSnapshotIf } = ctx;
 
   // Memory lines & batches
   const listMemoryLines: BotCollabStore["Service"]["listMemoryLines"] = (botId) =>
@@ -47,10 +46,12 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
     sql
       .withTransaction(
         Effect.gen(function* () {
-          const countRows = yield* sql<RawCountRow>`
-            SELECT COUNT(*) AS cnt FROM bot_collab_memory_lines WHERE bot_id = ${botId}
+          const [state] = yield* sql<{ readonly seeded: number }>`
+            SELECT EXISTS (SELECT 1 FROM bot_collab_memory_lines WHERE bot_id = ${botId})
+              OR EXISTS (SELECT 1 FROM bot_collab_memory_batches WHERE bot_id = ${botId}) AS seeded
           `;
-          if ((countRows[0]?.cnt ?? 0) === 0 && initialLines.length > 0) {
+          const seeded = !state?.seeded && initialLines.length > 0;
+          if (seeded) {
             for (const line of initialLines) {
               yield* sql`
                 INSERT OR IGNORE INTO bot_collab_memory_lines (
@@ -71,11 +72,12 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
             WHERE bot_id = ${botId}
             ORDER BY created_at ASC, id ASC
           `;
-          return rows.map(decodeMemoryLine);
+          return { lines: rows.map(decodeMemoryLine), seeded };
         }),
       )
       .pipe(
-        Effect.tap(() => bumpSnapshot),
+        Effect.tap(({ seeded }) => bumpSnapshotIf(seeded)),
+        Effect.map(({ lines }) => lines),
         Effect.orDie,
       );
 
@@ -126,10 +128,11 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
         yield* sql`
             UPDATE bot_collab_memory_lines
             SET text = ${change.text},
-                kind = ${nextKind!},
+                kind = CASE WHEN kind = 'archived' THEN kind ELSE ${nextKind!} END,
                 topic = ${nextTopic},
                 date = CASE WHEN ${change.date === undefined ? 0 : 1} = 1 THEN ${change.date ?? null} ELSE date END,
                 topic_title = COALESCE(${change.reason ?? null}, topic_title),
+                protected_rule = CASE WHEN ${protectedFlag ? 1 : 0} = 1 THEN 1 ELSE protected_rule END,
                 batch_id = ${batchId},
                 updated_at = ${now}
             WHERE id = ${change.lineId} AND bot_id = ${botId}
@@ -141,7 +144,7 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
       const topic = change.topic ?? null;
       yield* sql`
           UPDATE bot_collab_memory_lines
-          SET kind = ${topic ? "topic" : "always"},
+          SET kind = CASE WHEN kind = 'archived' THEN kind ELSE ${topic ? "topic" : "always"} END,
               topic = ${topic},
               topic_title = ${change.reason ?? topic},
               batch_id = ${batchId},
@@ -168,7 +171,7 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
           SELECT * FROM bot_collab_memory_lines WHERE id = ${change.lineId} AND bot_id = ${botId} LIMIT 1
         `;
       const row = existingRows[0];
-      if (!row) return;
+      if (row?.kind !== "archived") return;
       const restoreKind: BotMemoryKind = row.topic ? "topic" : "always";
       // A kept suggestion stays owned by its suggesting batch, so that card's undo still removes it.
       const keepsBatch = row.archive_reason === MEMORY_SUGGESTED_REASON;
@@ -197,33 +200,51 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
       .withTransaction(
         Effect.gen(function* () {
           const { batch, now } = input;
-          for (const change of batch.changes) {
-            yield* applySingleChange(batch.botId, batch.source, batch.id, change, now);
-          }
-          const fullBatch: BotMemoryBatchRecord = {
-            ...batch,
-            undoneByBatchId: null,
-          };
-          yield* sql`
-            INSERT INTO bot_collab_memory_batches (
-              id, bot_id, source, summary, thread_id, run_id, message_id,
-              changes_json, undone_by_batch_id, reverts_batch_id, created_at
-            ) VALUES (
-              ${fullBatch.id}, ${fullBatch.botId}, ${fullBatch.source}, ${fullBatch.summary},
-              ${fullBatch.threadId}, ${fullBatch.runId}, ${fullBatch.messageId},
-              ${encodeJson(fullBatch.changes)}, NULL, ${fullBatch.revertsBatchId}, ${fullBatch.createdAt}
-            )
+          const [existing] = yield* sql<RawMemoryBatchRow>`
+            SELECT * FROM bot_collab_memory_batches WHERE id = ${batch.id} AND bot_id = ${batch.botId}
           `;
+          const changes: Array<BotMemoryChangeItem> = [];
+          if (!existing) {
+            for (const change of batch.changes) {
+              if (change.op !== "add" && batch.source === "upkeep") {
+                const line = yield* getMemoryLine(batch.botId, change.lineId);
+                if (
+                  !line ||
+                  line.kind === "archived" ||
+                  (change.previousText !== undefined && line.text !== change.previousText)
+                )
+                  continue;
+              }
+              yield* applySingleChange(batch.botId, batch.source, batch.id, change, now);
+              changes.push(change);
+            }
+          }
+          const fullBatch: BotMemoryBatchRecord = existing
+            ? decodeMemoryBatch(existing)
+            : { ...batch, changes, undoneByBatchId: null };
+          if (!existing) {
+            yield* sql`
+              INSERT INTO bot_collab_memory_batches (
+                id, bot_id, source, summary, thread_id, run_id, message_id,
+                changes_json, undone_by_batch_id, reverts_batch_id, created_at
+              ) VALUES (
+                ${fullBatch.id}, ${fullBatch.botId}, ${fullBatch.source}, ${fullBatch.summary},
+                ${fullBatch.threadId}, ${fullBatch.runId}, ${fullBatch.messageId},
+                ${encodeJson(fullBatch.changes)}, NULL, ${fullBatch.revertsBatchId}, ${fullBatch.createdAt}
+              )
+            `;
+          }
           const rows = yield* sql<RawMemoryLineRow>`
             SELECT * FROM bot_collab_memory_lines
             WHERE bot_id = ${batch.botId}
             ORDER BY created_at ASC, id ASC
           `;
-          return { batch: fullBatch, lines: rows.map(decodeMemoryLine) };
+          return { batch: fullBatch, lines: rows.map(decodeMemoryLine), changed: !existing };
         }),
       )
       .pipe(
-        Effect.tap(() => bumpSnapshot),
+        Effect.tap(({ changed }) => bumpSnapshotIf(changed)),
+        Effect.map(({ batch, lines }) => ({ batch, lines })),
         Effect.orDie,
       );
 
@@ -256,7 +277,10 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
               WHERE id = ${change.lineId} AND bot_id = ${input.botId}
               LIMIT 1
             `;
-            if (currentRows[0] && currentRows[0].batch_id !== batch.id) continue;
+            const current = currentRows[0];
+            const editedAfterBatch =
+              current?.batch_id !== batch.id && current?.batch_id !== input.undoBatchId;
+            if (change.op === "forget" ? current !== undefined : editedAfterBatch) continue;
             if (change.op === "add") {
               yield* sql`
                 DELETE FROM bot_collab_memory_lines
@@ -273,8 +297,8 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
               const restoredText = change.previousText ?? change.text;
               const date = change.date === undefined ? null : change.date;
               const protectedFlag = isProtectedMemoryLine({ date });
-              yield* sql`
-                INSERT OR REPLACE INTO bot_collab_memory_lines (
+              const restored = yield* sql<{ readonly id: string }>`
+                INSERT INTO bot_collab_memory_lines (
                   id, bot_id, kind, topic, topic_title, text, date, source, protected_rule,
                   source_quote, batch_id, created_at, updated_at, archived_at,
                   archive_reason, archived_from_text
@@ -283,8 +307,9 @@ export const makeMemoryOps = (ctx: StoreCtx) => {
                   ${change.previousTopicTitle ?? change.previousTopic ?? null}, ${restoredText},
                   ${date}, 'manual', ${protectedFlag ? 1 : 0}, ${change.sourceQuote ?? null},
                   ${input.undoBatchId}, ${input.now}, ${input.now}, NULL, NULL, NULL
-                )
+                ) ON CONFLICT(id) DO NOTHING RETURNING id
               `;
+              if (restored.length === 0) continue;
               reverseChanges.push({
                 op: "add",
                 lineId: change.lineId,

@@ -47,17 +47,14 @@ export const makeBotMemory = (
     const active = lines.filter((line) => line.kind !== "archived");
     const changes: Array<import("./types.ts").BotMemoryChangeItem> = [];
     const dropped = new Set<string>();
-    for (const line of active) {
+    // The input lines are sorted by creation time and id. Only compare against earlier lines.
+    for (const [index, line] of active.entries()) {
       if (dropped.has(line.id)) continue;
       const cleaned = BotHome.stripMemoryDatePrefix(line.text);
       const role = line.protectedRule ? "rule" : "note";
-      const same = active.find(
-        (other) =>
-          other.id !== line.id &&
-          !dropped.has(other.id) &&
-          other.createdAt <= line.createdAt &&
-          memoryTextsOverlap(other.text, cleaned),
-      );
+      const same = active
+        .slice(0, index)
+        .find((other) => !dropped.has(other.id) && memoryTextsOverlap(other.text, cleaned));
       if (same) {
         dropped.add(line.id);
         changes.push({
@@ -125,8 +122,9 @@ export const makeBotMemory = (
   ) {
     const existing = yield* store.listMemoryLines(bot.id);
     if (existing.length > 0 || !bot.homeDir) return existing;
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
     const disk = yield* Effect.tryPromise({
-      try: () => BotHome.readDiskMemoryForImport(bot.homeDir),
+      try: () => BotHome.readDiskMemoryForImport(bot.homeDir, redact),
       catch: () => null,
     }).pipe(Effect.orElseSucceed(() => null));
     if (!disk) return existing;
@@ -336,21 +334,15 @@ export const makeBotMemory = (
           Effect.gen(function* () {
             let lines = yield* store.listMemoryLines(bot.id);
             const now = yield* nowIso;
+            const redact = yield* Effect.promise(() => BotVault.secretRedactor());
             const edits = yield* Effect.tryPromise({
-              try: () => BotHome.collectOwnerMemoryEdits(bot.homeDir, lines, now),
+              try: () => BotHome.collectOwnerMemoryEdits(bot.homeDir, lines, now, redact),
               catch: fileFailure("save"),
             });
             if (edits.editedFiles.length > 0) {
               const additions: Array<import("./types.ts").BotMemoryChangeItem> = [];
-              const savedSecrets = yield* Effect.promise(() => BotVault.listSavedSecretValues());
               for (const entry of edits.additions) {
-                if (
-                  BotVault.looksLikeSecretText(entry.text) ||
-                  savedSecrets.some((secret) => entry.text.includes(secret)) ||
-                  lines.some(
-                    (line) => line.kind !== "archived" && memoryTextsOverlap(line.text, entry.text),
-                  )
-                ) {
+                if (lines.some((line) => memoryTextsOverlap(line.text, entry.text))) {
                   continue;
                 }
                 additions.push({
@@ -601,57 +593,63 @@ export const makeBotMemory = (
     "BotCollabService.addMemoryLine",
   )(function* (input) {
     const bot = yield* ensureHome(yield* requireBot(input.botId));
-    const existing = yield* ensureMemorySeeded(bot);
-    const text = BotHome.stripMemoryDatePrefix(input.text);
-    if (!text) {
-      return yield* makeBotCollabError("invalid_request", "Memory line text cannot be empty.");
-    }
-    if (yield* Effect.promise(() => BotVault.containsAnySecret(text))) {
-      return yield* makeBotCollabError(
-        "secret_rejected",
-        "Secrets, keys, or tokens cannot be saved to memory. Put them in the vault instead.",
-      );
-    }
-    const overlap = existing.find(
-      (line) => line.kind !== "archived" && memoryTextsOverlap(line.text, text),
-    );
-    if (overlap) {
-      return yield* makeBotCollabError(
-        "invalid_request",
-        "That is already remembered. Edit the existing line instead of adding it again.",
-      );
-    }
-    // A line the owner types by hand outside a topic is something they want followed.
-    const role = (input.kind ?? (input.topic ? "note" : "rule")) === "rule" ? "rule" : "note";
-    const now = yield* nowIso;
-    const today = yield* todayYmd;
-    const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : null;
-    const lineId = yield* newId("botmem");
-    const batchId = yield* newId("botbatch");
-    const applied = yield* store.applyMemoryChanges({
-      batch: {
-        id: batchId,
-        botId: bot.id,
-        source: "manual",
-        summary: `Added: ${text.slice(0, 60)}`,
-        threadId: bot.homeThreadId,
-        runId: null,
-        messageId: null,
-        changes: [
-          {
-            op: "add",
-            lineId,
-            text,
-            topic: topicSlug,
-            date: role === "rule" ? null : today,
-            reason: input.topicTitle?.trim() || topicSlug || undefined,
+    const applied = yield* withKeyedLock(
+      memoryEditLocks,
+      bot.id,
+      Effect.gen(function* () {
+        const existing = yield* ensureMemorySeeded(bot);
+        const text = BotHome.stripMemoryDatePrefix(input.text);
+        if (!text) {
+          return yield* makeBotCollabError("invalid_request", "Memory line text cannot be empty.");
+        }
+        if (yield* Effect.promise(() => BotVault.containsAnySecret(text))) {
+          return yield* makeBotCollabError(
+            "secret_rejected",
+            "Secrets, keys, or tokens cannot be saved to memory. Put them in the vault instead.",
+          );
+        }
+        const overlap = existing.find(
+          (line) => line.kind !== "archived" && memoryTextsOverlap(line.text, text),
+        );
+        if (overlap) {
+          return yield* makeBotCollabError(
+            "invalid_request",
+            "That is already remembered. Edit the existing line instead of adding it again.",
+          );
+        }
+        // A line the owner types by hand outside a topic is something they want followed.
+        const role = (input.kind ?? (input.topic ? "note" : "rule")) === "rule" ? "rule" : "note";
+        const now = yield* nowIso;
+        const today = yield* todayYmd;
+        const topicSlug = input.topic ? BotHome.slugifyTopic(input.topic) : null;
+        const lineId = yield* newId("botmem");
+        const batchId = yield* newId("botbatch");
+        return yield* store.applyMemoryChanges({
+          batch: {
+            id: batchId,
+            botId: bot.id,
+            source: "manual",
+            summary: `Added: ${text.slice(0, 60)}`,
+            threadId: bot.homeThreadId,
+            runId: null,
+            messageId: null,
+            changes: [
+              {
+                op: "add",
+                lineId,
+                text,
+                topic: topicSlug,
+                date: role === "rule" ? null : today,
+                reason: input.topicTitle?.trim() || topicSlug || undefined,
+              },
+            ],
+            revertsBatchId: null,
+            createdAt: now,
           },
-        ],
-        revertsBatchId: null,
-        createdAt: now,
-      },
-      now,
-    });
+          now,
+        });
+      }),
+    );
     yield* publishMemoryLines(bot);
     yield* publishSnapshot;
     return applied;
@@ -677,7 +675,7 @@ export const makeBotMemory = (
       bot.id,
       Effect.gen(function* () {
         const existing = yield* store.getMemoryLine(bot.id, input.lineId);
-        if (!existing || existing.botId !== bot.id) {
+        if (!existing || (input.fromChat === true && existing.kind === "archived")) {
           return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
         }
         if (
@@ -733,41 +731,47 @@ export const makeBotMemory = (
     "BotCollabService.forgetMemoryLine",
   )(function* (input) {
     const bot = yield* ensureHome(yield* requireBot(input.botId));
-    const existing = yield* store.getMemoryLine(bot.id, input.lineId);
-    if (!existing || existing.botId !== bot.id) {
-      return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
-    }
-    const now = yield* nowIso;
-    const batchId = yield* newId("botbatch");
-    const applied = yield* store.applyMemoryChanges({
-      batch: {
-        id: batchId,
-        botId: bot.id,
-        source: input.fromChat === true ? "chat" : "manual",
-        summary: `Forgot: ${existing.text.slice(0, 60)}`,
-        threadId: bot.homeThreadId,
-        runId: null,
-        messageId: null,
-        changes: [
-          {
-            // Forgetting files the line in the archive word for word; only an archived line is removed.
-            op: existing.kind === "archived" ? "forget" : "archive",
-            ...(existing.kind === "archived" ? {} : { reason: "Forgotten" }),
-            lineId: existing.id,
-            text: existing.text,
-            previousText: existing.text,
-            previousTopic: existing.topic,
-            previousKind: existing.kind,
-            previousTopicTitle: existing.topicTitle,
-            date: existing.date,
-            sourceQuote: existing.sourceQuote,
+    const applied = yield* withKeyedLock(
+      memoryEditLocks,
+      bot.id,
+      Effect.gen(function* () {
+        const existing = yield* store.getMemoryLine(bot.id, input.lineId);
+        if (!existing || (input.fromChat === true && existing.kind === "archived")) {
+          return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
+        }
+        const now = yield* nowIso;
+        const batchId = yield* newId("botbatch");
+        return yield* store.applyMemoryChanges({
+          batch: {
+            id: batchId,
+            botId: bot.id,
+            source: input.fromChat === true ? "chat" : "manual",
+            summary: `Forgot: ${existing.text.slice(0, 60)}`,
+            threadId: bot.homeThreadId,
+            runId: null,
+            messageId: null,
+            changes: [
+              {
+                // Forgetting files the line in the archive word for word; only an archived line is removed.
+                op: existing.kind === "archived" ? "forget" : "archive",
+                ...(existing.kind === "archived" ? {} : { reason: "Forgotten" }),
+                lineId: existing.id,
+                text: existing.text,
+                previousText: existing.text,
+                previousTopic: existing.topic,
+                previousKind: existing.kind,
+                previousTopicTitle: existing.topicTitle,
+                date: existing.date,
+                sourceQuote: existing.sourceQuote,
+              },
+            ],
+            revertsBatchId: null,
+            createdAt: now,
           },
-        ],
-        revertsBatchId: null,
-        createdAt: now,
-      },
-      now,
-    });
+          now,
+        });
+      }),
+    );
     yield* publishMemoryLines(bot);
     yield* publishSnapshot;
     return applied;
@@ -777,35 +781,44 @@ export const makeBotMemory = (
     "BotCollabService.restoreMemoryLine",
   )(function* (input) {
     const bot = yield* ensureHome(yield* requireBot(input.botId));
-    const existing = yield* store.getMemoryLine(bot.id, input.lineId);
-    if (!existing || existing.botId !== bot.id) {
-      return yield* makeBotCollabError("invalid_request", "Memory line was not found.");
-    }
-    const now = yield* nowIso;
-    const batchId = yield* newId("botbatch");
-    const applied = yield* store.applyMemoryChanges({
-      batch: {
-        id: batchId,
-        botId: bot.id,
-        source: "manual",
-        summary: `Restored: ${existing.text.slice(0, 60)}`,
-        threadId: bot.homeThreadId,
-        runId: null,
-        messageId: null,
-        changes: [
-          {
-            op: "restore",
-            lineId: existing.id,
-            text: existing.text,
-            previousText: existing.text,
-            topic: existing.topic,
+    const applied = yield* withKeyedLock(
+      memoryEditLocks,
+      bot.id,
+      Effect.gen(function* () {
+        const existing = yield* store.getMemoryLine(bot.id, input.lineId);
+        if (existing?.kind !== "archived") {
+          return yield* makeBotCollabError(
+            "invalid_request",
+            "No matching archived memory line was found.",
+          );
+        }
+        const now = yield* nowIso;
+        const batchId = yield* newId("botbatch");
+        return yield* store.applyMemoryChanges({
+          batch: {
+            id: batchId,
+            botId: bot.id,
+            source: "manual",
+            summary: `Restored: ${existing.text.slice(0, 60)}`,
+            threadId: bot.homeThreadId,
+            runId: null,
+            messageId: null,
+            changes: [
+              {
+                op: "restore",
+                lineId: existing.id,
+                text: existing.text,
+                previousText: existing.text,
+                topic: existing.topic,
+              },
+            ],
+            revertsBatchId: null,
+            createdAt: now,
           },
-        ],
-        revertsBatchId: null,
-        createdAt: now,
-      },
-      now,
-    });
+          now,
+        });
+      }),
+    );
     yield* publishMemoryLines(bot);
     yield* publishSnapshot;
     return applied;
@@ -817,12 +830,16 @@ export const makeBotMemory = (
     const bot = yield* ensureHome(yield* requireBot(input.botId));
     const now = yield* nowIso;
     const undoBatchId = yield* newId("botbatch");
-    const result = yield* store.undoMemoryBatch({
-      botId: bot.id,
-      batchId: input.batchId,
-      undoBatchId,
-      now,
-    });
+    const result = yield* withKeyedLock(
+      memoryEditLocks,
+      bot.id,
+      store.undoMemoryBatch({
+        botId: bot.id,
+        batchId: input.batchId,
+        undoBatchId,
+        now,
+      }),
+    );
     if (!result) {
       return yield* makeBotCollabError(
         "invalid_state",

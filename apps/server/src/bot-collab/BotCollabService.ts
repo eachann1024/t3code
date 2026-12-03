@@ -546,7 +546,8 @@ const make = Effect.fn("BotCollabService.make")(function* (
     threadManagement,
     maybeRunPendingWrapUp,
     publishSnapshot,
-    random,
+    makeOutboxInput,
+    flushOutbox,
     newId,
     wakePatrol,
   });

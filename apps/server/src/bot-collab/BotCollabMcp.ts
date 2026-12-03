@@ -19,6 +19,7 @@ import * as LinkOrigin from "../mcp/linkOrigin.ts";
 import * as ThreadAccess from "../mcp/threadAccess.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { BotCollabService } from "./BotCollabService.ts";
+import * as BotVault from "./BotVault.ts";
 import { BOT_TASK_KINDS } from "./BotModelRouting.ts";
 import type { BotCollabError, BotDispatchTaskInput } from "./BotCollabServiceTypes.ts";
 import {
@@ -36,11 +37,14 @@ const dependencies = [
 ];
 
 const BotTaskKindInput = Schema.Literals(BOT_TASK_KINDS);
+const BotTitleInput = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
+const BotLongTextInput = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
+const BotNoteInput = TrimmedNonEmptyString.check(Schema.isMaxLength(8_000));
 
 const BotTaskSpecInput = Schema.Struct({
   alias: Schema.optional(TrimmedNonEmptyString),
-  title: TrimmedNonEmptyString,
-  spec: TrimmedNonEmptyString,
+  title: BotTitleInput,
+  spec: BotLongTextInput,
   dependsOn: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   gateId: Schema.optional(TrimmedNonEmptyString),
   requiresGate: Schema.optional(Schema.Boolean),
@@ -61,9 +65,11 @@ const BotDispatchInputSchema = Schema.Struct({
   objective: Schema.optional(TrimmedNonEmptyString),
   newRun: Schema.optional(Schema.Boolean),
   runId: Schema.optional(TrimmedNonEmptyString),
-  tasks: Schema.optional(Schema.Array(BotTaskSpecInput)),
-  title: Schema.optional(TrimmedNonEmptyString),
-  spec: Schema.optional(TrimmedNonEmptyString),
+  tasks: Schema.optional(
+    Schema.Array(BotTaskSpecInput).check(Schema.isMinLength(1), Schema.isMaxLength(100)),
+  ),
+  title: Schema.optional(BotTitleInput),
+  spec: Schema.optional(BotLongTextInput),
   dependsOn: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   gateId: Schema.optional(TrimmedNonEmptyString),
   requiresGate: Schema.optional(Schema.Boolean),
@@ -81,6 +87,9 @@ const BotDispatchInputSchema = Schema.Struct({
 });
 
 const STATUS_FINISHED_RUNS = 3;
+const STATUS_TASK_LIMIT = 50;
+const STATUS_QUESTION_LIMIT = 25;
+const STATUS_GATE_LIMIT = 25;
 
 const BotTaskSummarySchema = Schema.Struct({
   id: Schema.String,
@@ -134,8 +143,8 @@ const BotAskTool = Tool.make("bot_ask", {
   parameters: Schema.Struct({
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
-    question: TrimmedNonEmptyString,
-    options: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    question: BotNoteInput,
+    options: Schema.optional(Schema.Array(BotTitleInput).check(Schema.isMaxLength(20))),
   }),
   success: Schema.Struct({
     questionId: Schema.String,
@@ -157,7 +166,7 @@ const BotReplyTool = Tool.make("bot_reply", {
     "Answer a worker's pending question (`questionId`). The worker wakes once all its questions are answered.",
   parameters: Schema.Struct({
     questionId: TrimmedNonEmptyString,
-    answer: TrimmedNonEmptyString,
+    answer: BotNoteInput,
   }),
   success: Schema.Struct({
     questionId: Schema.String,
@@ -179,8 +188,8 @@ const BotWorkerDoneTool = Tool.make("bot_worker_done", {
     taskId: Schema.optional(TrimmedNonEmptyString),
     dispatchId: Schema.optional(TrimmedNonEmptyString),
     status: Schema.Literals(["completed", "failed"]),
-    summary: TrimmedNonEmptyString,
-    result: Schema.optional(Schema.String),
+    summary: BotNoteInput,
+    result: Schema.optional(Schema.String.check(Schema.isMaxLength(120_000))),
     board: Schema.optional(Schema.Unknown),
     changedFiles: Schema.optional(Schema.Array(Schema.String)),
     needsCoordinator: Schema.optional(Schema.Boolean),
@@ -216,9 +225,11 @@ const BotGateTool = Tool.make("bot_gate", {
     action: Schema.Literals(["create", "approve", "reject", "list"]),
     runId: Schema.optional(TrimmedNonEmptyString),
     gateId: Schema.optional(TrimmedNonEmptyString),
-    title: Schema.optional(TrimmedNonEmptyString),
-    question: Schema.optional(TrimmedNonEmptyString),
-    blockedTaskIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    title: Schema.optional(BotTitleInput),
+    question: Schema.optional(BotNoteInput),
+    blockedTaskIds: Schema.optional(
+      Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(100)),
+    ),
     note: Schema.optional(Schema.String),
   }),
   success: Schema.Struct({
@@ -235,15 +246,18 @@ const BotGateTool = Tool.make("bot_gate", {
 
 const BotStatusTool = Tool.make("bot_status", {
   description:
-    "Read active and recent Bot runs, task states, merge receipts, questions, gates, repo HEADs and wrap-up blockers. Narrow by `runId` or `taskId`; `taskId` returns the full result. Use `demands` to count Items and their iterations, including the 20 most recent finished Items.",
+    "Read active and recent Bot runs, task states, merge receipts, questions, gates, repo HEADs and wrap-up blockers. Narrow by `runId` or `taskId`; `taskId` includes the stored result (up to 64,000 characters). Use `demands` to count Items and their iterations, including the 20 most recent finished Items.",
   parameters: Schema.Struct({
     runId: Schema.optional(TrimmedNonEmptyString),
-    /** Reads one task, including its full stored `result` that the wake message leaves out. */
+    /** Reads one task, including the stored result that the wake message leaves out. */
     taskId: Schema.optional(TrimmedNonEmptyString),
   }),
   success: Schema.Struct({
     /** Runs left out of an unfiltered call: only active and the latest few finished ones are listed. */
     omittedRuns: Schema.optional(Schema.Int),
+    omittedTasks: Schema.optional(Schema.Int),
+    omittedQuestions: Schema.optional(Schema.Int),
+    omittedGates: Schema.optional(Schema.Int),
     runs: Schema.Array(
       Schema.Struct({
         id: Schema.String,
@@ -256,6 +270,7 @@ const BotStatusTool = Tool.make("bot_status", {
       Schema.Struct({
         ...BotTaskSummarySchema.fields,
         result: Schema.optional(Schema.NullOr(Schema.String)),
+        resultTruncated: Schema.optional(Schema.Boolean),
       }),
     ),
     questions: Schema.Array(
@@ -311,8 +326,8 @@ const BotPatrolReportTool = Tool.make("bot_patrol_report", {
   description:
     "Report how many places the current scheduled patrol checked (`lookedAt`) and found (`found`).",
   parameters: Schema.Struct({
-    lookedAt: Schema.Int,
-    found: Schema.Int,
+    lookedAt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    found: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
     summary: Schema.optional(Schema.String),
   }),
   success: Schema.Struct({
@@ -535,9 +550,9 @@ const BotTaskTool = Tool.make("bot_task", {
     action: Schema.Literals(["amend", "cancel", "reorder", "takeover"]),
     taskId: Schema.optional(TrimmedNonEmptyString),
     sourceTaskId: Schema.optional(TrimmedNonEmptyString),
-    title: Schema.optional(TrimmedNonEmptyString),
-    spec: Schema.optional(TrimmedNonEmptyString),
-    appendSpec: Schema.optional(TrimmedNonEmptyString),
+    title: Schema.optional(BotTitleInput),
+    spec: Schema.optional(BotLongTextInput),
+    appendSpec: Schema.optional(BotLongTextInput),
     scope: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
     dependsOn: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
     target: Schema.optional(OrchestratorMcpTarget),
@@ -586,7 +601,9 @@ export const BotCollabToolkit = Toolkit.make(
   BotWrapUpTool,
 );
 
-function mapCollabError(error: BotCollabError): OrchestratorMcpFailure {
+const returnCollabError = Effect.fn("BotCollabMcp.returnCollabError")(function* (
+  error: BotCollabError,
+) {
   const code =
     error.code === "unauthorized"
       ? "capability_denied"
@@ -600,8 +617,12 @@ function mapCollabError(error: BotCollabError): OrchestratorMcpFailure {
           error.code === "invalid_request"
         ? error.code
         : "orchestration_error";
-  return new OrchestratorMcpFailure({ code, message: error.detail });
-}
+  const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+  return yield* new OrchestratorMcpFailure({
+    code,
+    message: clipText(redact(error.detail), 1_000),
+  });
+});
 
 function toTaskSummary(task: {
   readonly id: string;
@@ -659,10 +680,10 @@ function toTaskSummary(task: {
   };
 }
 
-const clipStateLine = (text: string) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= 300 ? flat : `${flat.slice(0, 299)}…`;
-};
+const clipText = (text: string, max: number) =>
+  text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+
+const clipStateLine = (text: string) => clipText(text.replace(/\s+/g, " ").trim(), 300);
 
 function describeTaskState(task: {
   readonly status: string;
@@ -783,7 +804,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                 repo: item.repo ?? input.repo,
                 scope: item.scope ?? input.scope,
                 target: normalizeTarget(
-                  item.target,
+                  item.target ?? input.target,
                   item.runtimeMode ?? input.runtimeMode,
                   item.interactionMode ?? input.interactionMode,
                 ),
@@ -825,7 +846,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               newRun: input.newRun,
               tasks: taskList,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             runId: result.run.id,
             runStatus: result.run.status,
@@ -861,7 +882,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               beforeTaskId: input.beforeTaskId,
               afterTaskId: input.afterTaskId,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             outcome: result.outcome,
             message: result.message,
@@ -890,7 +911,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               question: input.question,
               options: input.options,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             questionId: result.question.id,
             taskId: result.task.id,
@@ -912,7 +933,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               answeredBy: "coordinator",
               callerThreadId: threadScope.thread.threadId,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             questionId: result.question.id,
             taskId: result.task.id,
@@ -941,7 +962,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               needsCoordinator: input.needsCoordinator,
               needsCoordinatorReason: input.needsCoordinatorReason,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             taskId: result.task.id,
             status: result.task.status,
@@ -961,7 +982,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                 callerThreadId: threadScope.thread.threadId,
                 runId: input.runId,
               })
-              .pipe(Effect.mapError(mapCollabError));
+              .pipe(Effect.catch(returnCollabError));
             return {
               gates: snapshot.gates.map((gate) => ({
                 id: gate.id,
@@ -989,7 +1010,7 @@ export const handlersLayer = McpToolAccess.toLayer(
                 question: input.question,
                 blockedTaskIds: input.blockedTaskIds,
               })
-              .pipe(Effect.mapError(mapCollabError));
+              .pipe(Effect.catch(returnCollabError));
             return {
               gate: {
                 id: gate.id,
@@ -1016,7 +1037,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               resolvedBy: "coordinator",
               callerThreadId: threadScope.thread.threadId,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             gate: {
               id: gate.id,
@@ -1035,20 +1056,23 @@ export const handlersLayer = McpToolAccess.toLayer(
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "bot_status");
           const service = yield* requireService();
-          const [fullSnapshot, extras] = yield* Effect.all([
-            service
-              .getSnapshotForCaller({
-                callerThreadId: threadScope.thread.threadId,
-                runId: input.runId,
-              })
-              .pipe(Effect.mapError(mapCollabError)),
-            service
-              .getStatusExtrasForCaller({
-                callerThreadId: threadScope.thread.threadId,
-                runId: input.runId,
-              })
-              .pipe(Effect.mapError(mapCollabError)),
-          ]);
+          const fullSnapshot = yield* service
+            .getSnapshotForCaller({
+              callerThreadId: threadScope.thread.threadId,
+              runId: input.runId,
+              taskId: input.taskId,
+            })
+            .pipe(Effect.catch(returnCollabError));
+          const extras = yield* service
+            .getStatusExtrasForCaller({
+              callerThreadId: threadScope.thread.threadId,
+              runId:
+                input.runId ?? fullSnapshot.tasks.find((task) => task.id === input.taskId)?.runId,
+            })
+            .pipe(Effect.catch(returnCollabError));
+          const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+          const safe = (text: string | null, max: number) =>
+            text === null ? null : clipText(redact(text), max);
           // History is not the status: unfiltered, list active runs and the latest few finished ones.
           const wantedTask =
             input.taskId === undefined
@@ -1078,40 +1102,86 @@ export const handlersLayer = McpToolAccess.toLayer(
             questions: fullSnapshot.questions.filter((q) => keptTaskIds.has(q.taskId)),
             gates: fullSnapshot.gates.filter((gate) => keptRunIds.has(gate.runId)),
           };
+          const terminal = (status: string) =>
+            ["completed", "cancelled", "failed"].includes(status);
           return {
             ...(snapshot.runs.length < fullSnapshot.runs.length && !focused
               ? { omittedRuns: fullSnapshot.runs.length - snapshot.runs.length }
               : {}),
+            ...(snapshot.tasks.length > STATUS_TASK_LIMIT
+              ? { omittedTasks: snapshot.tasks.length - STATUS_TASK_LIMIT }
+              : {}),
+            ...(snapshot.questions.length > STATUS_QUESTION_LIMIT
+              ? { omittedQuestions: snapshot.questions.length - STATUS_QUESTION_LIMIT }
+              : {}),
+            ...(snapshot.gates.length > STATUS_GATE_LIMIT
+              ? { omittedGates: snapshot.gates.length - STATUS_GATE_LIMIT }
+              : {}),
             runs: snapshot.runs.map((run) => ({
               id: run.id,
-              objective: run.objective,
+              objective: clipText(redact(run.objective), 512),
               status: run.status,
               coordinatorThreadId: run.coordinatorThreadId,
             })),
-            tasks: snapshot.tasks.map((task) => ({
-              ...toTaskSummary(task),
-              ...(input.taskId === undefined ? {} : { result: task.result }),
-            })),
-            questions: snapshot.questions.map((q) => ({
+            tasks: snapshot.tasks
+              .toSorted((a, b) => Number(terminal(a.status)) - Number(terminal(b.status)))
+              .slice(0, STATUS_TASK_LIMIT)
+              .map((task) => {
+                const summary = toTaskSummary(task);
+                const focusTask = input.taskId !== undefined;
+                const result = focusTask && task.result !== null ? redact(task.result) : null;
+                const pathLimit = focusTask ? 20 : 5;
+                return {
+                  ...summary,
+                  title: clipText(redact(task.title), 256),
+                  state: clipStateLine(redact(describeTaskState(task))),
+                  summary: safe(task.summary, 512),
+                  scope: summary.scope
+                    .slice(0, pathLimit)
+                    .map((path) => clipText(redact(path), 256)),
+                  changedFiles: summary.changedFiles
+                    .slice(0, pathLimit)
+                    .map((path) => clipText(redact(path), 256)),
+                  modelFallbackReason: safe(summary.modelFallbackReason, 300),
+                  ...(focusTask
+                    ? {
+                        result: result === null ? null : clipText(result, 64_000),
+                        ...(result !== null && result.length > 64_000
+                          ? { resultTruncated: true }
+                          : {}),
+                      }
+                    : {}),
+                };
+              }),
+            questions: snapshot.questions.slice(0, STATUS_QUESTION_LIMIT).map((q) => ({
               id: q.id,
               taskId: q.taskId,
-              question: q.question,
+              question: clipText(redact(q.question), 1_000),
               status: q.status,
-              answer: q.answer,
+              answer: safe(q.answer, 1_000),
             })),
-            gates: snapshot.gates.map((gate) => ({
+            gates: snapshot.gates.slice(0, STATUS_GATE_LIMIT).map((gate) => ({
               id: gate.id,
               runId: gate.runId,
-              title: gate.title,
-              question: gate.question,
-              blockedTaskIds: [...gate.blockedTaskIds],
+              title: clipText(redact(gate.title), 256),
+              question: clipText(redact(gate.question), 1_000),
+              blockedTaskIds: [...gate.blockedTaskIds].slice(0, 100),
               status: gate.status,
-              resolutionNote: gate.resolutionNote,
+              resolutionNote: safe(gate.resolutionNote, 1_000),
             })),
             demandCount: extras.demandCount,
-            demands: [...extras.demands],
+            demands: extras.demands.slice(0, 100).map((demand) => ({
+              ...demand,
+              title: clipText(redact(demand.title), 256),
+            })),
             repos: [...extras.repos],
-            wrapUpDiagnostic: extras.wrapUpDiagnostic,
+            wrapUpDiagnostic:
+              extras.wrapUpDiagnostic === null
+                ? null
+                : {
+                    ...extras.wrapUpDiagnostic,
+                    lastSkipDetail: safe(extras.wrapUpDiagnostic.lastSkipDetail, 512),
+                  },
           };
         }),
       ),
@@ -1130,7 +1200,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               cards: input.cards ?? [],
               next: input.next ?? null,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             ok: result.ok,
             steps: result.steps.map((step) => ({ ...step })),
@@ -1154,7 +1224,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               found: input.found,
               summary: input.summary,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
         }),
       ),
       bot_item: McpToolAccess.actsAsCaller((input) =>
@@ -1178,7 +1248,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               note: input.note,
               board: input.board,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             ...(result.item
               ? {
@@ -1237,7 +1307,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               topicTitle: input.topicTitle,
               kind: input.kind,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
         }),
       ),
       bot_peer: McpToolAccess.actsAsCaller((input) =>
@@ -1255,7 +1325,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               requestId: input.requestId,
               reply: input.reply,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
         }),
       ),
       bot_team: McpToolAccess.actsAsCaller((input) =>
@@ -1276,7 +1346,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               patrol: input.patrol,
               reason: input.reason,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
           return {
             message: result.message,
             ...(result.members !== undefined ? { members: [...result.members] } : {}),
@@ -1301,7 +1371,7 @@ export const handlersLayer = McpToolAccess.toLayer(
               avatarUrl: input.avatarUrl,
               clearAvatarImage: input.clearAvatarImage,
             })
-            .pipe(Effect.mapError(mapCollabError));
+            .pipe(Effect.catch(returnCollabError));
         }),
       ),
     } satisfies McpToolAccess.Handlers<typeof BotCollabToolkit.tools>;

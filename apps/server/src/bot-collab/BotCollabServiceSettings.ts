@@ -23,7 +23,11 @@ import {
   type BotStatusExtras,
 } from "./BotCollabServiceTypes.ts";
 import { type BotCollabService } from "./BotCollabServiceTag.ts";
-import { makeBotCollabError, type makeBotCollabContext } from "./BotCollabServiceShared.ts";
+import {
+  fileFailure,
+  makeBotCollabError,
+  type makeBotCollabContext,
+} from "./BotCollabServiceShared.ts";
 import { type makeBotPostMerge } from "./BotCollabServicePostMerge.ts";
 import { type makeBotWrapUp } from "./BotCollabServiceWrapUp.ts";
 import { type makeBotRoutines } from "./BotCollabServiceRoutines.ts";
@@ -70,7 +74,9 @@ export const makeBotSettings = (
       const tasks = yield* store.listTasksByCoordinator(input.callerThreadId);
       const repoCandidates = new Set<string>();
       for (const task of tasks) {
-        if (task.repoPath) repoCandidates.add(task.repoPath);
+        if (task.repoPath && (input.runId === undefined || task.runId === input.runId)) {
+          repoCandidates.add(task.repoPath);
+        }
       }
       if (bot) {
         const projectOpt = yield* projects
@@ -217,12 +223,7 @@ export const makeBotSettings = (
       Effect.gen(function* () {
         const saved = next(yield* readGlobalDefaults);
         yield* writeBotGlobalDefaults(fs, pathService, serverConfig.stateDir, saved).pipe(
-          Effect.mapError((cause) =>
-            makeBotCollabError(
-              "bot_files_failed",
-              `Could not save the Bot global defaults: ${cause.message}`,
-            ),
-          ),
+          Effect.mapError(fileFailure("save")),
         );
         return saved;
       }),

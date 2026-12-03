@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
 
+import { atomicWriteFile } from "./BotHome.ts";
 import type { BotCollabStore } from "./BotCollabStore.ts";
 import type { BotRepoSettings } from "./types.ts";
 
@@ -98,30 +99,42 @@ const materializeRoutingFile = async (stateDir: string, backupDir: string, stamp
   let text: string;
   try {
     text = await NodeFSP.readFile(file, "utf8");
-  } catch {
-    return { had: false, changed: false };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new Error("Could not read the saved Bot routing table for migration.", { cause: error });
   }
-  await NodeFSP.mkdir(backupDir, { recursive: true });
-  await NodeFSP.writeFile(NodePath.join(backupDir, `bot-model-routing.${stamp}.json`), text);
-  let table: { rules?: Array<{ kind?: string; keywords?: Array<string> }> };
+  await NodeFSP.mkdir(backupDir, { recursive: true, mode: 0o700 });
+  await atomicWriteFile(NodePath.join(backupDir, `bot-model-routing.${stamp}.json`), text, 0o600);
+  let table: unknown;
   try {
     table = JSON.parse(text);
   } catch {
-    return { had: true, changed: false };
+    return;
   }
+  if (
+    typeof table !== "object" ||
+    table === null ||
+    !("rules" in table) ||
+    !Array.isArray(table.rules)
+  )
+    return;
   let changed = false;
-  for (const rule of table.rules ?? []) {
+  for (const rule of table.rules as ReadonlyArray<unknown>) {
     if (
+      typeof rule === "object" &&
+      rule !== null &&
+      "kind" in rule &&
       rule.kind === "fix" &&
-      rule.keywords?.length === RETIRED_FIX_KEYWORDS.length &&
+      "keywords" in rule &&
+      Array.isArray(rule.keywords) &&
+      rule.keywords.length === RETIRED_FIX_KEYWORDS.length &&
       rule.keywords.every((word, index) => word === RETIRED_FIX_KEYWORDS[index])
     ) {
       rule.keywords = [...CURRENT_FIX_KEYWORDS];
       changed = true;
     }
   }
-  if (changed) await NodeFSP.writeFile(file, `${JSON.stringify(table, null, 2)}\n`);
-  return { had: true, changed };
+  if (changed) await atomicWriteFile(file, `${JSON.stringify(table, null, 2)}\n`, 0o600);
 };
 
 const backUpRepoFlags = async (
@@ -129,11 +142,12 @@ const backUpRepoFlags = async (
   stamp: string,
   flags: ReadonlyMap<string, boolean>,
 ) => {
-  await NodeFSP.mkdir(backupDir, { recursive: true });
+  await NodeFSP.mkdir(backupDir, { recursive: true, mode: 0o700 });
   const before = [...flags].map(([repoPath, enabled]) => ({ repoPath, enabled }));
-  await NodeFSP.writeFile(
+  await atomicWriteFile(
     NodePath.join(backupDir, `bot-repo-settings.${stamp}.json`),
     JSON.stringify({ before }, null, 2),
+    0o600,
   );
 };
 
@@ -142,10 +156,11 @@ const backUpRepoSettings = async (
   stamp: string,
   before: ReadonlyArray<BotRepoSettings>,
 ) => {
-  await NodeFSP.mkdir(backupDir, { recursive: true });
-  await NodeFSP.writeFile(
+  await NodeFSP.mkdir(backupDir, { recursive: true, mode: 0o700 });
+  await atomicWriteFile(
     NodePath.join(backupDir, `bot-repo-settings-v2.${stamp}.json`),
     JSON.stringify({ before }, null, 2),
+    0o600,
   );
 };
 

@@ -65,6 +65,7 @@ export function botTaskStatsFrom(
     if (turn.completedAt && (ended === null || DateTime.isGreaterThan(turn.completedAt, ended))) {
       ended = turn.completedAt;
     }
+    if (start !== null && end !== null) activeMs += Math.max(0, end - start);
     const turnUsage = turn.turnTokenUsage;
     if (turnUsage === undefined) continue;
     if (turnUsage.inputTokens === undefined && turnUsage.outputTokens === undefined) continue;
@@ -75,7 +76,6 @@ export function botTaskStatsFrom(
     reported = true;
     totalTokens += input + output;
     outputTokens += output;
-    if (start !== null && end !== null) activeMs += Math.max(0, end - start);
 
     if (
       turnUsage.inputTokens !== undefined &&
@@ -93,6 +93,7 @@ export function botTaskStatsFrom(
         turnUsage.inputTokens === undefined ||
         turnUsage.outputTokens === undefined ||
         turnUsage.cachedInputTokens === undefined ||
+        (turnUsage.models?.length ?? 0) > 1 ||
         otherInput > 0 ||
         otherOutput > 0
       ) {
@@ -132,7 +133,8 @@ export function botTaskStatsFrom(
       }
     }
   }
-  const finished = task.status === "completed" || task.status === "failed";
+  const finished =
+    task.status === "completed" || task.status === "failed" || task.status === "cancelled";
   const effort =
     getModelSelectionStringOptionValue(selection, "reasoningEffort") ??
     getModelSelectionStringOptionValue(selection, "effort") ??
@@ -152,7 +154,7 @@ export function botTaskStatsFrom(
     effort,
     totalTokens: reported ? totalTokens : null,
     outputTokens: reported ? outputTokens : null,
-    activeMs: reported && activeMs > 0 ? activeMs : null,
+    activeMs: activeMs > 0 ? activeMs : null,
     cachedInputTokens: hasCacheData && cacheInputTokens > 0 ? cachedInputTokens : null,
     cacheInputTokens: hasCacheData && cacheInputTokens > 0 ? cacheInputTokens : null,
     costUsd,

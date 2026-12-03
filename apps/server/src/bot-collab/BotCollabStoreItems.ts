@@ -59,7 +59,13 @@ export const makeItemsOps = (ctx: StoreCtx) => {
             SELECT * FROM bot_collab_items WHERE id = ${input.itemId} LIMIT 1
           `;
           const existing = existingRows[0] ? decodeItem(existingRows[0]) : null;
-          if (!existing) return null;
+          if (
+            !existing ||
+            (input.expected &&
+              (existing.state !== input.expected.state ||
+                existing.updatedAt !== input.expected.updatedAt))
+          )
+            return null;
           const expected = input.expectedOpenUpdate;
           if (expected !== undefined) {
             const linked =

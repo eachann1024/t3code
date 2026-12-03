@@ -126,6 +126,23 @@ export interface PostMergePending {
   readonly latestSha: string;
 }
 
+interface OpenItemInput {
+  readonly id: string;
+  readonly botId: string;
+  readonly title: string;
+  readonly origin: BotItemOrigin;
+  readonly originDetail: string | null;
+  readonly sourceBotId: string | null;
+  readonly assigneeType: BotItemAssigneeType;
+  readonly assigneeLabel: string | null;
+  readonly workerTaskId: string | null;
+  readonly workerTaskIds?: ReadonlyArray<string> | undefined;
+  readonly autoClose?: boolean | undefined;
+  readonly state: BotItemState;
+  readonly waitingReason: string | null;
+  readonly now: string;
+}
+
 export class BotCollabStore extends Context.Service<
   BotCollabStore,
   {
@@ -133,6 +150,8 @@ export class BotCollabStore extends Context.Service<
     readonly getSnapshot: (filter?: {
       readonly runId?: string | undefined;
       readonly coordinatorThreadId?: string | undefined;
+      readonly taskId?: string | undefined;
+      readonly statusOnly?: boolean | undefined;
     }) => Effect.Effect<BotCollabSnapshot>;
     readonly listBots: () => Effect.Effect<ReadonlyArray<BotRecord>>;
     readonly getBot: (botId: string) => Effect.Effect<BotRecord | null>;
@@ -201,28 +220,14 @@ export class BotCollabStore extends Context.Service<
     }) => Effect.Effect<BotRecord | null>;
     readonly softDeleteBot: (botId: string, now: string) => Effect.Effect<boolean>;
 
-    readonly openItem: (input: {
-      readonly id: string;
-      readonly botId: string;
-      readonly title: string;
-      readonly origin: BotItemOrigin;
-      readonly originDetail: string | null;
-      readonly sourceBotId: string | null;
-      readonly assigneeType: BotItemAssigneeType;
-      readonly assigneeLabel: string | null;
-      readonly workerTaskId: string | null;
-      readonly workerTaskIds?: ReadonlyArray<string> | undefined;
-      readonly autoClose?: boolean | undefined;
-      readonly state: BotItemState;
-      readonly waitingReason: string | null;
-      readonly now: string;
-    }) => Effect.Effect<BotItemRecord | null>;
+    readonly openItem: (input: OpenItemInput) => Effect.Effect<BotItemRecord | null>;
     readonly updateItem: (input: {
       readonly itemId: string;
       readonly expectedOpenUpdate?: {
         readonly at: string;
         readonly taskIds: ReadonlyArray<string>;
       };
+      readonly expected?: Pick<BotItemRecord, "state" | "updatedAt">;
       readonly title?: string | undefined;
       readonly assigneeType?: BotItemAssigneeType | undefined;
       readonly assigneeLabel?: string | null | undefined;
@@ -313,21 +318,23 @@ export class BotCollabStore extends Context.Service<
     } | null>;
 
     // Peer Bot requests
-    readonly createPeerRequest: (req: BotPeerRequestRecord) => Effect.Effect<BotPeerRequestRecord>;
+    readonly createPeerRequest: (input: {
+      readonly request: BotPeerRequestRecord;
+      readonly handoverItem?: OpenItemInput;
+      readonly makeOutbox?: (item: BotItemRecord | null) => NewOutboxInput;
+      readonly rateLimit: { readonly sinceIso: string; readonly max: number };
+    }) => Effect.Effect<{
+      readonly request: BotPeerRequestRecord;
+      readonly item: BotItemRecord | null;
+    } | null>;
     readonly getPeerRequest: (requestId: string) => Effect.Effect<BotPeerRequestRecord | null>;
     readonly listPendingPeerRequests: () => Effect.Effect<ReadonlyArray<BotPeerRequestRecord>>;
-    /** Requests one Bot sent another since the given time, whatever became of them. */
-    readonly countPeerRequestsSince: (input: {
-      readonly fromBotId: string;
-      readonly toBotId: string;
-      readonly sinceIso: string;
-    }) => Effect.Effect<number>;
     readonly resolvePeerRequest: (input: {
       readonly requestId: string;
       readonly status: BotPeerRequestStatus;
       readonly reply?: string | null | undefined;
       readonly refusalReason?: string | null | undefined;
-      readonly itemId?: string | null | undefined;
+      readonly outbox?: NewOutboxInput | undefined;
       readonly now: string;
     }) => Effect.Effect<BotPeerRequestRecord | null>;
 
@@ -781,7 +788,7 @@ export class BotCollabStore extends Context.Service<
     readonly finishPostMerge: (attemptId: string, outbox?: NewOutboxInput) => Effect.Effect<void>;
     readonly getPostMergePending: (repoPath: string) => Effect.Effect<PostMergePending | null>;
     readonly listPostMergePending: () => Effect.Effect<ReadonlyArray<PostMergePending>>;
-    readonly deletePostMergePending: (repoPath: string) => Effect.Effect<void>;
+    readonly deletePostMergePending: (repoPath: string, latestSha: string) => Effect.Effect<void>;
     /**
      * Takes the waiting batch and writes the running row together. Null when there is
      * nothing waiting, or a check for that repo is already marked running.
@@ -851,7 +858,7 @@ export class BotCollabStore extends Context.Service<
     readonly createGateAndBlockTasks: (input: {
       readonly gate: BotGateRecord;
       readonly now: string;
-    }) => Effect.Effect<void>;
+    }) => Effect.Effect<boolean>;
     readonly resolveGateAndUpdateTasks: (input: {
       readonly gateId: string;
       readonly runId: string;
@@ -911,7 +918,8 @@ export class BotCollabStore extends Context.Service<
     /** Freezes a pending letter's text for send. Null when it is no longer pending. */
     readonly claimOutboxSend: (id: string) => Effect.Effect<string | null>;
     readonly listPendingOutbox: (nowMs: number) => Effect.Effect<ReadonlyArray<BotOutboxRecord>>;
-    readonly markOutboxDelivered: (id: string, now: string) => Effect.Effect<void>;
+    readonly acknowledgeOutbox: (id: string, now: string) => Effect.Effect<boolean>;
+    readonly deferOutbox: (id: string, nextAttemptAtMs: number) => Effect.Effect<void>;
     readonly listStalledOutbox: (before: string) => Effect.Effect<
       ReadonlyArray<{
         readonly id: string;
@@ -930,7 +938,7 @@ export class BotCollabStore extends Context.Service<
       error: string,
       nextAttemptAtMs: number,
     ) => Effect.Effect<void>;
-    readonly markOutboxDead: (id: string, error: string) => Effect.Effect<void>;
+    readonly markOutboxDead: (id: string, error: string, now: string) => Effect.Effect<void>;
     readonly getCheckpoint: (name: string) => Effect.Effect<number | null>;
     readonly saveCheckpoint: (
       name: string,
@@ -950,20 +958,22 @@ const make = Effect.gen(function* () {
   const bots = makeBotsOps(ctx);
   const items = makeItemsOps(ctx);
   const memory = makeMemoryOps(ctx);
-  const peers = makePeersOps(ctx);
+  const peers = makePeersOps(ctx, items.openItem);
   const timeline = makeTimelineOps(ctx);
   const tasks = makeTasksOps(ctx);
   const taskLifecycle = makeTaskLifecycleOps(ctx, { getTask: tasks.getTask });
   const merge = makeMergeOps(ctx);
   const postMerge = makePostMergeOps(ctx);
   const questionsGates = makeQuestionsGatesOps(ctx, { getTask: tasks.getTask });
-  const outbox = makeOutboxOps(ctx);
+  const outbox = makeOutboxOps(ctx, items);
 
   const getSnapshot: BotCollabStore["Service"]["getSnapshot"] = Effect.fn(
     "BotCollabStore.getSnapshot",
   )(function* (filter) {
     const runId = filter?.runId;
     const coordinatorThreadId = filter?.coordinatorThreadId;
+    const taskId = filter?.taskId;
+    const statusOnly = filter?.statusOnly === true;
     const {
       bots,
       runs,
@@ -980,10 +990,14 @@ const make = Effect.gen(function* () {
       timelineRecords,
       ownedThreads,
     } = yield* Effect.all({
-      teamChanges: sql<RawTeamChangeRow>`
+      teamChanges: statusOnly
+        ? Effect.succeed([])
+        : sql<RawTeamChangeRow>`
         SELECT * FROM bot_collab_team_changes ORDER BY created_at DESC LIMIT 30
       `,
-      bots: sql<RawBotRow>`
+      bots: statusOnly
+        ? Effect.succeed([])
+        : sql<RawBotRow>`
         SELECT * FROM bot_collab_bots
         WHERE deleted_at IS NULL
         ORDER BY sidebar_order ASC, created_at ASC, id ASC
@@ -1014,6 +1028,7 @@ const make = Effect.gen(function* () {
               SELECT t.* FROM bot_collab_tasks t
               JOIN bot_collab_runs r ON r.id = t.run_id
               WHERE t.run_id = ${runId} AND r.coordinator_thread_id = ${coordinatorThreadId}
+                AND (${taskId ?? null} IS NULL OR t.id = ${taskId ?? null})
               ORDER BY t.created_at ASC, t.id ASC
             `
           : sql<RawTaskRow>`
@@ -1048,6 +1063,7 @@ const make = Effect.gen(function* () {
               SELECT q.* FROM bot_collab_questions q
               JOIN bot_collab_runs r ON r.id = q.run_id
               WHERE q.run_id = ${runId} AND r.coordinator_thread_id = ${coordinatorThreadId}
+                AND (${taskId ?? null} IS NULL OR q.task_id = ${taskId ?? null})
               ORDER BY CASE WHEN q.status = 'pending' THEN 0 ELSE 1 END, q.created_at DESC
             `
           : sql<RawQuestionRow>`
@@ -1092,93 +1108,107 @@ const make = Effect.gen(function* () {
               ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
               LIMIT 200
             `,
-      events: coordinatorThreadId
-        ? runId
-          ? sql<RawEventRow>`
+      events: statusOnly
+        ? Effect.succeed([])
+        : coordinatorThreadId
+          ? runId
+            ? sql<RawEventRow>`
               SELECT e.* FROM bot_collab_events e
               JOIN bot_collab_runs r ON r.id = e.run_id
               WHERE e.run_id = ${runId} AND r.coordinator_thread_id = ${coordinatorThreadId}
               ORDER BY e.seq DESC LIMIT 100
             `
-          : sql<RawEventRow>`
+            : sql<RawEventRow>`
               SELECT e.* FROM bot_collab_events e
               JOIN bot_collab_runs r ON r.id = e.run_id
               WHERE r.coordinator_thread_id = ${coordinatorThreadId}
               ORDER BY e.seq DESC LIMIT 100
             `
-        : runId
-          ? sql<RawEventRow>`SELECT * FROM bot_collab_events WHERE run_id = ${runId} ORDER BY seq DESC LIMIT 100`
-          : sql<RawEventRow>`SELECT * FROM bot_collab_events ORDER BY seq DESC LIMIT 100`,
-      items: coordinatorThreadId
-        ? sql<RawItemRow>`
+          : runId
+            ? sql<RawEventRow>`SELECT * FROM bot_collab_events WHERE run_id = ${runId} ORDER BY seq DESC LIMIT 100`
+            : sql<RawEventRow>`SELECT * FROM bot_collab_events ORDER BY seq DESC LIMIT 100`,
+      items: statusOnly
+        ? Effect.succeed([])
+        : coordinatorThreadId
+          ? sql<RawItemRow>`
             SELECT i.* FROM bot_collab_items i
             JOIN bot_collab_bots b ON b.id = i.bot_id
             WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
             ORDER BY i.number ASC
           `
-        : sql<RawItemRow>`
+          : sql<RawItemRow>`
             SELECT i.* FROM bot_collab_items i
             JOIN bot_collab_bots b ON b.id = i.bot_id
             WHERE b.deleted_at IS NULL
             ORDER BY i.number ASC
           `,
-      itemRunLinks: coordinatorThreadId
-        ? sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
+      itemRunLinks: statusOnly
+        ? Effect.succeed([])
+        : coordinatorThreadId
+          ? sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
             SELECT r.bot_id, r.item_id, r.run_id FROM bot_collab_item_runs r
             JOIN bot_collab_bots b ON b.id = r.bot_id
             WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
             ORDER BY r.created_at DESC
             LIMIT 2000
           `
-        : sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
+          : sql<{ readonly bot_id: string; readonly item_id: string; readonly run_id: string }>`
             SELECT r.bot_id, r.item_id, r.run_id FROM bot_collab_item_runs r
             JOIN bot_collab_bots b ON b.id = r.bot_id
             WHERE b.deleted_at IS NULL
             ORDER BY r.created_at DESC
             LIMIT 2000
           `,
-      memoryLines: coordinatorThreadId
-        ? sql<RawMemoryLineRow>`
+      memoryLines: statusOnly
+        ? Effect.succeed([])
+        : coordinatorThreadId
+          ? sql<RawMemoryLineRow>`
             SELECT m.* FROM bot_collab_memory_lines m
             JOIN bot_collab_bots b ON b.id = m.bot_id
             WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
             ORDER BY m.created_at ASC, m.id ASC
           `
-        : sql<RawMemoryLineRow>`
+          : sql<RawMemoryLineRow>`
             SELECT m.* FROM bot_collab_memory_lines m
             JOIN bot_collab_bots b ON b.id = m.bot_id
             WHERE b.deleted_at IS NULL
             ORDER BY m.created_at ASC, m.id ASC
           `,
-      memoryBatches: coordinatorThreadId
-        ? sql<RawMemoryBatchRow>`
+      memoryBatches: statusOnly
+        ? Effect.succeed([])
+        : coordinatorThreadId
+          ? sql<RawMemoryBatchRow>`
             SELECT mb.* FROM bot_collab_memory_batches mb
             JOIN bot_collab_bots b ON b.id = mb.bot_id
             WHERE b.home_thread_id = ${coordinatorThreadId} AND b.deleted_at IS NULL
             ORDER BY mb.created_at DESC
             LIMIT 200
           `
-        : sql<RawMemoryBatchRow>`
+          : sql<RawMemoryBatchRow>`
             SELECT mb.* FROM bot_collab_memory_batches mb
             JOIN bot_collab_bots b ON b.id = mb.bot_id
             WHERE b.deleted_at IS NULL
             ORDER BY mb.created_at DESC
             LIMIT 200
           `,
-      peerRequests: coordinatorThreadId
-        ? sql<RawPeerRequestRow>`
+      peerRequests: statusOnly
+        ? Effect.succeed([])
+        : coordinatorThreadId
+          ? sql<RawPeerRequestRow>`
             SELECT * FROM bot_collab_peer_requests
             WHERE from_thread_id = ${coordinatorThreadId} OR to_thread_id = ${coordinatorThreadId}
             ORDER BY created_at DESC
             LIMIT 200
           `
-        : sql<RawPeerRequestRow>`
+          : sql<RawPeerRequestRow>`
             SELECT * FROM bot_collab_peer_requests
             ORDER BY created_at DESC
             LIMIT 200
           `,
-      timelineRecords: coordinatorThreadId
-        ? sql<RawTimelineRow>`
+      timelineRecords: statusOnly
+        ? Effect.succeed([])
+        : coordinatorThreadId
+          ? sql<RawTimelineRow>`
             SELECT * FROM (
               SELECT t.* FROM bot_collab_timeline t
               WHERE t.thread_id = ${coordinatorThreadId}
@@ -1190,7 +1220,7 @@ const make = Effect.gen(function* () {
               LIMIT 400
             ) ORDER BY created_at ASC
           `
-        : sql<RawTimelineRow>`
+          : sql<RawTimelineRow>`
             SELECT * FROM (
               SELECT t.* FROM bot_collab_timeline t
               JOIN bot_collab_bots b ON b.id = t.bot_id
@@ -1205,7 +1235,9 @@ const make = Effect.gen(function* () {
           `,
       // Every thread a live Bot runs for itself, unbounded, so clients can keep them all out of
       // the owner's thread list however old they are.
-      ownedThreads: sql<RawOwnedThreadRow>`
+      ownedThreads: statusOnly
+        ? Effect.succeed([])
+        : sql<RawOwnedThreadRow>`
         SELECT DISTINCT t.worker_thread_id AS thread_id, b.id AS bot_id, 'worker' AS kind,
           t.id AS task_id
         FROM bot_collab_tasks t

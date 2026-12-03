@@ -6,6 +6,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as BotRepoWorkspace from "./BotRepoWorkspace.ts";
+import * as BotVault from "./BotVault.ts";
 import type { BotRunRecord, BotTaskRecord } from "./types.ts";
 import { type BotCollabService } from "./BotCollabServiceTag.ts";
 import {
@@ -1066,6 +1067,15 @@ export const makeBotTaskActions = (
   const taskAction: BotCollabService["Service"]["taskAction"] = Effect.fn(
     "BotCollabService.guardTaskAction",
   )(function* (input) {
+    const text = [input.title, input.spec, input.appendSpec, input.note, input.targetReason]
+      .filter((part) => part !== undefined)
+      .join("\n");
+    if (text && (yield* Effect.promise(() => BotVault.containsAnySecret(text)))) {
+      return yield* makeBotCollabError(
+        "secret_rejected",
+        "Use the vault to share credentials with workers.",
+      );
+    }
     const taskId = input.action === "takeover" ? input.taskId : undefined;
     if (!taskId) return yield* runTaskAction(input);
     return yield* Effect.acquireUseRelease(

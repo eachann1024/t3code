@@ -21,7 +21,7 @@ export const makeQuestionsGatesOps = (
   ctx: StoreCtx,
   deps: { readonly getTask: BotCollabStore["Service"]["getTask"] },
 ) => {
-  const { sql, bumpSnapshot, bumpSnapshotIf, insertEventRow, insertOutboxRow } = ctx;
+  const { sql, bumpSnapshotIf, insertEventRow, insertOutboxRow } = ctx;
   const { getTask } = deps;
 
   const getQuestion: BotCollabStore["Service"]["getQuestion"] = (questionId) =>
@@ -333,6 +333,19 @@ export const makeQuestionsGatesOps = (
       .withTransaction(
         Effect.gen(function* () {
           const gate = input.gate;
+          if (gate.blockedTaskIds.length > 0) {
+            const [eligible] = yield* sql<RawCountRow>`
+              SELECT count(*) AS cnt FROM bot_collab_tasks
+              WHERE run_id = ${gate.runId} AND id IN ${sql.in(gate.blockedTaskIds)}
+                AND status = 'queued'
+            `;
+            if (eligible?.cnt !== gate.blockedTaskIds.length) return false;
+            yield* sql`
+              UPDATE bot_collab_tasks
+              SET gate_id = ${gate.id}, status = 'waiting_gate', updated_at = ${input.now}
+              WHERE run_id = ${gate.runId} AND id IN ${sql.in(gate.blockedTaskIds)}
+            `;
+          }
           yield* sql`
             INSERT INTO bot_collab_gates (
               id, run_id, title, question, blocked_task_ids_json,
@@ -343,28 +356,16 @@ export const makeQuestionsGatesOps = (
               ${gate.resolutionNote}, ${gate.resolvedBy}, ${gate.createdAt}, ${gate.resolvedAt}
             )
           `;
-          for (const taskId of gate.blockedTaskIds) {
-            yield* sql`
-              UPDATE bot_collab_tasks
-              SET gate_id = ${gate.id}, status = 'waiting_gate', updated_at = ${input.now}
-              WHERE id = ${taskId}
-                AND run_id = ${gate.runId}
-                AND status IN ('queued', 'waiting_gate')
-            `;
-          }
           yield* insertEventRow({
             runId: gate.runId,
             eventType: "gate.created",
             payload: { gateId: gate.id, title: gate.title, blockedTaskIds: gate.blockedTaskIds },
             createdAt: input.now,
           });
+          return true;
         }),
       )
-      .pipe(
-        Effect.tap(() => bumpSnapshot),
-        Effect.asVoid,
-        Effect.orDie,
-      );
+      .pipe(Effect.tap(bumpSnapshotIf), Effect.orDie);
 
   const resolveGateAndUpdateTasks: BotCollabStore["Service"]["resolveGateAndUpdateTasks"] = (
     input,

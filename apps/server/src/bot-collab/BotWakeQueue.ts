@@ -22,6 +22,17 @@ export const prepareBotWakes = (
     for (const message of chronological.reverse()) {
       const source = byMessageId.get(message.id);
       if (source?.dedupeKey.startsWith("report-reminder:")) continue;
+      const peerRequestId = source?.dedupeKey.startsWith("peer-wake:")
+        ? source.dedupeKey.slice("peer-wake:".length)
+        : /^bot-msg:peer-wake:([^:]+):/u.exec(message.id)?.[1];
+      if (peerRequestId !== undefined) {
+        const peer = yield* store.getPeerRequest(peerRequestId);
+        if (!peer || (peer.status !== "pending" && peer.status !== "accepted")) continue;
+        if (peer.itemId !== null) {
+          const item = yield* store.getItem(peer.itemId);
+          if (item === null || item.closedAt !== null) continue;
+        }
+      }
       // Older outbox rows could mix several alerts and questions under a single key.
       if (source === undefined || source.combined) {
         const nativePrefix = "bot-msg:native-ask:";
@@ -39,15 +50,6 @@ export const prepareBotWakes = (
               ))
           )
             continue;
-        }
-        const peerWake = /^bot-msg:peer-wake:([^:]+):/u.exec(message.id);
-        if (peerWake?.[1] !== undefined) {
-          const peer = yield* store.getPeerRequest(peerWake[1]);
-          if (!peer || peer.status === "answered" || peer.status === "refused") continue;
-          if (peer.itemId !== null) {
-            const item = yield* store.getItem(peer.itemId);
-            if (item === null || item.state === "done" || item.state === "dropped") continue;
-          }
         }
         live.set(message.id, message.text);
         continue;

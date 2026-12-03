@@ -865,8 +865,8 @@ export const makeBotWorkerLifecycle = (
       return { kind: "skipped" as const, task: null };
     }
     const failNow = yield* nowIso;
-    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
-    const reason = redact(String(Cause.squash(exit.cause)));
+    const redactLaunchError = yield* Effect.promise(() => BotVault.secretRedactor());
+    const reason = clipText(redactLaunchError(String(Cause.squash(exit.cause))), 500);
     const failed = yield* store.failTaskFromNonTerminal({
       taskId: activeTask.id,
       expectedStatuses: ["queued", "running", "stuck"],
@@ -1238,6 +1238,12 @@ export const makeBotWorkerLifecycle = (
       if (input.tasks.length === 0) {
         return yield* makeBotCollabError("invalid_request", "At least one task is required.");
       }
+      if (input.newRun === true && input.runId !== undefined) {
+        return yield* makeBotCollabError(
+          "invalid_request",
+          "Choose `newRun` or an existing `runId`.",
+        );
+      }
       if (
         input.callerThreadId !== undefined &&
         input.coordinatorThreadId !== input.callerThreadId
@@ -1248,9 +1254,36 @@ export const makeBotWorkerLifecycle = (
         );
       }
 
+      const containsSecret = yield* Effect.promise(() =>
+        BotVault.containsAnySecret(
+          [
+            input.objective,
+            ...input.tasks.flatMap((task) => [
+              task.title,
+              task.spec,
+              task.targetReason,
+              task.gateTitle,
+              task.gateQuestion,
+            ]),
+          ]
+            .filter((text) => text !== undefined)
+            .join("\n"),
+        ),
+      );
+      if (containsSecret) {
+        return yield* makeBotCollabError(
+          "secret_rejected",
+          "Use the vault to share credentials with workers.",
+        );
+      }
+
       const shell = yield* threadManagement
         .getThreadShell(input.coordinatorThreadId)
-        .pipe(Effect.mapError((error) => makeBotCollabError("orchestration_error", String(error))));
+        .pipe(
+          Effect.mapError(() =>
+            makeBotCollabError("orchestration_error", "Could not read the coordinator thread."),
+          ),
+        );
       if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) {
         return yield* makeBotCollabError(
           "thread_not_found",

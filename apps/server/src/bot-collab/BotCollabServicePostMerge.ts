@@ -496,7 +496,7 @@ export const makeBotPostMerge = (
       settings.prebuildCommand === "" &&
       settings.installCommand === ""
     ) {
-      yield* store.deletePostMergePending(repoPath);
+      yield* store.deletePostMergePending(repoPath, pending.latestSha);
       return pending.coordinatorThreadId;
     }
     if (postMergeRunningThreadByRepo.has(repoPath)) return null;
@@ -562,7 +562,7 @@ export const makeBotPostMerge = (
     if (running) return null;
     const run = yield* store.getRun(pending.runId);
     if (!run) {
-      yield* store.deletePostMergePending(repoPath);
+      yield* store.deletePostMergePending(repoPath, pending.latestSha);
       return pending.coordinatorThreadId;
     }
     const attemptId = yield* newId("botpm");

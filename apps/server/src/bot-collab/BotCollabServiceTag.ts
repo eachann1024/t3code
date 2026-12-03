@@ -67,6 +67,7 @@ export class BotCollabService extends Context.Service<
     readonly getSnapshotForCaller: (input: {
       readonly callerThreadId: ThreadId;
       readonly runId?: string | undefined;
+      readonly taskId?: string | undefined;
     }) => Effect.Effect<BotCollabSnapshot, BotCollabError>;
     /** True for a Bot's own conversation, which lists a shorter set of T3 tools up front. */
     readonly isCoordinatorThread: (threadId: ThreadId) => Effect.Effect<boolean>;

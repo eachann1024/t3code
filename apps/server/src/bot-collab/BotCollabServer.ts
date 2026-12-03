@@ -46,6 +46,7 @@ import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import { BotCollabService } from "./BotCollabService.ts";
 import { BotCollabError } from "./BotCollabServiceTypes.ts";
 import * as BotCollabServiceModule from "./BotCollabService.ts";
+import * as BotVault from "./BotVault.ts";
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
@@ -229,10 +230,10 @@ const readJsonBody = Effect.fn("BotCollabServer.readJsonBody")(function* <A>(
   const request = yield* HttpServerRequest.HttpServerRequest;
   const body = yield* request.json.pipe(
     Effect.mapError(
-      (error) =>
+      () =>
         new BotCollabError({
           code: "invalid_json",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: "The request body must be valid JSON.",
         }),
     ),
   );
@@ -266,26 +267,24 @@ const mapRouteError = <R>(
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R> =>
   effect.pipe(
     Effect.catchTags({
-      BotCollabError: (error) =>
-        Effect.succeed(
-          HttpServerResponse.jsonUnsafe(
-            { error: error.code, message: error.detail },
-            {
-              status:
-                error.code === "unauthorized" ? 403 : error.code.endsWith("_not_found") ? 404 : 400,
-            },
-          ),
-        ),
+      BotCollabError: Effect.fn("BotCollabServer.routeError")(function* (error) {
+        const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+        return HttpServerResponse.jsonUnsafe(
+          { error: error.code, message: redact(error.detail) },
+          {
+            status:
+              error.code === "unauthorized" ? 403 : error.code.endsWith("_not_found") ? 404 : 400,
+          },
+        );
+      }),
       EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
       EnvironmentInternalError: HttpServerRespondable.toResponse,
       EnvironmentScopeRequiredError: HttpServerRespondable.toResponse,
     }),
-    Effect.catch((error) =>
-      Effect.succeed(
-        HttpServerResponse.jsonUnsafe(
-          { error: "bad_request", message: error instanceof Error ? error.message : String(error) },
-          { status: 400 },
-        ),
+    Effect.orElseSucceed(() =>
+      HttpServerResponse.jsonUnsafe(
+        { error: "bad_request", message: "The request body has invalid or missing fields." },
+        { status: 400 },
       ),
     ),
   );

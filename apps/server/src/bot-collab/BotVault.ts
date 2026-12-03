@@ -1,6 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off - Called from request_secret, which has no FileSystem or process layer. The spawn timer has to fire even if the Effect fiber is gone.
 // The sudo password an owner gave once is kept in the vault, so no agent asks for it twice.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import { atomicWriteFile, type BotPaths } from "./BotHome.ts";
 
 export interface StartedRepoCommand {
   readonly pid: number | null;
@@ -39,15 +44,19 @@ export function startRepoCommand(
   const cap = 10 * 1024 * 1024;
   let stdout = "";
   let stderr = "";
-  const append = (current: string, chunk: Buffer) => {
-    const next = current + chunk.toString("utf8");
-    if (next.length > cap) cancel();
-    return next.length > cap ? next.slice(-cap) : next;
+  let exceededOutputLimit = false;
+  const append = (current: string, chunk: string) => {
+    if (exceededOutputLimit) return current;
+    const next = current + chunk;
+    if (next.length <= cap) return next;
+    exceededOutputLimit = true;
+    cancel();
+    return current;
   };
-  child.stdout?.on("data", (chunk: Buffer) => {
+  child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
     stdout = append(stdout, chunk);
   });
-  child.stderr?.on("data", (chunk: Buffer) => {
+  child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
     stderr = append(stderr, chunk);
   });
   const result = new Promise<{
@@ -62,8 +71,14 @@ export function startRepoCommand(
       const combined = `${stdout}${stderr ? `\n${stderr}` : ""}`.trim();
       const withExtra =
         extra && !combined.includes(extra) ? `${combined}\n${extra}`.trim() : combined;
-      const trimmed = withExtra.length > 64_000 ? withExtra.slice(-64_000) : withExtra;
-      resolve({ ok, exitCode, output: trimmed || extra || "" });
+      if (exceededOutputLimit) {
+        resolve({ ok: false, exitCode, output: "Command exceeded the output limit." });
+        return;
+      }
+      void secretRedactor().then(
+        (redact) => resolve({ ok, exitCode, output: redact(withExtra).slice(-64_000) }),
+        () => resolve({ ok, exitCode, output: "Command output could not be prepared." }),
+      );
     };
     const timer = setTimeout(() => {
       cancel();
@@ -146,14 +161,8 @@ export function repoCommandStillRuns(input: {
   if (expected > 20 && elapsed + 15 < expected * 0.5) return false;
   return true;
 }
-import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
-
-import type { BotPaths } from "./BotHome.ts";
-
 // Set once at server start; `request_secret` reads it without a layer of its own.
 let configured: BotPaths | null = null;
-let partialCounter = 0;
 let ownedByBot: (threadId: string) => Promise<boolean> = async () => false;
 let secretUsedListener:
   | ((event: { readonly threadId: string; readonly secretName: string }) => void)
@@ -185,31 +194,18 @@ export const notifySecretUsed = (threadId: string, secretName: string) => {
 /** Only the label counts: a reason that mentions sudo is about another secret. */
 export const looksLikeSudo = (input: { readonly label: string }) => /\bsudo\b/i.test(input.label);
 
-/** The saved sudo password's file while it still works; the vault drops one that stopped working. */
+/** Verifies the saved sudo credential using stdin and without changing the vault file. */
 export async function workingSudoFile(): Promise<string | null> {
   const paths = configured;
   if (paths === null) return null;
   const file = NodePath.join(paths.vaultDir, "sudo");
-  const exists = await NodeFSP.stat(file).then(
-    () => true,
-    () => false,
-  );
-  if (!exists) return null;
-  const works = await new Promise<boolean>((resolve) => {
-    NodeChildProcess.execFile(paths.vaultBin, ["sudo", "true"], { timeout: 20_000 }, (error) => {
-      resolve(error === null);
-    });
-  });
-  return works ? file : null;
+  const value = await readVaultFile(file);
+  return value !== null && (await sudoAcceptsPassword(value)) === "yes" ? file : null;
 }
 
 const SUDO_CHECK_TIMEOUT_MS = 20_000;
 
-/**
- * The vault's `sudo` helper deletes the saved password when sudo rejects it, so a candidate is
- * checked on its own. `-k` ignores a cached authorization; the password goes to stdin only.
- * No sudo on this machine (Windows, or it is not installed) is "absent", not an error.
- */
+// `-k` ignores cached authorization. The credential goes to stdin only.
 function sudoAcceptsPassword(password: Buffer): Promise<"yes" | "no" | "absent"> {
   const payload =
     password.length === 0 || password[password.length - 1] === 0x0a
@@ -253,19 +249,11 @@ export async function rememberSudo(sourceFile: string): Promise<void> {
   if (paths === null) return;
   const target = NodePath.join(paths.vaultDir, "sudo");
   if (NodePath.resolve(sourceFile) === target) return;
-  const value = await NodeFSP.readFile(sourceFile).catch(() => null);
+  const value = await readVaultFile(sourceFile);
   if (value === null || value.toString("utf8").trim() === "") return;
   if ((await sudoAcceptsPassword(value)) !== "yes") return;
   await NodeFSP.mkdir(paths.vaultDir, { recursive: true, mode: 0o700 });
-  partialCounter += 1;
-  const partial = `${target}.${process.pid}.${partialCounter}.partial`;
-  try {
-    await NodeFSP.writeFile(partial, value, { mode: 0o600 });
-    await NodeFSP.rename(partial, target);
-  } catch (error) {
-    await NodeFSP.rm(partial, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await atomicWriteFile(target, value, 0o600);
 }
 
 /** Reads and clears shell vault usage entries written by the generated `vault` helper script. */
@@ -297,6 +285,27 @@ export async function drainUsageLog(
   return out;
 }
 
+const MAX_VAULT_VALUE_BYTES = 1024 * 1024;
+
+async function readVaultFile(file: string): Promise<Buffer | null> {
+  const handle = await NodeFSP.open(
+    file,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+  ).catch(() => null);
+  if (handle === null) return null;
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > MAX_VAULT_VALUE_BYTES) return null;
+    const value = Buffer.alloc(stat.size);
+    const { bytesRead } = await handle.read(value, 0, value.length, 0);
+    return value.subarray(0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Reads saved secret values (>= 6 non-whitespace chars) to reject leaks in memory or timeline text. */
 export async function listSavedSecretValues(): Promise<ReadonlyArray<string>> {
   const paths = configured;
@@ -305,14 +314,11 @@ export async function listSavedSecretValues(): Promise<ReadonlyArray<string>> {
   const values: Array<string> = [];
   for (const name of entries) {
     if (name.startsWith(".")) continue;
-    const file = NodePath.join(paths.vaultDir, name);
-    const stat = await NodeFSP.lstat(file).catch(() => null);
-    if (!stat || !stat.isFile() || stat.size > 16_384) continue;
-    const raw = await NodeFSP.readFile(file, "utf8").catch(() => "");
-    const trimmed = raw.trim();
+    const raw = await readVaultFile(NodePath.join(paths.vaultDir, name));
+    const trimmed = raw?.toString("utf8").trim() ?? "";
     if (trimmed.length >= 6) values.push(trimmed);
   }
-  return values;
+  return values.sort((a, b) => b.length - a.length);
 }
 
 const SECRET_TEXT_PATTERNS: ReadonlyArray<RegExp> = [
@@ -324,7 +330,7 @@ const SECRET_TEXT_PATTERNS: ReadonlyArray<RegExp> = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bAIza[0-9A-Za-z_-]{25,}\b/,
   /\bBearer\s+[A-Za-z0-9._~+/-]{16,}\b/i,
-  /\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["']?[^\s"']{6,}/i,
+  /\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n]){6,}"|'[^'\r\n]{6,}'|[^\s"']{6,})/i,
 ];
 
 export function looksLikeSecretText(text: string): boolean {

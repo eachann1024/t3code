@@ -165,23 +165,28 @@ export const makeBotSnapshots = (
   const getSnapshotForCaller: BotCollabService["Service"]["getSnapshotForCaller"] = Effect.fn(
     "BotCollabService.getSnapshotForCaller",
   )(function* (input) {
-    if (input.runId !== undefined) {
-      const run = yield* store.getRun(input.runId);
-      if (!run) {
-        return yield* makeBotCollabError("run_not_found", `Run ${input.runId} was not found.`);
+    let runId = input.runId;
+    if (input.taskId !== undefined) {
+      const task = yield* store.getTask(input.taskId);
+      if (!task || (runId !== undefined && task.runId !== runId)) {
+        return yield* makeBotCollabError("task_not_found", "No matching Bot task was found.");
       }
-      if (run.coordinatorThreadId !== input.callerThreadId) {
-        return yield* makeBotCollabError(
-          "unauthorized",
-          `Run ${input.runId} belongs to a different coordinator thread.`,
-        );
+      runId = task.runId;
+    }
+    if (runId !== undefined) {
+      const run = yield* store.getRun(runId);
+      if (!run || run.coordinatorThreadId !== input.callerThreadId) {
+        return yield* input.taskId !== undefined
+          ? makeBotCollabError("task_not_found", "No matching Bot task was found.")
+          : makeBotCollabError("run_not_found", "No matching Bot run was found.");
       }
     }
-    const raw = yield* store.getSnapshot({
-      runId: input.runId,
+    return yield* store.getSnapshot({
+      runId,
+      taskId: input.taskId,
       coordinatorThreadId: input.callerThreadId,
+      statusOnly: true,
     });
-    return yield* hydrateSnapshot(raw);
   });
 
   const isCoordinatorThread: BotCollabService["Service"]["isCoordinatorThread"] = (threadId) =>

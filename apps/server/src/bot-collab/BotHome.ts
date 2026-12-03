@@ -138,14 +138,9 @@ case "\${1:-}" in
     shift
     need sudo
     export SUDO_ASKPASS="$ASKPASS"
-    if ! err=$(LC_ALL=C sudo -A -k -v 2>&1); then
-      case "$err" in
-        *"incorrect password"*|*"Sorry, try again"*)
-          rm -f "$DIR/sudo"
-          echo "vault: the saved sudo password is wrong and was removed. $ask_once sudo < \\"\\$file\\"" >&2
-          exit 3 ;;
-        *) echo "vault: sudo failed and the saved password was kept: $err" >&2; exit 1 ;;
-      esac
+    if ! LC_ALL=C sudo -A -k -v >/dev/null 2>&1; then
+      echo "vault: could not verify the saved sudo credential. $ask_once sudo" >&2
+      exit 3
     fi
     if [ "\${1:-}" != "true" ]; then
       log_use "sudo"
@@ -196,16 +191,17 @@ const READ_MAX_BYTES = BOT_FILE_MAX_CHARS * 4;
 // A Bot can replace its own files, so a link is never followed: it could point at a secret.
 async function readPlain(
   file: string,
+  maxBytes = READ_MAX_BYTES,
 ): Promise<{ readonly text: string; readonly changedAt: number }> {
   const handle = await NodeFSP.open(
     file,
-    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
   ).catch(() => null);
   if (handle === null) return { text: "", changedAt: 0 };
+  const stat = await handle.stat().catch(() => null);
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) return { text: "", changedAt: 0 };
-    const buffer = Buffer.alloc(Math.min(stat.size, READ_MAX_BYTES));
+    if (!stat?.isFile()) return { text: "", changedAt: 0 };
+    const buffer = Buffer.alloc(Math.min(stat.size, maxBytes));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     return { text: buffer.subarray(0, bytesRead).toString("utf8"), changedAt: stat.mtimeMs };
   } catch {
@@ -258,11 +254,23 @@ export function persistedBotFileText(text: string): string {
   return text.endsWith("\n") ? text : `${text}\n`;
 }
 
-async function atomicWriteFile(target: string, text: string): Promise<void> {
+export async function atomicWriteFile(
+  target: string,
+  text: string | Buffer,
+  mode?: number,
+): Promise<void> {
   partialCounter += 1;
-  const partial = `${target}.${process.pid}.${partialCounter}.partial`;
-  await NodeFSP.writeFile(partial, text);
-  await NodeFSP.rename(partial, target);
+  const partial = NodePath.join(
+    NodePath.dirname(target),
+    `.${NodePath.basename(target)}.${process.pid}.${partialCounter}.partial`,
+  );
+  const handle = await NodeFSP.open(partial, "wx", mode);
+  try {
+    await handle.writeFile(text).finally(() => handle.close());
+    await NodeFSP.rename(partial, target);
+  } finally {
+    await NodeFSP.rm(partial, { force: true }).catch(() => undefined);
+  }
 }
 
 /**
@@ -375,7 +383,10 @@ function parseMarkdownEntries(markdown: string): ReadonlyArray<ParsedDiskMemoryE
 }
 
 /** Reads legacy disk MEMORY.md, memory/<topic>.md, and memory/archive.md when seeding DB memory rows. */
-export async function readDiskMemoryForImport(homeDir: string): Promise<{
+export async function readDiskMemoryForImport(
+  homeDir: string,
+  redact: (text: string) => string,
+): Promise<{
   readonly always: ReadonlyArray<ParsedDiskMemoryEntry>;
   readonly topics: ReadonlyArray<ParsedDiskTopic>;
   readonly archived: ReadonlyArray<ParsedDiskMemoryEntry>;
@@ -388,18 +399,19 @@ export async function readDiskMemoryForImport(homeDir: string): Promise<{
   for (const fileName of dirEntries.toSorted()) {
     if (!fileName.endsWith(".md") || fileName === "archive.md") continue;
     const content = await readPlain(NodePath.join(memDir, fileName));
-    const headingMatch = /^#\s+(.+)$/m.exec(content.text);
+    const safe = redact(content.text);
+    const headingMatch = /^#\s+(.+)$/m.exec(safe);
     const slug = slugifyTopic(fileName.slice(0, -3));
     const title = headingMatch?.[1]?.trim() || slug;
-    const entries = parseMarkdownEntries(content.text);
+    const entries = parseMarkdownEntries(safe);
     if (entries.length > 0) {
       topics.push({ slug, title, entries });
     }
   }
   return {
-    always: parseMarkdownEntries(main.text),
+    always: parseMarkdownEntries(redact(main.text)),
     topics,
-    archived: parseMarkdownEntries(archive.text),
+    archived: parseMarkdownEntries(redact(archive.text)),
   };
 }
 
@@ -448,20 +460,20 @@ export function renderMemoryForModel(
 
 const MIRROR_STATE_FILE = "memory/.mirror-state.json";
 const OWNER_EDIT_BACKUP_DIR = "memory-owner-edits";
-const MAX_OWNER_EDIT_ADDITIONS = 40;
 
 const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 
 /** What the mirror last wrote, file by file (relative path to hash). Empty before the first write. */
 async function readMirrorState(homeDir: string): Promise<Record<string, string> | null> {
+  const { text } = await readPlain(NodePath.join(homeDir, MIRROR_STATE_FILE));
   try {
-    const raw = JSON.parse(
-      await NodeFSP.readFile(NodePath.join(homeDir, MIRROR_STATE_FILE), "utf8"),
-    );
+    const raw: unknown = JSON.parse(text);
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
     return Object.fromEntries(
-      Object.entries(raw as Record<string, unknown>).filter(
-        (entry): entry is [string, string] => typeof entry[1] === "string",
+      Object.entries(raw).filter(
+        (entry): entry is [string, string] =>
+          (entry[0] === MEMORY_FILE || /^memory\/[^/\\]+\.md$/u.test(entry[0])) &&
+          typeof entry[1] === "string",
       ),
     );
   } catch {
@@ -489,6 +501,7 @@ export async function collectOwnerMemoryEdits(
   homeDir: string,
   lines: ReadonlyArray<BotMemoryLineRecord>,
   nowIso: string,
+  redact: (text: string) => string,
 ): Promise<{
   readonly additions: ReadonlyArray<OwnerMemoryAddition>;
   readonly editedFiles: ReadonlyArray<string>;
@@ -508,25 +521,26 @@ export async function collectOwnerMemoryEdits(
   const editedFiles: Array<string> = [];
   const stamp = nowIso.replace(/[:.]/g, "-");
   for (const rel of candidates.keys()) {
-    const current = await NodeFSP.readFile(NodePath.join(homeDir, rel), "utf8").catch(() => null);
-    if (current === null || sha256(current) === state[rel]) continue;
+    const { text: current, changedAt } = await readPlain(NodePath.join(homeDir, rel));
+    if (changedAt === 0 || sha256(current) === state[rel]) continue;
+    const safe = redact(current);
     editedFiles.push(rel);
     const backupDir = NodePath.join(homeDir, OWNER_EDIT_BACKUP_DIR);
-    await NodeFSP.mkdir(backupDir, { recursive: true });
-    await NodeFSP.writeFile(
+    await NodeFSP.mkdir(backupDir, { recursive: true, mode: 0o700 });
+    await atomicWriteFile(
       NodePath.join(backupDir, `${stamp}-${rel.replace(/[\\/]/g, "_")}`),
-      current,
+      safe,
+      0o600,
     );
     if (rel === ARCHIVE_FILE) continue;
     const isTopic = rel !== MEMORY_FILE;
     const slug = isTopic ? slugifyTopic(NodePath.basename(rel, ".md")) : null;
-    const title = isTopic ? (/^#\s+(.+)$/m.exec(current)?.[1]?.trim() ?? slug) : null;
-    for (const entry of parseMarkdownEntries(current)) {
+    const title = isTopic ? (/^#\s+(.+)$/m.exec(safe)?.[1]?.trim() ?? slug) : null;
+    for (const entry of parseMarkdownEntries(safe)) {
       const key = normalizeMemoryText(entry.text);
       if (!key || known.has(key)) continue;
       known.add(key);
       additions.push({ text: entry.text, date: entry.date, topic: slug, topicTitle: title });
-      if (additions.length >= MAX_OWNER_EDIT_ADDITIONS) return { additions, editedFiles };
     }
   }
   return { additions, editedFiles };

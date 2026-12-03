@@ -234,6 +234,12 @@ export const makeBotConversations = (
 
   const reply: BotCollabService["Service"]["reply"] = Effect.fn("BotCollabService.reply")(
     function* (input) {
+      if (yield* Effect.promise(() => BotVault.containsAnySecret(input.answer))) {
+        return yield* makeBotCollabError(
+          "secret_rejected",
+          "Use the vault to share credentials in this answer.",
+        );
+      }
       // Allow coordinator Bot to answer native `user_input` questions via `bot_reply` cleanly too.
       let nativePending = pendingNativeQuestionsByRequestId.get(input.questionId);
       if (!nativePending) {
@@ -531,7 +537,7 @@ export const makeBotConversations = (
           `Blocked task ${taskId} does not exist in run ${run.id}.`,
         );
       }
-      if (task.status !== "queued" && task.status !== "waiting_gate") {
+      if (task.status !== "queued") {
         return yield* makeBotCollabError(
           "invalid_state",
           `Task ${taskId} is "${task.status}" and can no longer be blocked by a new gate.`,
@@ -541,11 +547,12 @@ export const makeBotConversations = (
 
     const now = yield* nowIso;
     const gateId = yield* newId("botgate");
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
     const gate: BotGateRecord = {
       id: gateId,
       runId: run.id,
-      title: input.title.trim(),
-      question: input.question.trim(),
+      title: redact(input.title.trim()),
+      question: redact(input.question.trim()),
       blockedTaskIds,
       status: "pending",
       resolutionNote: null,
@@ -553,7 +560,12 @@ export const makeBotConversations = (
       createdAt: now,
       resolvedAt: null,
     };
-    yield* store.createGateAndBlockTasks({ gate, now });
+    if (!(yield* store.createGateAndBlockTasks({ gate, now }))) {
+      return yield* makeBotCollabError(
+        "invalid_state",
+        "A selected task is no longer queued. Refresh its status before creating the gate.",
+      );
+    }
     const coordBot = yield* store.getBotByHomeThread(run.coordinatorThreadId);
     if (coordBot && coordBot.deletedAt === null) {
       const homeShell = yield* threadManagement
@@ -609,6 +621,8 @@ export const makeBotConversations = (
       );
     }
     const now = yield* nowIso;
+    const redact = yield* Effect.promise(() => BotVault.secretRedactor());
+    const note = input.note?.trim() ? redact(input.note.trim()) : null;
     const wakeOutbox = yield* makeOutboxInput({
       dedupeKey: `gate:${existing.id}:${input.decision}`,
       kind: "coordinator_wake",
@@ -617,9 +631,9 @@ export const makeBotConversations = (
       targetThreadId: run.coordinatorThreadId,
       text: [
         `[Decision Gate ${input.decision.toUpperCase()}]`,
-        `Gate: ${existing.id} (${existing.title})`,
+        `Gate: ${existing.id} (${redact(existing.title)})`,
         `Decision: ${input.decision} by ${input.resolvedBy}`,
-        ...(input.note?.trim() ? [`Note: ${input.note.trim()}`] : []),
+        ...(note ? [`Note: ${note}`] : []),
       ].join("\n"),
       mode: "queue",
       createdAt: now,
@@ -629,7 +643,7 @@ export const makeBotConversations = (
       gateId: input.gateId,
       runId: existing.runId,
       decision: input.decision,
-      resolutionNote: input.note?.trim() ?? null,
+      resolutionNote: note,
       resolvedBy: input.resolvedBy,
       now,
       outbox: wakeOutbox,
@@ -648,8 +662,7 @@ export const makeBotConversations = (
       if (timelineRow && timelineRow.status === "pending") {
         yield* store.updateTimelineRecord({
           id: timelineRow.id,
-          secondaryDetail:
-            input.note?.trim() || (input.decision === "approved" ? "Approved" : "Rejected"),
+          secondaryDetail: note || (input.decision === "approved" ? "Approved" : "Rejected"),
           status: input.decision,
           noActionNeeded: true,
           now,

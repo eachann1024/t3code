@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import type { StoreCtx } from "./BotCollabStoreCtx.ts";
-import { type RawTaskRow, parseJson } from "./BotCollabStoreShared.ts";
+import type { RawCountRow } from "./BotCollabStoreShared.ts";
 
 export const makeSchemaOps = (ctx: StoreCtx) => {
   const { sql, ensureColumn } = ctx;
@@ -240,6 +240,11 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
       ON bot_collab_events (run_id, seq DESC)
     `;
     yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_events_owned_worker
+      ON bot_collab_events (run_id)
+      WHERE event_type = 'task.dispatched'
+    `;
+    yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_outbox (
         id TEXT PRIMARY KEY,
         dedupe_key TEXT NOT NULL UNIQUE,
@@ -280,8 +285,19 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
       ON bot_collab_outbox (message_id)
       WHERE status = 'delivered' AND queue_noticed_at IS NULL
     `;
-    // One row per wake key, including a key folded into another letter. Kept for the life of the
-    // outbox row it points at; the outbox itself is never deleted.
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_message_wake
+      ON bot_collab_outbox (message_id) WHERE kind = 'coordinator_wake'
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_pending_target
+      ON bot_collab_outbox (target_thread_id) WHERE status = 'pending' AND kind = 'coordinator_wake'
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_pending_reply
+      ON bot_collab_outbox (task_id) WHERE status = 'pending' AND kind = 'worker_reply'
+    `;
+    // Keep the wake keys and receipt metadata after the message body has been delivered.
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_outbox_keys (
         dedupe_key TEXT PRIMARY KEY,
@@ -291,10 +307,6 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_bot_collab_outbox_keys_outbox
       ON bot_collab_outbox_keys (outbox_id)
-    `;
-    yield* sql`
-      INSERT OR IGNORE INTO bot_collab_outbox_keys (dedupe_key, outbox_id)
-      SELECT dedupe_key, id FROM bot_collab_outbox
     `;
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_checkpoints (
@@ -484,6 +496,10 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
     `;
 
     yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_bot_collab_peer_pair_created
+      ON bot_collab_peer_requests (from_bot_id, to_bot_id, created_at)
+    `;
+    yield* sql`
       CREATE TABLE IF NOT EXISTS bot_collab_timeline (
         id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
@@ -532,19 +548,37 @@ export const makeSchemaOps = (ctx: StoreCtx) => {
       ON bot_collab_quiet_events (thread_id, delivered_at, created_at)
     `;
 
-    // Backfill normalized dependency rows for tasks created before bot_collab_task_deps existed.
-    const existingTasks = yield* sql<Pick<RawTaskRow, "id" | "run_id" | "depends_on_json">>`
-      SELECT id, run_id, depends_on_json FROM bot_collab_tasks
-    `;
-    for (const row of existingTasks) {
-      const deps = parseJson<string[]>(row.depends_on_json, []);
-      for (const depTaskId of deps) {
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const migration = "backfill-bot-lookups-v1";
+        const [applied] = yield* sql<RawCountRow>`
+        SELECT count(*) AS cnt FROM bot_collab_migrations WHERE id = ${migration}
+      `;
+        if (applied?.cnt) return;
         yield* sql`
-          INSERT OR IGNORE INTO bot_collab_task_deps (task_id, dep_task_id, run_id)
-          VALUES (${row.id}, ${depTaskId}, ${row.run_id})
-        `;
-      }
-    }
+        INSERT OR IGNORE INTO bot_collab_task_deps (task_id, dep_task_id, run_id)
+        SELECT t.id, dep.value, t.run_id
+        FROM bot_collab_tasks t
+        JOIN json_each(CASE WHEN json_valid(t.depends_on_json) THEN t.depends_on_json ELSE '[]' END) dep
+        WHERE dep.type = 'text' AND dep.key IS NOT NULL
+      `;
+        yield* sql`
+        INSERT OR IGNORE INTO bot_collab_outbox_keys (dedupe_key, outbox_id)
+        SELECT dedupe_key, id FROM bot_collab_outbox
+      `;
+        yield* sql`
+        UPDATE bot_collab_outbox SET text = ''
+        WHERE status = 'delivered' AND text <> '' AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_messages m
+          WHERE m.message_id = bot_collab_outbox.message_id AND m.thread_id = bot_collab_outbox.target_thread_id
+        )
+      `;
+        yield* sql`
+        INSERT INTO bot_collab_migrations (id, applied_at)
+        VALUES (${migration}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      `;
+      }),
+    );
   }).pipe(Effect.orDie);
 
   return {
