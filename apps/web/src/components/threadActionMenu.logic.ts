@@ -174,11 +174,11 @@ export function buildThreadActionMenuItems(
   resolve: MessageResolver = m,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   const items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
-    ...(state.canNewThreadWithReference
+    ...(state.branch
       ? [
           {
-            id: "new-thread-with-reference" as const,
-            label: resolve(msg("New thread with this thread")),
+            id: "new-thread-on-branch" as const,
+            label: resolve(msg("New thread on {branch}", { branch: state.branch })),
             icon: "message-square-plus",
           },
         ]
@@ -186,11 +186,11 @@ export function buildThreadActionMenuItems(
     ...(state.canFind
       ? [{ id: "find" as const, label: resolve(msg("Find in thread")), icon: "text-search" }]
       : []),
-    ...(state.branch
+    ...(state.canNewThreadWithReference
       ? [
           {
-            id: "new-thread-on-branch" as const,
-            label: resolve(msg("New thread on {branch}", { branch: state.branch })),
+            id: "new-thread-with-reference" as const,
+            label: resolve(msg("New thread with this thread")),
             icon: "message-square-plus",
           },
         ]
